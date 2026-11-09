@@ -1,18 +1,21 @@
 """OpenAI 互換 request の chat_template_kwargs から P2T の effort を決める（CPU・vLLM 非依存）。
 
 出典: Vtrino-V1-Flash `src/vtrino/analysis/run12_effort_v1.py`（effort 正本と enable_thinking・reasoning_effort の写像）。
-規則（chat template の既定に合わせる。Qwen3.8-Flash-Next-FP8 の chat_template.jinja は未取得のため未検証）:
+規則（Qwen3.8-Flash-Next-FP8 の chat_template.jinja:46-56 と照合済み）:
 - 無指定（kwargs が None・空、または enable_thinking と reasoning_effort の両方が無い）は xhigh（思考あり）。
 - enable_thinking 無指定・true は思考あり。reasoning_effort は low・medium・xhigh のいずれか、無指定なら xhigh。
-- enable_thinking=false は non-thinking。reasoning_effort と併用すると矛盾として BLOCK。
-- 型違い（bool 以外の enable_thinking）・語彙外・None は BLOCK（黙った既定値へ退避しない）。
+- enable_thinking=false は non-thinking。reasoning_effort は値を検証せず無視し、ログに残す。
+- bool 以外の enable_thinking、および思考ありでの reasoning_effort の型違い・語彙外・None は BLOCK。
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
 
 from vtrino_vllm.errors import BlockError
+
+logger = logging.getLogger(__name__)
 
 NON_THINKING = "non-thinking"
 THINKING_EFFORTS: tuple[str, ...] = ("low", "medium", "xhigh")
@@ -31,7 +34,7 @@ def effort_from_chat_kwargs(kwargs: Mapping[str, object] | None) -> str:
     has_effort = "reasoning_effort" in values
     if not thinking:
         if has_effort:
-            raise BlockError("BLOCK enable_thinking=false と reasoning_effort は同時に指定できない")
+            logger.info("enable_thinking=false のため reasoning_effort を無視し、non-thinking を使う")
         return NON_THINKING
     if not has_effort:
         return DEFAULT_EFFORT

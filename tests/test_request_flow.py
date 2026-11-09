@@ -23,7 +23,9 @@ def params():  # type: ignore[no-untyped-def]
 
 def _forward(flow: RequestFlow, n: int, rng: np.random.Generator, token_ids: tuple[int, ...] | None = None) -> None:
     """1 forward（全 48 層の logits を観測）。"""
-    flow.begin_forward(n, token_ids)
+    start = flow._cached_tokens + flow._prefill_seen
+    positions = None if flow.prefill_done else tuple(range(start, start + n))
+    flow.begin_forward(n, token_ids, token_positions=positions)
     for layer in range(LAYERS):
         flow.observe_layer(layer, rng.normal(size=(n, EXPERTS)))
     flow.end_forward()
@@ -46,7 +48,7 @@ def _first_turn(
 
 
 def test_first_turn_commits_only_on_complete(params) -> None:  # type: ignore[no-untyped-def]
-    """完了まで記録は登録されない。complete で prompt＋生成の prefix と decode 集約が登録される。"""
+    """完了まで記録は登録されない。観測済み prefix・累積 mass と独立した decode 集約を登録する。"""
     store = TurnStore(max_records=4)
     rng = np.random.default_rng(1)
     flow = RequestFlow("t0", store, params, prompt=PROMPT1, effort="xhigh", cached_tokens=0, expects_past=False, budget=BUDGET)
@@ -61,7 +63,7 @@ def test_first_turn_commits_only_on_complete(params) -> None:  # type: ignore[no
     assert record.past_ids == ()
     assert record.turn.decode_tokens == 2  # decode の forward 数（生成数 − 1）
     assert record.turn.token_ids == GEN1  # EOS 付きの生成列（decode_tokens ≤ 長さ ≤ decode_tokens+1）
-    np.testing.assert_array_equal(record.prefix, np.array(PROMPT1 + GEN1))
+    np.testing.assert_array_equal(record.prefix, np.array(PROMPT1 + GEN1[:-1]))
 
 
 def test_prefill_mass_sums_to_forwarded_tokens_and_pool_is_p1s_of_whole_prompt(params) -> None:  # type: ignore[no-untyped-def]
@@ -134,7 +136,7 @@ def test_expects_past_is_only_counted_when_expected(params) -> None:  # type: ig
 
 
 def test_cached_prefix_observes_only_forwarded_tokens(params) -> None:  # type: ignore[no-untyped-def]
-    """cache 済みの token は forward しないので、観測 mass は新しい token の分だけ（正本の全 prompt 観測との差）。"""
+    """cache があって記録が無い場合は、取得できた新 token だけの部分観測で続行する。"""
     store = TurnStore(max_records=4)
     rng = np.random.default_rng(6)
     flow = RequestFlow("t0", store, params, prompt=PROMPT1, effort="low", cached_tokens=5, expects_past=False, budget=BUDGET)
@@ -163,7 +165,7 @@ def test_bad_observation_blocks(params) -> None:  # type: ignore[no-untyped-def]
     rng = np.random.default_rng(9)
 
     flow = RequestFlow("a", store, params, prompt=PROMPT1, effort="low", cached_tokens=0, expects_past=False, budget=BUDGET)
-    flow.begin_forward(len(PROMPT1))
+    flow.begin_forward(len(PROMPT1), token_positions=tuple(range(len(PROMPT1))))
     with pytest.raises(BlockError):
         flow.observe_layer(0, rng.normal(size=(len(PROMPT1), EXPERTS - 1)))
 
@@ -174,7 +176,7 @@ def test_bad_observation_blocks(params) -> None:  # type: ignore[no-untyped-def]
         flow.end_forward()  # 層が揃っていない
 
     flow2 = RequestFlow("b", store, params, prompt=PROMPT1, effort="low", cached_tokens=0, expects_past=False, budget=BUDGET)
-    flow2.begin_forward(len(PROMPT1))
+    flow2.begin_forward(len(PROMPT1), token_positions=tuple(range(len(PROMPT1))))
     bad = rng.normal(size=(len(PROMPT1), EXPERTS))
     bad[0, 0] = np.inf
     with pytest.raises(BlockError):

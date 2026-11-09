@@ -9,8 +9,9 @@
 - decode は D1H pool（この request の prefill 観測＋過去 turn の鎖。過去 turn が無ければ has=False）。
 - 過去 turn の記録が欠ければ BLOCK せず has=False（`TurnStore` が件数化してログに出す）。
 
-観測の定義は `routing_observe.accumulate_top10`（正本と同じ top-10 softmax）。cache 済みの token は forward
-しないので、prefill 観測 mass は今回 forward した token だけになる（正本の全 prompt 観測との差）。
+観測の定義は `routing_observe.accumulate_top10`（正本と同じ top-10 softmax）。一致記録の累積で cache 済み
+部分を補い、絶対位置が記録の prefix 長未満の再計算 token は加算しない。decode 履歴・EMA は別管理する。
+記録が無く cache 部分を補えなければ、件数化・警告し得られた部分だけで D1H を決める。
 """
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ class RequestFlow:
         self.params = params
         self._store = store
         self._new_tokens = len(tokens) - cached_tokens
+        self._cached_tokens = cached_tokens
 
         self.prefill_pool: np.ndarray = prefill_pool(tuple(int(t) for t in tokens), effort, params, budget=budget)
         self.lookup: LookupResult = store.lookup(tokens, expects_past=expects_past)
@@ -71,6 +73,21 @@ class RequestFlow:
             self.history = np.zeros((LAYERS, EXPERTS), np.float64)
 
         self.prefill_mass = np.zeros((LAYERS, EXPERTS), np.float64)
+        self._record_prefix_tokens = 0
+        observed = 0
+        matched = self.lookup.matched_record
+        # 履歴の鎖の完全性と、累積観測の完全性は独立に扱う。
+        # 部分累積を再計算と混ぜると欠落位置が不明なため、prefix 再計算時は得られる分を取り直す。
+        if matched is not None and (
+            matched.cumulative_observed_tokens == matched.cumulative_tokens or cached_tokens >= matched.cumulative_tokens
+        ):
+            self.prefill_mass[:] = matched.cumulative_mass
+            self._record_prefix_tokens = matched.cumulative_tokens
+            observed = matched.cumulative_observed_tokens
+        self._prefill_observed_tokens = observed + len(tokens) - max(cached_tokens, self._record_prefix_tokens)
+        missing = len(tokens) - self._prefill_observed_tokens
+        if missing:
+            store.count_incomplete_prefill(request_id, missing)
         self.decode_mass = np.zeros((LAYERS, EXPERTS), np.float64)
         self.decode_pool: np.ndarray | None = None
         self._prefill_seen = 0
@@ -78,6 +95,7 @@ class RequestFlow:
         self._in_forward = False
         self._forward_n = 0
         self._forward_is_decode = False
+        self._forward_observe_start = 0
         self._seen_layers: set[int] = set()
         self._finished = False
         self.failure: str | None = None
@@ -93,8 +111,10 @@ class RequestFlow:
             return self.prefill_pool
         return self.decode_pool
 
-    def begin_forward(self, n: int, token_ids: tuple[int, ...] | None = None) -> None:
-        """1 回の forward を始める。prefill は残りの新 token 数以内、decode は 1 token ずつで token_ids が必須。
+    def begin_forward(self, n: int, token_ids: tuple[int, ...] | None = None, *, token_positions: tuple[int, ...] | None = None) -> None:
+        """1 回の forward を始める。prefill は絶対位置の token_positions、decode は単一 token_ids が必須。
+
+        prefill の位置は cached_tokens から連続・昇順で全 prompt 末尾まで受け付ける。
 
         失敗時は状態を変えない。
         """
@@ -108,9 +128,18 @@ class RequestFlow:
                 raise BlockError("BLOCK prefill 中に decode の token 指定は不可")
             if n > self._new_tokens - self._prefill_seen:
                 raise BlockError("BLOCK prefill が残りの新 token 数を超える")
+            start = self._cached_tokens + self._prefill_seen
+            if (
+                type(token_positions) is not tuple
+                or len(token_positions) != n
+                or any(type(p) is not int for p in token_positions)
+                or token_positions != tuple(range(start, start + n))
+            ):
+                raise BlockError("BLOCK prefill の token_positions は次の連続した絶対 token 位置が必要")
+            self._forward_observe_start = min(n, max(0, self._record_prefix_tokens - token_positions[0]))
             self._forward_is_decode = False
         else:
-            if n != 1 or token_ids is None or len(token_ids) != 1:
+            if n != 1 or token_ids is None or len(token_ids) != 1 or token_positions is not None:
                 raise BlockError("BLOCK decode は1 token ずつ、token_ids 付きで forward する")
             self._forward_is_decode = True
             self._decode_fed.append(int(token_ids[0]))
@@ -127,8 +156,13 @@ class RequestFlow:
         x = np.asarray(logits)
         if x.shape != (self._forward_n, EXPERTS):
             raise BlockError(f"BLOCK logits の shape が ({self._forward_n}, {EXPERTS}) と不一致: {x.shape}")
+        # 除外する再計算分も不正値を黙って通さない。
+        if not np.issubdtype(x.dtype, np.floating) or not np.all(np.isfinite(x)):
+            raise BlockError("BLOCK logits は有限な浮動小数が必要")
         target = self.decode_mass if self._forward_is_decode else self.prefill_mass
-        accumulate_top10(target[layer], x)
+        start = 0 if self._forward_is_decode else self._forward_observe_start
+        if start < self._forward_n:
+            accumulate_top10(target[layer], x[start:])
         self._seen_layers.add(layer)
 
     def end_forward(self) -> None:
@@ -161,7 +195,10 @@ class RequestFlow:
         )
         record = TurnRecord(
             turn_id=self.request_id,
-            prefix=np.concatenate([self.prompt, gen]),
+            prefix=np.concatenate([self.prompt, gen[:-1]]),
+            cumulative_mass=self.prefill_mass + self.decode_mass,
+            cumulative_tokens=len(self.prompt) + len(gen) - 1,
+            cumulative_observed_tokens=self._prefill_observed_tokens + len(gen) - 1,
             past_ids=self.lookup.next_past_ids,
             turn=turn,
             chain_complete=self.lookup.next_chain_complete,

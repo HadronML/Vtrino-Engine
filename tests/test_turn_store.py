@@ -20,7 +20,15 @@ def _turn(index: int) -> HistoryTurn:
 
 def _record(turn_id: str, index: int, prefix: tuple[int, ...], past_ids: tuple[str, ...] = ()) -> TurnRecord:
     """テスト用の完了記録。"""
-    return TurnRecord(turn_id=turn_id, prefix=np.asarray(prefix, dtype=np.int64), past_ids=past_ids, turn=_turn(index))
+    return TurnRecord(
+        turn_id=turn_id,
+        prefix=np.asarray(prefix, dtype=np.int64),
+        past_ids=past_ids,
+        turn=_turn(index),
+        cumulative_mass=np.full((LAYERS, EXPERTS), len(prefix) / EXPERTS),
+        cumulative_tokens=len(prefix),
+        cumulative_observed_tokens=len(prefix),
+    )
 
 
 def test_prefix_key_is_stable_and_prefix_sensitive() -> None:

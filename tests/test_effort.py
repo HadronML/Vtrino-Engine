@@ -30,7 +30,6 @@ def test_effort_mapping(kwargs: dict[str, object] | None, expected: str) -> None
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"enable_thinking": False, "reasoning_effort": "low"},  # 矛盾
         {"enable_thinking": True, "reasoning_effort": "high"},  # 語彙外
         {"enable_thinking": True, "reasoning_effort": "non-thinking"},  # 語彙は思考あり 3 段のみ
         {"enable_thinking": True, "reasoning_effort": None},
@@ -40,7 +39,7 @@ def test_effort_mapping(kwargs: dict[str, object] | None, expected: str) -> None
         {"reasoning_effort": 3},
     ],
 )
-def test_effort_mapping_blocks_unknown_or_conflicting_values(kwargs: dict[str, object]) -> None:
-    """語彙外・型違い・矛盾は BLOCK する（黙った既定値へ退避しない）。"""
+def test_effort_mapping_blocks_unknown_values(kwargs: dict[str, object]) -> None:
+    """思考ありの語彙外・型違いは BLOCK する（黙った既定値へ退避しない）。"""
     with pytest.raises(BlockError):
         effort_from_chat_kwargs(kwargs)
