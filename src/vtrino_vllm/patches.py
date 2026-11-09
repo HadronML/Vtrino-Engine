@@ -25,6 +25,13 @@ class PatchTarget:
 # 差し込み対象の一覧。部品ごとに追加する（現時点では空）。
 PATCH_TARGETS: tuple[PatchTarget, ...] = ()
 
+# 部品A（P2T pool mask）の差し込み先の候補（vLLM 0.31.0）。実差し込み（上書き本体）は GPU 検証の部品で行うため、
+# ここでは SHA の固定値だけを記録する。登録（PATCH_TARGETS への追加）は差し込み実装と同時に行う。
+PART_A_CANDIDATE_TARGETS: tuple[PatchTarget, ...] = (
+    PatchTarget("model_executor/layers/fused_moe/runner/moe_runner.py",
+                "2c6e1fffba1f4fd2e4c5d3981c4d26f7c0de802fc9c35865748b113c30235da5"),
+)
+
 
 def _safe_join(root: Path, relpath: str) -> Path:
     """root の下に収まる path だけを返す。絶対 path と .. を拒否する。"""

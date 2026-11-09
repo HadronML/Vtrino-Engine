@@ -3311,6 +3311,8 @@ dev = [
     { name = "mypy" },
     { name = "pytest" },
     { name = "ruff" },
+    { name = "safetensors" },
+    { name = "torch" },
 ]
 
 [package.metadata]
@@ -3330,6 +3332,8 @@ dev = [
     { name = "mypy", specifier = ">=1.10" },
     { name = "pytest", specifier = ">=8" },
     { name = "ruff", specifier = ">=0.6" },
+    { name = "safetensors", specifier = ">=0.4" },
+    { name = "torch", specifier = "==2.13.0" },
 ]
 
 [[package]]

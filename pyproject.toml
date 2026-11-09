@@ -20,7 +20,13 @@ gpu = ["vllm==0.31.0", "torch==2.13.0", "flashinfer-python==0.7.0.post1", "fla-c
 vtrino = "vtrino_vllm.plugin:register"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "mypy>=1.10",
+    "torch==2.13.0",
+    "safetensors>=0.4",
+]
 
 [build-system]
 requires = ["hatchling"]
