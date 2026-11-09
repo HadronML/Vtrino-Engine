@@ -181,3 +181,18 @@ def test_cli_blocks_unimplemented_combination(tmp_path: Path, capsys: pytest.Cap
     assert code != 0
     assert out["status"] == "BLOCK"
     assert "tensor_parallel" in out["block_reason"]
+
+
+def test_check_text_output_lists_items_once_on_block(tmp_path: Path, text_config: dict[str, Any],
+                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    """BLOCK のとき、内訳は1回だけ表示する。"""
+    from vtrino_vllm import check
+
+    hw = _hw_dict(unified=True)
+    hw.update(gpu_total_bytes=32 * GiB, gpu_free_bytes=28 * GiB, host_ram_bytes=32 * GiB)
+    hw_path = tmp_path / "hw.json"
+    hw_path.write_text(json.dumps(hw), encoding="utf-8")
+    rc = check.run(["--model-config", str(_write_model_config(tmp_path, text_config)), "--hardware-json", str(hw_path)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert out.count("- non_routed") == 1

@@ -57,7 +57,7 @@ def _parser() -> argparse.ArgumentParser:
 def _plan_dict(plan: MemoryPlan) -> dict[str, Any]:
     """内訳の JSON 表現。bytes と GiB の両方を出す。"""
     return {
-        "items": [{"name": i.name, "declared": i.declared, "location": i.location, "bytes": i.bytes,
+        "items": [{"name": i.name, "declared": i.declared, "location": i.location, "bytes": i.bytes, "alias_of": i.alias_of,
                    "gib": round(i.bytes / GiB, 3)} for i in plan.items],
         "constraints": [{"name": c.name, "used_bytes": c.used, "capacity_bytes": c.capacity, "ok": c.ok}
                         for c in plan.constraints],
@@ -110,9 +110,9 @@ def _print_text(result: dict[str, Any]) -> None:
     elif result["plan"]:
         for c in result["plan"]["constraints"]:
             print(f"  [{'OK' if c['ok'] else '超過'}] {c['name']}: {c['used_bytes'] / GiB:.2f} / {c['capacity_bytes'] / GiB:.2f} GiB")
-    if result["plan"]:
         for i in result["plan"]["items"]:
-            print(f"    - {i['name']} ({i['location']}): {i['gib']:.2f} GiB")
+            alias = f"（{i['alias_of']} と共有）" if i.get("alias_of") else ""
+            print(f"    - {i['name']} ({i['location']}): {i['gib']:.2f} GiB{alias}")
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -139,3 +139,22 @@ def test_plan_items_are_explicit(text_config: dict[str, Any]) -> None:
     assert {"non_routed", "prompt_pool", "routed_all", "ngram", "kv", "workspace_graph"} <= names
     assert isinstance(plan, MemoryPlan)
     assert isinstance(plan.geometry, Geometry)
+
+
+def test_unified_pool_aliases_resident_routed(text_config: dict[str, Any]) -> None:
+    """ユニファイドで routed 全部がメモリにあるとき、pool は同じ物理メモリを指す（二重に数えない）。"""
+    hw = _hw(unified=True, gpu_total_bytes=128 * GiB, gpu_free_bytes=120 * GiB, host_ram_bytes=128 * GiB)
+    plan = compute_plan(VtrinoSettings(), geometry_from_config(text_config), hw)
+    pool = next(i for i in plan.items if i.name == "prompt_pool")
+    assert pool.bytes == 0 and pool.alias_of == "routed_all"
+    total = sum(i.bytes for i in plan.items if i.location == "unified")
+    assert plan.constraints[0].used == total
+    assert plan.fits  # 128GB のユニファイド機（DGX Spark 相当）に既定構成が収まる
+    assert any("zero-copy" in w for w in plan.warnings)
+
+
+def test_discrete_pool_is_separate_copy(text_config: dict[str, Any]) -> None:
+    """GPU と CPU が別のメモリなら、pool は GPU 上の別コピーとして数える。"""
+    plan = compute_plan(VtrinoSettings(), geometry_from_config(text_config), _hw())
+    pool = next(i for i in plan.items if i.name == "prompt_pool")
+    assert pool.bytes > 0 and pool.alias_of is None

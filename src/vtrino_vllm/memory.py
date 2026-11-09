@@ -263,6 +263,7 @@ class MemoryItem:
     declared: Literal["gpu", "cpu", "nvme"]
     location: Location
     bytes: int
+    alias_of: str | None = None
 
 
 @dataclass(frozen=True)
@@ -320,7 +321,15 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo)
         ("workspace_graph", "gpu", round(settings.workspace_reserve_gib * GiB)),
         ("host_reserve", "cpu", round(settings.host_reserve_gib * GiB)),
     )
-    items = tuple(MemoryItem(name, declared, _location(declared, unified), size) for name, declared, size in rows)
+    # ユニファイドで routed 全部がメモリ上にあれば、pool は同じ物理メモリの部分集合を指せる（zero-copy、
+    # slot へ複写しない）。別コピーとして足すと二重計上になる。GPU 実機（GB10 等）での zero-copy 実行は未検証。
+    pool_aliased = unified and settings.routed_all == "cpu" and settings.prompt_pool in ("gpu", "cpu")
+    items = tuple(
+        MemoryItem(name, declared, _location(declared, unified), 0, "routed_all")
+        if name == "prompt_pool" and pool_aliased
+        else MemoryItem(name, declared, _location(declared, unified), size)
+        for name, declared, size in rows
+    )
     constraints: list[Constraint] = []
     if unified:
         shared = unified_capacity(hw)
@@ -340,6 +349,8 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo)
             constraints.append(Constraint("nvme（free）", nvme_used, hw.nvme_free_bytes))
     warnings = ["workspace_graph と host_reserve は未実測（0 として計算）。実測後に設定へ反映する"] if (
         settings.workspace_reserve_gib == 0 and settings.host_reserve_gib == 0) else []
+    if pool_aliased:
+        warnings.append("ユニファイド: prompt_pool は routed_all と同じ物理メモリを指す zero-copy として 0 計上（GPU 実機で未検証）")
     return MemoryPlan(settings, geometry, hw, items, tuple(constraints), tuple(warnings))
 
 
@@ -352,5 +363,6 @@ def require_fits(plan: MemoryPlan) -> None:
         mark = "OK" if c.ok else "超過"
         lines.append(f"  [{mark}] {c.name}: 使用 {c.used / GiB:.2f} GiB / 容量 {c.capacity / GiB:.2f} GiB")
     for item in plan.items:
-        lines.append(f"    - {item.name} ({item.location}): {item.bytes / GiB:.2f} GiB")
+        alias = f"（{item.alias_of} と共有）" if item.alias_of else ""
+        lines.append(f"    - {item.name} ({item.location}): {item.bytes / GiB:.2f} GiB{alias}")
     raise BlockError("\n".join(lines))
