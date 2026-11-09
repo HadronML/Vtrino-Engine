@@ -7,3 +7,9 @@ __pycache__/
 dist/
 *.egg-info/
 .env
+
+# 開発用の文書（ローカルのみ、repo には入れない）
+AGENTS.md
+docs/
+technical_note.md
+technical_note/
