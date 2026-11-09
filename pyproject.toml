@@ -1,0 +1,37 @@
+[project]
+name = "vtrino-vllm"
+version = "0.0.1"
+description = "vLLM plugin for Vtrino-V1-Flash: P2T expert pools, tiered expert/N-gram placement, K-FP8+V-NVFP4 KV cache"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+license = { text = "Apache-2.0" }
+authors = [{ name = "HadronML" }]
+dependencies = [
+  "pydantic>=2.7",
+  "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+# GPU 実行環境の固定版（vLLM 0.31.0 の内部 API に依存するため版を固定する）。CI/テストは CPU のみで、この extra を入れない。
+gpu = ["vllm==0.31.0", "torch==2.13.0", "flashinfer-python==0.7.0.post1", "fla-core==0.5.2"]
+
+[project.entry-points."vllm.general_plugins"]
+vtrino = "vtrino_vllm.plugin:register"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vtrino_vllm"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py312"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
