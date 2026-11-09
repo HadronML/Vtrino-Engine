@@ -2,10 +2,10 @@
 
 vLLM が全 process で `register()` を呼ぶ。vLLM が import できない環境（CPU テスト等）では何もしない。
 vLLM がある場合: 版を検査し（0.31.0 以外は BLOCK）、設定（環境変数で指す設定ファイル）を読み、
-ハードウェア判定とメモリ計算を走らせて、収まらなければ BLOCK する。部品Cの配置 hook は SHA 検査後に登録する。
+ハードウェア判定とメモリ計算を走らせて、収まらなければ BLOCK する。部品C/Eの hook は SHA 検査後に登録する。
 
 設定の指定は環境変数で行う（vLLM の general plugin は引数を受けないため）。CLI の --vtrino-* は
-check コマンドで使う。vllm serve への引数の橋渡しは後の部品で行う（報告に記載）。
+check コマンド専用。serve の標準引数と設定の長さ・同時実行数は部品Eで一致検査する。
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from vtrino_vllm.hardware import HardwareInfo, detect_hardware
 from vtrino_vllm.memory import compute_plan, geometry_from_config, require_fits
 from vtrino_vllm.patches import PATCH_TARGETS, verify_patch_targets
 from vtrino_vllm.vllm_ngram import install_ngram
+from vtrino_vllm.vllm_server import install_server
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +69,8 @@ def register() -> None:
     hw = detect_hardware(nvme_dir=settings.nvme_dir)
     check_startup(settings, model_config, hw)
     install_ngram(settings, Path(vllm_root) if vllm_root else None)
-    logger.info("vtrino-vllm の起動時検査と N-gram 登録 PASS")
+    install_server(settings, Path(vllm_root) if vllm_root else None)
+    logger.info("vtrino-vllm の起動時検査・N-gram・標準サーバ接続登録 PASS")
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:

@@ -26,3 +26,27 @@ https://github.com/tonyd2wild/Qwen38-Flash-Next-4x3090
 当該 preadv reader、FP8 変換、TP4/4x3090 launcher のコードは流用していない。
 本実装は mmap・上限付き LRU・同一 checkpoint 照合を独立に実装する。
 モデル重みのライセンスは、このコードの Apache-2.0 とは別である。
+
+3. 標準 Qwen3 parser の CPU toy 検証（vLLM 0.31.0）
+
+出典: https://github.com/vllm-project/vllm
+対象: vllm/parser/qwen3.py、vllm/parser/engine/{events.py,
+parser_engine_config.py,incremental_lexer.py,token_id_scanner.py,
+streaming_parser_engine.py,parser_engine.py,adapters.py}。
+ライセンス: Apache License 2.0（各参照ソースの SPDX 表記）
+SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+tests/test_standard_parsers.py はローカルの実ソースを SHA-256 照合後に
+AST で抽出して実行する。標準 lexer・state machine・argument converter と
+reasoning/空白処理のメソッドを再利用し、独自 parser は実装しない。
+変更: vLLM import を除外して抽出部品を同一名前空間へ置き、I/O を持つ
+上位コンストラクタの代わりに toy 状態を設定する。演算・分岐は変更しない。
+13 参照ファイルの SHA-256 は同テストの SOURCE_SHA256 に固定してある。
+実ソース、regex、Jinja2、実 template が無い環境では対応する検証を明示的に
+skip し、ソースまたは template の SHA 不一致は失敗させる。
+
+実 template は外部の実ファイルを試験入力として読むだけで転載・配布しない。
+Jinja の generation/endgeneration タグだけを除去して描画するため、学習用
+mask は未検証。template 全体・外部依存パッケージのコードは同梱しない。
+本通知は vLLM ソース（Apache-2.0）の再利用に関するもので、モデル重みの
+ライセンスや、regex/Jinja2 等の依存パッケージ自体のライセンスを変更しない。

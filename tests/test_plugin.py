@@ -58,8 +58,9 @@ def test_register_runs_startup_check_when_vllm_present(monkeypatch: pytest.Monke
     monkeypatch.setattr(plugin, "detect_hardware", lambda **_: HardwareInfo(**_hw_dict(unified=True)))
     installed: list[object] = []
     monkeypatch.setattr(plugin, "install_ngram", lambda settings, root: installed.append(settings.ngram))
+    monkeypatch.setattr(plugin, "install_server", lambda settings, root: installed.append("server"))
     assert plugin.register() is None
-    assert installed == ["cpu"]
+    assert installed == ["cpu", "server"]
 
 
 def test_register_blocks_without_model_config(monkeypatch: pytest.MonkeyPatch) -> None:
