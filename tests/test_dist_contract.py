@@ -8,7 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from vtrino_vllm.dist_contract import ngram_geometry, output_specs, recovery_specs, require_runtime, routed_specs, source_specs
+from vtrino_vllm.dist_contract import (
+    TensorSpec,
+    _fused_groups,
+    check_fused_groups,
+    ngram_geometry,
+    output_specs,
+    recovery_specs,
+    require_runtime,
+    routed_specs,
+    source_specs,
+)
 from vtrino_vllm.errors import BlockError
 
 
@@ -47,13 +57,42 @@ def test_independent_contract() -> None:
     require_runtime(config)
 
 
-def test_gdn_cannot_silently_cast() -> None:
-    """異種精度の融合をconfigだけで解決したことにしない。"""
+def test_gdn_qkv_qdq_resolves_fusion() -> None:
+    """GDN QKV を BF16 QDQ へ変換した出力では融合 dtype が揃い、runtime 検査を通る。"""
+    config = gdn_config()
+    require_runtime(config)
+    out = output_specs(config)
+    qkv = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+    z = "model.language_model.layers.0.linear_attn.in_proj_z.weight"
+    assert out[qkv].dtype == "BF16" and out[z].dtype == "BF16"
+    assert qkv + "_scale_inv" not in out and qkv.removesuffix(".weight") + ".weight_scale" not in out
+    # 入力（Recovery公開物）は変えない: QKV は FP8＋scale のまま。
+    assert recovery_specs(config)[qkv].dtype == "F8_E4M3"
+
+
+def test_fused_dtype_mix_blocks() -> None:
+    """融合 shard の一方だけ FP8 のまま残す出力は、標準vLLMの単一 parameter として拒否する。"""
+    config = gdn_config()
+    qkv = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
+    good = {n: TensorSpec("BF16", (4, 4)) for g in _fused_groups(config) for n in g}
+    check_fused_groups(good, config)
+    broken = {**good, qkv: TensorSpec("F8_E4M3", (4, 4))}
+    with pytest.raises(BlockError, match="dtype 混在"):
+        check_fused_groups(broken, config)
+
+
+
+def gdn_config() -> dict:
+    """1層目を GDN、128整列の寸法を持つ toy config（融合規則だけを検査する）。"""
     config = toy_config()
     config["text_config"]["layer_types"][0] = "linear_attention"
-    assert output_specs(config)
-    with pytest.raises(BlockError, match="QKV/Z"):
-        require_runtime(config)
+    config["text_config"]["hidden_size"] = 256
+    config["text_config"]["linear_num_key_heads"] = 2
+    config["text_config"]["linear_key_head_dim"] = 64
+    config["text_config"]["linear_num_value_heads"] = 2
+    config["text_config"]["linear_value_head_dim"] = 64
+    return config
+
 
 
 @pytest.mark.parametrize("key,value", [("attention_bias", True), ("decoder_sparse_step", 2),
@@ -82,5 +121,7 @@ def test_real_metadata_opt_in() -> None:
     assert all((s.dtype, s.shape, s.size) == (actual[n]["dtype"], tuple(actual[n]["shape"]), actual[n]["bytes"]) for n,s in expected.items())
     assert sum(s.size for s in recovery_specs(config).values()) == 7532457464
     assert ngram_geometry(config)[1:] == (320001536, 160, 128)
-    with pytest.raises(BlockError, match="QKV/Z"):
-        require_runtime(config)
+    # GDN QKV の BF16 QDQ 変換により、実 config は融合 dtype が揃い runtime 検査を通る。
+    require_runtime(config)
+    out = output_specs(config)
+    assert out["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"].dtype == "BF16"

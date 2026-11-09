@@ -15,10 +15,13 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from vtrino_vllm.dist_calibration import validate_calibration
 from vtrino_vllm.dist_contract import (
+    GDN_QKV_SCALE,
     TensorSpec,
+    gdn_qkv_names,
     ngram_geometry,
     ngram_heads,
     output_specs,
+    precision_changes,
     recovery_specs,
     require_runtime,
     routed_specs,
@@ -39,6 +42,7 @@ from vtrino_vllm.dist_io import (
     widen_bf16,
     write_tensors,
 )
+from vtrino_vllm.dist_precision import QdqSlot, qdq_bf16_tensor
 from vtrino_vllm.errors import BlockError
 from vtrino_vllm.ngram import MmapTable
 from vtrino_vllm.p2t import load_hf_d1h, load_hf_p1s
@@ -316,8 +320,16 @@ def _prepare(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: int) 
         raise BlockError("source N-gram shard/hash array欠測")
     _hash_arrays(source, config)
     tensors: dict[str, Tensor] = dict(routed)
+    qkv = set(gdn_qkv_names(config))
+    qdq_slot = QdqSlot()
     for name, tensor in recovery.items():
-        if name.endswith(".weight_scale_inv"):
+        if name.endswith(GDN_QKV_SCALE):
+            continue  # QKV の scale は QDQ の入力としてだけ使い、出力には残さない。
+        if name in qkv:
+            scale = recovery[name.removesuffix(".weight") + ".weight_scale_inv"]
+            tensors[name] = qdq_bf16_tensor(tensor, scale, shape=(tensor.spec.shape[0], tensor.spec.shape[1]),
+                                            slot=qdq_slot, key=name)
+        elif name.endswith(".weight_scale_inv"):
             a, b = tensor.spec.shape
             tensors[name.removesuffix("_inv")] = widen_bf16(tensor, (a, 1, b, 1))
         else:
@@ -490,7 +502,9 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
                 "materials": {role:{"repo_id":m.repo_id, "revision":m.revision,
                                     "files":{n:p.model_dump() for n,p in m.files.items()}} for role,m in plan.materials.items()},
                 "transformations": ["NVFP4の再量子化なし", "N-gramの数値shard順連結", "BF16 scaleのF32厳密拡張",
-                                    "dense scaleのModelOpt名/4D化", "最終combined routerのfamily分割"],
+                                    "dense scaleのModelOpt名/4D化", "最終combined routerのfamily分割",
+                                    "GDN in_proj_qkvのFP8 block128+scaleから厳密BF16 QDQへ変換（融合のdtype統一）"],
+                "precision_changes": precision_changes(config),
                 "files": {n:p for n,p in writer.state["files"].items() if n != "vtrino-manifest.json"}}
     writer.document("vtrino-manifest.json", manifest)
     return verify(output, manifest_sha256=file_pin(safe_path(output, "vtrino-manifest.json"))["sha256"],
@@ -519,7 +533,8 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
     if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
         raise BlockError("外部manifest SHA不一致")
     manifest = read_json(safe_path(root, "vtrino-manifest.json"))
-    if (set(manifest) != {"schema_version", "format", "origin", "plan_sha256", "budget", "materials", "transformations", "files"}
+    if (set(manifest) != {"schema_version", "format", "origin", "plan_sha256", "budget", "materials", "transformations",
+                          "precision_changes", "files"}
             or manifest["schema_version"] != 1 or manifest["format"] != FORMAT or manifest["origin"] not in ("toy", "production")):
         raise BlockError("配布manifest schema不一致")
     files = manifest["files"]
@@ -530,6 +545,8 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
             raise BlockError(f"配布file SHA/size不一致: {name}")
     config = read_json(safe_path(root, "provenance/source-config.json"))
     require_runtime(config)
+    if manifest["precision_changes"] != precision_changes(config):
+        raise BlockError("manifestの精度変更記録が期待値と不一致")
     if read_json(safe_path(root, "config.json")) != runtime_config(config):
         raise BlockError("標準vLLM configと独立生成値が不一致")
     groups = layout(config)

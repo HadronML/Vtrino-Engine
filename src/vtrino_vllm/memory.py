@@ -162,45 +162,51 @@ class Geometry:
         """N-gram 表の bytes（FP8 格納、幅 = ple_embed_dim / head 数）。"""
         return self.ngram_rows * (self.ple_embed_dim // self.ngram_head_count)
 
-    def non_routed_split(self) -> tuple[int, int]:
-        """常駐 non-routed の (FP8 対象の2-D射影 parameter 数, BF16 のまま置く parameter 数)。
+    def non_routed_bytes(self) -> int:
+        """常駐 non-routed の配布 bytes（dist_contract の出力集合と一致させる）。
 
-        テンソル集合は gb2_real_config.expected_shapes の per-layer 集合と同じ（norm 系は含まれない）。
-        FP8 対象: 2-D の射影（hc の mix、GDN の in/out 射影、QSA の q/k/v/o と indexer、shared expert）。
-        BF16: 埋め込み・lm_head・router・PLE・1-D・conv・最終 norm（いずれも仮定。checkpoint の
-        modules_to_not_convert 未確認のため、報告に感度を書く）。
+        精度は vtrino `gb2_recovery_precision.precision` の表と同じ。FP8 行列は1 byte/param に
+        128×128 block の BF16 scale（2 byte）を足す。GDN の in_proj_qkv は学習後評価と同じ厳密 BF16 QDQ で
+        保存するため BF16（scale は無し）。routed・N-gram は含まない（別項目）。
         """
         h, width = self.hidden, self.hidden * self.hc_count
-        fp8 = 0
-        bf16 = 0
-        # mHC（attn/mlp の2系統）: 2-D の mix は FP8、hc_norm と block_inject 以外の 1-D 相当は BF16。
-        fp8 += 2 * (self.hc_lowrank * width + width * self.hc_lowrank) * self.num_layers
-        bf16 += 2 * (width + self.hc_count * width) * self.num_layers
-        # GDN（36層）。
         value = self.gdn_value_heads * self.gdn_value_dim
         channels = 2 * self.gdn_key_heads * self.gdn_key_dim + value
-        fp8 += self.gdn_layers * (channels * h + value * h + self.gdn_value_heads * h * 2 + h * value)
-        bf16 += self.gdn_layers * (2 * self.gdn_value_heads + self.gdn_value_dim + channels * self.gdn_conv_kernel)
-        # QSA（12層）。
         q_width = self.query_heads * self.head_dim
-        fp8 += self.qsa_layers * (2 * q_width * h + 2 * self.kv_heads * self.head_dim * h + h * q_width
-                                  + (self.indexer_heads + 1) * self.indexer_head_dim * h)
-        bf16 += self.qsa_layers * (2 * self.head_dim + 2 * self.indexer_head_dim)
-        # MoE: router（mlp.gate）と shared_expert_gate は BF16、shared expert は FP8。
-        fp8 += self.num_layers * 3 * h * self.shared_intermediate
-        bf16 += self.num_layers * (self.routed_experts * h + h)
-        # 埋め込み・lm_head・最終 norm（未 tie と仮定）。
-        bf16 += 2 * self.vocab_size * h + h
-        if self.ple_layer_ids:
-            bf16 += (width * self.ple_embed_dim + h * self.ple_embed_dim + 3 * width
-                     + width * self.ple_conv_kernel + self.ngram_size + 2 * self.ngram_head_count + 1)
-        return fp8, bf16
+        total = 0
 
-    def non_routed_bytes(self) -> int:
-        """常駐 non-routed の bytes。FP8 は1 byte/param に128×128 block の BF16 scale（2 byte）を足す近似。"""
-        fp8, bf16 = self.non_routed_split()
-        scale_bytes = 2 * -(-fp8 // (128 * 128))
-        return fp8 + scale_bytes + 2 * bf16
+        def fp8(rows: int, cols: int) -> int:
+            # 配布 output は ModelOpt 形の F32 scale（[ob,1,ib,1]）。runtime も F32 で読む。
+            return rows * cols + 4 * -(-rows // 128) * -(-cols // 128)
+
+        def bf16(*shape: int) -> int:
+            n = 1
+            for d in shape:
+                n *= d
+            return 2 * n
+
+        # 常駐の埋め込み・head・最終 hyper connection（BF16）。
+        total += 2 * bf16(self.vocab_size, h) + bf16(width) + bf16(self.hc_lowrank, width) + bf16(width, self.hc_lowrank)
+        # 全層の hyper connection（attn/mlp の2系統、BF16）と MoE の gate（BF16）・shared gate（BF16）。
+        per_hc = bf16(width) + bf16(self.hc_lowrank, width) + bf16(width, self.hc_lowrank) + bf16(self.hc_count, width)
+        total += self.num_layers * (2 * per_hc + bf16(self.routed_experts, h) + bf16(1, h))
+        # shared expert（FP8）。
+        total += self.num_layers * (2 * fp8(self.shared_intermediate, h) + fp8(h, self.shared_intermediate))
+        for kind in self.layer_types:
+            if kind == _GDN_TYPE:
+                total += fp8(h, value)  # out_proj
+                total += bf16(channels, h) + bf16(value, h) + 2 * bf16(self.gdn_value_heads, h)  # qkv(BF16 QDQ)/z/a/b
+                total += 2 * bf16(self.gdn_value_heads) + bf16(self.gdn_value_dim) + bf16(channels, 1, self.gdn_conv_kernel)
+            else:
+                total += fp8(2 * q_width, h) + 2 * fp8(self.kv_heads * self.head_dim, h) + fp8(h, q_width)
+                total += fp8((self.indexer_heads + 1) * self.indexer_head_dim, h)
+                total += 2 * bf16(self.head_dim) + 2 * bf16(self.indexer_head_dim)
+        if self.ple_layer_ids:
+            # PLE の投影・norm・conv（BF16）と I64 配列（layer_multipliers・ngram のhead番地 offsets/vocab_sizes）。
+            total += bf16(width, self.ple_embed_dim) + bf16(h, self.ple_embed_dim) + 3 * bf16(width)
+            total += bf16(width, 1, self.ple_conv_kernel)
+            total += 8 * (self.ngram_size + 2 * self.ngram_head_count)
+        return total
 
 
 def geometry_from_config(config: Mapping[str, Any]) -> Geometry:

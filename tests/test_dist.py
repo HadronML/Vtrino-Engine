@@ -34,15 +34,20 @@ def memory_tensor(spec: TensorSpec, raw: bytes | None = None) -> Tensor:
     return Tensor(spec, lambda o, n: data[o:o+n])
 
 
-def materials(root: Path) -> tuple[Path, str]:
-    """小さい層・expert・router・表の固定材料と外部plan SHAを作る。"""
-    c = toy_config()
+def materials(root: Path, *, config: dict | None = None, recovery_raw: dict[str, bytes] | None = None) -> tuple[Path, str]:
+    """小さい層・expert・router・表の固定材料と外部plan SHAを作る。
+
+    `config` を渡すと寸法だけ差し替える（既定は toy_config）。`recovery_raw` は recovery の tensor 名→raw payload で、
+    既定の単一値を上書きする（GDN QKV の決定的 code/scale など）。
+    """
+    c = toy_config() if config is None else config
     paths = {k: root/k for k in ("recovery", "routed", "source", "router", "calibration", "assets")}
     for p in paths.values():
         p.mkdir(parents=True)
     put_json(paths["source"] / "config.json", c)
     for role, specs in (("recovery", recovery_specs(c)), ("routed", routed_specs(c))):
-        write_tensors(paths[role] / "model.safetensors", {n: memory_tensor(s) for n, s in specs.items()}, chunk_bytes=8192)
+        raw = recovery_raw or {} if role == "recovery" else {}
+        write_tensors(paths[role] / "model.safetensors", {n: memory_tensor(s, raw.get(n)) for n, s in specs.items()}, chunk_bytes=8192)
         put_json(paths[role] / "model.safetensors.index.json", {"weight_map": {n: "model.safetensors" for n in specs},
                                                                  "metadata": {"total_size": sum(s.size for s in specs.values())}})
     key, _, _, _ = ngram_geometry(c)
@@ -71,7 +76,8 @@ def materials(root: Path) -> tuple[Path, str]:
     artifact = {"schema": "vtrino.train.k-calibration.v1", "model_identity": {k: "a"*64 for k in ("checkpoint", "p2t", "weight")},
                 "input_sha256": "b"*64, "expected_rows": 1, "kv_heads": 1, "head_dim": 16,
                 "population": "student-post-rope-BF16-main-K;no-indexer;no-replay", "rule": "amax/448-FP32;all-zero=1",
-                "layers": [{"layer": i, "rows": 1, "statistics": stats, "k_scale": float(np.float32(1/448))} for i in range(2)]}
+                "layers": [{"layer": i, "rows": 1, "statistics": stats, "k_scale": float(np.float32(1/448))}
+                                       for i, kind in enumerate(c["text_config"]["layer_types"]) if kind == "full_attention"]}
     artifact["sha256"] = hashlib.sha256(json_bytes(artifact)).hexdigest()
     # toy校正も実configのhead_dimと一致させる。
     artifact["head_dim"] = 64

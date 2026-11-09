@@ -1,6 +1,7 @@
 """ハードウェア判定（注入可能な dataclass）と起動時メモリ計算の検査。CPU のみ、synthetic/実寸法 dict。"""
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -59,6 +60,42 @@ def test_geometry_matches_real_config(text_config: dict[str, Any]) -> None:
     assert g.qsa_layers == 12 and g.gdn_layers == 36
     assert g.moe_intermediate == 640
     assert g.kv_heads == 2 and g.head_dim == 256
+
+
+def _contract_non_routed(config: dict[str, Any]) -> int:
+    """配布出力の非routed・非N-gram の bytes（memory と照合する独立の期待値）。"""
+    from vtrino_vllm.dist_contract import ngram_geometry, output_specs, routed_specs
+
+    out = output_specs(config)
+    routed = set(routed_specs(config))
+    key, _, _, _ = ngram_geometry(config)
+    ngram = {key, key.removesuffix("weight") + "weight_scale"}
+    return sum(s.size for n, s in out.items() if n not in routed and n not in ngram)
+
+
+def test_non_routed_bytes_match_distribution_output(text_config: dict[str, Any]) -> None:
+    """non_routed は配布出力と一致する（dist_contract.output_specs の非routed・非N-gram の合計）。
+
+    fixture（実寸法）に、配布 contract だけが要求する構造キーを足して両方で照合する。
+    """
+    # 値は実 metadata の config.json（gb-v1/dev4/payload/meta）と一致させる。欠けたkeyは既定値の代わりに作らない。
+    config = {"model_type": "qwen4_exp", "tie_word_embeddings": False,
+              "text_config": {**text_config["text_config"], "attention_bias": False, "output_gate_type": "sigmoid",
+                              "tie_word_embeddings": False, "indexer_kv_heads": 1, "split_ngram_parts": 128,
+                              "decoder_sparse_step": 1, "mlp_only_layers": []}}
+    assert geometry_from_config(config).non_routed_bytes() == _contract_non_routed(config)
+
+
+def test_non_routed_bytes_match_real_metadata_opt_in() -> None:
+    """実 metadata（opt-in）の config でも一致する。重みは読まない。"""
+    import json
+    import os
+
+    root = os.environ.get("VTRINO_DIST_METADATA_ROOT")
+    if root is None:
+        pytest.skip("実metadataのopt-in path未指定")
+    config = json.loads((Path(root) / "config.json").read_text())
+    assert geometry_from_config(config).non_routed_bytes() == _contract_non_routed(config)
 
 
 def test_geometry_rejects_missing_key(text_config: dict[str, Any]) -> None:
