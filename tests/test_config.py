@@ -13,6 +13,7 @@ from vtrino_vllm.config import (
     NATIVE_CONTEXT_LENGTH,
     VtrinoSettings,
     load_settings,
+    require_kv_cache_dtype,
     require_supported,
     settings_warnings,
 )
@@ -25,14 +26,14 @@ def test_defaults_are_the_documented_values() -> None:
     assert s.max_total_tokens == DEFAULT_MAX_TOTAL_TOKENS == 262_144
     assert s.max_output_tokens == DEFAULT_MAX_OUTPUT_TOKENS == 65_536
     assert (s.routed_all, s.prompt_pool, s.token_active, s.ngram) == ("cpu", "gpu", "gpu", "cpu")
-    assert s.kv_mode == "k_fp8_v_nvfp4"
+    assert s.kv_mode == "k_fp8_v_nvfp4"  # 既定値は仕様どおり（実装は bf16 のみ・下の BLOCK テストで確認）
     assert s.p2t_budget_slots == 6_300
     assert s.tensor_parallel == 1
 
 
-def test_default_combination_passes_support_check() -> None:
-    """既定の組合せだけが実装済みとして通る。"""
-    require_supported(VtrinoSettings())
+def test_bf16_combination_passes_support_check() -> None:
+    """kv_mode=bf16 を明示した組合せは実装済みとして通る（既定の kv_mode は BLOCK、下のテストで確認）。"""
+    require_supported(load_settings(None, {"kv_mode": "bf16"}))
 
 
 def test_unknown_key_is_rejected(tmp_path: Path) -> None:
@@ -87,13 +88,13 @@ def test_no_warning_at_native_context() -> None:
         ({"routed_all": "nvme", "nvme_dir": "/tmp/x"}, "routed_all"),
         ({"prompt_pool": "cpu"}, "prompt_pool"),
         ({"token_active": "cpu"}, "token_active"),
-        ({"kv_mode": "bf16"}, "kv_mode"),
+        ({"kv_mode": "k_fp8_v_nvfp4"}, "kv_mode"),
         ({"tensor_parallel": 2}, "tensor_parallel"),
     ],
 )
 def test_planned_combinations_are_blocked_with_reason(overrides: dict[str, object], axis: str) -> None:
-    """未実装の組合せは理由付きで BLOCK し、既定へ戻さない。"""
-    s = load_settings(None, overrides)
+    """未実装の組合せは理由付きで BLOCK し、既定へ戻さない。他項目の既定（kv_mode）は bf16 に固定して当該項目だけを見る。"""
+    s = load_settings(None, {"kv_mode": "bf16", **overrides})
     with pytest.raises(BlockError) as info:
         require_supported(s)
     assert axis in str(info.value)
@@ -139,3 +140,27 @@ def test_unsupported_suffix_is_blocked(tmp_path: Path) -> None:
     path.write_text("x = 1\n", encoding="utf-8")
     with pytest.raises(BlockError):
         load_settings(path, {})
+
+
+def test_default_kv_mode_is_blocked_until_part_d() -> None:
+    """既定の kv_mode（K FP8＋V NVFP4）は格納 kernel（部品D）が無いため BLOCK する。黙って BF16 へ戻さない。"""
+    s = VtrinoSettings()
+    assert s.kv_mode == "k_fp8_v_nvfp4"
+    with pytest.raises(BlockError, match="kv_mode") as info:
+        require_supported(s)
+    assert "部品D" in str(info.value)
+
+
+def test_bf16_kv_mode_passes_support_check() -> None:
+    """kv_mode=bf16（vLLM 標準の KV）は実装済みとして通る。"""
+    require_supported(load_settings(None, {"kv_mode": "bf16"}))
+
+
+def test_kv_cache_dtype_must_match_bf16_kv_mode() -> None:
+    """kv_mode=bf16 のとき vLLM の --kv-cache-dtype は auto / bfloat16 のみ。fp8 等の不一致は BLOCK する。"""
+    s = load_settings(None, {"kv_mode": "bf16"})
+    require_kv_cache_dtype(s, "auto")
+    require_kv_cache_dtype(s, "bfloat16")
+    for cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"):
+        with pytest.raises(BlockError, match="kv_mode=bf16"):
+            require_kv_cache_dtype(s, cache_dtype)

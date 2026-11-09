@@ -91,20 +91,31 @@ def test_config_exact_length_and_single_request() -> None:
         use_v2_model_runner=True,
         parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1),
         speculative_config=None,
+        cache_config=SimpleNamespace(cache_dtype="auto"),
     )
-    validate_server_config(cfg, VtrinoSettings())
+    bf16 = VtrinoSettings(kv_mode="bf16")
+    validate_server_config(cfg, bf16)
     cfg.model_config.max_model_len = 8192
     with pytest.raises(BlockError, match="max_total_tokens"):
-        validate_server_config(cfg, VtrinoSettings())
+        validate_server_config(cfg, bf16)
     cfg.model_config.max_model_len = 262144
     for value in (True, None):
         cfg.scheduler_config.async_scheduling = value
         with pytest.raises(BlockError, match="async"):
-            validate_server_config(cfg, VtrinoSettings())
+            validate_server_config(cfg, bf16)
     cfg.scheduler_config.async_scheduling = False
     cfg.use_v2_model_runner = False
     with pytest.raises(BlockError, match="V2"):
-        validate_server_config(cfg, VtrinoSettings())
+        validate_server_config(cfg, bf16)
+    cfg.use_v2_model_runner = True
+    # kv_mode=bf16 のとき vLLM の --kv-cache-dtype は auto/bfloat16 のみ（設定と実際の食い違いを BLOCK）。
+    validate_server_config(cfg, bf16)
+    cfg.cache_config.cache_dtype = "bfloat16"
+    validate_server_config(cfg, bf16)
+    cfg.cache_config.cache_dtype = "fp8"
+    with pytest.raises(BlockError, match="kv_mode=bf16"):
+        validate_server_config(cfg, bf16)
+    cfg.cache_config.cache_dtype = "auto"
 
 
 def observe(bridge: WorkerBridge, item: ForwardInput, offset: float = 0) -> None:

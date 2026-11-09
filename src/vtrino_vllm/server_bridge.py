@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from vtrino_vllm.config import VtrinoSettings
+from vtrino_vllm.config import VtrinoSettings, require_kv_cache_dtype
 from vtrino_vllm.effort import effort_from_chat_kwargs
 from vtrino_vllm.errors import BlockError
 from vtrino_vllm.p2t import EFFORTS, EXPERTS, LAYERS, P2TParams
@@ -56,6 +56,8 @@ def validate_server_config(config: Any, settings: VtrinoSettings) -> None:
         raise BlockError("BLOCK 部品E初回はTP1/PP1/DP1のみ対応")
     if config.speculative_config is not None or config.scheduler_config.async_scheduling is not False:
         raise BlockError("BLOCK 部品E初回はspeculative・async scheduling無効が必要")
+    # kv_mode=bf16 は vLLM の KV を BF16 のまま使う。--kv-cache-dtype が fp8 等なら設定と実際が食い違うため BLOCK する。
+    require_kv_cache_dtype(settings, config.cache_config.cache_dtype)
 
 
 @dataclass(frozen=True)
