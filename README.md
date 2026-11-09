@@ -11,4 +11,4 @@ Vtrino-V1-Flash（HadronML）を vLLM 0.31.0 で動かすためのプラグイ�
 
 部品C（N-gram の3配置）は CPU toy 検証済み。既存 Engram の CPU/GPU 配置と、
 NVMe mmap＋上限付き LRU＋先読みを実装。設定・部品Fの safetensors 契約・性能の式は
-`docs/ngram-format-v1.md`。実 vLLM/GPU/全表・実 NVMe 性能は未検証。
+`NGRAM_FORMAT.md`。実 vLLM/GPU/全表・実 NVMe 性能は未検証。
