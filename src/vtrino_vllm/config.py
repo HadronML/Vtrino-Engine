@@ -2,8 +2,8 @@
 
 - 読込元は設定ファイル（JSON / YAML）と CLI 指定の2つ。両方あれば CLI が優先する（None は未指定扱い）。
 - 未知キーは拒否する。黙って既定へ戻さない。
-- 組合せの表は「既定の組合せ」だけを実装済みとして通す。未実装の値は理由と担当部品を付けて BLOCK する。
-  N-gram の gpu/nvme、P2T の cpu 配置などは仕様 2節の部品 B・C で実装する予定の値。
+- N-gram は3配置を通す。未実装の値は理由と担当部品を付けて BLOCK する。
+  routed の NVMe や P2T の CPU 配置などは部品B以降の担当。
 """
 from __future__ import annotations
 
@@ -42,6 +42,12 @@ class VtrinoSettings(BaseModel):
     prompt_pool: Literal["gpu", "cpu"] = "gpu"
     token_active: Literal["gpu", "cpu"] = "gpu"
     ngram: Literal["gpu", "cpu", "nvme"] = "cpu"
+    # NVMe の LRU payload 上限。OS page cache の上限ではない。
+    ngram_cache_bytes: StrictInt = Field(default=64 * 1024**2, ge=0)
+    # vLLM の max_num_batched_tokens（padding 込み）をこの値以下にする。
+    ngram_prefetch_tokens: StrictInt = Field(default=8192, ge=1)
+    # OS による page cache の計画余裕。強制上限ではなく、実使用量は OS が管理する。
+    ngram_os_cache_reserve_bytes: StrictInt = Field(default=1024**3, ge=0)
     nvme_dir: str | None = None
     kv_mode: Literal["k_fp8_v_nvfp4", "bf16"] = "k_fp8_v_nvfp4"
     p2t_budget_slots: StrictInt = Field(default=DEFAULT_P2T_BUDGET_SLOTS, ge=MIN_P2T_BUDGET_SLOTS, le=MAX_P2T_BUDGET_SLOTS)
@@ -73,12 +79,12 @@ class VtrinoSettings(BaseModel):
         return self
 
 
-# 項目ごとの「実装済みの値」と「予定の値（担当部品）」。既定値だけを実装済みとして通す。
+# 項目ごとの「実装済みの値」と「予定の値（担当部品）」。
 IMPLEMENTED: dict[str, frozenset[object]] = {
     "routed_all": frozenset({"cpu"}),
     "prompt_pool": frozenset({"gpu"}),
     "token_active": frozenset({"gpu"}),
-    "ngram": frozenset({"cpu"}),
+    "ngram": frozenset({"cpu", "gpu", "nvme"}),
     "kv_mode": frozenset({"k_fp8_v_nvfp4"}),
     "tensor_parallel": frozenset({1}),
 }
@@ -86,8 +92,6 @@ PLANNED: dict[tuple[str, object], str] = {
     ("routed_all", "nvme"): "部品B（routed の NVMe 配置）",
     ("prompt_pool", "cpu"): "部品B（pool の CPU 配置）",
     ("token_active", "cpu"): "部品B（token router の CPU 計算）",
-    ("ngram", "gpu"): "部品C（N-gram の GPU 常駐）",
-    ("ngram", "nvme"): "部品C（N-gram の NVMe mmap）",
     ("kv_mode", "bf16"): "部品D（BF16 KV の比較用格納）",
     ("tensor_parallel", 2): "部品F/G（TP2 は GPU 検証の後）",
 }

@@ -84,8 +84,6 @@ def test_no_warning_at_native_context() -> None:
 @pytest.mark.parametrize(
     ("overrides", "axis"),
     [
-        ({"ngram": "gpu"}, "ngram"),
-        ({"ngram": "nvme", "nvme_dir": "/tmp/x"}, "ngram"),
         ({"routed_all": "nvme", "nvme_dir": "/tmp/x"}, "routed_all"),
         ({"prompt_pool": "cpu"}, "prompt_pool"),
         ({"token_active": "cpu"}, "token_active"),

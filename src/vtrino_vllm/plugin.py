@@ -2,7 +2,7 @@
 
 vLLM が全 process で `register()` を呼ぶ。vLLM が import できない環境（CPU テスト等）では何もしない。
 vLLM がある場合: 版を検査し（0.31.0 以外は BLOCK）、設定（環境変数で指す設定ファイル）を読み、
-ハードウェア判定とメモリ計算を走らせて、収まらなければ BLOCK する。モデル登録や hook は後の部品。
+ハードウェア判定とメモリ計算を走らせて、収まらなければ BLOCK する。部品Cの配置 hook は SHA 検査後に登録する。
 
 設定の指定は環境変数で行う（vLLM の general plugin は引数を受けないため）。CLI の --vtrino-* は
 check コマンドで使う。vllm serve への引数の橋渡しは後の部品で行う（報告に記載）。
@@ -20,6 +20,7 @@ from vtrino_vllm.errors import BlockError
 from vtrino_vllm.hardware import HardwareInfo, detect_hardware
 from vtrino_vllm.memory import compute_plan, geometry_from_config, require_fits
 from vtrino_vllm.patches import PATCH_TARGETS, verify_patch_targets
+from vtrino_vllm.vllm_ngram import install_ngram
 
 logger = logging.getLogger(__name__)
 
@@ -63,10 +64,11 @@ def register() -> None:
         raise BlockError(f"{ENV_MODEL_CONFIG} が未設定（モデルの config.json の path が必要）")
     model_config = _read_json_object(Path(model_path))
     config_path = os.environ.get(ENV_CONFIG)
-    settings = load_settings(Path(config_path) if config_path else None, {})
-    hw = detect_hardware(nvme_dir=os.environ.get(ENV_NVME_DIR))
+    settings = load_settings(Path(config_path) if config_path else None, {"nvme_dir": os.environ.get(ENV_NVME_DIR)})
+    hw = detect_hardware(nvme_dir=settings.nvme_dir)
     check_startup(settings, model_config, hw)
-    logger.info("vtrino-vllm の起動時検査 PASS")
+    install_ngram(settings, Path(vllm_root) if vllm_root else None)
+    logger.info("vtrino-vllm の起動時検査と N-gram 登録 PASS")
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:

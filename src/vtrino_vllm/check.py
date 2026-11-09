@@ -26,6 +26,9 @@ _CLI_OPTIONS: dict[str, str] = {
     "prompt_pool": "--vtrino-prompt-pool",
     "token_active": "--vtrino-token-active",
     "ngram": "--vtrino-ngram",
+    "ngram_cache_bytes": "--vtrino-ngram-cache-bytes",
+    "ngram_prefetch_tokens": "--vtrino-ngram-prefetch-tokens",
+    "ngram_os_cache_reserve_bytes": "--vtrino-ngram-os-cache-reserve-bytes",
     "nvme_dir": "--vtrino-nvme-dir",
     "kv_mode": "--vtrino-kv-mode",
     "p2t_budget_slots": "--vtrino-p2t-budget-slots",
@@ -46,6 +49,9 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--vtrino-prompt-pool", choices=["gpu", "cpu"], default=None)
     p.add_argument("--vtrino-token-active", choices=["gpu", "cpu"], default=None)
     p.add_argument("--vtrino-ngram", choices=["gpu", "cpu", "nvme"], default=None)
+    p.add_argument("--vtrino-ngram-cache-bytes", type=int, default=None)
+    p.add_argument("--vtrino-ngram-prefetch-tokens", type=int, default=None)
+    p.add_argument("--vtrino-ngram-os-cache-reserve-bytes", type=int, default=None)
     p.add_argument("--vtrino-nvme-dir", default=None)
     p.add_argument("--vtrino-kv-mode", choices=["k_fp8_v_nvfp4", "bf16"], default=None)
     p.add_argument("--vtrino-p2t-budget-slots", type=int, default=None)

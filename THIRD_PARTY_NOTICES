@@ -1,0 +1,28 @@
+Vtrino-vLLM 第三者ソフトウェアの通知
+
+1. vLLM 0.31.0
+
+出典: https://github.com/vllm-project/vllm
+対象: vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+ライセンス: Apache License 2.0（全文は本リポジトリの LICENSE）
+SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+tests/fixtures/ngram/vllm_hash.py は上記ファイルの _shift_precompute、
+_shift_apply、compute_ngram_ids の CPU 式を抽出したもの。
+変更: クラス名を HashReference に変更、vLLM import と GPU 分岐を除外、
+docstring を日本語化、AST による整形。hash の数値演算は変更していない。
+元ファイル SHA-256:
+7c3f00b5b77b364062dd28b49f3fc43c52fd74b7b0d63a32870937eb10ff16e4
+実行経路の hash・GPU/CPU storage・global scale 復元はインストール済み vLLM を利用し、
+本リポジトリには複製しない。
+
+2. NVMe 配置の参考調査（コードの転載・改変流用なし）
+
+https://github.com/tonyd2wild/Qwen38-Flash-Next-4x3090
+参照 commit: 2d1c12b8b12f654881e3f26f8f2c1d15ef9f274f
+ライセンス: Apache-2.0（当該 repository の LICENSE/NOTICE）
+対象: vllm-w4a16/patch/ple_mmap.py、ple_layer.py、model_state.py。
+参考にした点: safetensors 上の連続行と FP8 生バイトの転送、graph 外の staging。
+当該 preadv reader、FP8 変換、TP4/4x3090 launcher のコードは流用していない。
+本実装は mmap・上限付き LRU・同一 checkpoint 照合を独立に実装する。
+モデル重みのライセンスは、このコードの Apache-2.0 とは別である。

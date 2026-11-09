@@ -321,6 +321,18 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo)
         ("workspace_graph", "gpu", round(settings.workspace_reserve_gib * GiB)),
         ("host_reserve", "cpu", round(settings.host_reserve_gib * GiB)),
     )
+    if geometry.ple_layer_ids and settings.ngram != "gpu":
+        count = settings.ngram_prefetch_tokens * geometry.ngram_head_count
+        # 標準 UVA の出力 buffer＋hash IDs。NVMe も gather 出力と ID に同じ上限を使う。
+        rows += (("ngram_gpu_staging", "gpu", settings.ngram_prefetch_tokens * geometry.ple_embed_dim + count * 8),)
+        if settings.ngram == "nvme":
+            width = geometry.ple_embed_dim // geometry.ngram_head_count
+            rows += (
+                ("ngram_host_staging", "cpu", 4 * count * width + count * 256),
+                ("ngram_cache", "cpu", settings.ngram_cache_bytes),
+                ("ngram_cache_metadata", "cpu", (settings.ngram_cache_bytes // width) * 256),
+                ("ngram_os_page_cache", "cpu", settings.ngram_os_cache_reserve_bytes),
+            )
     # ユニファイドで routed 全部がメモリ上にあれば、pool は同じ物理メモリの部分集合を指せる（zero-copy、
     # slot へ複写しない）。別コピーとして足すと二重計上になる。GPU 実機（GB10 等）での zero-copy 実行は未検証。
     pool_aliased = unified and settings.routed_all == "cpu" and settings.prompt_pool in ("gpu", "cpu")
@@ -345,10 +357,13 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo)
         gpu_cap = min(int(hw.gpu_total_bytes * settings.gpu_memory_utilization), hw.gpu_free_bytes)
         constraints.append(Constraint("gpu（min(total×util, free)）", gpu_used, gpu_cap))
         constraints.append(Constraint("cpu RAM（host_ram）", cpu_used, hw.host_ram_bytes))
-        if nvme_used:
-            constraints.append(Constraint("nvme（free）", nvme_used, hw.nvme_free_bytes))
+    nvme_used = sum(i.bytes for i in items if i.location == "nvme")
+    if nvme_used:
+        constraints.append(Constraint("nvme（free）", nvme_used, hw.nvme_free_bytes))
     warnings = ["workspace_graph と host_reserve は未実測（0 として計算）。実測後に設定へ反映する"] if (
         settings.workspace_reserve_gib == 0 and settings.host_reserve_gib == 0) else []
+    if settings.ngram == "nvme":
+        warnings.append("N-gram: OS page cache は OS 管理で強制上限なし。計画余裕と実使用量は別。Python metadata は行あたり256Bの見積もり、実測待ち")
     if pool_aliased:
         warnings.append("ユニファイド: prompt_pool は routed_all と同じ物理メモリを指す zero-copy として 0 計上（GPU 実機で未検証）")
     return MemoryPlan(settings, geometry, hw, items, tuple(constraints), tuple(warnings))
