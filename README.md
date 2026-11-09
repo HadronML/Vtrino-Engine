@@ -86,3 +86,107 @@ uv run mypy src
 # ローカルvLLMソース/templateがある場合のparser検査（無ければ明示skip）
 uv run --no-sync --with regex python -m pytest -q tests/test_standard_parsers.py
 ```
+
+## 配布用変換・検証（部品F）
+
+状態は CPU toy-verified / metadata-verified。実材料の変換・upload・HF repo作成は未実行。
+現RecoveryのGDN QKVはFP8、ZはBF16だが、標準vLLMは同じ `in_proj_qkvz` へ融合する。
+現精度を保ったままconfigだけではロードできないため、実configのbuild/verifyは明示的にBLOCKする。
+QKVの厳密BF16 QDQ保存（容量増）か非融合runtimeの採用が決まるまで、このgateを解除しない。
+全attentionだけの小さいtoyでツールの正常系を検証しており、実モデルの稼働確認ではない。
+
+配布先は `HadronML/Vtrino-V1-Flash` を予定。text-onlyの全expertを含み、poolの6300本だけに間引かない。
+visual/MTPはRecoveryと同じ対象外。配布形式は次のとおり。
+
+| path | 内容 |
+|---|---|
+| `config.json` | 標準Qwen4Exp構造、text-only、ModelOpt混合量子化。Vtrino独自キーは入れない |
+| `vtrino_config.json` | 配布schema、budget、各sidecarの場所。サーバの `VTRINO_VLLM_CONFIG` 用設定とは別物 |
+| `model.safetensors.index.json` | base modelの全parameter名→file、payload total_size。P1s/D1H/KVは別sidecar |
+| `non-routed/global.safetensors` | embedding、lm_head、最終hyper connection |
+| `non-routed/layer-NNN.safetensors` | 層別non-routed、token gate、PLE hash bufferも含む |
+| `routed/layer-NNN.safetensors` | 全expertのNVFP4。expert番号昇順、各expert内はgate/up/down、それぞれweight/scale/global |
+| `routed/expert-offsets.json` | file先頭基準のexpert連続範囲と9tensorの絶対offset/size/shape/dtype |
+| `ngram/ngram.safetensors` | FP8連続行の表＋F32 global scaleの2tensor。通常indexにも登録 |
+| `ngram/ngram-manifest.json` | 部品Cの形式。NVMeの `nvme_dir` は配布物の `ngram/` を指定 |
+| `prouter/P1s/{config.json,model.safetensors}` | 最終combined routerのprefill側。Aの `load_hf_p1s` で読む |
+| `prouter/D1H/{config.json,model.safetensors}` | 最終combined routerのdecode側。Aの `load_hf_d1h` で読む |
+| `kv/k-scales.safetensors` | `layers.<L>.k_scale`、F32[1]、QSA層だけ |
+| `kv/{k-calibration.json,kv-policy.json}` | K7校正histogramとbody/canonical SHA、層別policy。V用固定scaleは捏造しない |
+| `provenance/source-config.json` | 固定source config。検証時の期待集合をoutput indexとは独立に再生成 |
+| `vtrino-manifest.json` | 自分自身以外の全fileのSHA/size、材料の完全revisionと入力file pin、変換規則 |
+
+tokenizer.json、tokenizer_config.json、chat_template.jinja、generation_config.json、LICENSE、NOTICE、
+THIRD_PARTY_NOTICES、README.mdは材料allowlistからコピーする。LICENSEはQwen重量ライセンス、
+NOTICEは派生物/変更と帰属、THIRD_PARTY_NOTICESはコードの出典を記す。
+プラグインrepoのApache-2.0 LICENSEをQwen重量LICENSEの代わりに使わない。
+文書の法的内容を自動承認するツールではなく、公開前の内容確認とsecret/large-file scanが別途必要。
+
+元N-gramは指定revisionでは128分割（512はupstream fallback）。数値shard順に生byteを連結する。
+表は再量子化しない。元BF16 scaleはF32へ厳密拡張する（値は同一、dtypeの変更は明示）。
+non-routedのblock128 scaleもModelOptの `weight_scale`、F32の4D singleton軸付きへ変換する。
+routedはcache v2の3tensor/projectionをbyte不変で保存し、gate/up globalの全expert一致を要求する。
+activation校正を持たないためW4A16_NVFP4を明示し、W4A4のinput_scaleを作らない。
+
+### ローカル材料と実行
+
+ネットワーク取得機能は持たない。HF固定revisionから取得済みのローカルpathを受け付ける。
+大きい重みをこのMacへ取得することを推奨するものではない。別hostで実施する場合も親の判断が必要。
+
+`--plan` は `BuildPlan` schemaのJSONで、未知keyは禁止。最上位は
+`schema_version: 1`、`origin: production|toy`、`budget`、`materials`。
+`materials` は次の6roleだけを持ち、各roleに `root`、`repo_id`、40桁の `revision`、
+`files`（相対path→`{"size":整数,"sha256":"64桁小文字hex"}`）を明示する。
+
+  source: config.json、model.safetensors.index.json、N-gram/hash arrayを持つ元shard。
+          indexは全元checkpointのものを使える。指定したshardの全headerはindexと照合する。
+  recovery: 最終non-routedのindexと全shard。
+  routed: cache v2のrouted-experts.safetensors.index.jsonと全shard。
+  router: 最終Recoveryのprompt_router/をrootとし、model.safetensorsとrouter_config.json。
+          初期PromptRouterの重みや、固定priorを省いた中間checkpointで代用しない。
+  calibration: K7 artifactをk-calibration.jsonとして置く。全histogram/scale/identityを再検証。
+  assets: 上記8文書/tokenizerファイルだけを置く小さいstagingディレクトリ。
+
+productionではsource/recovery/routed/routerのrepoと完全revisionもコード内の固定値と照合する。
+planのSHAは独立に保持し、材料pinは既存の保存manifest・receiptと照合してから作る。
+ローカルに同じrevision名を書くだけでHFの来歴を証明したことにはならない。
+
+```sh
+uv run python -m vtrino_vllm.build_dist \
+  --plan /path/to/materials-plan.json \
+  --plan-sha256 <独立に保存したplanのbyte-SHA256> \
+  --output /path/to/distribution \
+  --buffer-bytes 1048576 \
+  --max-router-bytes 268435456
+
+uv run python -m vtrino_vllm.verify_dist /path/to/distribution \
+  --manifest-sha256 <buildが返したmanifestのbyte-SHA256>
+
+uv run python -m vtrino_vllm.build_dist --estimate-config /path/to/source/config.json
+```
+
+見積もりはconfigだけを読み、file別byte数をJSONへ出す。runtime BLOCKがあれば結果を出したうえで終了2。
+上記の実変換例は、現実configではGDN構造gateで止まる。解除済みの稼働手順という意味ではない。
+
+再開は同じplan・同じoutputでbuildを呼ぶ。出力の隣の `<output名>.build-state.json` がfile単位の
+完了SHAを持ち、完了fileは全SHAを再検査して再利用する。改変は上書きせずBLOCKする。
+未完了 `.partial` だけを作り直す。rename後・完了印前の中断では生成値と一致するfileだけを採用する。
+単一builderで、材料と完成配布物をimmutableに保って運用する。source/outputの重複、symlink、
+相対脱出、未知parameter、欠け・余り、shape/dtype、index/offsetの不一致は拒否する。
+manifest自分自身のSHAは自己参照で埋め込まず、CLI返値の外部SHAでverifyへ渡す。
+
+### メモリの上限と未検証境界
+
+重みは1tensorずつ、さらに小さいbufferで読出し/書込みする。全モデル・全N-gram配列をRAMへ載せない。
+copy bufferは既定1MiB・最大64MiB、SHA bufferは1MiB。BF16 scale拡張時だけ有界の一時配列を使う。
+JSONは1file最大64MiB、safetensors headerは16MiB、expert総数は32768でmetadataを制限する。
+部品Aの既存numpy loaderはrouterを配列化するため、combined/読込payloadに別の上限を設ける
+（既定256MiB、最大512MiB。最終combined payloadは約222MB）。検証のfamily配列は逐次解放する。
+これはpayload/metadataのアルゴリズム上限であり、Python allocator・mmap・OS page cacheを含む
+プロセスRSSの強制上限ではない。実寸法のRSSピーク・時間、全payloadの同値、実vLLM/GPUロードは未検証。
+
+実metadataを持つ環境では、重みを読まずに全source期待集合を再検査できる。
+
+```sh
+VTRINO_DIST_METADATA_ROOT=/path/to/meta uv run python -m pytest -q tests/test_dist_contract.py
+```

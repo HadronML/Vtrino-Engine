@@ -3296,6 +3296,7 @@ dependencies = [
     { name = "numpy" },
     { name = "pydantic" },
     { name = "pyyaml" },
+    { name = "safetensors" },
 ]
 
 [package.optional-dependencies]
@@ -3322,6 +3323,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26" },
     { name = "pydantic", specifier = ">=2.7" },
     { name = "pyyaml", specifier = ">=6" },
+    { name = "safetensors", specifier = ">=0.4" },
     { name = "torch", marker = "extra == 'gpu'", specifier = "==2.13.0" },
     { name = "vllm", marker = "extra == 'gpu'", specifier = "==0.31.0" },
 ]

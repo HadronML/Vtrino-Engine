@@ -16,6 +16,14 @@ docstring を日本語化、AST による整形。hash の数値演算は変更�
 実行経路の hash・GPU/CPU storage・global scale 復元はインストール済み vLLM を利用し、
 本リポジトリには複製しない。
 
+1b. N-gram の素数 head サイズ（部品F）
+出典: vLLM 0.31.0 の vllm/models/qwen4_exp/nvidia/ngram_embedding.py の head 寸法規則
+（ngram_vocab_size_base 以上の素数列、prefix 和、make_ngram_vocab_size_divisible_by への切上げ）。
+src/vtrino_vllm/dist_contract.py の ngram_heads/ngram_geometry は同じ規則を新しく書いたもので、
+vLLM のコードは複製していない。実 config の行数 320,001,536 と一致することを
+実 metadata の opt-in 検査で確認した。元ファイル SHA-256:
+7c3f00b5b77b364062dd28b49f3fc43c52fd74b7b0d63a32870937eb10ff16e4
+
 2. NVMe 配置の参考調査（コードの転載・改変流用なし）
 
 https://github.com/tonyd2wild/Qwen38-Flash-Next-4x3090

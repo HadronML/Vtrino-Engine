@@ -353,32 +353,35 @@ def sha256_of(array: np.ndarray) -> str:
 # --- HF 配布物の読込（P1s・D1H の config・safetensors） ----------------------------------------
 
 
-def load_hf_p1s(root: Path) -> P1sParams:
+def load_hf_p1s(root: Path, *, expected_layers: int = LAYERS, expected_experts: int = EXPERTS) -> P1sParams:
     """HF 配布の P1s（config.json＋model.safetensors）を読み、期待 router 名と tensor 形状を検査する。
 
-    safetensors は遅延 import（core 依存ではない。CPU テストは opt-in でのみ呼ぶ）。
+    safetensors は遅延 import。toy の明示寸法は読込検査専用で、推論式の48×512は変更しない。
     """
     from safetensors.numpy import load_file
 
-    config = _read_router_config(root, "P1s")
+    config = _read_router_config(root, "P1s", expected_layers=expected_layers, expected_experts=expected_experts)
     tensors = load_file(str(root / "model.safetensors"))
     buckets, width, efforts = int(config["hash_buckets"]), int(config["hidden_size"]), len(config["effort_vocab"])
-    expected = {"trunk": (buckets + efforts, width), "head": (width, LAYERS * EXPERTS),
-                "bias": (LAYERS * EXPERTS,), "base": (LAYERS * EXPERTS,)}
+    expected = {"trunk": (buckets + efforts, width), "head": (width, expected_layers * expected_experts),
+                "bias": (expected_layers * expected_experts,), "base": (expected_layers * expected_experts,)}
     if set(tensors) != set(expected) or any(tensors[k].shape != s or tensors[k].dtype != np.float32 for k, s in expected.items()):
         raise ValueError("BLOCK P1s の tensor 集合・shape・dtype が期待と不一致")
     return P1sParams(trunk=tensors["trunk"], head=tensors["head"], bias=tensors["bias"], base=tensors["base"],
                      tf_scale=float(config["tf_scale"]), head_divisor=float(config["head_divisor"]))
 
 
-def load_hf_d1h(root: Path) -> D1HParams:
+def load_hf_d1h(root: Path, *, expected_layers: int = LAYERS, expected_experts: int = EXPERTS) -> D1HParams:
     """HF 配布の D1H を読み、期待 router 名と tensor 形状を検査する（β と EMA の規則は config で固定）。"""
     from safetensors.numpy import load_file
 
-    config = _read_router_config(root, "D1H")
+    config = _read_router_config(root, "D1H", expected_layers=expected_layers, expected_experts=expected_experts)
     tensors = load_file(str(root / "model.safetensors"))
     efforts, width = len(config["effort_vocab"]), int(config["feature_width"])
-    expected = {"prior": ((efforts, LAYERS, EXPERTS), np.float64), "weights": ((LAYERS, width, EXPERTS), np.float32)}
+    if width != 2 * expected_experts + 6:
+        raise ValueError("BLOCK D1H feature_width がexpert数と不一致")
+    expected = {"prior": ((efforts, expected_layers, expected_experts), np.float64),
+                "weights": ((expected_layers, width, expected_experts), np.float32)}
     if set(tensors) != set(expected) or any(tensors[k].shape != s or tensors[k].dtype != d for k, (s, d) in expected.items()):
         raise ValueError("BLOCK D1H の tensor 集合・shape・dtype が期待と不一致")
     if float(config["beta"]) != D1H_BETA:
@@ -386,11 +389,12 @@ def load_hf_d1h(root: Path) -> D1HParams:
     return D1HParams(prior=tensors["prior"], weights=tensors["weights"])
 
 
-def _read_router_config(root: Path, family: str) -> dict[str, Any]:
+def _read_router_config(root: Path, family: str, *, expected_layers: int, expected_experts: int) -> dict[str, Any]:
     """config.json を読み、router 名・語彙・対象 model が family と一致することを要求する。"""
     config: dict[str, Any] = json.loads((root / "config.json").read_text(encoding="utf-8"))
     if config.get("router") != f"PromptRouter-{family}" or tuple(config.get("effort_vocab", ())) != EFFORTS:
         raise ValueError(f"BLOCK config が PromptRouter-{family} の期待と不一致")
-    if config.get("layers") != LAYERS or config.get("experts") != EXPERTS:
-        raise ValueError("BLOCK config の layers/experts が 48×512 と不一致")
+    if (type(expected_layers) is not int or type(expected_experts) is not int or min(expected_layers, expected_experts) <= 0
+            or config.get("layers") != expected_layers or config.get("experts") != expected_experts):
+        raise ValueError("BLOCK config の layers/experts が明示期待値と不一致（既定48×512）")
     return config

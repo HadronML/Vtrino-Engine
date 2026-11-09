@@ -34,7 +34,7 @@ safetensors は次の2 tensor だけを持つ（任意の `__metadata__` を除�
 
 header の data offset、全領域の連続性・非重複、ファイル長を検査する。同じ fd で全ファイル SHA をストリーム検査してから read-only mmap を作る。実行中のファイル変更（fstat の size/mtime/ctime 変化）は BLOCK。表は immutable として運用し、変更・truncate しない。
 
-F はこのファイルを通常の checkpoint の safetensors index に同じ parameter 名で登録する。CPU/GPU も同じファイルを標準 loader で読む。hash 用の `layer_multipliers`・`ngram_heads_vocab_sizes`・`ngram_heads_offsets` は通常 checkpoint に保存し、正本 vLLM の既存 loader へ渡す。NVMe も標準 checkpoint stream を受け、表は全行を小分けで mmap と byte 比較して meta parameter の coverage として記録する。scale も一致必須。元の512分割表から F が統合する際は dtype/scale/行順を保存すること。実表の統合・公開は部品Fであり本部品では実施していない。
+F はこのファイルを通常の checkpoint の safetensors index に同じ parameter 名で登録する。CPU/GPU も同じファイルを標準 loader で読む。hash 用の `layer_multipliers`・`ngram_heads_vocab_sizes`・`ngram_heads_offsets` は通常 checkpoint に保存し、正本 vLLM の既存 loader へ渡す。NVMe も標準 checkpoint stream を受け、表は全行を小分けで mmap と byte 比較して meta parameter の coverage として記録する。scale も一致必須。元の分割数は実 config と全 shard の metadata から確定する（指定 source revision `970c569a…` は128分割、512は upstream の fallback）。F は FP8 の生バイトと数値 shard 順の行順を保存する。元 scale の BF16 は F32 へ厳密拡張し、数値を変更しない。実表の統合・公開は部品Fであり本部品では実施していない。
 
 NVMe の `safetensors_load_strategy` は `lazy`。未指定ならログを出して `lazy` に解決し、eager/prefetch/torchao の明示指定は拒否する（巨大な全表コピーを避ける）。起動時には全ファイル SHA と checkpoint 照合が走るため全表を読む。この cold-start I/O と定常 lookup の I/O は分けて扱う。
 

@@ -1,0 +1,30 @@
+"""配布ディレクトリの全file・parameter・offset・loader検証CLI。"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from vtrino_vllm.dist import verify
+from vtrino_vllm.dist_io import json_bytes
+from vtrino_vllm.errors import BlockError
+
+
+def main() -> int:
+    """外部manifest SHAを必須にし、検証失敗を非0で返す。"""
+    parser = argparse.ArgumentParser(description="配布物をCPUで検証する。GPU起動の証明ではない")
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--manifest-sha256", required=True, help="独立に保持したmanifestのbyte SHA256")
+    parser.add_argument("--max-router-bytes", type=int, default=256*2**20)
+    args = parser.parse_args()
+    try:
+        result = verify(args.directory, manifest_sha256=args.manifest_sha256, max_router_bytes=args.max_router_bytes)
+        sys.stdout.buffer.write(json_bytes(result))
+        return 0
+    except (BlockError, ValueError, OSError, KeyError, TypeError, OverflowError) as exc:
+        print(f"BLOCK 配布検証: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
