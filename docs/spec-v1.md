@@ -45,5 +45,7 @@
 ## 4. 見積もり（確度は低い）
 合計 約40〜60人日（0: 2〜3、A: 5〜8、B: 10〜15、C: 2〜3（GPU/NVMe 含めると +1〜2）、D: 15〜25、E: 2〜4、F: 3〜5）。GPU 検証は別。
 
-## 5. 未確定
-- プラグインのパッケージ名と、配布物の HF repo 名・公開範囲。
+## 5. 名前と置き場所（2026-11-10 決定）
+- プラグイン: pip `vtrino-vllm`、import `vtrino_vllm`。開発 repo は GitHub `HadronML/Vtrino-vLLM`（Private）。
+- 配布重み: Hugging Face `HadronML/Vtrino-V1-Flash`。重みは全部入れる（常駐 non-routed、routed 全 expert、N-gram 表、P1s/D1H、KV scale）。
+- 公開手順（予定）: Private の容量が足りないため、重み以外を全てアップした状態で Public にし、その後に重みをアップする（実施時に確認と secret/large-file scan）。
