@@ -7,8 +7,11 @@ vLLM がある場合: 版を検査し（0.31.0 以外は BLOCK）、設定（環
 設定の指定は環境変数で行う（vLLM の general plugin は引数を受けないため）。CLI の --vtrino-* は
 check コマンド専用。serve の標準引数と設定の長さ・同時実行数は部品Eで一致検査する。
 """
+
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import logging
 import os
@@ -19,11 +22,15 @@ from vtrino_vllm.config import VtrinoSettings, load_settings, require_supported,
 from vtrino_vllm.errors import BlockError
 from vtrino_vllm.hardware import HardwareInfo, detect_hardware
 from vtrino_vllm.memory import compute_plan, geometry_from_config, require_fits
+from vtrino_vllm.moe_hook import install_moe_hook
 from vtrino_vllm.patches import PATCH_TARGETS, verify_patch_targets
+from vtrino_vllm.vllm_contract import check_sites as check_contract_sites
 from vtrino_vllm.vllm_ngram import install_ngram
+from vtrino_vllm.vllm_routed import install_routed
 from vtrino_vllm.vllm_server import install_server
 
 logger = logging.getLogger(__name__)
+MOE_TARGETS = tuple(t for t in PATCH_TARGETS if t.relpath == "model_executor/layers/fused_moe/runner/moe_runner.py")
 
 REQUIRED_VLLM_VERSION = "0.31.0"
 ENV_CONFIG = "VTRINO_VLLM_CONFIG"  # 設定ファイル（JSON/YAML）の path（任意）
@@ -60,6 +67,7 @@ def register() -> None:
     vllm_root = os.environ.get(ENV_VLLM_ROOT)
     if vllm_root:
         verify_patch_targets(Path(vllm_root), PATCH_TARGETS)
+        check_contract_sites(Path(vllm_root))
     model_path = os.environ.get(ENV_MODEL_CONFIG)
     if not model_path:
         raise BlockError(f"{ENV_MODEL_CONFIG} が未設定（モデルの config.json の path が必要）")
@@ -70,7 +78,33 @@ def register() -> None:
     check_startup(settings, model_config, hw)
     install_ngram(settings, Path(vllm_root) if vllm_root else None)
     install_server(settings, Path(vllm_root) if vllm_root else None)
-    logger.info("vtrino-vllm の起動時検査・N-gram・標準サーバ接続登録 PASS")
+    if vllm_root:
+        install_moe_hook(Path(vllm_root), MOE_TARGETS)
+    install_routed(
+        settings_key=settings.model_dump_json(),
+        root=Path(vllm_root) if vllm_root else None,
+        make_stage=_routed_stage_factory,
+        make_apply=_routed_apply_factory,
+    )
+    logger.info("vtrino-vllm の起動時検査・N-gram・標準サーバ接続登録・MoE 差し込み・routed 差し替え PASS")
+
+
+def _vllm_source_root() -> Path:
+    """import される vLLM のソース root（SHA 検査用）。vLLM が無ければ BLOCK（ここへは vLLM がある時だけ来る）。"""
+    spec = importlib.util.find_spec("vllm")
+    if spec is None or spec.submodule_search_locations is None:
+        raise BlockError("vLLM root を特定できない")
+    return Path(next(iter(spec.submodule_search_locations)))
+
+
+def _routed_stage_factory(model_runner: Any) -> Any:
+    """load 後段の組立て。GPU の起動経路（CUDA copy・repack・共有置き場の寸法）が揃うまで BLOCK する（黙って進まない）。"""
+    raise BlockError("BLOCK routed の load 後段の組立てが未接続（GPU の起動経路で make_stage を渡す。報告を参照）")
+
+
+def _routed_apply_factory(layer_index: int, stage: Any) -> Any:
+    """層ごとの MoE 呼出しの組立て。load 後段が組み立てられるまで BLOCK する。"""
+    raise BlockError("BLOCK routed の MoE 呼出しの組立てが未接続（GPU の起動経路で make_apply を渡す。報告を参照）")
 
 
 def _read_json_object(path: Path) -> dict[str, Any]:

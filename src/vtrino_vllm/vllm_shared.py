@@ -67,8 +67,11 @@ class FakeMarlin:
 class SharedRoutedDispatch:
     """共有置き場の対応表を保持し、forward ごとに「topk 検査 → Marlin 呼出し」の順で行う。"""
 
-    def __init__(self, marlin: FakeMarlin, *, logical_experts: int, slots: int) -> None:
-        """論理 expert 数と置き場の slot 数を受け取る。対応表は publish まで作らない。"""
+    def __init__(self, marlin: FakeMarlin | None, *, logical_experts: int, slots: int) -> None:
+        """論理 expert 数と置き場の slot 数を受け取る。対応表は publish まで作らない。
+
+        実 kernel 経路（`vllm_routed`）は `prepare_call` だけを使うため marlin は None でよい。
+        """
         if logical_experts <= 0 or slots <= 0:
             raise BlockError("BLOCK 論理 expert 数と slot 数は正が必要")
         self._marlin = marlin
@@ -99,14 +102,20 @@ class SharedRoutedDispatch:
                 raise BlockError("BLOCK 対応表の形が変わった（アドレス固定の前提が崩れる）")
             self._map.copy_(mapping)
 
-    def run(self, *, layer: int, topk_ids: torch.Tensor, w1: torch.Tensor) -> None:
-        """層 layer の対応表で topk を検査してから Marlin を呼ぶ。"""
+    def prepare_call(self, *, layer: int, w1: torch.Tensor) -> dict[str, Any]:
+        """層 layer の Marlin 呼出し引数（global_num_experts と expert_map）を返す。w1 は置き場の先頭次元が slot 数でなければ BLOCK。"""
         mapping = self.map_tensor
         if not 0 <= layer < mapping.shape[0]:
             raise BlockError("BLOCK 層番号が範囲外")
-        check_topk_inside_pool(topk_ids, mapping[layer])
-        self._marlin.order.append("check")
-        kwargs = shared_marlin_call_kwargs(expert_map=mapping[layer], logical_experts=self._logical)
         if w1.shape[0] != self._slots:
             raise BlockError("BLOCK w1 の先頭次元が置き場の slot 数と不一致")
-        self._marlin.run(w1=w1, **kwargs)
+        return shared_marlin_call_kwargs(expert_map=mapping[layer], logical_experts=self._logical)
+
+    def run(self, *, layer: int, topk_ids: torch.Tensor, w1: torch.Tensor) -> None:
+        """層 layer の対応表で topk を検査してから Marlin を呼ぶ（偽の Marlin 用。実経路は prepare_call を使う）。"""
+        if self._marlin is None:
+            raise BlockError("BLOCK 偽の Marlin が無い dispatch で run を呼んだ（実経路は prepare_call）")
+        mapping = self.map_tensor
+        check_topk_inside_pool(topk_ids, mapping[layer])
+        self._marlin.order.append("check")
+        self._marlin.run(w1=w1, **self.prepare_call(layer=layer, w1=w1))

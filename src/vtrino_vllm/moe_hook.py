@@ -39,10 +39,14 @@ class MaskObserver(Protocol):
 class MoeRunnerHook:
     """MoE runner の `_apply_quant_method` を包み、mask 前の観測と pool の mask を行う。"""
 
-    def __init__(self, mask: PoolMask, observer: MaskObserver) -> None:
-        """mask（pool の device tensor）と観測先を受け取る。runner は attach で渡す。"""
+    def __init__(self, mask: PoolMask, observer: MaskObserver, *, check_finite: bool = True) -> None:
+        """mask（pool の device tensor）と観測先を受け取る。runner は attach で渡す。
+
+        check_finite=False は CUDA graph の内側で使う（有限性の検査は readback 時に行う。graph 内で同期させない）。
+        """
         self._mask = mask
         self._observer = observer
+        self._check_finite = check_finite
 
     def attach(self, runner: Any) -> None:
         """runner の `_apply_quant_method` を包む。元のメソッドは runner に退避する（二重 attach は BLOCK）。"""
@@ -72,6 +76,8 @@ class MoeRunnerHook:
         """観測前の logits の形・dtype・有限性を検査する（mask で隠す前に止める）。"""
         if logits.dim() != 2 or logits.shape[1] != self._mask.experts:
             raise BlockError(f"BLOCK router_logits は (token, {self._mask.experts}) が必要")
+        if not self._check_finite:
+            return logits
         if not torch.isfinite(logits).all():
             raise BlockError("BLOCK 観測前の router_logits が非有限")
         return logits

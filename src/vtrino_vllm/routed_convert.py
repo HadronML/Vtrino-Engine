@@ -87,7 +87,7 @@ def _check_expert(expert: Mapping[str, torch.Tensor]) -> tuple[int, int]:
     return int(mid), int(hidden)
 
 
-def _padded_mid(mid: int, hidden: int) -> int:
+def padded_mid(mid: int, hidden: int) -> int:
     """vLLM の padded_N（`prepare_nvfp4_moe_layer_for_marlin`）。K%128==0 なら 64 の倍数、それ以外は 128 の倍数。"""
     if hidden % 128 == 0:
         return -(-mid // 64) * 64
@@ -156,7 +156,7 @@ def convert_expert(
     _check_factor(factors.w13)
     _check_factor(factors.w2)
     mid, hidden = _check_expert(expert)
-    padded = _padded_mid(mid, hidden)
+    padded = padded_mid(mid, hidden)
     w13_w = torch.cat([_pad_rows(expert["gate_weight"], padded), _pad_rows(expert["up_weight"], padded)], dim=0)
     w13_s = torch.cat([_pad_rows(expert["gate_scale"], padded), _pad_rows(expert["up_scale"], padded)], dim=0).to(_PARAM_DTYPE)
     w2_w = _pad_last(expert["down_weight"], padded // 2)

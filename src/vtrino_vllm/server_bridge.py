@@ -120,6 +120,12 @@ class WorkerBridge:
         self._active: tuple[_State, ForwardInput, int] | None = None
         self._layers: set[int] = set()
 
+    def active_request_id(self) -> str:
+        """実行中（begin 済み）の forward の request ID。forward の外では BLOCK（pool の所有者の決定に使う）。"""
+        if self._active is None:
+            raise BlockError("BLOCK forwardが無いので request ID を決められない")
+        return self._active[1].request_id
+
     @property
     def flows(self) -> dict[str, RequestFlow]:
         """現存するflowの参照を返す。辞書の変更は内部状態に影響しない。"""

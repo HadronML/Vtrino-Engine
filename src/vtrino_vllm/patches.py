@@ -5,6 +5,7 @@ spec 2節）だけ、対象ファイルの SHA-256 が固定値と一致する�
 不一致・欠落・vLLM root の外を指す path は BLOCK する（黙って差し込まない）。
 対象一覧は現時点では空（部品0は仕組みとテストだけ）。
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -24,16 +25,26 @@ class PatchTarget:
 
 # 差し込み対象の一覧。部品ごとに追加する。
 # 部品B2: MoE runner の P2T mask・観測の差し込み（`moe_hook.MoeRunnerHook`）。SHA 検査は起動時に行う（plugin.register）。
+# 部品B4: routed の接続点（vllm_contract.FILE_SHA256）。load 後段・Marlin 差し替え・routed の確保の差し替えが触るファイル。
 PATCH_TARGETS: tuple[PatchTarget, ...] = (
-    PatchTarget("model_executor/layers/fused_moe/runner/moe_runner.py",
-                "2c6e1fffba1f4fd2e4c5d3981c4d26f7c0de802fc9c35865748b113c30235da5"),
+    PatchTarget("model_executor/layers/fused_moe/runner/moe_runner.py", "2c6e1fffba1f4fd2e4c5d3981c4d26f7c0de802fc9c35865748b113c30235da5"),
+    PatchTarget("v1/worker/gpu/model_runner.py", "725c47114e148ade3a26b4cc9c5f7295588fdd387afc3cb5fdb2d16513a1bb5c"),
+    PatchTarget("model_executor/layers/fused_moe/routed_experts.py", "78bff37911f17cb4cf77a09861dd11fc9bdbf59e7dadb422b4f3fe9e9d526812"),
+    PatchTarget("model_executor/layers/quantization/modelopt.py", "ee775557913fbc790388138f64ef595fa61f16c79e10901c4a924a71214a12d0"),
+    PatchTarget("model_executor/layers/fused_moe/oracle/nvfp4.py", "4077a93f46c913d663de4483866ea477cf10f760f0b248d463b5993202a7871f"),
+    PatchTarget("model_executor/layers/fused_moe/config.py", "034e5c705d81a37b78911162d3e80e4c3dbbfe57b651f040694942c9e12f44c4"),
+    PatchTarget("model_executor/layers/fused_moe/modular_kernel.py", "b8dce8f9af0545c080d8d761bd12a60b607ed84eafbaf89a6f8020040df7d6ce"),
+    PatchTarget(
+        "model_executor/layers/fused_moe/experts/marlin_moe.py", "e048731e130ecc3100be0ab4a168777a7697131b41538f9d9b6a73c4f66e14ff"
+    ),
+    PatchTarget("_custom_ops.py", "0232f889f5645c0e17bd368e480dc84a7e711e7436183653684803575b91076b"),
+    PatchTarget("models/qwen4_exp/nvidia/model.py", "b90aa88d8a0969f3f69c6da7a21bb089fc65a715bc872694c646ab9651855e84"),
 )
 
 # 部品A（P2T pool mask）の差し込み先の候補（vLLM 0.31.0）。実差し込み（上書き本体）は GPU 検証の部品で行うため、
 # ここでは SHA の固定値だけを記録する。登録（PATCH_TARGETS への追加）は差し込み実装と同時に行う。
 PART_A_CANDIDATE_TARGETS: tuple[PatchTarget, ...] = (
-    PatchTarget("model_executor/layers/fused_moe/runner/moe_runner.py",
-                "2c6e1fffba1f4fd2e4c5d3981c4d26f7c0de802fc9c35865748b113c30235da5"),
+    PatchTarget("model_executor/layers/fused_moe/runner/moe_runner.py", "2c6e1fffba1f4fd2e4c5d3981c4d26f7c0de802fc9c35865748b113c30235da5"),
 )
 
 
@@ -53,5 +64,4 @@ def verify_patch_targets(vllm_root: Path, targets: tuple[PatchTarget, ...] = PAT
             raise BlockError(f"差し込み対象が無い: {target.relpath}")
         actual = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual != target.sha256:
-            raise BlockError(f"差し込み対象の SHA 不一致（vLLM 版が違う可能性）: {target.relpath} "
-                             f"期待 {target.sha256} 実測 {actual}")
+            raise BlockError(f"差し込み対象の SHA 不一致（vLLM 版が違う可能性）: {target.relpath} 期待 {target.sha256} 実測 {actual}")

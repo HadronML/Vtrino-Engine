@@ -61,3 +61,10 @@ class CudaCopyBackend:
         if finished:
             self._inflight = []
         return finished
+
+    def synchronize(self) -> None:
+        """直近の event の完了を待つ。graph の外・pool 切替えの境界でだけ呼ぶ（forward の途中では呼ばない）。"""
+        if self._event is None:
+            raise BlockError("BLOCK event が無いまま synchronize した（record の前）")
+        self._event.synchronize()  # torch の CUDA API は型が無い（GPU でのみ呼ぶ）
+        self._inflight = []
