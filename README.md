@@ -50,9 +50,9 @@ vllm serve HadronML/Vtrino-V1-Flash \
 - `VTRINO_VLLM_MODEL_CONFIG` はメモリ計算用の実モデル `config.json`。サーバのモデル選択を
   置き換える変数ではない。同じ配布物のファイルを指定する。
 - `VTRINO_VLLM_CONFIG` は JSON/YAML。省略時は既定設定を使う。
+  `check` の `--vtrino-*` は容量検査専用で、`vllm serve` へ追加された引数ではない。
 - `VTRINO_VLLM_DIST_ROOT` は配布 repo のローカル path（`routed/`・`prouter/` を含む dir）。routed の load 後段が読む。
   未設定の vLLM 環境の起動は BLOCK する（黙って routed を止めない）。GPU 未検証。
-  `check` の `--vtrino-*` は容量検査専用で、`vllm serve` へ追加された引数ではない。
 - `--max-model-len`（入力＋生成）と `max_total_tokens` は完全一致が必須。
   片方だけ変更したら起動時 BLOCK。元モデルの262,144超はVtrino側では警告のみだが、
   vLLM自身のモデル長・容量検査も独立に適用される。
