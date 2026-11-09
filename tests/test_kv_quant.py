@@ -138,3 +138,35 @@ def test_matches_reference_torch_qdq_bit_exact() -> None:
     v_bf16 = torch.from_numpy(v_mine).to(torch.bfloat16).float().numpy()
     np.testing.assert_array_equal(k_bf16, k_ref)
     np.testing.assert_array_equal(v_bf16, v_ref)
+
+
+def test_vllm_page_bytes_match_memory_formula(text_config: dict[str, Any]) -> None:
+    """vLLM の page 確保量（kv_heads × block × state_content_bytes）と memory.py の KV 式が、実寸法で一致する。
+
+    page は 1 block（block_size token）の byte。QSA 層ごとに page を持つので、層数を掛けて比べる。
+    """
+    from vtrino_vllm.kv_quant import page_state_content_bytes
+    from vtrino_vllm.memory import geometry_from_config
+
+    g = geometry_from_config(text_config)
+    block_size = 16  # 任意の block 長（式の確認用。vLLM の既定とは限らない）
+    per_layer_page = g.kv_heads * block_size * page_state_content_bytes()
+    assert per_layer_page == block_size * g.kv_heads * KV_BYTES_PER_HEAD
+    assert per_layer_page * g.qsa_layers // block_size == g.kv_bytes_per_token(kv_mode="k_fp8_v_nvfp4") == 9_696
+
+
+def test_part_d_candidate_sha_is_recorded() -> None:
+    """部品D の差し込み候補は SHA を固定値で持つ（実 vLLM の検査は VTRINO_VLLM_ROOT が指す場合だけ）。"""
+    from vtrino_vllm.patches import PART_D_CANDIDATE_TARGETS
+
+    assert {t.relpath for t in PART_D_CANDIDATE_TARGETS} == {"models/qwen4_exp/nvidia/qsa.py", "models/qwen4_exp/nvidia/ops/qsa.py"}
+    for target in PART_D_CANDIDATE_TARGETS:
+        assert len(target.sha256) == 64 and set(target.sha256) <= set("0123456789abcdef")
+
+
+@pytest.mark.skipif(not os.environ.get("VTRINO_VLLM_ROOT"), reason="vLLM 0.31.0 のソース root が未指定")
+def test_part_d_candidate_sha_matches_vllm_source() -> None:
+    """実 vLLM 0.31.0 のソースと部品D の差し込み候補 SHA が一致する。"""
+    from vtrino_vllm.patches import PART_D_CANDIDATE_TARGETS, verify_patch_targets
+
+    verify_patch_targets(Path(os.environ["VTRINO_VLLM_ROOT"]), PART_D_CANDIDATE_TARGETS)

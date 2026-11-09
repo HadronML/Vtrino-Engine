@@ -50,6 +50,15 @@ PART_A_CANDIDATE_TARGETS: tuple[PatchTarget, ...] = (
 )
 
 
+# 部品D（KV の K FP8＋V NVFP4 格納）の差し込み候補（vLLM 0.31.0）。実差し込み（QSA の backend の
+# customize_spec・do_kv_cache_update の override、ops/qsa.py の K/V 読出しの置換）は GPU 検証の部品で行うため、
+# ここでは SHA の固定値だけを記録する。登録（PATCH_TARGETS への追加）は差し込み実装と同時に行う。
+PART_D_CANDIDATE_TARGETS: tuple[PatchTarget, ...] = (
+    PatchTarget("models/qwen4_exp/nvidia/qsa.py", "b05df87a20a31e7f3d3374631967a39540407efb55ad4ed31580a3bd10ce4ddc"),
+    PatchTarget("models/qwen4_exp/nvidia/ops/qsa.py", "6a41ab3e8af9f6579dd64c7c5b08364f2df558061a1d2a57cef74cb5c2ea18bb"),
+)
+
+
 def _safe_join(root: Path, relpath: str) -> Path:
     """root の下に収まる path だけを返す。絶対 path と .. を拒否する。"""
     rel = Path(relpath)

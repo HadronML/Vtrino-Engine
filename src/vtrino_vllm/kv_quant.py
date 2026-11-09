@@ -195,6 +195,16 @@ def unpack_kv_token_head(blob: np.ndarray) -> tuple[np.ndarray, NVFP4Head]:
     return k, NVFP4Head(data=data, block_scale=scales, global_scale=global_scale)
 
 
+def page_state_content_bytes() -> int:
+    """vLLM の AttentionSpec.state_content_bytes に渡す 1（head slot, state）あたりの byte 数。
+
+    QSA の page は head ごとに 404 B（K 256＋V 128＋scale 16＋global 4）の1セル。customize_spec で
+    state_content_bytes にこの値を入れると、page_size_bytes = num_kv_heads × block_size × 404 になる
+    （v1/kv_cache_interface.py の AttentionSpec.unpadded_page_size_bytes）。
+    """
+    return KV_BYTES_PER_HEAD
+
+
 __all__ = [
     "HEAD_DIM",
     "KV_BYTES_PER_HEAD",
@@ -204,5 +214,6 @@ __all__ = [
     "encode_k_fp8",
     "encode_v_nvfp4",
     "pack_kv_token_head",
+    "page_state_content_bytes",
     "unpack_kv_token_head",
 ]
