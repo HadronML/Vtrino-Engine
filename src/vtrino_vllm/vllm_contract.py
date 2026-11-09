@@ -42,9 +42,13 @@ MODULAR_KERNEL = "model_executor/layers/fused_moe/modular_kernel.py"
 MARLIN_MOE = "model_executor/layers/fused_moe/experts/marlin_moe.py"
 CUSTOM_OPS = "_custom_ops.py"
 QWEN4_NVIDIA = "models/qwen4_exp/nvidia/model.py"
+SCALAR_TYPE = "scalar_type.py"
+MODELS_UTILS = "model_executor/models/utils.py"
 
 # 各ファイルの SHA-256（実ソース 0.31.0 で計測。`verify_patch_targets` が起動時に検査する）。
 FILE_SHA256: dict[str, str] = {
+    SCALAR_TYPE: "ec6d100d6604dd7909e60589e8c43b236972f25b81273a1ab9d945cd12ce3e5e",
+    MODELS_UTILS: "7171b6347b3cbab213df299fa317094ac6c9b2b397daf6a2ec93ff3a152b0e75",
     MODEL_RUNNER: "725c47114e148ade3a26b4cc9c5f7295588fdd387afc3cb5fdb2d16513a1bb5c",
     MOE_RUNNER: "2c6e1fffba1f4fd2e4c5d3981c4d26f7c0de802fc9c35865748b113c30235da5",
     ROUTED_EXPERTS: "78bff37911f17cb4cf77a09861dd11fc9bdbf59e7dadb422b4f3fe9e9d526812",
@@ -89,6 +93,8 @@ SITES: tuple[Site, ...] = (
     Site(CUSTOM_OPS, None, "gptq_marlin_repack", "def", ("b_q_weight", "size_k", "size_n", "num_bits", "is_a_8bit")),
     Site(MODEL_RUNNER, "GPUModelRunner", "load_model", "def", ("self", "load_dummy_weights", "*args", "**kwargs")),
     Site(MODEL_RUNNER, "GPUModelRunner", "model", "attr"),
+    Site(MODEL_RUNNER, "GPUModelRunner", "device", "attr"),
+    Site(MODEL_RUNNER, "GPUModelRunner", "max_num_tokens", "attr"),
     Site(
         MOE_RUNNER,
         "MoERunner",
@@ -99,6 +105,7 @@ SITES: tuple[Site, ...] = (
     Site(MOE_RUNNER, "MoERunner", "layer_id", "def", ("self",)),
     Site(MOE_RUNNER, "MoERunner", "routed_experts", "attr"),
     Site(ROUTED_EXPERTS, "RoutedExperts", "quant_method", "attr"),
+    Site(ROUTED_EXPERTS, "RoutedExperts", "layer_name", "attr"),
     Site(
         ROUTED_EXPERTS,
         "RoutedExperts",
@@ -160,6 +167,9 @@ SITES: tuple[Site, ...] = (
             "apply_router_weight_on_input",
         ),
     ),
+    Site(SCALAR_TYPE, "ScalarType", "id", "def", ("self",)),
+    Site(SCALAR_TYPE, "scalar_types", "float4_e2m1f", "class_attr"),
+    Site(MODELS_UTILS, None, "extract_layer_index", "def", ("layer_name", "num_attn_module")),
     Site(QWEN4_NVIDIA, "Qwen4ExpForCausalLM", "load_weights", "def", ("self", "weights")),
     Site(QWEN4_NVIDIA, "Qwen4ExpForConditionalGeneration", "load_weights", "def", ("self", "weights")),
 )

@@ -39,6 +39,8 @@ PATCH_TARGETS: tuple[PatchTarget, ...] = (
     ),
     PatchTarget("_custom_ops.py", "0232f889f5645c0e17bd368e480dc84a7e711e7436183653684803575b91076b"),
     PatchTarget("models/qwen4_exp/nvidia/model.py", "b90aa88d8a0969f3f69c6da7a21bb089fc65a715bc872694c646ab9651855e84"),
+    PatchTarget("scalar_type.py", "ec6d100d6604dd7909e60589e8c43b236972f25b81273a1ab9d945cd12ce3e5e"),
+    PatchTarget("model_executor/models/utils.py", "7171b6347b3cbab213df299fa317094ac6c9b2b397daf6a2ec93ff3a152b0e75"),
 )
 
 # 部品A（P2T pool mask）の差し込み先の候補（vLLM 0.31.0）。実差し込み（上書き本体）は GPU 検証の部品で行うため、

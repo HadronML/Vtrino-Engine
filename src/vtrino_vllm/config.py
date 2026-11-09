@@ -58,6 +58,8 @@ class VtrinoSettings(BaseModel):
     max_num_seqs: StrictInt = Field(default=1, ge=1)
     # 作業領域・CUDA graph・OS などの余裕。未実測のため既定は0（check の出力で「未実測」と明示する）。
     workspace_reserve_gib: float = Field(default=0.0, ge=0)
+    # 揮発 TurnStore（正常終了の request 記録）の上限件数。永続保存ではない。仮値（未実測）。
+    turn_store_max_records: StrictInt = Field(default=64, ge=1)
     host_reserve_gib: float = Field(default=0.0, ge=0)
 
     @field_validator("tensor_parallel")

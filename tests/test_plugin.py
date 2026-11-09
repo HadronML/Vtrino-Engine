@@ -54,7 +54,9 @@ def test_register_runs_startup_check_when_vllm_present(monkeypatch: pytest.Monke
     monkeypatch.setitem(sys.modules, "vllm", fake)
     model = _write_model_config(tmp_path, text_config)
     monkeypatch.setenv(plugin.ENV_MODEL_CONFIG, str(model))
+    monkeypatch.setenv(plugin.ENV_DIST_ROOT, str(tmp_path))
     monkeypatch.delenv(plugin.ENV_CONFIG, raising=False)
+    monkeypatch.delenv(plugin.ENV_VLLM_ROOT, raising=False)
     monkeypatch.setattr(plugin, "detect_hardware", lambda **_: HardwareInfo(**_hw_dict(unified=True)))
     installed: list[object] = []
     monkeypatch.setattr(plugin, "install_ngram", lambda settings, root: installed.append(settings.ngram))
@@ -62,6 +64,7 @@ def test_register_runs_startup_check_when_vllm_present(monkeypatch: pytest.Monke
     monkeypatch.setattr(plugin, "install_moe_hook", lambda root, targets: installed.append("moe_hook"))
     monkeypatch.setattr(plugin, "install_routed", lambda **kwargs: installed.append("routed"))
     assert plugin.register() is None
+    # VTRINO_VLLM_VLLM_ROOT が無い本番経路では moe_hook の SHA 検査を呼ばない（install_server と同じ扱い）。
     assert installed == ["cpu", "server", "routed"]
 
 
