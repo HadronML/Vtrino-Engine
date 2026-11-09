@@ -91,7 +91,9 @@ def _register_with_fakes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text_c
     dist.mkdir()
     monkeypatch.setenv(plugin.ENV_MODEL_CONFIG, str(model))
     monkeypatch.setenv(plugin.ENV_DIST_ROOT, str(dist))
-    monkeypatch.delenv(plugin.ENV_CONFIG, raising=False)
+    cfg = tmp_path / "vtrino-bf16.json"
+    cfg.write_text(__import__("json").dumps({"kv_mode": "bf16"}), encoding="utf-8")
+    monkeypatch.setenv(plugin.ENV_CONFIG, str(cfg))
     monkeypatch.delenv(plugin.ENV_VLLM_ROOT, raising=False)
     monkeypatch.setattr(
         plugin,
@@ -130,6 +132,9 @@ def test_register_blocks_without_dist_root(monkeypatch: pytest.MonkeyPatch, tmp_
     model = tmp_path / "config.json"
     model.write_text(__import__("json").dumps(text_config), encoding="utf-8")
     monkeypatch.setenv(plugin.ENV_MODEL_CONFIG, str(model))
+    cfg = tmp_path / "vtrino-bf16.json"
+    cfg.write_text(__import__("json").dumps({"kv_mode": "bf16"}), encoding="utf-8")
+    monkeypatch.setenv(plugin.ENV_CONFIG, str(cfg))
     monkeypatch.delenv(plugin.ENV_VLLM_ROOT, raising=False)
     monkeypatch.delenv(plugin.ENV_DIST_ROOT, raising=False)
     monkeypatch.setattr(

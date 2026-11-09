@@ -24,6 +24,13 @@ def _hw_dict(unified: bool = False) -> dict[str, Any]:
             "unified": unified, "device_name": "synthetic"}
 
 
+def _write_bf16_config(tmp_path: Path) -> Path:
+    """既定の kv_mode は部品D 未実装で BLOCK するため、テストでは bf16 を明示した設定ファイルを使う。"""
+    path = tmp_path / "vtrino-bf16.json"
+    path.write_text(json.dumps({"kv_mode": "bf16"}), encoding="utf-8")
+    return path
+
+
 def _write_model_config(tmp_path: Path, text_config: dict[str, Any]) -> Path:
     path = tmp_path / "config.json"
     path.write_text(json.dumps(text_config), encoding="utf-8")
@@ -55,7 +62,7 @@ def test_register_runs_startup_check_when_vllm_present(monkeypatch: pytest.Monke
     model = _write_model_config(tmp_path, text_config)
     monkeypatch.setenv(plugin.ENV_MODEL_CONFIG, str(model))
     monkeypatch.setenv(plugin.ENV_DIST_ROOT, str(tmp_path))
-    monkeypatch.delenv(plugin.ENV_CONFIG, raising=False)
+    monkeypatch.setenv(plugin.ENV_CONFIG, str(_write_bf16_config(tmp_path)))
     monkeypatch.delenv(plugin.ENV_VLLM_ROOT, raising=False)
     monkeypatch.setattr(plugin, "detect_hardware", lambda **_: HardwareInfo(**_hw_dict(unified=True)))
     installed: list[object] = []
@@ -84,7 +91,7 @@ def test_register_blocks_when_memory_does_not_fit(monkeypatch: pytest.MonkeyPatc
     fake.__version__ = "0.31.0"  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "vllm", fake)
     monkeypatch.setenv(plugin.ENV_MODEL_CONFIG, str(_write_model_config(tmp_path, text_config)))
-    monkeypatch.delenv(plugin.ENV_CONFIG, raising=False)
+    monkeypatch.setenv(plugin.ENV_CONFIG, str(_write_bf16_config(tmp_path)))
     small = {**_hw_dict(), "gpu_total_bytes": 16 * GiB, "gpu_free_bytes": 15 * GiB}
     monkeypatch.setattr(plugin, "detect_hardware", lambda **_: HardwareInfo(**small))
     with pytest.raises(BlockError, match="prompt_pool"):
@@ -135,7 +142,7 @@ def test_cli_pass_json(tmp_path: Path, capsys: pytest.CaptureFixture[str], text_
     model = _write_model_config(tmp_path, text_config)
     hw = tmp_path / "hw.json"
     hw.write_text(json.dumps(_hw_dict(unified=True)), encoding="utf-8")
-    code = check_main(["--model-config", str(model), "--hardware-json", str(hw), "--json"])
+    code = check_main(["--model-config", str(model), "--hardware-json", str(hw), "--vtrino-kv-mode", "bf16", "--json"])
     out = json.loads(capsys.readouterr().out)
     assert code == 0
     assert out["status"] == "PASS"
@@ -149,7 +156,7 @@ def test_cli_block_exit_nonzero(tmp_path: Path, capsys: pytest.CaptureFixture[st
     hw = tmp_path / "hw.json"
     small = {**_hw_dict(), "gpu_total_bytes": 16 * GiB, "gpu_free_bytes": 15 * GiB}
     hw.write_text(json.dumps(small), encoding="utf-8")
-    code = check_main(["--model-config", str(model), "--hardware-json", str(hw)])
+    code = check_main(["--model-config", str(model), "--hardware-json", str(hw), "--vtrino-kv-mode", "bf16"])
     assert code != 0
     assert "BLOCK" in capsys.readouterr().out
 
@@ -162,7 +169,7 @@ def test_cli_flag_overrides_config_file(tmp_path: Path, capsys: pytest.CaptureFi
     cfg = tmp_path / "vtrino.json"
     cfg.write_text(json.dumps({"max_total_tokens": 4096, "max_output_tokens": 512}), encoding="utf-8")
     code = check_main(["--config", str(cfg), "--model-config", str(model), "--hardware-json", str(hw),
-                       "--vtrino-max-total-tokens", "8192", "--json"])
+                       "--vtrino-max-total-tokens", "8192", "--vtrino-kv-mode", "bf16", "--json"])
     out = json.loads(capsys.readouterr().out)
     assert code == 0
     assert out["settings"]["max_total_tokens"] == 8192
@@ -174,7 +181,7 @@ def test_cli_warns_above_native_context(tmp_path: Path, capsys: pytest.CaptureFi
     model = _write_model_config(tmp_path, text_config)
     hw = tmp_path / "hw.json"
     hw.write_text(json.dumps(_hw_dict(unified=True)), encoding="utf-8")
-    code = check_main(["--model-config", str(model), "--hardware-json", str(hw), "--vtrino-max-total-tokens", "300000", "--json"])
+    code = check_main(["--model-config", str(model), "--hardware-json", str(hw), "--vtrino-max-total-tokens", "300000", "--vtrino-kv-mode", "bf16", "--json"])
     out = json.loads(capsys.readouterr().out)
     assert code == 0
     assert any("262144" in w for w in out["warnings"])
@@ -185,7 +192,7 @@ def test_cli_blocks_unimplemented_combination(tmp_path: Path, capsys: pytest.Cap
     model = _write_model_config(tmp_path, text_config)
     hw = tmp_path / "hw.json"
     hw.write_text(json.dumps(_hw_dict(unified=True)), encoding="utf-8")
-    code = check_main(["--model-config", str(model), "--hardware-json", str(hw), "--vtrino-tensor-parallel", "2", "--json"])
+    code = check_main(["--model-config", str(model), "--hardware-json", str(hw), "--vtrino-tensor-parallel", "2", "--vtrino-kv-mode", "bf16", "--json"])
     out = json.loads(capsys.readouterr().out)
     assert code != 0
     assert out["status"] == "BLOCK"
@@ -201,7 +208,7 @@ def test_check_text_output_lists_items_once_on_block(tmp_path: Path, text_config
     hw.update(gpu_total_bytes=32 * GiB, gpu_free_bytes=28 * GiB, host_ram_bytes=32 * GiB)
     hw_path = tmp_path / "hw.json"
     hw_path.write_text(json.dumps(hw), encoding="utf-8")
-    rc = check.run(["--model-config", str(_write_model_config(tmp_path, text_config)), "--hardware-json", str(hw_path)])
+    rc = check.run(["--model-config", str(_write_model_config(tmp_path, text_config)), "--hardware-json", str(hw_path), "--vtrino-kv-mode", "bf16"])
     out = capsys.readouterr().out
     assert rc == 1
     assert out.count("- non_routed") == 1

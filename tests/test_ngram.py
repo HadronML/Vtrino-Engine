@@ -34,7 +34,7 @@ def make_table(root: Path, rows: int = 128, width: int = 4) -> tuple[Path, torch
 @pytest.mark.parametrize("placement", ["gpu", "cpu", "nvme"])
 def test_supported_and_engram_bridge(placement: str) -> None:
     """3配置を許可し、既存2配置は正しい標準設定へ写す。"""
-    settings = VtrinoSettings.model_validate({"ngram": placement, "nvme_dir": "/unused"})
+    settings = VtrinoSettings.model_validate({"ngram": placement, "nvme_dir": "/unused", "kv_mode": "bf16"})
     require_supported(settings)
     assert engram_options(settings) == {"cpu_offload": placement == "cpu", "embedding_across_dp": False,
                                        "dp_shared_memory": False, "use_thp": False}

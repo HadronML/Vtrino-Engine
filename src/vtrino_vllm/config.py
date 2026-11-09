@@ -87,14 +87,15 @@ IMPLEMENTED: dict[str, frozenset[object]] = {
     "prompt_pool": frozenset({"gpu"}),
     "token_active": frozenset({"gpu"}),
     "ngram": frozenset({"cpu", "gpu", "nvme"}),
-    "kv_mode": frozenset({"k_fp8_v_nvfp4"}),
+    # 格納 kernel（部品D）が無いため、実装済みは vLLM 標準の BF16 KV のみ。既定の k_fp8_v_nvfp4 は BLOCK する。
+    "kv_mode": frozenset({"bf16"}),
     "tensor_parallel": frozenset({1}),
 }
 PLANNED: dict[tuple[str, object], str] = {
     ("routed_all", "nvme"): "部品B（routed の NVMe 配置）",
     ("prompt_pool", "cpu"): "部品B（pool の CPU 配置）",
     ("token_active", "cpu"): "部品B（token router の CPU 計算）",
-    ("kv_mode", "bf16"): "部品D（BF16 KV の比較用格納）",
+    ("kv_mode", "k_fp8_v_nvfp4"): "部品D（K FP8＋V NVFP4 の格納 kernel と page 確保。CPU の参照実装は実装済み、GPU 未検証）",
     ("tensor_parallel", 2): "部品F/G（TP2 は GPU 検証の後）",
 }
 
@@ -146,6 +147,22 @@ def require_supported(settings: VtrinoSettings) -> None:
             continue
         part = PLANNED.get((axis, value), "未定義の組合せ")
         raise BlockError(f"{axis}={value} は未実装（{part}）。後段の部品で実装するまで BLOCK する")
+
+
+# kv_mode=bf16 のときに vLLM 側で許す --kv-cache-dtype（vLLM 標準の BF16 KV）。
+BF16_KV_CACHE_DTYPES: frozenset[str] = frozenset({"auto", "bfloat16"})
+
+
+def require_kv_cache_dtype(settings: VtrinoSettings, cache_dtype: str) -> None:
+    """vLLM の --kv-cache-dtype が設定の kv_mode と一致するかを検査する。不一致なら BLOCK（黙って直さない）。
+
+    kv_mode=bf16 のとき cache_dtype は auto か bfloat16 のみ許す。格納 kernel（部品D）の kv_mode は
+    vLLM の cache_dtype（fp8 等）とは別の経路で検査するため、ここでは扱わない。
+    """
+    if settings.kv_mode == "bf16" and cache_dtype not in BF16_KV_CACHE_DTYPES:
+        raise BlockError(
+            f"kv_mode=bf16 なのに vLLM の --kv-cache-dtype={cache_dtype}（auto / bfloat16 のみ可）。設定と実際が食い違うため BLOCK する"
+        )
 
 
 __all__ = [
