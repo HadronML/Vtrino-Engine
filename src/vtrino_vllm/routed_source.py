@@ -19,14 +19,26 @@ OFFSET_ORIGIN = "file-start"
 
 
 @dataclass(frozen=True)
+class TensorEntry:
+    """expert 内の1 tensor。offset は file 先頭基準の絶対位置（offset 表の値）。"""
+
+    name: str
+    offset: int
+    size: int
+    dtype: str
+    shape: tuple[int, ...]
+
+
+@dataclass(frozen=True)
 class ExpertRecord:
-    """1 expert の file 内の連続範囲。file は `routed/layer-NNN.safetensors`。"""
+    """1 expert の file 内の連続範囲。file は `routed/layer-NNN.safetensors`。tensors は連続順の9 tensor。"""
 
     layer: int
     expert: int
     file: str
     offset: int
     size: int
+    tensors: tuple[TensorEntry, ...] = ()
 
 
 def parse_offsets(doc: dict[str, Any], *, layers: int, experts: int, tensors_per_expert: int) -> dict[tuple[int, int], ExpertRecord]:
@@ -48,19 +60,24 @@ def parse_offsets(doc: dict[str, Any], *, layers: int, experts: int, tensors_per
             raise BlockError("BLOCK expert の tensor 数が期待と不一致")
         cursor = row.get("offset")
         begin = cursor
+        entries: list[TensorEntry] = []
         for entry in tensors:
             if entry.get("offset") != cursor:
                 raise BlockError("BLOCK expert の tensor が連続していない（隙間・重なり）")
             size = entry.get("size")
             if type(size) is not int or size <= 0:
                 raise BlockError("BLOCK tensor の size が正でない")
+            name, dtype, shape = entry.get("name"), entry.get("dtype"), entry.get("shape")
+            if not isinstance(name, str) or not isinstance(dtype, str) or not isinstance(shape, list):
+                raise BlockError("BLOCK tensor の name・dtype・shape が不正")
+            entries.append(TensorEntry(name, cursor, size, dtype, tuple(int(d) for d in shape)))
             cursor += size
         if row.get("size") != cursor - begin or type(begin) is not int or begin < 0:
             raise BlockError("BLOCK expert の範囲（offset・size）が tensor の合計と不一致")
         file = row.get("file")
         if file != f"routed/layer-{layer:03d}.safetensors":
             raise BlockError("BLOCK expert の file 名が層と不一致")
-        table[(layer, expert)] = ExpertRecord(layer, expert, file, begin, cursor - begin)
+        table[(layer, expert)] = ExpertRecord(layer, expert, file, begin, cursor - begin, tuple(entries))
     if len(table) != layers * experts:
         raise BlockError("BLOCK expert offset 表の被覆が不完全")
     return table
