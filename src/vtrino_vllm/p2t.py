@@ -167,8 +167,9 @@ class EpisodeHistory:
     def observe(self, *, tokens: int, mass: np.ndarray, token_ids: tuple[int, ...]) -> None:
         """mask 前の decode 集約を検査し、初回は代入、以後は新旧 0.5/0.5 で更新する。"""
         _validate_tokens(token_ids, tokens)
-        a = normalize_mass(mass)
-        if not np.allclose(np.asarray(mass, np.float64).sum(axis=1), tokens, rtol=MASS_RTOL, atol=MASS_ATOL):
+        a = np.asarray(mass, np.float64)
+        normalize_mass(a)  # 形状・有限・非負の検査だけ。EMAにはraw massを使う。
+        if not np.allclose(a.sum(axis=1), tokens, rtol=MASS_RTOL, atol=MASS_ATOL):
             raise ValueError("BLOCK decode mass と decode_tokens の分母が不一致")
         if tokens < 1 or is_loop(token_ids, tokens):
             return

@@ -28,7 +28,7 @@ from vtrino_vllm.p2t import (
     toy_params,
 )
 
-OUT = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "p2t" / "toy_p2t_v1.json"
+OUT = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "p2t" / "toy_p2t_v2.json"
 BUDGET = LAYERS * MIN_K + 1200  # 各層10本＋残り1200枠（toy の予算）
 PROMPTS: tuple[tuple[int, ...], ...] = ((151644, 872, 198, 9707, 151645), (9, 8, 7, 6, 5, 4, 3, 2, 1))
 
@@ -70,7 +70,7 @@ def build_cases() -> list[dict[str, object]]:
 def main() -> None:
     """fixture を書き出す。"""
     doc = {
-        "schema": "vtrino-vllm.p2t-fixture.v1",
+        "schema": "vtrino-vllm.p2t-fixture.v2",
         "generator": "scripts/make_p2t_fixture.py",
         "layers": LAYERS, "experts": EXPERTS, "budget": BUDGET, "minimum_k": MIN_K,
         "efforts": list(EFFORTS), "beta": 0.6, "ema_alpha": 0.5,

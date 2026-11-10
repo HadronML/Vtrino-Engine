@@ -34,7 +34,7 @@ from vtrino_vllm.p2t import (
     toy_params,
 )
 
-FIXTURE = Path(__file__).parent / "fixtures" / "p2t" / "toy_p2t_v1.json"
+FIXTURE = Path(__file__).parent / "fixtures" / "p2t" / "toy_p2t_v2.json"
 
 
 # --- allocator（正本 prouter_ridge_v1.allocate_pool と同じ規則） -------------------------------------
@@ -133,18 +133,18 @@ def test_causal_history_rejects_future_and_duplicate_turns() -> None:
         causal_history(3, (future,))
     hist, has = causal_history(3, (past,))
     assert has is True
-    # 正本: demand = 層L1正規化した mass / decode_tokens。層和 = 1/3。
-    assert np.allclose(hist.sum(axis=1), 1.0 / 3.0)
+    # 正本: demand = raw mass / decode_tokens。層和は約1（再正規化しない）。
+    np.testing.assert_array_equal(hist, mass / 3)
 
 
 def test_episode_history_matches_ema_rule_and_skips_loop_and_empty() -> None:
     """正本 EpisodeHistory と同じ規則。初回は代入、以後は 0.5/0.5。空decode・ループは状態に入れない。"""
     state = EpisodeHistory()
-    # 層和が tokens と一致する mass（各層 3.0 = tokens）。正規化後 demand = 層L1 / tokens。
+    # 層和が tokens と一致するraw mass（各層 3.0 = tokens）。
     mass1 = np.full((LAYERS, EXPERTS), 3.0 / EXPERTS)
     state.observe(tokens=3, mass=mass1, token_ids=(1, 2, 3))
     assert state.has is True
-    expected_demand = (mass1 / mass1.sum(1, keepdims=True)) / 3
+    expected_demand = mass1 / 3
     assert np.allclose(state.history, expected_demand)
     before = state.history.copy()
     state.observe(tokens=0, mass=np.zeros((LAYERS, EXPERTS)), token_ids=())
@@ -157,7 +157,7 @@ def test_episode_history_matches_ema_rule_and_skips_loop_and_empty() -> None:
 def test_fixture_is_deterministic_and_small() -> None:
     """fixture は小さく、式（toy_params）から同じ期待 pool を再現する。重みは含まない。"""
     doc = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    assert doc["schema"] == "vtrino-vllm.p2t-fixture.v1"
+    assert doc["schema"] == "vtrino-vllm.p2t-fixture.v2"
     assert FIXTURE.stat().st_size < 200_000
     params = toy_params()
     budget = doc["budget"]

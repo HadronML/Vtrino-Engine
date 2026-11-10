@@ -10,7 +10,7 @@ import pytest
 
 from vtrino_vllm.effort import effort_from_chat_kwargs
 from vtrino_vllm.errors import BlockError
-from vtrino_vllm.p2t import EXPERTS, LAYERS, P2TParams, causal_history, toy_params
+from vtrino_vllm.p2t import EXPERTS, LAYERS, P2TParams, toy_params
 from vtrino_vllm.request_flow import RequestFlow
 from vtrino_vllm.routing_observe import accumulate_top10
 from vtrino_vllm.turn_store import TurnRecord, TurnStore
@@ -71,7 +71,11 @@ def _conversation(params: P2TParams, mode: str) -> tuple[list[np.ndarray], list[
         np.testing.assert_allclose(record.cumulative_mass, flow.prefill_mass + flow.decode_mass)
         np.testing.assert_allclose(record.cumulative_mass.sum(axis=1), len(record.prefix))
         np.testing.assert_array_equal(record.turn.mass, flow.decode_mass)
-        expected, _ = causal_history(index, tuple(r.turn for r in records))
+        # 同じcausal_historyの呼出し同士ではなく、学習正本のraw mass/tokensを独立に畳む。
+        expected = np.zeros((LAYERS, EXPERTS), np.float64)
+        for prior_index, prior in enumerate(records):
+            demand = prior.turn.mass / prior.turn.decode_tokens
+            expected = demand if prior_index == 0 else 0.5 * demand + 0.5 * expected
         np.testing.assert_array_equal(flow.history, expected)
         records.append(record)
         prompt = prompt + generated + (70 + index, 80 + index)
