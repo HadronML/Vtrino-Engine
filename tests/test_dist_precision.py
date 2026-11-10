@@ -12,10 +12,10 @@ import hashlib
 import numpy as np
 import pytest
 
-from vtrino_vllm.dist_contract import TensorSpec
-from vtrino_vllm.dist_io import Tensor
-from vtrino_vllm.dist_precision import BLOCK, QdqSlot, decode_e4m3, exact_bf16_bits, qdq_bf16_bits, qdq_bf16_tensor, scale_to_f32
-from vtrino_vllm.errors import BlockError
+from vtrino_engine.dist.contract import TensorSpec
+from vtrino_engine.dist.io import Tensor
+from vtrino_engine.dist.precision import BLOCK, QdqSlot, decode_e4m3, exact_bf16_bits, qdq_bf16_bits, qdq_bf16_tensor, scale_to_f32
+from vtrino_engine.errors import BlockError
 
 # 正本 exact_bf16 の出力（BF16 上位16bit、<u2）の SHA。入力も決定的な算術式で作る。
 GOLDEN_ROWS, GOLDEN_COLS = 300, 260

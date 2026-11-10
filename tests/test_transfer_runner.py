@@ -13,9 +13,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.shared_slot import SharedSlotPlan, SharedStore, slot_map
-from vtrino_vllm.transfer_runner import FakeCopyBackend, SharedTransferRunner
+from vtrino_engine.backends.cuda.transfer_runner import FakeCopyBackend, SharedTransferRunner
+from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.shared_slot import SharedSlotPlan, SharedStore, slot_map
 
 LAYERS = 48
 EXPERTS = 512

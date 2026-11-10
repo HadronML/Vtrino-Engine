@@ -11,12 +11,12 @@ import numpy as np
 import pytest
 from test_dist_contract import toy_config
 
-from vtrino_vllm.dist import build, verify
-from vtrino_vllm.dist_contract import TensorSpec, ngram_geometry, ngram_heads, recovery_specs, routed_specs, source_specs
-from vtrino_vllm.dist_io import Tensor, file_pin, json_bytes, read_json, read_tensors, write_tensors
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.ngram import MmapTable
-from vtrino_vllm.p2t import load_hf_d1h, load_hf_p1s
+from vtrino_engine.dist import build, verify
+from vtrino_engine.dist.contract import TensorSpec, ngram_geometry, ngram_heads, recovery_specs, routed_specs, source_specs
+from vtrino_engine.dist.io import Tensor, file_pin, json_bytes, read_json, read_tensors, write_tensors
+from vtrino_engine.errors import BlockError
+from vtrino_engine.ngram import MmapTable
+from vtrino_engine.p2t import load_hf_d1h, load_hf_p1s
 
 
 def put_json(path: Path, value: dict) -> None:
@@ -128,10 +128,10 @@ def test_build_verify_loaders_expert_bytes_resume(tmp_path: Path) -> None:
                 payload.extend(raw)
             stream.seek(expert["offset"])
             assert stream.read(expert["size"]) == payload
-    cli = subprocess.run([sys.executable, "-m", "vtrino_vllm.verify_dist", str(out), "--manifest-sha256", manifest_sha],
+    cli = subprocess.run([sys.executable, "-m", "vtrino_engine.dist.verify", str(out), "--manifest-sha256", manifest_sha],
                          text=True, capture_output=True, check=False)
     assert cli.returncode == 0, cli.stderr
-    cli_build = subprocess.run([sys.executable, "-m", "vtrino_vllm.build_dist", "--plan", str(plan),
+    cli_build = subprocess.run([sys.executable, "-m", "vtrino_engine.dist.build", "--plan", str(plan),
                                 "--plan-sha256", digest, "--output", str(out), "--buffer-bytes", "7"],
                                text=True, capture_output=True, check=False)
     assert cli_build.returncode == 0, cli_build.stderr
@@ -139,7 +139,7 @@ def test_build_verify_loaders_expert_bytes_resume(tmp_path: Path) -> None:
 
 def test_partial_resume_and_tamper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """中断済みfileを再実行しない。完了fileの改変は上書きせず拒否する。"""
-    from vtrino_vllm import dist
+    from vtrino_engine import dist
     plan, digest = materials(tmp_path / "inputs")
     out = tmp_path / "dist"
     real_write = dist.write_tensors

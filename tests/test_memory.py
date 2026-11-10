@@ -6,10 +6,9 @@ from typing import Any
 
 import pytest
 
-from vtrino_vllm.config import VtrinoSettings
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.hardware import GiB, HardwareInfo, is_unified, unified_capacity
-from vtrino_vllm.memory import (
+from vtrino_engine.config import VtrinoSettings
+from vtrino_engine.config.hardware import GiB, HardwareInfo, is_unified, unified_capacity
+from vtrino_engine.config.memory import (
     Geometry,
     GeometryError,
     MemoryPlan,
@@ -17,6 +16,7 @@ from vtrino_vllm.memory import (
     geometry_from_config,
     require_fits,
 )
+from vtrino_engine.errors import BlockError
 
 
 def _hw(**kw: Any) -> HardwareInfo:
@@ -64,7 +64,7 @@ def test_geometry_matches_real_config(text_config: dict[str, Any]) -> None:
 
 def _contract_non_routed(config: dict[str, Any]) -> int:
     """配布出力の非routed・非N-gram の bytes（memory と照合する独立の期待値）。"""
-    from vtrino_vllm.dist_contract import ngram_geometry, output_specs, routed_specs
+    from vtrino_engine.dist.contract import ngram_geometry, output_specs, routed_specs
 
     out = output_specs(config)
     routed = set(routed_specs(config))
@@ -145,7 +145,7 @@ def test_default_plan_passes_on_large_unified_hardware(text_config: dict[str, An
 def test_insufficient_capacity_blocks_with_breakdown(text_config: dict[str, Any]) -> None:
     """容量不足は内訳付きで BLOCK する。長さや配置を黙って変えない。"""
     settings = VtrinoSettings()
-    plan = compute_plan(settings, geometry_from_config(text_config), _hw(gpu_total_bytes=16 * GiB, gpu_free_bytes=15 * GiB))
+    plan = compute_plan(settings, geometry_from_config(text_config), _hw(gpu_total_bytes=4 * GiB, gpu_free_bytes=3 * GiB))
     assert not plan.fits
     with pytest.raises(BlockError) as info:
         require_fits(plan)
@@ -153,7 +153,7 @@ def test_insufficient_capacity_blocks_with_breakdown(text_config: dict[str, Any]
     for name in ("non_routed", "prompt_pool", "kv", "workspace"):
         assert name in message
     # 配置・長さは settings のまま（黙って変えない）。
-    assert settings.max_total_tokens == 262_144 and settings.routed_all == "cpu"
+    assert settings.max_total_tokens == 262_144 and settings.routed_all == "nvme"
 
 
 def test_kv_bytes_per_token_follows_layout(text_config: dict[str, Any]) -> None:
@@ -178,16 +178,18 @@ def test_plan_items_are_explicit(text_config: dict[str, Any]) -> None:
     assert isinstance(plan.geometry, Geometry)
 
 
-def test_unified_pool_aliases_resident_routed(text_config: dict[str, Any]) -> None:
-    """ユニファイドで routed 全部がメモリにあるとき、pool は同じ物理メモリを指す（二重に数えない）。"""
-    hw = _hw(unified=True, gpu_total_bytes=128 * GiB, gpu_free_bytes=120 * GiB, host_ram_bytes=128 * GiB)
-    plan = compute_plan(VtrinoSettings(), geometry_from_config(text_config), hw)
+def test_unified_pool_does_not_assume_resident_alias(text_config: dict[str, Any]) -> None:
+    """unified属性だけではaliasを証明できず、別のpoolコピーを計上する。"""
+    hw = _hw(unified=True, gpu_total_bytes=256 * GiB, gpu_free_bytes=250 * GiB, host_ram_bytes=256 * GiB)
+    settings = VtrinoSettings(routed_all="cpu", prompt_pool="gpu", token_active="gpu", ngram="cpu")
+    plan = compute_plan(settings, geometry_from_config(text_config), hw)
     pool = next(i for i in plan.items if i.name == "prompt_pool")
-    assert pool.bytes == 0 and pool.alias_of == "routed_all"
+    assert pool.bytes == settings.p2t_budget_slots * plan.geometry.expert_nvfp4_bytes
+    assert pool.alias_of is None
     total = sum(i.bytes for i in plan.items if i.location == "unified")
     assert plan.constraints[0].used == total
-    assert plan.fits  # 128GB のユニファイド機（DGX Spark 相当）に既定構成が収まる
-    assert any("zero-copy" in w for w in plan.warnings)
+    assert plan.fits
+    assert not any("zero-copy" in w for w in plan.warnings)
 
 
 def test_discrete_pool_is_separate_copy(text_config: dict[str, Any]) -> None:

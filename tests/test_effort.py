@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from vtrino_vllm.effort import effort_from_chat_kwargs
-from vtrino_vllm.errors import BlockError
+from vtrino_engine.errors import BlockError
+from vtrino_engine.p2t.effort import effort_from_chat_kwargs
 
 
 @pytest.mark.parametrize(

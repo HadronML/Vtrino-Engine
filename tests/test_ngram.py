@@ -3,18 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import runpy
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
 
-from vtrino_vllm.config import VtrinoSettings, require_supported
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.ngram import MmapTable, engram_options
+from vtrino_engine.errors import BlockError
+from vtrino_engine.ngram import MmapTable
 
 KEY = "model.layers.2.ple.ple_embedding.ngram_embedding.weight"
 
@@ -29,15 +26,6 @@ def make_table(root: Path, rows: int = 128, width: int = 4) -> tuple[Path, torch
                                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                                    "weight_key": KEY, "rows": rows, "width": width}), encoding="utf-8")
     return manifest, weight
-
-
-@pytest.mark.parametrize("placement", ["gpu", "cpu", "nvme"])
-def test_supported_and_engram_bridge(placement: str) -> None:
-    """3配置を許可し、既存2配置は正しい標準設定へ写す。"""
-    settings = VtrinoSettings.model_validate({"ngram": placement, "nvme_dir": "/unused", "kv_mode": "bf16"})
-    require_supported(settings)
-    assert engram_options(settings) == {"cpu_offload": placement == "cpu", "embedding_across_dp": False,
-                                       "dp_shared_memory": False, "use_thp": False}
 
 
 def test_mmap_lookup_raw_bytes_cache_and_prefetch(tmp_path: Path) -> None:
@@ -87,34 +75,3 @@ def test_no_silent_dtype_conversion(tmp_path: Path) -> None:
     manifest.write_text(json.dumps(data))
     with pytest.raises(BlockError, match="FP8"):
         MmapTable(manifest, cache_bytes=0, max_lookup_rows=8)
-
-
-def test_hash_matches_vllm_cpu_reference(tmp_path: Path) -> None:
-    """実 vLLM の CPU hash を AST から取り出し、分割・EOS・複数 request を検査する。"""
-    from vtrino_vllm.ngram import reference_ngram_ids
-
-    # 正本の CPU 式をそのまま実行する小規模 fixture（GPU/import の依存を取り除く）。
-    source = Path(__file__).parent / "fixtures/ngram/vllm_hash.py"
-    scope: dict[str, Any] = runpy.run_path(str(source))
-    reference = scope["HashReference"]()
-    reference.ngram_size = 3
-    reference.heads_per_ngram = 2
-    reference.eos_token_id = 0
-    reference.layer_multipliers = torch.tensor([11, 23, 37], dtype=torch.int64)
-    reference.ngram_heads_vocab_sizes = torch.tensor([17, 19, 23, 29], dtype=torch.int64)
-    reference.ngram_heads_offsets = torch.tensor([0, 17, 36, 59], dtype=torch.int64)
-    tokens = torch.tensor([7, 0, 4, 8, 1, 3, 9])
-    starts = torch.tensor([0, 4, 7, 7])
-    context = torch.tensor([[5, 6], [0, 2], [0, 0]])
-    expected = reference.compute_ngram_ids(tokens, starts, context)
-    actual = reference_ngram_ids(tokens, starts, context, reference.layer_multipliers,
-                                 reference.ngram_heads_vocab_sizes, reference.ngram_heads_offsets, 0, 2)
-    assert torch.equal(actual, expected)
-    manifest, weight = make_table(tmp_path)
-    with MmapTable(manifest, cache_bytes=0, max_lookup_rows=64) as table:
-        raw = table.lookup(actual.numpy())
-        assert torch.equal(torch.from_numpy(raw), weight.view(torch.uint8)[expected])
-        # GPU/CPU の標準 gather と同じ storage bytes、同じ復元順序。
-        restored = torch.from_numpy(raw).view(torch.float8_e4m3fn).to(torch.bfloat16) * torch.tensor(0.125).to(torch.bfloat16)
-        native = weight.view(torch.uint8)[expected].view(torch.float8_e4m3fn).to(torch.bfloat16) * torch.tensor(0.125).to(torch.bfloat16)
-        assert torch.equal(restored, native)

@@ -11,10 +11,10 @@ from typing import Any
 
 import pytest
 
-from vtrino_vllm import cuda_copy
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.routed_pinned import check_routed_all, load_all_to_pinned, overlapped_plan, pinned_bytes_for
-from vtrino_vllm.routed_source import ExpertSource, parse_offsets
+from vtrino_engine.backends.cuda import cuda_copy
+from vtrino_engine.backends.cuda.routed_pinned import check_routed_all, load_all_to_pinned, overlapped_plan, pinned_bytes_for
+from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.source import ExpertSource, parse_offsets
 
 
 def test_cuda_backend_refuses_without_cuda(monkeypatch: pytest.MonkeyPatch) -> None:

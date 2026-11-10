@@ -7,9 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from vtrino_vllm.dist_contract import TensorSpec
-from vtrino_vllm.dist_io import Tensor, concatenate, file_pin, read_tensors, safe_path, widen_bf16, write_tensors
-from vtrino_vllm.errors import BlockError
+from vtrino_engine.dist.contract import TensorSpec
+from vtrino_engine.dist.io import Tensor, concatenate, file_pin, read_tensors, safe_path, widen_bf16, write_tensors
+from vtrino_engine.errors import BlockError
 
 
 def test_stream_roundtrip(tmp_path: Path) -> None:

@@ -1,60 +1,33 @@
-Vtrino-vLLM 第三者ソフトウェアの通知
+Vtrino-Engine 第三者ソフトウェアの通知
 
-1. vLLM 0.31.0
+1. vLLM 0.31.0（tag v0.31.0）
 
-出典: https://github.com/vllm-project/vllm
-対象: vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+出典: https://github.com/vllm-project/vllm/tree/v0.31.0
 ライセンス: Apache License 2.0（全文は本リポジトリの LICENSE）
 SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-tests/fixtures/ngram/vllm_hash.py は上記ファイルの _shift_precompute、
-_shift_apply、compute_ngram_ids の CPU 式を抽出したもの。
-変更: クラス名を HashReference に変更、vLLM import と GPU 分岐を除外、
-docstring を日本語化、AST による整形。hash の数値演算は変更していない。
-元ファイル SHA-256:
-7c3f00b5b77b364062dd28b49f3fc43c52fd74b7b0d63a32870937eb10ff16e4
-実行経路の hash・GPU/CPU storage・global scale 復元はインストール済み vLLM を利用し、
-本リポジトリには複製しない。
+対象: vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py
+      vllm/model_executor/layers/quantization/utils/marlin_utils.py
+残る範囲: src/vtrino_engine/backends/cuda/routed_convert.py のNVFP4 scale変換・
+scale permutation・global scale・paddingのmirror、およびrouted_layout.pyのMarlin領域契約。
+変更点: 層一括処理をexpert単位に分け、repack opを注入可能にし、入力検査と日本語説明を追加した。
+実GPU repackは未検証。vLLM scheduler/runner/registry/plugin/monkeypatchは同梱・登録しない。
 
-1b. N-gram の素数 head サイズ（部品F）
-出典: vLLM 0.31.0 の vllm/models/qwen4_exp/nvidia/ngram_embedding.py の head 寸法規則
-（ngram_vocab_size_base 以上の素数列、prefix 和、make_ngram_vocab_size_divisible_by への切上げ）。
-src/vtrino_vllm/dist_contract.py の ngram_heads/ngram_geometry は同じ規則を新しく書いたもので、
-vLLM のコードは複製していない。実 config の行数 320,001,536 と一致することを
-実 metadata の opt-in 検査で確認した。元ファイル SHA-256:
-7c3f00b5b77b364062dd28b49f3fc43c52fd74b7b0d63a32870937eb10ff16e4
+N-gram head寸法の規則:
+対象: vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+元ファイルSHA-256: 7c3f00b5b77b364062dd28b49f3fc43c52fd74b7b0d63a32870937eb10ff16e4
+src/vtrino_engine/dist/contract.py のngram_heads/ngram_geometryは同じ規則を独立に記述したもの。
+base以上の素数列、prefix和、paddingの規約を保持する。N-gram hash抽出fixtureと
+標準Qwen3 parserのAST抽出テストは第1段で削除し、runtimeのEngram橋渡しも廃止した。
 
-2. NVMe 配置の参考調査（コードの転載・改変流用なし）
+2. NVMe配置の参考調査（コードの転載・改変流用なし）
 
 https://github.com/tonyd2wild/Qwen38-Flash-Next-4x3090
-参照 commit: 2d1c12b8b12f654881e3f26f8f2c1d15ef9f274f
-ライセンス: Apache-2.0（当該 repository の LICENSE/NOTICE）
-対象: vllm-w4a16/patch/ple_mmap.py、ple_layer.py、model_state.py。
-参考にした点: safetensors 上の連続行と FP8 生バイトの転送、graph 外の staging。
-当該 preadv reader、FP8 変換、TP4/4x3090 launcher のコードは流用していない。
-本実装は mmap・上限付き LRU・同一 checkpoint 照合を独立に実装する。
-モデル重みのライセンスは、このコードの Apache-2.0 とは別である。
+参照commit: 2d1c12b8b12f654881e3f26f8f2c1d15ef9f274f
+ライセンス: Apache-2.0（当該repositoryのLICENSE/NOTICE）
+参考対象: vllm-w4a16/patch/ple_mmap.py、ple_layer.py、model_state.py。
+safetensors連続行、FP8生byte転送、graph外stagingを参考にした。
+preadv reader・FP8変換・TP4 launcherは流用していない。共通mmap/LRUは独立実装。
 
-3. 標準 Qwen3 parser の CPU toy 検証（vLLM 0.31.0）
-
-出典: https://github.com/vllm-project/vllm
-対象: vllm/parser/qwen3.py、vllm/parser/engine/{events.py,
-parser_engine_config.py,incremental_lexer.py,token_id_scanner.py,
-streaming_parser_engine.py,parser_engine.py,adapters.py}。
-ライセンス: Apache License 2.0（各参照ソースの SPDX 表記）
-SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-
-tests/test_standard_parsers.py はローカルの実ソースを SHA-256 照合後に
-AST で抽出して実行する。標準 lexer・state machine・argument converter と
-reasoning/空白処理のメソッドを再利用し、独自 parser は実装しない。
-変更: vLLM import を除外して抽出部品を同一名前空間へ置き、I/O を持つ
-上位コンストラクタの代わりに toy 状態を設定する。演算・分岐は変更しない。
-13 参照ファイルの SHA-256 は同テストの SOURCE_SHA256 に固定してある。
-実ソース、regex、Jinja2、実 template が無い環境では対応する検証を明示的に
-skip し、ソースまたは template の SHA 不一致は失敗させる。
-
-実 template は外部の実ファイルを試験入力として読むだけで転載・配布しない。
-Jinja の generation/endgeneration タグだけを除去して描画するため、学習用
-mask は未検証。template 全体・外部依存パッケージのコードは同梱しない。
-本通知は vLLM ソース（Apache-2.0）の再利用に関するもので、モデル重みの
-ライセンスや、regex/Jinja2 等の依存パッケージ自体のライセンスを変更しない。
+本通知はコードに関するもので、Qwen由来モデル重みのライセンスとは別である。
+実行時の外部依存ライブラリはそれぞれのライセンスに従う。

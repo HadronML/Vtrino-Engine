@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from vtrino_vllm.dist_contract import (
+from vtrino_engine.dist.contract import (
     TensorSpec,
     _fused_groups,
     check_fused_groups,
@@ -19,7 +19,7 @@ from vtrino_vllm.dist_contract import (
     routed_specs,
     source_specs,
 )
-from vtrino_vllm.errors import BlockError
+from vtrino_engine.errors import BlockError
 
 
 def toy_config() -> dict:

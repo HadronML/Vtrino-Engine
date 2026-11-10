@@ -15,10 +15,10 @@ import numpy as np
 from test_dist import materials
 from test_dist_precision import golden_inputs
 
-from vtrino_vllm.dist import build, verify
-from vtrino_vllm.dist_contract import output_specs, recovery_specs, require_runtime
-from vtrino_vllm.dist_io import file_pin, read_tensors
-from vtrino_vllm.dist_precision import qdq_bf16_bits
+from vtrino_engine.dist import build, verify
+from vtrino_engine.dist.contract import output_specs, recovery_specs, require_runtime
+from vtrino_engine.dist.io import file_pin, read_tensors
+from vtrino_engine.dist.precision import qdq_bf16_bits
 
 QKV = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
 QKV_SCALE = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale_inv"
@@ -94,8 +94,8 @@ def test_build_verify_gdn_qkv_bf16_is_bit_exact(tmp_path: Path) -> None:
 
 def test_tampered_gdn_qkv_is_blocked(tmp_path: Path) -> None:
     """QKV の出力 payload を改変すると verify が BLOCK する（再 hash された manifest でも通さない）。"""
-    from vtrino_vllm.dist_io import json_bytes, read_json
-    from vtrino_vllm.errors import BlockError
+    from vtrino_engine.dist.io import json_bytes, read_json
+    from vtrino_engine.errors import BlockError
 
     config = gdn_toy_config()
     plan, digest = materials(tmp_path / "inputs", config=config, recovery_raw=_qkv_raw(config))

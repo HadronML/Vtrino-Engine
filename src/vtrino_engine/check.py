@@ -1,0 +1,159 @@
+"""設定・設計対象の理論容量を検査するCLI。実行能力の判定は容量と分離する。"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from vtrino_engine.config import VtrinoSettings, load_settings, require_supported, settings_warnings
+from vtrino_engine.config.hardware import GiB, detect_hardware, load_hardware_json, target_hardware
+from vtrino_engine.config.memory import MemoryPlan, compute_plan, geometry_from_config, require_fits, target_geometry
+from vtrino_engine.errors import BlockError
+
+# 全schema項目へ同じ命名でCLIを提供する。型・値域の正本はPydantic schema。
+_CLI_OPTIONS: dict[str, str] = {name: "--vtrino-" + name.replace("_", "-") for name in VtrinoSettings.model_fields}
+_STRING_OPTIONS = frozenset({"backend", "routed_all", "prompt_pool", "token_active", "ngram", "nvme_dir", "kv_mode",
+                             "kv_placement", "decode_miss_compute", "prefill_compute"})
+_FLOAT_OPTIONS = frozenset({"gpu_memory_utilization", "workspace_reserve_gib", "host_reserve_gib"})
+
+
+def _parser() -> argparse.ArgumentParser:
+    """未指定CLI値はNoneとし、ファイルの明示値を保持する。"""
+    p = argparse.ArgumentParser(prog="vtrino check", description="Vtrino専用engineの設定・理論容量検査（CPU-only）")
+    p.add_argument("--target", choices=["nvidia-32gb-8gb", "apple-32gb"],
+                   help="設計対象。model config・実機検出なし。終了コードは理論容量の判定")
+    p.add_argument("--config", type=Path, default=None, help="設定ファイル（JSON/YAML）")
+    p.add_argument("--model-config", type=Path, default=None, help="既存のmodel config指定経路")
+    p.add_argument("--hardware-json", type=Path, default=None, help="容量を注入し実機検出を行わない")
+    p.add_argument("--backend", choices=["cuda", "mlx"], default=None)
+    p.add_argument("--nvme-dir", default=None)
+    for key, option in _CLI_OPTIONS.items():
+        if key in _STRING_OPTIONS:
+            p.add_argument(option, default=None)
+        elif key in _FLOAT_OPTIONS:
+            p.add_argument(option, type=float, default=None)
+        else:
+            p.add_argument(option, type=int, default=None)
+    p.add_argument("--capacity-only", action="store_true", help="終了コードを容量だけで判定。実行BLOCKは別欄に表示")
+    p.add_argument("--json", action="store_true", help="JSONを出力する")
+    return p
+
+
+def _plan_dict(plan: MemoryPlan) -> dict[str, Any]:
+    """丸めは表示GiBだけに適用し、bytes・判定は整数のまま返す。"""
+    g = plan.geometry
+    return {
+        "items": [{"name": i.name, "declared": i.declared, "location": i.location, "bytes": i.bytes, "alias_of": i.alias_of,
+                   "gib": round(i.bytes / GiB, 6)} for i in plan.items],
+        "constraints": [{"name": c.name, "used_bytes": c.used, "capacity_bytes": c.capacity, "ok": c.ok}
+                        for c in plan.constraints],
+        "totals_bytes": {location: sum(i.bytes for i in plan.items if i.location == location)
+                         for location in ("cpu", "gpu", "unified", "nvme")},
+        "logical_pool_bytes": plan.logical_pool_bytes,
+        "resident_pool_slots": plan.resident_pool_slots,
+        "logical_pool_slots": plan.settings.p2t_budget_slots,
+        "nvme_required_bytes": plan.nvme_required_bytes,
+        "nvme_capacity_checked": plan.hardware.nvme_capacity_known,
+        "selected_kv_transfer_bytes_per_token": (2048 + g.indexer_compress_ratio - 1)
+        * g.kv_bytes_per_token(kv_mode=plan.settings.kv_mode),
+        "evidence": "metadata寸法による理論計算。実機・backend・性能は未検証",
+    }
+
+
+def run(argv: list[str] | None = None) -> int:
+    """設計検査のPASSと実行のBLOCKを独立表示し、対象に応じた終了コードを返す。"""
+    args = _parser().parse_args(argv)
+    overrides: dict[str, object] = {
+        key: getattr(args, option.removeprefix("--").replace("-", "_")) for key, option in _CLI_OPTIONS.items()
+    }
+    overrides["nvme_dir"] = args.vtrino_nvme_dir if args.vtrino_nvme_dir is not None else args.nvme_dir
+    overrides["backend"] = args.vtrino_backend if args.vtrino_backend is not None else args.backend
+    capacity_only = bool(args.target or args.capacity_only)
+    result: dict[str, Any] = {
+        "status": "BLOCK", "capacity_status": "BLOCK", "runtime_status": "BLOCK",
+        "block_reason": None, "capacity_block_reason": None, "runtime_block_reason": None,
+        "warnings": [], "settings": None, "plan": None, "target": args.target,
+        "scope": "theoretical_capacity" if capacity_only else "runtime_admission",
+    }
+    try:
+        if args.target and args.model_config:
+            raise BlockError("--target と --model-config は同時指定できない。設計寸法と実configを混同しない")
+        if not args.target and not args.model_config:
+            raise BlockError("--target または --model-config が必要")
+        # targetはprofileの基底値。ファイルやCLIの明示backendを黙って変更しない。
+        if args.target == "apple-32gb" and overrides["backend"] is None:
+            base = load_settings(args.config, {})
+            if "backend" not in base.model_fields_set:
+                overrides["backend"] = "mlx"
+        settings = load_settings(args.config, overrides)
+        result["settings"] = settings.model_dump()
+        result["warnings"] = list(settings_warnings(settings))
+        try:
+            require_supported(settings)
+        except BlockError as exc:
+            result["runtime_block_reason"] = str(exc)
+        else:
+            result["runtime_status"] = "PASS"
+        if args.target:
+            geometry = target_geometry()
+            hw = load_hardware_json(args.hardware_json) if args.hardware_json else target_hardware(args.target)
+            expected_backend = "mlx" if args.target == "apple-32gb" else "cuda"
+            if settings.backend != expected_backend:
+                raise BlockError(f"target={args.target} は backend={expected_backend} の設計対象。明示backendを変更せずBLOCK")
+            if args.target == "apple-32gb" and not args.hardware_json:
+                result["warnings"].append("設計対象のMetal working setは24,000,000,000 bytesと仮定。実測値ではない")
+        else:
+            model = json.loads(args.model_config.read_text(encoding="utf-8"))
+            if not isinstance(model, dict):
+                raise BlockError("model config は object が必要")
+            geometry = geometry_from_config(model)
+            hw = load_hardware_json(args.hardware_json) if args.hardware_json else detect_hardware(
+                nvme_dir=settings.nvme_dir, backend=settings.backend)
+        result["hardware"] = asdict(hw)
+        plan = compute_plan(settings, geometry, hw)
+        result["plan"] = _plan_dict(plan)
+        result["warnings"] += list(plan.warnings)
+        require_fits(plan)
+        result["capacity_status"] = "PASS"
+    except (BlockError, ValueError, OSError) as exc:
+        result["capacity_block_reason"] = str(exc)
+    if result["capacity_status"] == "PASS" and (capacity_only or result["runtime_status"] == "PASS"):
+        result["status"] = "PASS"
+    result["block_reason"] = result["capacity_block_reason"] or (
+        result["runtime_block_reason"] if not capacity_only else None)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        _print_text(result)
+    return 0 if result["status"] == "PASS" else 1
+
+
+def _print_text(result: dict[str, Any]) -> None:
+    """容量と実行の判定・理由・内訳を重複なく表示する。"""
+    print(f"status: {result['status']} (scope={result['scope']})")
+    print(f"capacity: {result['capacity_status']}; runtime: {result['runtime_status']}")
+    for warning in result["warnings"]:
+        print(f"WARNING: {warning}")
+    if result["capacity_block_reason"]:
+        print(result["capacity_block_reason"])
+    if result["runtime_block_reason"]:
+        print(result["runtime_block_reason"])
+    if result["plan"] and not result["capacity_block_reason"]:
+        for c in result["plan"]["constraints"]:
+            print(f"  [{'OK' if c['ok'] else '超過'}] {c['name']}: {c['used_bytes'] / GiB:.3f} / {c['capacity_bytes'] / GiB:.3f} GiB")
+        for item in result["plan"]["items"]:
+            print(f"    - {item['name']} ({item['location']}): {item['gib']:.3f} GiB")
+        print(f"logical pool: {result['plan']['logical_pool_slots']}; resident slots: {result['plan']['resident_pool_slots']}")
+        print(f"NVMe minimum payload: {result['plan']['nvme_required_bytes']} bytes")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """親のvtrino check entryから呼ぶエントリーポイント。"""
+    return run(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

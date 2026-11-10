@@ -2,7 +2,7 @@
 
 実行: `uv run python scripts/make_p2t_fixture.py`
 
-重みは配布物から取らず、`vtrino_vllm.p2t.toy_params`（整数ハッシュの式）で作る。Apple Silicon（MLX）側は
+重みは配布物から取らず、`vtrino_engine.p2t.toy_params`（整数ハッシュの式）で作る。Apple Silicon（MLX）側は
 同じ式を書けば同じ重みを再現できるため、重みは fixture に入れない（重みを hex で入れると 213MB になったため不採用）。
 fixture に置くのは、入力の生成式・期待 pool（層ごとの選ばれた expert ID）・utility の SHA だけ。
 寸法は 48 層×512 expert（本番と同じ）、P1s の hidden だけ toy。raw trace や実重みは含まない。
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vtrino_vllm.p2t import (
+from vtrino_engine.p2t import (
     EFFORTS,
     EXPERTS,
     LAYERS,
@@ -70,11 +70,11 @@ def build_cases() -> list[dict[str, object]]:
 def main() -> None:
     """fixture を書き出す。"""
     doc = {
-        "schema": "vtrino-vllm.p2t-fixture.v2",
+        "schema": "vtrino-engine.p2t-fixture.v2",
         "generator": "scripts/make_p2t_fixture.py",
         "layers": LAYERS, "experts": EXPERTS, "budget": BUDGET, "minimum_k": MIN_K,
         "efforts": list(EFFORTS), "beta": 0.6, "ema_alpha": 0.5,
-        "weights": "vtrino_vllm.p2t.toy_params（整数ハッシュ式で生成。重みは fixture に含めない）",
+        "weights": "vtrino_engine.p2t.toy_params（整数ハッシュ式で生成。重みは fixture に含めない）",
         "cases": build_cases(),
         "note": "toy（式で生成）。実配布重み・raw trace・dataset は含まない。MLX の一致検査は同じ式で重みを作って行う。",
     }

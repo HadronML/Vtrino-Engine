@@ -7,9 +7,9 @@ import logging
 import numpy as np
 import pytest
 
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.p2t import EXPERTS, LAYERS, HistoryTurn
-from vtrino_vllm.turn_store import TurnRecord, TurnStore, prefix_key, token_array
+from vtrino_engine.errors import BlockError
+from vtrino_engine.p2t import EXPERTS, LAYERS, HistoryTurn
+from vtrino_engine.p2t.turn_store import TurnRecord, TurnStore, prefix_key, token_array
 
 
 def _turn(index: int) -> HistoryTurn:
@@ -73,7 +73,7 @@ def test_lookup_without_any_record_counts_only_when_past_is_expected(caplog: pyt
     store = TurnStore(max_records=4)
     first = store.lookup((1, 2), expects_past=False)
     assert not first.found and store.missing_lookups == 0
-    with caplog.at_level(logging.WARNING, logger="vtrino_vllm.turn_store"):
+    with caplog.at_level(logging.WARNING, logger="vtrino_engine.p2t.turn_store"):
         second = store.lookup((1, 2), expects_past=True)
     assert not second.found
     assert store.missing_lookups == 1
@@ -87,7 +87,7 @@ def test_evicted_middle_turn_gives_has_false_and_is_counted(caplog: pytest.LogCa
     store.commit(_record("t1", 1, (1, 2, 3, 4), past_ids=("t0",)))
     store.commit(_record("x", 0, (7, 7)))  # 最も古い t0 が退避される
     assert store.evicted == 1
-    with caplog.at_level(logging.WARNING, logger="vtrino_vllm.turn_store"):
+    with caplog.at_level(logging.WARNING, logger="vtrino_engine.p2t.turn_store"):
         result = store.lookup((1, 2, 3, 4, 5), expects_past=True)
     assert not result.found
     assert result.turns == ()

@@ -7,17 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from vtrino_vllm.config import (
+from vtrino_engine.config import (
     DEFAULT_MAX_OUTPUT_TOKENS,
     DEFAULT_MAX_TOTAL_TOKENS,
     NATIVE_CONTEXT_LENGTH,
     VtrinoSettings,
     load_settings,
-    require_kv_cache_dtype,
     require_supported,
     settings_warnings,
 )
-from vtrino_vllm.errors import BlockError
+from vtrino_engine.errors import BlockError
 
 
 def test_defaults_are_the_documented_values() -> None:
@@ -25,15 +24,16 @@ def test_defaults_are_the_documented_values() -> None:
     s = VtrinoSettings()
     assert s.max_total_tokens == DEFAULT_MAX_TOTAL_TOKENS == 262_144
     assert s.max_output_tokens == DEFAULT_MAX_OUTPUT_TOKENS == 65_536
-    assert (s.routed_all, s.prompt_pool, s.token_active, s.ngram) == ("cpu", "gpu", "gpu", "cpu")
-    assert s.kv_mode == "k_fp8_v_nvfp4"  # 既定値は仕様どおり（実装は bf16 のみ・下の BLOCK テストで確認）
+    assert (s.routed_all, s.prompt_pool, s.token_active, s.ngram) == ("nvme", "ram_gpu_cache", "hybrid", "nvme")
+    assert s.kv_mode == "k_fp8_v_nvfp4"  # 格納式は既定どおり。専用backendはBF16を含め未実装
     assert s.p2t_budget_slots == 6_300
     assert s.tensor_parallel == 1
 
 
-def test_bf16_combination_passes_support_check() -> None:
-    """kv_mode=bf16 を明示した組合せは実装済みとして通る（既定の kv_mode は BLOCK、下のテストで確認）。"""
-    require_supported(load_settings(None, {"kv_mode": "bf16"}))
+def test_bf16_combination_still_blocks_unimplemented_backend() -> None:
+    """BF16を明示しても専用backendの実装完了にはならない。"""
+    with pytest.raises(BlockError, match="backend=cuda.*未実装"):
+        require_supported(load_settings(None, {"kv_mode": "bf16"}))
 
 
 def test_unknown_key_is_rejected(tmp_path: Path) -> None:
@@ -59,9 +59,10 @@ def test_bool_is_not_an_integer() -> None:
 
 
 def test_nvme_placement_requires_directory() -> None:
-    """NVMe を選ぶ場合は nvme_dir が必須。"""
+    """設計検査はpath不要、実行時にだけNVMe pathを要求する。"""
+    settings = load_settings(None, {"ngram": "nvme"})
     with pytest.raises(BlockError, match="nvme_dir"):
-        load_settings(None, {"ngram": "nvme"})
+        require_supported(settings)
     assert load_settings(None, {"ngram": "nvme", "nvme_dir": "/tmp/x"}).ngram == "nvme"
 
 
@@ -73,7 +74,7 @@ def test_length_above_native_context_is_only_a_warning(caplog: pytest.LogCapture
     assert len(messages) == 1 and "262144" in messages[0]
     with caplog.at_level(logging.WARNING):
         for message in messages:
-            logging.getLogger("vtrino_vllm").warning(message)
+            logging.getLogger("vtrino_engine").warning(message)
     assert "262144" in caplog.text
 
 
@@ -97,8 +98,8 @@ def test_planned_combinations_are_blocked_with_reason(overrides: dict[str, objec
     s = load_settings(None, {"kv_mode": "bf16", **overrides})
     with pytest.raises(BlockError) as info:
         require_supported(s)
-    assert axis in str(info.value)
-    assert "後段" in str(info.value)
+    assert "backend=cuda" in str(info.value)
+    assert "未実装" in str(info.value)
 
 
 def test_json_file_is_read(tmp_path: Path) -> None:
@@ -151,16 +152,36 @@ def test_default_kv_mode_is_blocked_until_part_d() -> None:
     assert "部品D" in str(info.value)
 
 
-def test_bf16_kv_mode_passes_support_check() -> None:
-    """kv_mode=bf16（vLLM 標準の KV）は実装済みとして通る。"""
-    require_supported(load_settings(None, {"kv_mode": "bf16"}))
+def test_bf16_kv_mode_does_not_enable_legacy_vllm_runtime() -> None:
+    """旧vLLM標準KVを理由に新engineを実行可能とは扱わない。"""
+    with pytest.raises(BlockError, match="backend=cuda.*未実装"):
+        require_supported(load_settings(None, {"kv_mode": "bf16"}))
 
 
-def test_kv_cache_dtype_must_match_bf16_kv_mode() -> None:
-    """kv_mode=bf16 のとき vLLM の --kv-cache-dtype は auto / bfloat16 のみ。fp8 等の不一致は BLOCK する。"""
-    s = load_settings(None, {"kv_mode": "bf16"})
-    require_kv_cache_dtype(s, "auto")
-    require_kv_cache_dtype(s, "bfloat16")
-    for cache_dtype in ("fp8", "fp8_e4m3", "fp8_e5m2"):
-        with pytest.raises(BlockError, match="kv_mode=bf16"):
-            require_kv_cache_dtype(s, cache_dtype)
+def test_mlx_defaults_and_explicit_legacy_values_are_not_rewritten() -> None:
+    """backend既定は未指定項目だけに適用し、明示の旧配置値を尊重する。"""
+    mlx = load_settings(None, {"backend": "mlx"})
+    assert (mlx.prompt_pool, mlx.token_active, mlx.kv_placement) == ("streamed", "gpu", "unified")
+    assert mlx.pool_resident_bytes == 9 * 2**30
+    explicit = load_settings(None, {"backend": "mlx", "prompt_pool": "cpu", "token_active": "cpu",
+                                    "pool_resident_bytes": 0, "decode_miss_compute": "cpu"})
+    assert explicit.prompt_pool == explicit.token_active == explicit.decode_miss_compute == "cpu"
+    assert explicit.pool_resident_bytes == 0 and explicit.p2t_budget_slots == 6300
+
+
+@pytest.mark.parametrize("field,value", [("backend", "auto"), ("pool_resident_bytes", True),
+                                         ("workspace_reserve_gib", float("nan")), ("host_reserve_gib", float("inf")),
+                                         ("gpu_memory_utilization", True)])
+def test_new_schema_is_fail_closed(field: str, value: object) -> None:
+    """未知backend・bool容量・非有限予約量を拒否する。"""
+    with pytest.raises(BlockError):
+        load_settings(None, {field: value})
+
+
+def test_parallel_settings_are_calculable_but_not_executable() -> None:
+    """受理した設定を暗黙に並列1へ縮小せず、実行時に対象外理由を返す。"""
+    settings = load_settings(None, {"max_num_seqs": 2, "tensor_parallel": 2})
+    assert settings.max_num_seqs == settings.tensor_parallel == 2
+    with pytest.raises(BlockError, match="max_num_seqs") as info:
+        require_supported(settings)
+    assert "tensor_parallel" in str(info.value)

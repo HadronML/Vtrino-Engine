@@ -12,12 +12,12 @@ from typing import Any
 import numpy as np
 import pytest
 
-from vtrino_vllm.config import VtrinoSettings
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.p2t import EXPERTS, LAYERS, toy_params
-from vtrino_vllm.routing_backend import P2TRoutingBackend
-from vtrino_vllm.server_bridge import ForwardInput, RequestInfo, WorkerBridge
-from vtrino_vllm.turn_store import TurnStore
+from vtrino_engine.config import VtrinoSettings
+from vtrino_engine.errors import BlockError
+from vtrino_engine.p2t import EXPERTS, LAYERS, toy_params
+from vtrino_engine.p2t.routing_backend import P2TRoutingBackend
+from vtrino_engine.p2t.turn_store import TurnStore
+from vtrino_engine.server.contracts import ForwardInput, RequestInfo, WorkerBridge
 
 
 @pytest.fixture(scope="module")

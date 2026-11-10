@@ -12,8 +12,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.shared_slot import (
+from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.shared_slot import (
     SharedSlotPlan,
     SharedStore,
     apply_diff,

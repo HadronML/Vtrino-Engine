@@ -5,9 +5,9 @@ from typing import Any
 
 import pytest
 
-from vtrino_vllm.config import VtrinoSettings
-from vtrino_vllm.hardware import GiB, HardwareInfo
-from vtrino_vllm.memory import compute_plan, geometry_from_config
+from vtrino_engine.config import VtrinoSettings
+from vtrino_engine.config.hardware import GiB, HardwareInfo
+from vtrino_engine.config.memory import compute_plan, geometry_from_config
 
 
 @pytest.mark.parametrize("placement", ["cpu", "gpu", "nvme"])
@@ -29,7 +29,7 @@ def test_ngram_plan_placement_and_staging(text_config: dict[str, Any], placement
         assert items["ngram_cache"].bytes == settings.ngram_cache_bytes
         assert items["ngram_os_page_cache"].bytes == settings.ngram_os_cache_reserve_bytes
         assert items["ngram_host_staging"].bytes > 0
-        assert any(c.name.startswith("nvme") and c.used == geometry.ngram_bytes for c in plan.constraints)
+        assert any(c.name.startswith("nvme") and c.used == geometry.ngram_bytes + geometry.num_layers * geometry.routed_experts * geometry.expert_nvfp4_bytes for c in plan.constraints)
     if placement != "gpu":
         assert items["ngram_gpu_staging"].bytes == settings.ngram_prefetch_tokens * (geometry.ple_embed_dim + geometry.ngram_head_count * 8)
     assert plan.fits

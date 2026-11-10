@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from vtrino_vllm.p2t import (
+from vtrino_engine.p2t import (
     EXPERTS,
     LAYERS,
     EpisodeHistory,
@@ -24,6 +24,13 @@ from vtrino_vllm.p2t import (
     mixed_utility,
     toy_params,
 )
+
+
+def _assert_bits(actual: np.ndarray, expected: np.ndarray) -> None:
+    """dtype・shape・符号付きゼロも含む全byteを比較する。"""
+    assert actual.dtype == expected.dtype and actual.shape == expected.shape
+    np.testing.assert_array_equal(actual, expected)
+    assert actual.tobytes(order="C") == expected.tobytes(order="C")
 
 
 def _mass(tokens: int, index: int) -> np.ndarray:
@@ -44,13 +51,13 @@ def test_history_uses_raw_mass_per_token_across_turns() -> None:
         demand = mass / tokens
         expected = demand if not turns else 0.5 * demand + 0.5 * expected
         turns.append(HistoryTurn(index, tokens, tuple(range(tokens)), mass))
-        np.testing.assert_array_equal(state.history, expected)
+        _assert_bits(state.history, expected)
         actual, has = causal_history(index + 1, tuple(reversed(turns)))
         assert has
-        np.testing.assert_array_equal(actual, expected)
-        np.testing.assert_array_equal(d1h_utility(mass, "xhigh", actual, has, params),
+        _assert_bits(actual, expected)
+        _assert_bits(d1h_utility(mass, "xhigh", actual, has, params),
                                       d1h_utility(mass, "xhigh", expected, True, params))
-        np.testing.assert_array_equal(allocate_pool(mixed_utility(mass, "xhigh", actual, has, params), 6300),
+        _assert_bits(allocate_pool(mixed_utility(mass, "xhigh", actual, has, params), 6300),
                                       allocate_pool(mixed_utility(mass, "xhigh", expected, True, params), 6300))
 
 
@@ -67,7 +74,7 @@ def test_toy_history_matches_training_reference(monkeypatch: pytest.MonkeyPatch)
         ids = list(range(tokens))
         ours.observe(tokens=tokens, mass=mass, token_ids=tuple(ids))
         theirs.observe({"tokens": tokens, "selected_router_mass_sum": mass}, ids)
-        np.testing.assert_array_equal(ours.history, theirs.history)
+        _assert_bits(ours.history, theirs.history)
         assert ours.has == theirs.has
 
 
@@ -85,14 +92,30 @@ def test_real_multiturn_history_utility_and_pool_match_hf() -> None:
     for index, tokens in enumerate((3, 19, 7)):
         mass = _mass(tokens, index)
         for effort in ("low", "medium", "non-thinking", "xhigh"):
-            np.testing.assert_array_equal(d1h_utility(mass, effort, ours.history, ours.has, params),
+            _assert_bits(d1h_utility(mass, effort, ours.history, ours.has, params),
                                           router.utility(mass, effort, theirs.history, theirs.has))
             utility = mixed_utility(mass, effort, ours.history, ours.has, params)
             expected = router.mixed_utility(mass, effort, theirs.history, theirs.has)
-            np.testing.assert_array_equal(utility, expected)
+            _assert_bits(utility, expected)
             for budget in (6300, 8154):
-                np.testing.assert_array_equal(allocate_pool(utility, budget), hf.allocate_pool(expected, budget))
+                _assert_bits(allocate_pool(utility, budget), hf.allocate_pool(expected, budget))
         ours.observe(tokens=tokens, mass=mass, token_ids=tuple(range(tokens)))
         theirs.observe({"tokens": tokens, "selected_router_mass_sum": mass}, list(range(tokens)))
-        np.testing.assert_array_equal(ours.history, theirs.history)
+        _assert_bits(ours.history, theirs.history)
         assert ours.has == theirs.has
+
+
+def test_history_preserves_raw_rounding_and_skips_loop() -> None:
+    """許容差内のmass層和を再正規化せず、loop/empty/不正massは状態へ混ぜない。"""
+    state = EpisodeHistory()
+    mass = _mass(3, 33) * (1 - 1e-6)
+    state.observe(tokens=3, mass=mass, token_ids=(1, 2, 3))
+    _assert_bits(state.history, mass / 3)
+    before = state.history.copy()
+    state.observe(tokens=0, mass=np.zeros_like(mass), token_ids=())
+    state.observe(tokens=2048, mass=_mass(2048, 34), token_ids=(7,) * 2048)
+    _assert_bits(state.history, before)
+    for bad in (-mass, np.full_like(mass, np.nan), mass * 2, np.zeros((1, EXPERTS))):
+        with pytest.raises(ValueError):
+            state.observe(tokens=3, mass=bad, token_ids=(1, 2, 3))
+        _assert_bits(state.history, before)

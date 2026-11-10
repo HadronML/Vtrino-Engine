@@ -12,8 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.routed_source import ExpertSource, parse_offsets
+from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.source import ExpertSource, parse_offsets
 
 LAYERS = 2
 EXPERTS = 3

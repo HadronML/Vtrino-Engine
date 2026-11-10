@@ -1,0 +1,178 @@
+"""専用engineの設定schema。論理pool・物理常駐量・計算先を分離する。
+
+設定ファイルよりCLIが優先する。理論容量の計算とbackendの実装可否は別契約であり、
+設定を読めることは実行可能の証拠ではない。旧配置値も保持し、暗黙に読み替えない。
+"""
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator, model_validator
+
+from vtrino_engine.errors import BlockError
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_MAX_TOTAL_TOKENS = 262_144
+DEFAULT_MAX_OUTPUT_TOKENS = 65_536
+NATIVE_CONTEXT_LENGTH = 262_144
+NATIVE_LAYERS = 48
+NATIVE_TOP_K = 10
+DEFAULT_P2T_BUDGET_SLOTS = 6_300
+# 48 層 × 512 expert の全 slot 数。budget は各層 K≥10 を満たす必要があるため下限は 48×10。
+MIN_P2T_BUDGET_SLOTS = NATIVE_LAYERS * NATIVE_TOP_K
+MAX_P2T_BUDGET_SLOTS = NATIVE_LAYERS * 512
+
+
+class VtrinoSettings(BaseModel):
+    """起動時設定。frozen・未知キー拒否。既定は32GB主対象の設計配置。"""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False, validate_default=True)
+
+    backend: Literal["cuda", "mlx"] = "cuda"
+    max_total_tokens: StrictInt = Field(default=DEFAULT_MAX_TOTAL_TOKENS, ge=1)
+    max_output_tokens: StrictInt = Field(default=DEFAULT_MAX_OUTPUT_TOKENS, ge=1)
+    routed_all: Literal["cpu", "nvme"] = "nvme"
+    prompt_pool: Literal["gpu", "cpu", "ram_gpu_cache", "streamed"] = "ram_gpu_cache"
+    token_active: Literal["gpu", "cpu", "hybrid"] = "hybrid"
+    # 物理cacheと論理許可集合は独立。Noneは論理pool全体のcanonical bytesを意味する。
+    pool_resident_bytes: StrictInt | None = Field(default=None, ge=0)
+    pool_gpu_cache_bytes: StrictInt = Field(default=2**28, ge=0)
+    decode_miss_compute: Literal["cpu", "gpu"] = "cpu"
+    prefill_compute: Literal["gpu", "cpu"] = "gpu"
+    prefill_chunk_tokens: StrictInt = Field(default=256, ge=1)
+    ngram: Literal["gpu", "cpu", "nvme"] = "nvme"
+    ngram_cache_bytes: StrictInt = Field(default=64 * 1024**2, ge=0)
+    ngram_prefetch_tokens: StrictInt = Field(default=256, ge=1)
+    # OS page cacheの追加予備枠。基本の余裕はfile_cache_reserve_bytesで別計上する。
+    ngram_os_cache_reserve_bytes: StrictInt = Field(default=0, ge=0)
+    ngram_memory_budget_bytes: StrictInt = Field(default=2**28, ge=0)
+    # 容量の設計検査だけならパスは不要。実行時検査で必須とする。
+    nvme_dir: str | None = None
+    kv_mode: Literal["k_fp8_v_nvfp4", "bf16"] = "k_fp8_v_nvfp4"
+    kv_placement: Literal["ram_pinned", "unified", "gpu"] = "ram_pinned"
+    # 明示GPU枠だけを使い、残りはpinned RAM。既定は全KVをRAMに置く保守案。
+    kv_gpu_budget_bytes: StrictInt = Field(default=0, ge=0)
+    p2t_budget_slots: StrictInt = Field(default=DEFAULT_P2T_BUDGET_SLOTS, ge=MIN_P2T_BUDGET_SLOTS, le=MAX_P2T_BUDGET_SLOTS)
+    tensor_parallel: StrictInt = 1
+    gpu_memory_utilization: float = Field(default=1.0, gt=0, le=1, strict=True)
+    max_num_seqs: StrictInt = Field(default=1, ge=1)
+    workspace_reserve_gib: float = Field(default=0.75, ge=0, strict=True)
+    turn_store_max_records: StrictInt = Field(default=64, ge=1)
+    host_reserve_gib: float = Field(default=0.0, ge=0, strict=True)
+    os_reserve_bytes: StrictInt = Field(default=6 * 2**30, ge=0)
+    router_reserve_bytes: StrictInt = Field(default=2**28, ge=0)
+    io_staging_bytes: StrictInt = Field(default=2**29, ge=0)
+    cpu_tile_bytes: StrictInt = Field(default=2**28, ge=0)
+    checkpoint_reserve_bytes: StrictInt = Field(default=2**28, ge=0)
+    file_cache_reserve_bytes: StrictInt = Field(default=2**29, ge=0)
+    extra_reserve_bytes: StrictInt = Field(default=0, ge=0)
+    driver_reserve_bytes: StrictInt = Field(default=2**29, ge=0)
+    repack_reserve_bytes: StrictInt = Field(default=(2**30 + 9) // 10, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _backend_defaults(cls, value: Any) -> Any:
+        """MLXで未指定の項目だけを設計既定にする。明示値は一切変更しない。"""
+        if not isinstance(value, Mapping) or value.get("backend", "cuda") != "mlx":
+            return value
+        defaults: dict[str, object] = {
+            "prompt_pool": "streamed", "token_active": "gpu", "decode_miss_compute": "gpu",
+            "pool_resident_bytes": 9 * 2**30, "pool_gpu_cache_bytes": 0, "kv_placement": "unified",
+            "io_staging_bytes": 2**28, "cpu_tile_bytes": 0, "checkpoint_reserve_bytes": (3 * 2**30 + 19) // 20,
+            "workspace_reserve_gib": 1.0, "file_cache_reserve_bytes": 3 * 2**28,
+            "extra_reserve_bytes": 2**29, "driver_reserve_bytes": 0, "repack_reserve_bytes": 0,
+        }
+        return {**defaults, **value}
+
+    @field_validator("tensor_parallel")
+    @classmethod
+    def _tp_range(cls, value: int) -> int:
+        """TP は 1 か 2 のみ。"""
+        if value not in (1, 2):
+            raise ValueError("tensor_parallel は 1 か 2 のみ")
+        return value
+
+    @model_validator(mode="after")
+    def _cross_check(self) -> VtrinoSettings:
+        """出力上限だけを構文検査し、未実装やpath要件は実行検査へ分離する。"""
+        if self.max_output_tokens > self.max_total_tokens:
+            raise ValueError("max_output_tokens は max_total_tokens 以下である必要がある")
+        return self
+
+
+# 専用backendの実行能力。旧pluginのBF16経路はengineの実装済み能力とは扱わない。
+IMPLEMENTED: dict[str, frozenset[object]] = {"backend": frozenset()}
+PLANNED: dict[tuple[str, object], str] = {
+    ("backend", "cuda"): "CUDA専用実行器・CPU W4A16 lane・pinned KV gather",
+    ("backend", "mlx"): "MLX専用実行器・bounded cache/tile・Metal KV kernel",
+}
+
+
+def _load_file(path: Path) -> dict[str, Any]:
+    """JSON / YAML の設定ファイルを読む。拡張子が違えば BLOCK。"""
+    suffix = path.suffix.lower()
+    try:
+        text = path.read_text(encoding="utf-8")
+        if suffix == ".json":
+            data: Any = json.loads(text)
+        elif suffix in (".yaml", ".yml"):
+            data = yaml.safe_load(text)
+        else:
+            raise BlockError(f"設定ファイルは .json / .yaml / .yml のみ: {path.name}")
+    except (OSError, json.JSONDecodeError, yaml.YAMLError) as exc:
+        raise BlockError(f"設定ファイルを読めない: {path.name}: {exc}") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise BlockError("設定ファイルの最上位は object（mapping）である必要がある")
+    return data
+
+
+def load_settings(path: Path | None, overrides: Mapping[str, object]) -> VtrinoSettings:
+    """設定ファイルを読み、CLI 指定（None 以外）で上書きして検査する。CLI が優先する。"""
+    merged: dict[str, Any] = dict(_load_file(path)) if path is not None else {}
+    merged.update({key: value for key, value in overrides.items() if value is not None})
+    try:
+        return VtrinoSettings.model_validate(merged)
+    except ValidationError as exc:
+        details = "; ".join(f"{'.'.join(str(p) for p in e['loc']) or 'settings'}: {e['msg']}" for e in exc.errors())
+        raise BlockError(f"設定が不正: {details}") from exc
+
+
+def settings_warnings(settings: VtrinoSettings) -> tuple[str, ...]:
+    """BLOCK しない注意事項。262K 超の長さは警告だけで許可する。"""
+    messages: list[str] = []
+    if settings.max_total_tokens > NATIVE_CONTEXT_LENGTH:
+        messages.append(f"max_total_tokens={settings.max_total_tokens} は元モデルの文脈長 {NATIVE_CONTEXT_LENGTH} を超える（警告のみで許可）")
+    return tuple(messages)
+
+
+def require_supported(settings: VtrinoSettings) -> None:
+    """理論上収まっても、専用backendが未実装なら理由を全て列挙して拒否する。"""
+    reasons = [f"backend={settings.backend} は未実装（専用モデル実行器・A16 kernel・KV格納・転送の接続が未完了）"]
+    if settings.tensor_parallel != 1:
+        reasons.append("tensor_parallel は1のみ。複数GPUは対象外")
+    if settings.max_num_seqs != 1:
+        reasons.append("max_num_seqs は1のみ。並列requestは対象外")
+    if (settings.routed_all == "nvme" or settings.ngram == "nvme") and not settings.nvme_dir:
+        reasons.append("NVMe実行には nvme_dir が必要（設計容量の計算だけなら不要）")
+    if settings.kv_mode == "k_fp8_v_nvfp4":
+        reasons.append("kv_mode=k_fp8_v_nvfp4 は部品DのCPU参照のみ。CUDA/Metal格納kernelは未実装")
+    raise BlockError("BLOCK " + "; ".join(reasons))
+
+
+__all__ = [
+    "DEFAULT_MAX_OUTPUT_TOKENS",
+    "DEFAULT_MAX_TOTAL_TOKENS",
+    "NATIVE_CONTEXT_LENGTH",
+    "VtrinoSettings",
+    "load_settings",
+    "require_supported",
+    "settings_warnings",
+]

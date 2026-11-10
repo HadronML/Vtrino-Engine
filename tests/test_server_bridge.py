@@ -8,19 +8,17 @@ from typing import Any
 import numpy as np
 import pytest
 
-from vtrino_vllm.config import VtrinoSettings
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.p2t import EXPERTS, LAYERS, toy_params
-from vtrino_vllm.server_bridge import (
+from vtrino_engine.config import VtrinoSettings
+from vtrino_engine.errors import BlockError
+from vtrino_engine.p2t import EXPERTS, LAYERS, toy_params
+from vtrino_engine.p2t.turn_store import TurnStore
+from vtrino_engine.server.contracts import (
     Completion,
     ForwardInput,
     RequestInfo,
     WorkerBridge,
-    attach_sampling_metadata,
     output_limit,
-    validate_server_config,
 )
-from vtrino_vllm.turn_store import TurnStore
 
 
 @pytest.fixture(scope="module")
@@ -33,7 +31,6 @@ def request(**kwargs: Any) -> Any:
     """標準protocolの利用属性だけを持つ。"""
     values = {
         "chat_template_kwargs": None,
-        "vllm_xargs": {"other": 7},
         "messages": [],
         "n": 1,
         "use_beam_search": False,
@@ -44,31 +41,6 @@ def request(**kwargs: Any) -> Any:
     return SimpleNamespace(**values)
 
 
-@pytest.mark.parametrize(
-    "kwargs,effort",
-    [(None, "xhigh"), ({"reasoning_effort": "low"}, "low"), ({"enable_thinking": False, "reasoning_effort": "invalid"}, "non-thinking")],
-)
-def test_metadata_uses_a3_and_preserves_sampling(kwargs: Any, effort: str) -> None:
-    """effort以外のsampling・利用者xargsを変更しない。"""
-    req = request(chat_template_kwargs=kwargs, messages=[{"role": "assistant"}])
-    sampling = SimpleNamespace(extra_args={"other": 7}, temperature=1.0)
-    attach_sampling_metadata(req, sampling)
-    assert sampling.extra_args == {"other": 7, "vtrino_effort": effort, "vtrino_expects_past": 1}
-    assert req.vllm_xargs == {"other": 7}
-    assert sampling.temperature == 1.0
-
-
-def test_effective_server_defaults_and_spoof_rejection() -> None:
-    """templateと同じ解決済みkwargsを使い、予約領域の偽装を拒否する。"""
-    req = request()
-    req._vtrino_effective_kwargs = {"reasoning_effort": "medium"}
-    sampling = SimpleNamespace(extra_args=None)
-    attach_sampling_metadata(req, sampling)
-    assert sampling.extra_args["vtrino_effort"] == "medium"
-    with pytest.raises(BlockError):
-        attach_sampling_metadata(request(vllm_xargs={"vtrino_effort": "low"}), sampling)
-
-
 @pytest.mark.parametrize("a,b,expected", [(None, None, 65536), (16, None, 16), (65536, None, 65536), (999999, 4, 4)])
 def test_output_limit(a: Any, b: Any, expected: int) -> None:
     """未指定は上限内の標準解決値、両方指定は標準と同じcompletion優先。"""
@@ -77,45 +49,10 @@ def test_output_limit(a: Any, b: Any, expected: int) -> None:
 
 
 @pytest.mark.parametrize("value", [65537, True, 0, -1])
-def test_explicit_output_overflow_blocks_before_vllm_clamp(value: Any) -> None:
+def test_explicit_output_overflow_blocks_before_clamp(value: Any) -> None:
     """標準がcontext残量へ切り詰めても元の明示値を検査する。"""
     with pytest.raises(BlockError):
         output_limit(request(max_tokens=value), 1, VtrinoSettings())
-
-
-def test_config_exact_length_and_single_request() -> None:
-    """長さ・同時実行数・runnerの暗黙変更を拒否する。"""
-    cfg = SimpleNamespace(
-        model_config=SimpleNamespace(max_model_len=262144),
-        scheduler_config=SimpleNamespace(max_num_seqs=1, async_scheduling=False),
-        use_v2_model_runner=True,
-        parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1, data_parallel_size=1),
-        speculative_config=None,
-        cache_config=SimpleNamespace(cache_dtype="auto"),
-    )
-    bf16 = VtrinoSettings(kv_mode="bf16")
-    validate_server_config(cfg, bf16)
-    cfg.model_config.max_model_len = 8192
-    with pytest.raises(BlockError, match="max_total_tokens"):
-        validate_server_config(cfg, bf16)
-    cfg.model_config.max_model_len = 262144
-    for value in (True, None):
-        cfg.scheduler_config.async_scheduling = value
-        with pytest.raises(BlockError, match="async"):
-            validate_server_config(cfg, bf16)
-    cfg.scheduler_config.async_scheduling = False
-    cfg.use_v2_model_runner = False
-    with pytest.raises(BlockError, match="V2"):
-        validate_server_config(cfg, bf16)
-    cfg.use_v2_model_runner = True
-    # kv_mode=bf16 のとき vLLM の --kv-cache-dtype は auto/bfloat16 のみ（設定と実際の食い違いを BLOCK）。
-    validate_server_config(cfg, bf16)
-    cfg.cache_config.cache_dtype = "bfloat16"
-    validate_server_config(cfg, bf16)
-    cfg.cache_config.cache_dtype = "fp8"
-    with pytest.raises(BlockError, match="kv_mode=bf16"):
-        validate_server_config(cfg, bf16)
-    cfg.cache_config.cache_dtype = "auto"
 
 
 def observe(bridge: WorkerBridge, item: ForwardInput, offset: float = 0) -> None:
@@ -136,14 +73,14 @@ def test_chunks_decode_complete_and_next_turn_cache(params: Any) -> None:
     assert len(store) == 0
     observe(bridge, ForwardInput("a", 2, (3, 4)))
     observe(bridge, ForwardInput("a", 4, (9,)))
-    bridge.finish(Completion("a", "FINISHED_STOPPED", (9, 10)))
+    bridge.finish(Completion("a", "STOPPED", (9, 10)))
     assert len(store) == 1
     record = store.lookup((1, 2, 3, 4, 9, 10, 11), expects_past=True).matched_record
     assert record is not None
     np.testing.assert_allclose(record.cumulative_mass.sum(axis=1), 5)
     bridge.accept(RequestInfo("b", (1, 2, 3, 4, 9, 10, 11), "low", True, 4, 10))
     observe(bridge, ForwardInput("b", 4, (9, 10, 11)))
-    bridge.finish(Completion("b", "FINISHED_LENGTH_CAPPED", (12,)))
+    bridge.finish(Completion("b", "LENGTH_CAPPED", (12,)))
     assert len(store) == 2
     assert store.incomplete_prefill_lookups == 0
 
@@ -168,7 +105,7 @@ def test_preempt_replay_retains_mass_and_decode_history(params: Any) -> None:
     np.testing.assert_array_equal(flow.prefill_mass, before[0])
     np.testing.assert_array_equal(flow.decode_mass, before[1])
     observe(bridge, ForwardInput("a", 5, (10,)))
-    bridge.finish(Completion("a", "FINISHED_STOPPED", (9, 10, 11)))
+    bridge.finish(Completion("a", "STOPPED", (9, 10, 11)))
     assert len(store) == 1
     record = store.lookup((1, 2, 3, 4, 9, 10, 11), expects_past=True).matched_record
     assert record is not None
@@ -176,7 +113,7 @@ def test_preempt_replay_retains_mass_and_decode_history(params: Any) -> None:
     np.testing.assert_allclose(record.cumulative_mass.sum(axis=1), 6)
 
 
-@pytest.mark.parametrize("status", ["FINISHED_ABORTED", "FINISHED_ERROR", "FINISHED_IGNORED", "FINISHED_REPETITION"])
+@pytest.mark.parametrize("status", ["CANCELLED", "FAILED", "IGNORED", "REPETITION"])
 def test_non_success_never_commits(params: Any, status: str) -> None:
     """中断・失敗・loopは完了記録を作らない。"""
     store = TurnStore(max_records=4)
@@ -204,24 +141,21 @@ def test_gap_changed_replay_and_missing_layer_block(params: Any) -> None:
         bridge.end()
 
 
-def test_preempt_allows_another_request_and_partial_prefill_replay(params: Any) -> None:
-    """保留中のflowを消さず別requestを処理し、prefill途中の再計算suffixだけ加算する。"""
+def test_suspended_request_keeps_single_pool_ownership(params: Any) -> None:
+    """保留中も所有権を維持し、別requestは受け付けず同一requestだけを再開する。"""
     store = TurnStore(max_records=4)
     bridge = WorkerBridge(store, params, VtrinoSettings())
     first = RequestInfo("a", (1, 2, 3, 4), "xhigh", False, 0, 3)
     bridge.accept(first)
     observe(bridge, ForwardInput("a", 0, (1, 2)))
     bridge.preempt("a")
-    bridge.accept(RequestInfo("b", (5, 6), "low", False, 0, 3))
-    with pytest.raises(BlockError):
-        bridge.accept(first)
-    observe(bridge, ForwardInput("b", 0, (5, 6)))
-    bridge.finish(Completion("b", "FINISHED_STOPPED", (7,)))
+    with pytest.raises(BlockError, match="1件"):
+        bridge.accept(RequestInfo("b", (5, 6), "low", False, 0, 3))
     bridge.accept(first)
     observe(bridge, ForwardInput("a", 0, (1, 2, 3, 4)))
     np.testing.assert_allclose(bridge.flows["a"].prefill_mass.sum(axis=1), 4)
-    bridge.finish(Completion("a", "FINISHED_STOPPED", (8,)))
-    assert len(store) == 2
+    bridge.finish(Completion("a", "STOPPED", (8,)))
+    assert len(store) == 1
 
 
 @pytest.mark.parametrize("cached,max_tokens", [(0, 65537), (True, 3), (3, 3)])

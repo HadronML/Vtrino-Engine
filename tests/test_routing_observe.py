@@ -5,9 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.p2t import EXPERTS
-from vtrino_vllm.routing_observe import accumulate_top10
+from vtrino_engine.errors import BlockError
+from vtrino_engine.p2t import EXPERTS
+from vtrino_engine.p2t.routing_observe import accumulate_top10
 
 
 def test_accumulate_top10_uses_stable_order_on_ties() -> None:

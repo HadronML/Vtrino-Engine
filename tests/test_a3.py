@@ -8,12 +8,12 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
-from vtrino_vllm.effort import effort_from_chat_kwargs
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.p2t import EXPERTS, LAYERS, P2TParams, toy_params
-from vtrino_vllm.request_flow import RequestFlow
-from vtrino_vllm.routing_observe import accumulate_top10
-from vtrino_vllm.turn_store import TurnRecord, TurnStore
+from vtrino_engine.errors import BlockError
+from vtrino_engine.p2t import EXPERTS, LAYERS, P2TParams, toy_params
+from vtrino_engine.p2t.effort import effort_from_chat_kwargs
+from vtrino_engine.p2t.request_flow import RequestFlow
+from vtrino_engine.p2t.routing_observe import accumulate_top10
+from vtrino_engine.p2t.turn_store import TurnRecord, TurnStore
 
 BUDGET = LAYERS * 10 + 1200
 
@@ -221,7 +221,7 @@ def test_cumulative_schema_and_copy(params: P2TParams) -> None:
 @pytest.mark.parametrize("effort", ["low", "medium", "xhigh", "high", "non-thinking", None, 3, {"bad": True}])
 def test_non_thinking_ignores_effort_and_logs(effort: object, caplog: pytest.LogCaptureFixture) -> None:
     """template と同じく false のときは値を検証せず無視し、その事実をログに残す。"""
-    with caplog.at_level(logging.INFO, logger="vtrino_vllm.effort"):
+    with caplog.at_level(logging.INFO, logger="vtrino_engine.p2t.effort"):
         result = effort_from_chat_kwargs({"enable_thinking": False, "reasoning_effort": effort})
     assert result == "non-thinking"
     assert "reasoning_effort" in caplog.text and "無視" in caplog.text

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vtrino_vllm.p2t import EFFORTS, EXPERTS, LAYERS, MIN_K, allocate_pool, d1h_utility, load_hf_d1h, load_hf_p1s, p1s_utility
+from vtrino_engine.p2t import EFFORTS, EXPERTS, LAYERS, MIN_K, allocate_pool, d1h_utility, load_hf_d1h, load_hf_p1s, p1s_utility
 
 VOCAB = 248_320
 PROMPT_LENGTHS = (512, 2048, 8192)
@@ -29,7 +29,7 @@ def summarize(pool: np.ndarray) -> dict[str, int]:
 def main() -> None:
     """実重みで prefill・decode の pool を作り、層ごとの本数を JSON で出す。"""
     root, budget = Path(sys.argv[1]), int(sys.argv[2])
-    from vtrino_vllm.p2t import P2TParams
+    from vtrino_engine.p2t import P2TParams
 
     p1s = load_hf_p1s(root / "P1s")
     d1h = load_hf_d1h(root / "D1H")

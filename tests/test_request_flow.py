@@ -5,10 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.p2t import EXPERTS, LAYERS, causal_history, decode_pool, prefill_pool, toy_params
-from vtrino_vllm.request_flow import RequestFlow
-from vtrino_vllm.turn_store import TurnStore
+from vtrino_engine.errors import BlockError
+from vtrino_engine.p2t import EXPERTS, LAYERS, causal_history, decode_pool, prefill_pool, toy_params
+from vtrino_engine.p2t.request_flow import RequestFlow
+from vtrino_engine.p2t.turn_store import TurnStore
 
 BUDGET = LAYERS * 10 + 1200  # toy の予算（fixture と同じ）
 PROMPT1 = (1, 2, 3, 4, 5, 6, 7, 8)

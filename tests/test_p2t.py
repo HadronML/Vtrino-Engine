@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from vtrino_vllm.p2t import (
+from vtrino_engine.p2t import (
     EFFORTS,
     EXPERTS,
     LAYERS,
@@ -157,7 +157,7 @@ def test_episode_history_matches_ema_rule_and_skips_loop_and_empty() -> None:
 def test_fixture_is_deterministic_and_small() -> None:
     """fixture は小さく、式（toy_params）から同じ期待 pool を再現する。重みは含まない。"""
     doc = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    assert doc["schema"] == "vtrino-vllm.p2t-fixture.v2"
+    assert doc["schema"] == "vtrino-engine.p2t-fixture.v2"
     assert FIXTURE.stat().st_size < 200_000
     params = toy_params()
     budget = doc["budget"]
@@ -195,7 +195,7 @@ def test_real_p1s_d1h_match_hf_reference_inference() -> None:
     """
     import importlib.util
 
-    from vtrino_vllm.p2t import load_hf_d1h, load_hf_p1s
+    from vtrino_engine.p2t import load_hf_d1h, load_hf_p1s
 
     root = Path(HF_ROOT or "")
 

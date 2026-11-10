@@ -13,8 +13,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from vtrino_vllm.errors import BlockError
-from vtrino_vllm.routed_convert import (
+from vtrino_engine.backends.cuda.routed_convert import (
     KERNEL_EXPERT_BYTES,
     LayerFactors,
     _combined_factor,
@@ -23,6 +22,7 @@ from vtrino_vllm.routed_convert import (
     layer_factors,
     stack_layer,
 )
+from vtrino_engine.errors import BlockError
 
 HIDDEN = 128
 MID = 64
