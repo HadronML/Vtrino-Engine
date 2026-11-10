@@ -9,6 +9,9 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +29,20 @@ from vtrino_engine.model import SPEC_TAP_LAYERS, Executor, TwoPhasePool, full_di
 
 FIXTURE = Path(__file__).parent / "fixtures" / "backend" / "v1.json"
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def learning_src() -> Iterator[None]:
+    """学習側の正本（Vtrino-V1-Flash の src）を import できるようにする。場所は VTRINO_V1_FLASH_ROOT（未指定なら skip）。"""
+    root = os.environ.get("VTRINO_V1_FLASH_ROOT")
+    if not root:
+        pytest.skip("正本（Vtrino-V1-Flash）の場所が未指定（VTRINO_V1_FLASH_ROOT）")
+    src = str(Path(root) / "src")
+    sys.path.insert(0, src)
+    try:
+        yield
+    finally:
+        sys.path.remove(src)
 
 # 計測した差の上限に余裕を持たせた、観測前の固定許容差（学習側 FP64 との BF16 境界の差）。
 TOL = {"hc_rel_l2": 0.01, "gdn_rel_l2": 0.01, "ple_rel_l2": 0.02, "mass_abs": 1e-9}
@@ -81,7 +98,7 @@ def test_route_is_limited_to_allowed_and_ties_go_to_smaller_id() -> None:
         b.route(logits, tuple(range(9)))
 
 
-def test_gdn_matches_learning_fp64_oracle() -> None:
+def test_gdn_matches_learning_fp64_oracle(learning_src: None) -> None:
     """GDN の BF16 A16 参照は学習側 FP64 module と相対 L2 TOL 以内（同じ重み・同じ入力）。"""
     from vtrino.analysis.gdn_module_reference import Linear, ModuleConfig, ModuleInput, ModuleParameters, module_forward
     cfg = Geometry.toy()
@@ -107,7 +124,7 @@ def test_gdn_matches_learning_fp64_oracle() -> None:
     assert rel <= TOL["gdn_rel_l2"], rel
 
 
-def test_hc_matches_learning_fp64_oracle() -> None:
+def test_hc_matches_learning_fp64_oracle(learning_src: None) -> None:
     """HC mix（block と injection）は学習側 ga2_group.hc_forward と TOL 以内。"""
     import vtrino.train.ga2_group as g
     cfg = Geometry.toy()
@@ -127,7 +144,7 @@ def test_hc_matches_learning_fp64_oracle() -> None:
     assert np.abs(inj.float().numpy() - inj_ref).max() <= 0.02
 
 
-def test_ple_rows_and_output_match_learning_oracle() -> None:
+def test_ple_rows_and_output_match_learning_oracle(learning_src: None) -> None:
     """N-gram 行 ID は学習側と完全一致し、PLE の増分は TOL 以内。"""
     import vtrino.train.ga2_group as g
     cfg = Geometry.toy()
@@ -153,7 +170,7 @@ def test_ple_rows_and_output_match_learning_oracle() -> None:
     assert np.linalg.norm(ours - ref) / np.linalg.norm(ref) <= TOL["ple_rel_l2"]
 
 
-def test_qsa_indexer_selection_equals_learning_reference() -> None:
+def test_qsa_indexer_selection_equals_learning_reference(learning_src: None) -> None:
     """QSA indexer の選択集合（順序を除く）と件数は学習側 indexer_forward と完全一致する。"""
     from vtrino.analysis.qsa_indexer_reference import IndexerConfig, IndexerInput, IndexerParameters, indexer_forward
     from vtrino.analysis.qsa_reference_contracts import ReferenceBinding, TokenLayout
