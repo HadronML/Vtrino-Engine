@@ -1,0 +1,133 @@
+"""共通の実行手順。Vtrino-V1-Flash の 48 層 forward を、backend の操作の呼出し列としてだけ書く。
+
+順序の正本:
+- vLLM 0.31.0 qwen4_exp/nvidia/model.py:174-332（Qwen4ExpDecoderLayer.forward・Qwen4ExpModel.forward）
+- 学習側の一層参照 Vtrino-V1-Flash/src/vtrino/train/ga2_group.py:623-643（layer_forward）
+
+各層: PLE（該当層のみ）→ attention HC mix → GDN または QSA → HC combine（inject）
+    → MoE HC mix → mask 前の観測 → 許可集合内 top-10 → routed MoE＋shared → HC combine（inject）。
+最後の final HC で単一 stream を作り、lm_head の logits を返す（final norm は無い: model.py の LogitsProcessor 直結）。
+
+prefill と decode は同じ手順（token 数だけが違う）。投機的デコードの口（実装はしない）:
+- taps: 指定層（既定 5,15,25,35,45、0 始まり）の HC 4 stream 平均（読取りのみ）。
+- block: 1 回の forward に複数 token を入れられる。state は snapshot/restore で戻す。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+from vtrino_engine.backends.base import Backend, Geometry, Route, Sampling
+from vtrino_engine.backends.handles import StateHandle, TensorHandle
+from vtrino_engine.model.pool import Phase, TwoPhasePool
+
+SPEC_TAP_LAYERS: tuple[int, ...] = (5, 15, 25, 35, 45)
+
+
+@dataclass(frozen=True)
+class StepResult:
+    """1 forward の結果。logits は last_only なら最後の位置だけ。taps は投機用の HC 平均。"""
+
+    logits: TensorHandle
+    taps: dict[int, TensorHandle]
+    positions: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class ExecSnapshot:
+    """forward 境界の完全な checkpoint（backend 状態・位置・観測数・pool 状態）。"""
+
+    state: StateHandle
+    position: int
+    observed: int
+    pool: Any
+
+
+@dataclass
+class Executor:
+    """単一 sequence の実行器。全層の手順だけを持ち、tensor は backend の handle としてだけ扱う。"""
+
+    backend: Backend
+    cfg: Geometry
+    weights: Mapping[str, TensorHandle]
+    experts: Mapping[int, Mapping[int, Mapping[str, TensorHandle]]]
+    pool: TwoPhasePool
+    kv_scale: Mapping[int, float]
+    identity: str
+    spec_taps: tuple[int, ...] = SPEC_TAP_LAYERS
+    state: StateHandle = field(init=False)
+    position: int = field(default=0, init=False)
+    observed_tokens: int = field(default=0, init=False)
+
+    def __post_init__(self) -> None:
+        """設定の整合（層数・QSA の K scale・expert の所在）を先に検査する。"""
+        if self.pool.layers != self.cfg.layers or self.pool.experts != self.cfg.experts:
+            raise ValueError("pool の層数・expert 数と geometry が不一致")
+        for layer in range(self.cfg.layers):
+            if self.cfg.is_qsa(layer) and layer not in self.kv_scale:
+                raise ValueError(f"QSA 層 {layer} の K scale が無い")
+            if len(self.experts.get(layer, {})) != self.cfg.experts:
+                raise ValueError(f"層 {layer} の routed expert 数が一致しない")
+        self.state = self.backend.new_state(self.cfg, self.identity)
+
+    def forward(self, tokens: tuple[int, ...], *, phase: Phase, last_only: bool = False) -> StepResult:
+        """token 列を 1 forward する。phase は pool の選択だけに使い、計算手順は同一。"""
+        if not tokens:
+            raise ValueError("空の token 列は実行しない")
+        b, cfg = self.backend, self.cfg
+        positions = tuple(range(self.position, self.position + len(tokens)))
+        self.pool.begin(phase)
+        h = b.hc_expand(b.embedding(tokens, self.weights["embed.weight"]), cfg)
+        taps: dict[int, TensorHandle] = {}
+        for layer in range(cfg.layers):
+            h = self._layer(layer, h, tokens, positions)
+            if layer in self.spec_taps:
+                taps[layer] = b.hc_mean(h, cfg)
+        final, _ = b.hc_mix(h, self.weights, cfg, "final_hc.", final=True)
+        if last_only:
+            final = b.rows(final, (len(tokens) - 1,))
+        logits = b.linear(final, self.weights, "lm_head.weight")
+        self.position += len(tokens)
+        self.observed_tokens += len(tokens)
+        return StepResult(logits, taps, positions)
+
+    def _layer(self, layer: int, h: TensorHandle, tokens: tuple[int, ...], positions: tuple[int, ...]) -> TensorHandle:
+        """1 層の共通手順。順序を変えると数値が変わるので、この関数だけが正本。"""
+        b, cfg, w = self.backend, self.cfg, self.weights
+        p = f"layers.{layer}."
+        if layer in cfg.ple_layers:
+            h = b.ple(h, tokens, w, self.state, layer, cfg)
+        mixed_a, inj_a = b.hc_mix(h, w, cfg, p + "attn_hc.")
+        if cfg.is_qsa(layer):
+            q, k, v, gate = b.qsa_project(mixed_a, w, layer, positions, cfg)
+            b.kv_append(self.state, layer, k, v, k_scale=self.kv_scale[layer])
+            selection = b.qsa_index(mixed_a, w, self.state, layer, positions, cfg)
+            core = b.qsa_attention(q, gate, selection, self.state, layer, positions, cfg)
+            attn = b.linear(core, w, p + "self_attn.o_proj.weight")
+        else:
+            attn = b.gdn(mixed_a, w, self.state, layer, cfg)
+        h = b.hc_combine(h, attn, inj_a, cfg)
+        mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
+        logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
+        self.pool.observe(layer, b.observe(logits))  # mask 前の観測（許可集合の選択より前）
+        route: Route = b.route(logits, self.pool.allowed(layer))
+        routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
+        shared = b.shared_expert(mixed_m, w, p + "mlp.")
+        moe = b.add(routed, shared)
+        return b.hc_combine(h, moe, inj_m, cfg)
+
+    def snapshot(self) -> ExecSnapshot:
+        """forward 境界の checkpoint。block 検証の棄却後の復元に使う。"""
+        return ExecSnapshot(self.backend.snapshot(self.state), self.position, self.observed_tokens, self.pool.snapshot())
+
+    def restore(self, snap: ExecSnapshot) -> None:
+        """同じ実行器の checkpoint だけを戻す。"""
+        self.backend.restore(self.state, snap.state)
+        self.position, self.observed_tokens = snap.position, snap.observed
+        self.pool.restore(snap.pool)
+
+    def sampling_default(self) -> Sampling:
+        """Qwen 推奨の思考あり既定（自動変更しない）。"""
+        return Sampling()

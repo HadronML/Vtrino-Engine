@@ -1,0 +1,111 @@
+"""P2T pool の切替え点と、pool 差分を読む差し替え可能な hook。
+
+- 1 forward ごとに phase（prefill/decode）を pool へ渡す。phase が prefill から decode へ変わる時だけ、
+  蓄積した prefill の mask 前観測（層×expert の mass）から decode pool を決め、loader で差分を読む。
+- 既定 loader は「切替え時に全差分を読み、完了を待つ」（決定 2026-11-10 の既定）。読込方針は後で差し替える。
+- 観測は mask 前の値だけ（request_flow・routing_observe と同じ定義）。許可集合の選択結果を観測に入れない。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Literal, Protocol
+
+import numpy as np
+
+Phase = Literal["prefill", "decode"]
+Pool = tuple[tuple[int, ...], ...]
+TOP_K = 10
+LAYERS_PER_POOL = 48
+
+
+class PoolLoader(Protocol):
+    """pool の切替え差分を読む hook。戻り値は新たに読み込むべき (層, expert) の数。"""
+
+    def load(self, old: Pool, new: Pool) -> int:
+        """old から new への差分を読み、完了まで待つ。読込方針の差し替え点。"""
+        ...
+
+
+def full_diff_loader(old: Pool, new: Pool) -> int:
+    """既定: 切替え時に全差分を一度に読み、戻る前に完了させる。読込件数だけを返す。"""
+    if len(old) != len(new):
+        raise ValueError("pool の層数が一致しない")
+    count = 0
+    for before, after in zip(old, new, strict=True):
+        count += len(set(after) - set(before))
+    return count
+
+
+def top_k_by_mass(mass: np.ndarray, k: int) -> Pool:
+    """層ごとに mass の大きい順 k 個（同値は expert ID 昇順）を選ぶ既定の decode 決定則（検査用）。"""
+    if mass.ndim != 2 or mass.shape[1] < k or k < TOP_K or not np.isfinite(mass).all():
+        raise ValueError("mass は有限な [層, E] で、K>=10 かつ E>=K が必要")
+    pools = []
+    for row in mass:
+        order = np.lexsort((np.arange(len(row)), -row))[:k]
+        pools.append(tuple(sorted(int(i) for i in order)))
+    return tuple(pools)
+
+
+@dataclass
+class TwoPhasePool:
+    """prefill pool と decode pool を切替える pool 方針。層ごとの許可集合を返す。"""
+
+    prefill: Pool
+    decide_decode: Callable[[np.ndarray], Pool]
+    layers: int
+    loader: Callable[[Pool, Pool], int] = full_diff_loader
+    experts: int = 512
+    phase: Phase = "prefill"
+    current: Pool = field(init=False)
+    decode: Pool | None = field(default=None, init=False)
+    loaded: int = field(default=0, init=False)
+    mass: dict[str, np.ndarray] = field(init=False)
+
+    def __post_init__(self) -> None:
+        """入力 pool を検査する（層数・K>=10・範囲）。"""
+        self._check(self.prefill)
+        self.current = self.prefill
+        self.mass = {"prefill": np.zeros((self.layers, self.experts), np.float64),
+                     "decode": np.zeros((self.layers, self.experts), np.float64)}
+
+    def _check(self, pool: Pool) -> None:
+        if len(pool) != self.layers:
+            raise ValueError("pool の層数が不一致")
+        for allowed in pool:
+            if len(set(allowed)) != len(allowed) or len(allowed) < TOP_K or any(not 0 <= e < self.experts for e in allowed):
+                raise ValueError("pool の許可集合は重複なし・K>=10・範囲内が必要")
+
+    def begin(self, phase: Phase) -> None:
+        """forward の開始時に呼ぶ。prefill から decode への切替えで decode pool を決めて差分を読む。"""
+        if phase == "decode" and self.phase == "prefill" and self.decode is None:
+            self.decode = self.decide_decode(self.mass["prefill"])
+            self._check(self.decode)
+            self.loaded += self.loader(self.current, self.decode)
+            self.current = self.decode
+        self.phase = phase
+
+    def allowed(self, layer: int) -> tuple[int, ...]:
+        """現在の phase の層の許可集合。"""
+        if not 0 <= layer < self.layers:
+            raise ValueError("層番号が範囲外")
+        return self.current[layer]
+
+    def observe(self, layer: int, mass_rows: tuple[tuple[float, ...], ...]) -> None:
+        """mask 前の token 行 mass を現在 phase の層へ加算する。"""
+        arr = np.asarray(mass_rows, np.float64)
+        if arr.ndim != 2 or arr.shape[1] != self.experts or not np.isfinite(arr).all():
+            raise ValueError("観測 mass の shape/有限性が不正")
+        self.mass[self.phase][layer] += arr.sum(axis=0)
+
+    def snapshot(self) -> tuple[Phase, Pool, Pool | None, dict[str, np.ndarray], int]:
+        """checkpoint 用の不変コピー。"""
+        return (self.phase, self.current, self.decode, {k: v.copy() for k, v in self.mass.items()}, self.loaded)
+
+    def restore(self, snap: tuple[Phase, Pool, Pool | None, dict[str, np.ndarray], int]) -> None:
+        """checkpoint の pool 状態へ戻す。"""
+        phase, current, decode, mass, loaded = snap
+        self.phase, self.current, self.decode, self.loaded = phase, current, decode, loaded
+        self.mass = {k: v.copy() for k, v in mass.items()}
