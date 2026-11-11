@@ -427,6 +427,15 @@ def _produce_tensors(path: Path, *, tensors: dict[str, Tensor], chunk_bytes: int
     write_tensors(path, tensors, chunk_bytes=chunk_bytes)
 
 
+def check_generation_config(value: Any) -> None:
+    """配布 generation_config.json の既定 sampling を engine の既定（Sampling()）と一致させる。食い違いは BLOCK。"""
+    from vtrino_engine.backends.base import Sampling
+    s = Sampling()
+    wanted = {"temperature": s.temperature, "top_p": s.top_p, "top_k": s.top_k, "presence_penalty": s.presence}
+    if not isinstance(value, dict) or any(value.get(k) != v for k, v in wanted.items()):
+        raise BlockError("配布generation_configの既定samplingがengine既定と不一致")
+
+
 def _produce_asset(path: Path, *, source: Path, buffer_bytes: int) -> None:
     """公開文書をストリームcopyするcallback。"""
     _copy(source, path, buffer_bytes=buffer_bytes)
@@ -459,6 +468,8 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
     _verify_inputs(plan)
     if set(plan.materials["assets"].files) != ASSETS:
         raise BlockError("配布assetの欠け・余り")
+    if plan.origin == "production":
+        check_generation_config(read_json(_path(plan, "assets", "generation_config.json")))
     t = text(config)
     minimum_k = max(10, t["num_experts_per_tok"]) if plan.origin == "production" else t["num_experts_per_tok"]
     if not t["num_hidden_layers"] * minimum_k <= plan.budget <= t["num_hidden_layers"] * t["num_experts"]:
