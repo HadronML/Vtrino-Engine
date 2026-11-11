@@ -182,3 +182,50 @@ def test_effort_from_request_reaches_p2t(tokenizer: ChatTokenizer, template: Cha
     kwargs = {"enable_thinking": True, "reasoning_effort": "low"}
     out = eng.generate([{"role": "user", "content": "q"}], sampling=None, max_tokens=None, stop=(), request_id="e1", template_kwargs=kwargs)
     assert out.p2t.prefill_pool == _pool_of(prefill_pool(out.prompt_ids, "low", toy_params(), budget=eng.config.p2t_budget_slots))
+
+
+def _segments_expected(tokenizer: ChatTokenizer, prompt: tuple[int, ...]) -> list[int]:
+    """turn の境界（各 `<|im_start|>assistant\\n` の直後、最後の生成プロンプトを除く）。"""
+    marker = tuple(tokenizer.encode("<|im_start|>assistant\n"))
+    ends = [i + len(marker) for i in range(len(prompt) - len(marker) + 1) if prompt[i : i + len(marker)] == marker]
+    return ends[:-1]
+
+
+@pytest.mark.parametrize("method", ["b", "c"])
+def test_history_without_cache_uses_the_chosen_pool_method(tokenizer: ChatTokenizer, template: ChatTemplate, method: str) -> None:
+    """KV が無い会話（別モデルからの引継ぎ）の prefill の pool（決定 2026-11-11、既定 c）。
+
+    b: 会話全体を P1s（prompt 全体）の1 pool。c: turn の境界で区切り、区間 i はそこまでの prompt の P1s pool。
+    """
+    from vtrino_engine.p2t import prefill_pool, toy_params
+
+    eng = _engine(tokenizer, template, [[*_ids("Z"), IM_END]])
+    history = [{"role": "user", "content": "一"}, {"role": "assistant", "content": "甲"},
+               {"role": "user", "content": "二"}, {"role": "assistant", "content": "乙"}, {"role": "user", "content": "三"}]
+    out = eng.generate(history, sampling=None, max_tokens=None, stop=(), request_id="h1", template_kwargs=NO_THINK,
+                       history_pool=method)
+    assert out.cache.path == "new"
+    budget = eng.config.p2t_budget_slots
+    ends = _segments_expected(tokenizer, out.prompt_ids)
+    assert len(ends) == 2
+    if method == "b":
+        bounds = [(0, len(out.prompt_ids))]
+    else:
+        bounds = [(0, ends[0]), (ends[0], ends[1]), (ends[1], len(out.prompt_ids))]
+    assert [(s.start, s.end) for s in out.p2t.segments] == bounds
+    for seg in out.p2t.segments:
+        assert seg.pool == _pool_of(prefill_pool(out.prompt_ids[: seg.end], "non-thinking", toy_params(), budget=budget))
+    # 最後の区間の pool は RequestFlow の prefill pool（prompt 全体の P1s）と同じ。
+    assert out.p2t.segments[-1].pool == out.p2t.prefill_pool
+
+
+def test_default_history_pool_is_c_and_unknown_is_rejected(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    from vtrino_engine.engine import EngineConfig
+    from vtrino_engine.errors import BlockError
+
+    assert EngineConfig().history_pool == "c"
+    with pytest.raises(BlockError):
+        EngineConfig(history_pool="z")
+    eng = _engine(tokenizer, template, [[*_ids("Z"), IM_END]])
+    with pytest.raises(BlockError):
+        eng.generate([{"role": "user", "content": "x"}], sampling=None, max_tokens=None, stop=(), request_id="h9", history_pool="z")

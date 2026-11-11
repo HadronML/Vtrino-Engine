@@ -17,7 +17,7 @@ from vtrino_engine.server.app import ServerConfig, make_server
 CHAT_TEMPLATE = Path(__file__).parent / "chat" / "assets" / "chat_template.jinja"
 
 
-def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float) -> int:
+def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float, history_pool: str = "c") -> int:
     """合成モデルで engine を作り、serve_forever を回す。Ctrl-C で終了する。"""
     print(
         "vtrino serve --toy: 合成 tokenizer（byte 単位・検査専用）と合成重みで起動する。"
@@ -29,7 +29,7 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
         build_byte_tokenizer(tok_path)
         tokenizer = ChatTokenizer(tok_path)
         template = ChatTemplate(CHAT_TEMPLATE.read_text(encoding="utf-8"))
-        engine = Engine.toy(tokenizer=tokenizer, template=template, config=EngineConfig(max_output_tokens=512))
+        engine = Engine.toy(tokenizer=tokenizer, template=template, config=EngineConfig(max_output_tokens=512, history_pool=history_pool))
         server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
         print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
         try:

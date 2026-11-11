@@ -80,6 +80,7 @@ class _App:
                     seed=req.seed,
                     check=check,
                     on_delta=lambda d: q.put(d),
+                    history_pool=req.history_pool,
                 )
             except BaseException as exc:  # noqa: BLE001  生成スレッドの例外は呼出側（scheduler）へそのまま渡す
                 box["error"] = exc
@@ -290,7 +291,9 @@ def completion_body(request_id: str, result: GenerationResult, req: NormalizedRe
         "usage": {"prompt_tokens": result.usage.prompt_tokens, "completion_tokens": result.usage.completion_tokens,
                   "total_tokens": result.usage.total_tokens},
         "x_vtrino": {"kv_reused_tokens": result.cache.reused_tokens, "kv_path": result.cache.path,
-                     "p2t_matched_turn": result.p2t.matched_turn_id, "p2t_has_history": result.p2t.has},
+                     "p2t_matched_turn": result.p2t.matched_turn_id, "p2t_has_history": result.p2t.has,
+                     "history_pool": result.history_pool, "prefill_segments": len(result.p2t.segments),
+                     "loaded_experts": result.p2t.loaded_experts},
     }
 
 

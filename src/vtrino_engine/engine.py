@@ -46,9 +46,11 @@ class EngineConfig:
     turn_store_max_records: int = 64
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+    history_pool: str = "c"  # KV の無い会話の prefill の pool（決定 2026-11-11、既定 c）
 
     def __post_init__(self) -> None:
-        """上限を検査する（正の整数・出力 ≤ 合計）。黙って縮めない。"""
+        """上限と方式を検査する（正の整数・出力 ≤ 合計・方式の語彙）。黙って縮めない。"""
+        _check_history_pool(self.history_pool)
         for name in ("p2t_budget_slots", "turn_store_max_records", "max_total_tokens", "max_output_tokens"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -81,6 +83,15 @@ class CacheReport:
 
 
 @dataclass(frozen=True)
+class Segment:
+    """prefill の1区間 [start, end) と、その区間の計算に使った pool（層ごとの許可 expert ID）。"""
+
+    start: int
+    end: int
+    pool: tuple[tuple[int, ...], ...]
+
+
+@dataclass(frozen=True)
 class P2TReport:
     """P2T 文脈の報告（観測・検査用）。pool は層ごとの許可 expert ID（実行器が実際に使ったもの）。"""
 
@@ -92,6 +103,7 @@ class P2TReport:
     decode_pool: tuple[tuple[int, ...], ...] | None = None
     flow_decode_pool: tuple[tuple[int, ...], ...] | None = None
     loaded_experts: int = 0
+    segments: tuple[Segment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -108,6 +120,7 @@ class GenerationResult:
     usage: Usage
     cache: CacheReport
     p2t: P2TReport
+    history_pool: str = "c"
 
 
 @dataclass
@@ -196,8 +209,13 @@ class Engine:
         seed: int | None = None,
         check: Callable[[], None] | None = None,
         on_delta: Callable[[Delta], None] | None = None,
+        history_pool: str | None = None,
     ) -> GenerationResult:
-        """messages から 1 request を生成する。on_delta は SSE 用の確定差分（非 stream では None）。"""
+        """messages から 1 request を生成する。on_delta は SSE 用の確定差分（非 stream では None）。
+
+        history_pool は KV の無い会話の prefill の pool の方式（None は設定の既定）。
+        """
+        method = self.config.history_pool if history_pool is None else _check_history_pool(history_pool)
         kwargs = template_kwargs if template_kwargs is not None else {"enable_thinking": True, "reasoning_effort": DEFAULT_EFFORT}
         rendered = self.tokenizer.encode(self.template.render(messages, tools, kwargs))
         spliced = self._splice(messages, tools, kwargs, rendered)
@@ -237,10 +255,14 @@ class Engine:
         stop_token: int | None = None
         try:
             # 再利用した分を除く新しい区間だけを prefill。最後の位置の logits で最初の token を決める。
-            new = prompt[cache.reused_tokens :]
-            forward_flow.begin(new, phase_prefill=True)
-            logits = executor.forward(new, phase="prefill", last_only=True).logits
-            forward_flow.end()
+            segments: list[Segment] = []
+            for start, end, seg_pool in self._prefill_plan(prompt, cache, method, flow, _p2t_effort(kwargs)):
+                executor.pool.swap_prefill(seg_pool)
+                chunk = prompt[start:end]
+                forward_flow.begin(chunk, phase_prefill=True)
+                logits = executor.forward(chunk, phase="prefill", last_only=True).logits
+                forward_flow.end()
+                segments.append(Segment(start, end, seg_pool))
             boundary = executor.snapshot()
             for step in range(limit):
                 if check is not None:
@@ -296,7 +318,8 @@ class Engine:
             cache=cache,
             p2t=replace(p2t.report, prefill_pool=executor.pool.prefill, decode_pool=executor.pool.decode,
                         flow_decode_pool=None if flow.decode_pool is None else _allowed(flow.decode_pool),
-                        loaded_experts=loaded + (executor.pool.loaded - loaded_before)),
+                        loaded_experts=loaded + (executor.pool.loaded - loaded_before), segments=tuple(segments)),
+            history_pool=method,
         )
 
     # --- 内部 -----------------------------------------------------------------------------------
@@ -393,6 +416,31 @@ class Engine:
             return None
         return (*conv.prefix, *conv.generated, IM_END, *tail)
 
+    def _prefill_plan(self, prompt: tuple[int, ...], cache: CacheReport, method: str, flow: RequestFlow,
+                      effort: str) -> list[tuple[int, int, tuple[tuple[int, ...], ...]]]:
+        """prefill の区間と pool。KV がある（splice・prompt-prefix）なら新区間を1つ、この turn の P1s pool で。
+
+        KV が無い（new）会話: 方式 b は全体を1区間、c は turn の境界（各 `<|im_start|>assistant\n` の直後。
+        最後の生成プロンプトは除く）で区切り、区間 i はそこまでの prompt の P1s pool。最後の区間は RequestFlow の pool。
+        方式 a（自前会話の完全再現）は未実装で BLOCK する（黙って b/c に代えない）。
+        """
+        final = _allowed(flow.prefill_pool)
+        if cache.path != "new" or method == "b":
+            return [(cache.reused_tokens, len(prompt), final)]
+        if method == "a":
+            raise BlockError("BLOCK history_pool a（自前会話の完全再現）は未実装")
+        marker = tuple(self.tokenizer.encode("<|im_start|>assistant\n"))
+        m = len(marker)
+        ends = [i + m for i in range(len(prompt) - m + 1) if prompt[i : i + m] == marker][:-1]
+        plan: list[tuple[int, int, tuple[tuple[int, ...], ...]]] = []
+        start = 0
+        for end in ends:
+            pool = _allowed(prefill_pool(prompt[:end], effort, self.params, budget=self.config.p2t_budget_slots))
+            plan.append((start, end, pool))
+            start = end
+        plan.append((start, len(prompt), final))
+        return plan
+
     def _begin_p2t(self, request_id: str, prompt: tuple[int, ...], cached: int, kwargs: dict[str, Any]) -> _P2T:
         """過去 turn の記録を引き、この request の RequestFlow を作る（記録が無ければ has=False）。"""
         effort = _p2t_effort(kwargs)
@@ -484,6 +532,16 @@ class _Accumulator:
         self.calls.extend(delta.calls)
         if self._on_delta is not None:
             self._on_delta(delta)
+
+
+HISTORY_POOLS: tuple[str, ...] = ("a", "b", "c")
+
+
+def _check_history_pool(value: object) -> str:
+    """KV の無い会話の pool の方式（a・b・c）。語彙外は BLOCK。"""
+    if value not in HISTORY_POOLS:
+        raise BlockError(f"BLOCK history_pool は {HISTORY_POOLS} のどれか: {value!r}")
+    return str(value)
 
 
 def _p2t_effort(kwargs: dict[str, Any]) -> str:

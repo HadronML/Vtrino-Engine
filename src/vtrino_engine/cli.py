@@ -36,6 +36,8 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--allow-remote", action="store_true", help="loopback 以外の bind を明示的に許可する")
     parser.add_argument("--max-queue", type=int, default=4, help="待ち行列の上限（超えたら 429）")
     parser.add_argument("--request-timeout", type=float, default=600.0, help="1 request の制限時間（秒）")
+    parser.add_argument("--history-pool", choices=["a", "b", "c"], default="c",
+                        help="KV の無い会話の prefill の pool（a: 自前会話の再現・b: 全体1 pool・c: turn ごとの P pool、既定 c）")
     args = parser.parse_args(arguments)
     if args.root is not None:
         print("BLOCK 実重みの読込は未実装（配布 root は受け付けない）。検査には --toy を使う。", file=sys.stderr)
@@ -51,4 +53,5 @@ def _serve(arguments: list[str]) -> int:
         return 2
     from vtrino_engine.serve import run_toy_server
 
-    return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=args.request_timeout)
+    return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=args.request_timeout,
+                          history_pool=args.history_pool)

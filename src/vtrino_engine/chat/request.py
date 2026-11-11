@@ -35,7 +35,9 @@ TOP_FIELDS = {
     "model", "messages", "tools", "tool_choice", "parallel_tool_calls", "reasoning_effort", "reasoning",
     "chat_template_kwargs", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "min_p",
     "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "stop", "stream", "stream_options", "n", "user",
+    "x_vtrino",
 }
+HISTORY_POOLS = ("a", "b", "c")
 MESSAGE_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content", "reasoning"}
 ROLES = {"system", "developer", "user", "assistant", "tool"}
 
@@ -62,6 +64,19 @@ class NormalizedRequest:
     include_usage: bool
     parallel_tool_calls: bool
     raw_body: dict[str, Any] = field(repr=False)
+    history_pool: str | None = None  # x_vtrino.history_pool（KV の無い会話の pool の方式）。None は engine の既定
+
+
+def _x_vtrino(value: Any) -> str | None:
+    """vtrino 拡張（`x_vtrino`）。今は history_pool（a・b・c）だけ。未知 key・語彙外は 400。"""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"history_pool"}:
+        raise RequestError("BLOCK x_vtrino は {history_pool} だけを持つ object が必要")
+    pool = value.get("history_pool")
+    if pool is not None and pool not in HISTORY_POOLS:
+        raise RequestError(f"BLOCK x_vtrino.history_pool は {HISTORY_POOLS} のどれか")
+    return pool
 
 
 def _int(value: Any, name: str) -> int:
@@ -162,7 +177,9 @@ def normalize_request(body: Any, *, max_output_tokens: int = MAX_OUTPUT_LIMIT) -
     for unsupported in ("response_format", "logprobs", "top_logprobs", "logit_bias", "functions", "function_call"):
         if unsupported in raw:
             raise RequestError(f"BLOCK {unsupported} は未対応")
+    history_pool = _x_vtrino(raw.get("x_vtrino"))
     return NormalizedRequest(
+        history_pool=history_pool,
         messages=messages,
         tool_schemas=tool_schemas_for_template,
         tool_order=tool_order,

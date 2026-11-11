@@ -145,3 +145,15 @@ def test_enable_thinking_false_alone_disables_thinking_without_conflict() -> Non
 def test_enable_thinking_conflicts_only_with_an_explicit_effort() -> None:
     with pytest.raises(RequestError):
         normalize_request(_body(reasoning_effort="low", chat_template_kwargs={"enable_thinking": False}))
+
+
+def test_x_vtrino_history_pool_is_validated() -> None:
+    """KV の無い会話の pool の方式を request で選べる（a・b・c）。省略は None（engine 設定の既定）。語彙外・未知 key は 400。"""
+    from vtrino_engine.chat.request import RequestError, normalize_request
+
+    base = {"model": "Vtrino-V1-Flash", "messages": [{"role": "user", "content": "x"}]}
+    assert normalize_request(base).history_pool is None
+    assert normalize_request({**base, "x_vtrino": {"history_pool": "b"}}).history_pool == "b"
+    for bad in ({"history_pool": "z"}, {"other": 1}, "c"):
+        with pytest.raises(RequestError):
+            normalize_request({**base, "x_vtrino": bad})

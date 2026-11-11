@@ -326,3 +326,24 @@ def res_read_first(conn: http.client.HTTPConnection) -> bytes:
 
 def _iter(events: list[dict[str, Any] | str]) -> Iterator[Any]:
     yield from events
+
+
+def test_history_pool_reaches_engine_and_is_reported(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    """request の x_vtrino.history_pool が engine に届き、区間数と読込件数を x_vtrino に出す。"""
+    ids = list(b"Z") + [248046]
+
+    def script(i: int, _: tuple[int, ...]) -> int:
+        return ids[min(i, len(ids) - 1)]
+
+    server, addr = _serve(tokenizer, template, script)
+    try:
+        history = [{"role": "user", "content": "一"}, {"role": "assistant", "content": "甲"}, {"role": "user", "content": "二"}]
+        _, c = _post(addr, {"model": "Vtrino-V1-Flash", "messages": history})
+        assert c["x_vtrino"]["history_pool"] == "c" and c["x_vtrino"]["prefill_segments"] == 2
+        _, b = _post(addr, {"model": "Vtrino-V1-Flash", "messages": [{"role": "user", "content": "別"}, *history[1:]],
+                            "x_vtrino": {"history_pool": "b"}})
+        assert b["x_vtrino"]["history_pool"] == "b" and b["x_vtrino"]["prefill_segments"] == 1
+        assert isinstance(b["x_vtrino"]["loaded_experts"], int)
+    finally:
+        server.shutdown()
+        server.server_close()

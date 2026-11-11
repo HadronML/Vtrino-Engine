@@ -102,6 +102,16 @@ class TwoPhasePool:
                      "decode": np.zeros((self.layers, self.experts), np.float64)}
         return count
 
+    def swap_prefill(self, pool: Pool) -> int:
+        """prefill の途中で許可集合を差し替える（KV の無い会話の turn ごとの pool、方式 c）。読込件数を返す。"""
+        if self.phase != "prefill" or self.decode is not None:
+            raise ValueError("prefill 中だけ差し替えられる")
+        self._check(pool)
+        count = self.loader(self.current, pool)
+        self.loaded += count
+        self.current = pool
+        return count
+
     def allowed(self, layer: int) -> tuple[int, ...]:
         """現在の phase の層の許可集合。"""
         if not 0 <= layer < self.layers:
