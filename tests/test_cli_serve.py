@@ -21,10 +21,16 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_serve_refuses_real_weights_explicitly(tmp_path: Path) -> None:
-    """実重みの読込は未実装。黙って toy で起動せず、配布 root の指定を理由付きで拒否する。"""
-    rc = main(["serve", "--root", str(tmp_path), "--backend", "reference"])
-    assert rc != 0
+def test_serve_root_requires_manifest_pin_and_excludes_toy(tmp_path: Path) -> None:
+    """配布 root は manifest の外部 SHA pin が必須。--toy との同時指定は拒否（どちらで起動したか曖昧にしない）。"""
+    assert main(["serve", "--root", str(tmp_path), "--backend", "reference"]) != 0
+    assert main(["serve", "--root", str(tmp_path), "--toy", "--backend", "reference", "--manifest-sha256", "0" * 64]) != 0
+
+
+def test_serve_root_with_wrong_pin_is_blocked(tmp_path: Path) -> None:
+    """manifest の SHA が pin と違えば起動しない（重みを読む前に止める）。"""
+    (tmp_path / "vtrino-manifest.json").write_text("{}")
+    assert main(["serve", "--root", str(tmp_path), "--backend", "reference", "--manifest-sha256", "0" * 64]) != 0
 
 
 def test_serve_requires_backend_choice() -> None:

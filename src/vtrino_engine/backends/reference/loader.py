@@ -1,0 +1,268 @@
+"""配布物（`vtrino_engine.dist` の build 出力）を CPU 参照 backend の重みへ読み込む（torch 依存はこの module だけ）。
+
+- 配布 manifest（`vtrino-manifest.json`）の SHA を外部 pin で照合してから読む。全 file の内容照合は `dist.verify`
+  （重い。起動のたびには呼ばない）。config から Geometry を作り、実行器の前提と違えば BLOCK する。
+- non-routed: 配布名 → 実行器名へ写す。FP8 の scale（ModelOpt 形の F32 [a,1,b,1]）は BF16 [a,b] へ値を変えずに戻す
+  （BF16 で厳密に表せなければ BLOCK）。conv1d は [C,1,K] → [C,K]。
+- routed: `routed/expert-offsets.json` の位置から、使う expert だけを読む（層ごとの遅延 Mapping、bytes 上限付き LRU）。
+- N-gram 表（約 51GB）は memmap で開き、引く行だけが page-in される。
+- KV の K scale・P2T の P1s/D1H も配布物から読む。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections import OrderedDict
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from vtrino_engine.backends.base import Geometry, geometry_from_hf
+from vtrino_engine.backends.reference.ops import ngram_multipliers, ngram_sizes
+from vtrino_engine.dist.contract import ngram_geometry
+from vtrino_engine.dist.io import Tensor as DistTensor
+from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
+from vtrino_engine.errors import BlockError
+from vtrino_engine.p2t import P2TParams, load_hf_d1h, load_hf_p1s
+
+PREFIX = "model.language_model."
+TORCH_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "F8_E4M3": torch.uint8, "U8": torch.uint8, "I64": torch.int64}
+_HC = {"hc_norm.weight": "norm", "input_mix_weight_down.weight": "down", "input_mix_weight_up.weight": "up",
+       "block_inject_weight.weight": "inject"}
+_PLE = {"key_proj.weight": "key_proj", "value_proj.weight": "value_proj", "norm_key.weight": "norm_key",
+        "norm_query.weight": "norm_query", "norm_conv.weight": "norm_conv", "conv1d.weight": "conv1d.weight"}
+_PLE_CHECKED = ("ple_embedding.layer_multipliers", "ple_embedding.ngram_heads_offsets", "ple_embedding.ngram_heads_vocab_sizes")
+
+
+@dataclass(frozen=True)
+class LoadedModel:
+    """実行器へ渡す一式（`Engine` の引数と同じ形）。"""
+
+    cfg: Geometry
+    weights: dict[str, Tensor]
+    experts: dict[int, LazyExperts]
+    kv_scale: dict[int, float]
+    params: P2TParams
+    manifest_sha256: str
+
+
+def executor_name(name: str) -> str | None:
+    """配布の tensor 名 → 実行器の重み名。scale・PLE の表と検査用配列は呼出側で扱うので None。"""
+    if name == PREFIX + "embed_tokens.weight":
+        return "embed.weight"
+    if name == "lm_head.weight":
+        return "lm_head.weight"
+    if name.startswith(PREFIX + "hyper_connection_mixer."):
+        return "final_hc." + _HC[name.removeprefix(PREFIX + "hyper_connection_mixer.")]
+    m = re.fullmatch(re.escape(PREFIX) + r"layers\.(\d+)\.(.+)", name)
+    if m is None:
+        raise BlockError(f"BLOCK 配布 tensor 名が想定外: {name}")
+    layer, rest = int(m[1]), m[2]
+    p = f"layers.{layer}."
+    for kind, short in (("attn_hyper_connection.", "attn_hc."), ("mlp_hyper_connection.", "mlp_hc.")):
+        if rest.startswith(kind):
+            return p + short + _HC[rest.removeprefix(kind)]
+    if rest.startswith("ple."):
+        sub = rest.removeprefix("ple.")
+        if sub in _PLE:
+            return p + "ple." + _PLE[sub]
+        return None
+    if rest.startswith(("self_attn.", "linear_attn.", "mlp.gate.", "mlp.shared_expert")):
+        return p + rest
+    raise BlockError(f"BLOCK 配布 tensor 名が想定外: {name}")
+
+
+def _torch(tensor: DistTensor) -> Tensor:
+    """検証済み reader から torch tensor を作る（全体を1回読む）。"""
+    dtype = TORCH_DTYPES.get(tensor.spec.dtype)
+    if dtype is None:
+        raise BlockError(f"BLOCK 未対応の dtype: {tensor.spec.dtype}")
+    raw = bytearray(tensor.read(0, tensor.spec.size))
+    return torch.frombuffer(raw, dtype=dtype).reshape(tensor.spec.shape)
+
+
+def _bf16_scale(value: Tensor, name: str) -> Tensor:
+    """ModelOpt 形 F32 [a,1,b,1] の block scale を BF16 [a,b] へ戻す。BF16 で厳密に表せなければ BLOCK。"""
+    if value.dtype != torch.float32 or value.ndim != 4 or value.shape[1] != 1 or value.shape[3] != 1:
+        raise BlockError(f"BLOCK FP8 scale の形が ModelOpt 形 [a,1,b,1] でない: {name} {tuple(value.shape)}")
+    grid = value.reshape(value.shape[0], value.shape[2])
+    out = grid.to(torch.bfloat16)
+    if not torch.equal(out.float(), grid):
+        raise BlockError(f"BLOCK FP8 scale が BF16 で厳密に表せない: {name}")
+    return out
+
+
+class _ExpertCache:
+    """全層で共有する expert の LRU（bytes 上限）。"""
+
+    def __init__(self, max_bytes: int) -> None:
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise BlockError("BLOCK expert cache の上限は 0 以上の整数が必要")
+        self.max_bytes = max_bytes
+        self.bytes = 0
+        self.reads = 0
+        self._items: OrderedDict[tuple[int, int], tuple[int, dict[str, Tensor]]] = OrderedDict()
+
+    def get(self, key: tuple[int, int]) -> dict[str, Tensor] | None:
+        item = self._items.get(key)
+        if item is None:
+            return None
+        self._items.move_to_end(key)
+        return item[1]
+
+    def put(self, key: tuple[int, int], size: int, value: dict[str, Tensor]) -> None:
+        if size > self.max_bytes:
+            return
+        self._items[key] = (size, value)
+        self.bytes += size
+        while self.bytes > self.max_bytes:
+            _, (old, _) = self._items.popitem(last=False)
+            self.bytes -= old
+
+
+class LazyExperts(Mapping[int, dict[str, Tensor]]):
+    """1 層の routed expert。引いた expert だけを `expert-offsets.json` の位置から読む。
+
+    実行器の形: {"gate"・"gate.scale"・"gate.global"・up・down}（NVFP4 の packed code・E4M3 group16・F32 global）。
+    """
+
+    def __init__(self, root: Path, layer: int, records: dict[int, dict[str, Any]], cache: _ExpertCache) -> None:
+        self._root, self._layer, self._records, self._cache = root, layer, records, cache
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(sorted(self._records))
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._records
+
+    def __getitem__(self, expert: int) -> dict[str, Tensor]:
+        hit = self._cache.get((self._layer, expert))
+        if hit is not None:
+            return hit
+        rec = self._records[expert]
+        path = safe_path(self._root, rec["file"])
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            raw = os.pread(fd, rec["size"], rec["offset"])
+        finally:
+            os.close(fd)
+        if len(raw) != rec["size"]:
+            raise BlockError(f"BLOCK routed expert の読込が短い: 層 {self._layer} expert {expert}")
+        out: dict[str, Tensor] = {}
+        for t in rec["tensors"]:
+            m = re.fullmatch(rf"{re.escape(PREFIX)}layers\.{self._layer}\.mlp\.experts\.{expert}\.(gate|up|down)_proj\.(weight|weight_scale|weight_scale_2)", t["name"])
+            if m is None:
+                raise BlockError(f"BLOCK routed tensor 名が想定外: {t['name']}")
+            key = m[1] + {"weight": "", "weight_scale": ".scale", "weight_scale_2": ".global"}[m[2]]
+            begin = t["offset"] - rec["offset"]
+            dtype = TORCH_DTYPES[t["dtype"]]
+            out[key] = torch.frombuffer(bytearray(raw[begin:begin + t["size"]]), dtype=dtype).reshape(t["shape"])
+        if len(out) != 9:
+            raise BlockError(f"BLOCK routed expert の tensor が9個でない: 層 {self._layer} expert {expert}")
+        self._cache.reads += 1
+        self._cache.put((self._layer, expert), rec["size"], out)
+        return out
+
+
+def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tensor:
+    """N-gram 表（E4M3 [rows,width]）を memmap の torch tensor として開く（引いた行だけが page-in される）。"""
+    path = safe_path(root, "ngram/ngram.safetensors")
+    tensors = read_tensors(path)
+    tensor = tensors[name]
+    if tensor.spec.dtype != "F8_E4M3" or tensor.spec.shape != (spec_rows, spec_width):
+        raise BlockError("BLOCK N-gram 表の dtype・形が config と不一致")
+    table = np.memmap(path, dtype=np.uint8, mode="c", offset=tensor.file_offset, shape=(spec_rows, spec_width))
+    return torch.from_numpy(table)
+
+
+def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30) -> LoadedModel:
+    """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。"""
+    root = Path(root)
+    if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
+        raise BlockError("BLOCK 配布 manifest の SHA が外部 pin と不一致")
+    manifest = read_json(safe_path(root, "vtrino-manifest.json"))
+    config = read_json(safe_path(root, "config.json"))
+    cfg = geometry_from_hf(config)
+    files: dict[str, Any] = manifest.get("files", {})
+    weights: dict[str, Tensor] = {}
+    scales: dict[str, Tensor] = {}
+    checked: dict[str, Tensor] = {}
+    table_name, rows, width, _parts = ngram_geometry(config)
+    for name in sorted(f for f in files if f.startswith("non-routed/") and f.endswith(".safetensors")):
+        for tname, tensor in read_tensors(safe_path(root, name)).items():
+            if tname.endswith(".weight_scale"):
+                scales[tname.removesuffix("_scale")] = _torch(tensor)
+                continue
+            target = executor_name(tname)
+            if target is None:
+                if not tname.endswith(_PLE_CHECKED):
+                    raise BlockError(f"BLOCK 配布 tensor の扱いが未定義: {tname}")
+                checked[tname] = _torch(tensor)
+                continue
+            value = _torch(tensor)
+            if target.endswith("conv1d.weight"):
+                if value.ndim != 3 or value.shape[1] != 1:
+                    raise BlockError(f"BLOCK conv1d の形が [C,1,K] でない: {tname}")
+                value = value.reshape(value.shape[0], value.shape[2])
+            if target in weights:
+                raise BlockError(f"BLOCK 実行器の重み名が重複: {target}")
+            weights[target] = value
+    for base, scale in scales.items():
+        target = executor_name(base)
+        if target is None or target not in weights or weights[target].dtype != torch.uint8:
+            raise BlockError(f"BLOCK FP8 scale の対象が無い・FP8 でない: {base}")
+        weights[target + ".scale"] = _bf16_scale(scale, base)
+    _ple(root, cfg, weights, checked, table_name, rows, width)
+    offsets = read_json(safe_path(root, "routed/expert-offsets.json"))
+    cache = _ExpertCache(expert_cache_bytes)
+    by_layer: dict[int, dict[int, dict[str, Any]]] = {}
+    for rec in offsets.get("experts", []):
+        by_layer.setdefault(int(rec["layer"]), {})[int(rec["expert"])] = rec
+    if set(by_layer) != set(range(cfg.layers)) or any(len(v) != cfg.experts for v in by_layer.values()):
+        raise BlockError("BLOCK routed expert の位置表が層・expert を覆わない")
+    experts = {layer: LazyExperts(root, layer, recs, cache) for layer, recs in by_layer.items()}
+    kv = {name: _torch(t) for name, t in read_tensors(safe_path(root, "kv/k-scales.safetensors")).items()}
+    kv_scale: dict[int, float] = {}
+    for layer in range(cfg.layers):
+        if cfg.is_qsa(layer):
+            k_scale = kv.get(f"layers.{layer}.k_scale")
+            if k_scale is None or k_scale.numel() != 1:
+                raise BlockError(f"BLOCK QSA 層 {layer} の K scale が無い")
+            kv_scale[layer] = float(k_scale.reshape(()))
+    params = P2TParams(p1s=load_hf_p1s(safe_path(root, "prouter/P1s"), expected_layers=cfg.layers, expected_experts=cfg.experts),
+                       d1h=load_hf_d1h(safe_path(root, "prouter/D1H"), expected_layers=cfg.layers, expected_experts=cfg.experts))
+    return LoadedModel(cfg, weights, experts, kv_scale, params, manifest_sha256)
+
+
+def _ple(root: Path, cfg: Geometry, weights: dict[str, Tensor], checked: dict[str, Tensor], table_name: str,
+         rows: int, width: int) -> None:
+    """PLE の表（memmap）と global を入れ、head の語彙・offset が式と一致することを検査する。"""
+    if len(cfg.ple_layers) != 1:
+        raise BlockError("BLOCK PLE は1層だけ対応")
+    layer = cfg.ple_layers[0]
+    pre = f"{PREFIX}layers.{layer}.ple.ple_embedding."
+    if table_name != pre + "ngram_embedding.weight":
+        raise BlockError("BLOCK N-gram 表の層が config の PLE 層と不一致")
+    heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
+    sizes = ngram_sizes(cfg.ngram_base, heads)
+    offsets = [0]
+    for s in sizes[:-1]:
+        offsets.append(offsets[-1] + s)
+    if (checked.get(pre + "ngram_heads_vocab_sizes") is None or checked[pre + "ngram_heads_vocab_sizes"].tolist() != list(sizes)
+            or checked.get(pre + "ngram_heads_offsets") is None or checked[pre + "ngram_heads_offsets"].tolist() != offsets):
+        raise BlockError("BLOCK N-gram head の語彙・offset が config の式と不一致")
+    mults = checked.get(pre + "layer_multipliers")
+    if mults is None or mults.tolist() != list(ngram_multipliers(cfg.ngram_seed, cfg.vocab, cfg.ngram_size)):
+        raise BlockError("BLOCK N-gram の layer_multipliers が実行器の式（seed 1234）と不一致")
+    weights[f"layers.{layer}.ple.table"] = _ngram_table(root, table_name, rows, width)
+    global_raw = read_tensors(safe_path(root, "ngram/ngram.safetensors"))[table_name.removesuffix("weight") + "weight_scale"]
+    weights[f"layers.{layer}.ple.table.global"] = _torch(global_raw).reshape(())

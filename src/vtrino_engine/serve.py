@@ -39,3 +39,27 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
         finally:
             server.server_close()
     return 0
+
+
+def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port: int, max_queue: int,
+                            request_timeout: float, history_pool: str = "c", expert_cache_bytes: int = 2**30) -> int:
+    """配布物を CPU 参照 backend で読み、serve_forever を回す。読込の失敗（pin・template・寸法）は起動しない。"""
+    from vtrino_engine.errors import BlockError
+
+    try:
+        engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
+                                          config=EngineConfig(history_pool=history_pool),
+                                          expert_cache_bytes=expert_cache_bytes)
+    except BlockError as exc:
+        print(f"{exc}", file=sys.stderr)
+        return 2
+    print("vtrino serve: CPU 参照 backend（遅い。数値の正本・検証用）で配布物を読み込んだ。", file=sys.stderr)
+    server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
+    print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0

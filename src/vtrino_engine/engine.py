@@ -14,9 +14,10 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -159,7 +160,7 @@ class Engine:
         backend: Backend,
         cfg: Geometry,
         weights: dict[str, Any],
-        experts: dict[int, dict[int, dict[str, Any]]],
+        experts: Mapping[int, Mapping[int, Mapping[str, Any]]],
         kv_scale: dict[int, float],
         params: P2TParams,
         tokenizer: ChatTokenizer,
@@ -191,6 +192,28 @@ class Engine:
         return cls(backend=ReferenceBackend(), cfg=model.cfg, weights=model.weights, experts=model.experts,
                    kv_scale=model.kv_scale, params=toy_params(), tokenizer=tokenizer, template=template,
                    config=config, chooser=chooser)
+
+    @classmethod
+    def from_distribution(cls, root: Path, *, manifest_sha256: str, config: EngineConfig,
+                          expert_cache_bytes: int = 2**30) -> Engine:
+        """配布物から CPU 参照 backend の engine を作る。manifest の SHA は外部 pin で照合する。
+
+        chat template が同梱版と byte 一致することを、重みを読む前に検査する（ずれは BLOCK）。P2T は 48 層×512 expert
+        固定なので、それ以外の配布は BLOCK（黙って縮めない）。tokenizer は配布の tokenizer.json。
+        """
+        from vtrino_engine.backends.reference.loader import load_distribution
+        from vtrino_engine.backends.reference.ops import ReferenceBackend
+        from vtrino_engine.dist.assets import check_chat_template
+
+        root = Path(root)
+        check_chat_template(root / "chat_template.jinja")
+        tokenizer = ChatTokenizer(root / "tokenizer.json")
+        template = ChatTemplate((root / "chat_template.jinja").read_text(encoding="utf-8"))
+        loaded = load_distribution(root, manifest_sha256=manifest_sha256, expert_cache_bytes=expert_cache_bytes)
+        if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
+            raise BlockError(f"BLOCK P2T は {LAYERS} 層×{EXPERTS} expert 固定（配布は {loaded.cfg.layers}×{loaded.cfg.experts}）")
+        return cls(backend=ReferenceBackend(), cfg=loaded.cfg, weights=loaded.weights, experts=loaded.experts,
+                   kv_scale=loaded.kv_scale, params=loaded.params, tokenizer=tokenizer, template=template, config=config)
 
     def cache_conversations(self) -> int:
         """保持している会話数（同時実行 1 のため 0 か 1）。"""
