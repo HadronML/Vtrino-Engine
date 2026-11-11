@@ -13,13 +13,14 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
+from vtrino_engine.dist.assets import check_chat_template
 from vtrino_engine.dist.calibration import validate_calibration
 from vtrino_engine.dist.contract import (
-    GDN_QKV_SCALE,
+    DENSE_FP8_COMPONENTS,
     TensorSpec,
-    gdn_qkv_names,
     ngram_geometry,
     ngram_heads,
+    normalize_components,
     output_specs,
     precision_changes,
     recovery_specs,
@@ -42,7 +43,7 @@ from vtrino_engine.dist.io import (
     widen_bf16,
     write_tensors,
 )
-from vtrino_engine.dist.precision import QdqSlot, qdq_bf16_tensor
+from vtrino_engine.dist.precision import scale_bits_exact
 from vtrino_engine.errors import BlockError
 from vtrino_engine.ngram import MmapTable
 from vtrino_engine.p2t import load_hf_d1h, load_hf_p1s
@@ -50,13 +51,24 @@ from vtrino_engine.p2t import load_hf_d1h, load_hf_p1s
 ASSETS = {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json",
           "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "README.md"}
 ROLES = {"source", "recovery", "routed", "router", "calibration", "assets"}
-PINS = {
+# 最終リリースの Recovery（step 155 のマージ）の revision は、アップロード後に確定する。未確定の間は production を BLOCK する。
+# 旧 identity 世代（4f2c963e…）は最終ではないため使わない。
+FINAL_RECOVERY_REVISION: str | None = None
+PINS: dict[str, tuple[str, str | None]] = {
     "source": ("Qwen/Qwen3.8-Flash-Next-FP8", "970c569adaca6b35532111fd6b27351b2baefe50"),
     "routed": ("brulee-1/Qwen3.8-Flash-Next-self-mse-nvfp4-cache-v1", "8eb273f44ed1e35d025e5a3e60649acb23cd7026"),
-    "recovery": ("HadronML/Vtrino-V1-Flash-Recovery", "4f2c963e72bed2db84cde885e68ddc51db063e55"),
-    "router": ("HadronML/Vtrino-V1-Flash-Recovery", "4f2c963e72bed2db84cde885e68ddc51db063e55"),
+    "recovery": ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION),
+    "router": ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION),
 }
-FORMAT = "vtrino.dist.v1"
+FORMAT = "vtrino.dist.v2"
+
+
+def pinned_identity(role: str) -> tuple[str, str]:
+    """production の固定来歴を返す。revision が未確定の role は BLOCK（黙って古い値を使わない）。"""
+    repo, revision = PINS[role]
+    if revision is None:
+        raise BlockError(f"固定材料revisionが未固定（BLOCK）: {role}")
+    return repo, revision
 
 
 class StrictModel(BaseModel):
@@ -83,23 +95,35 @@ class Material(StrictModel):
 
 
 class BuildPlan(StrictModel):
-    """外部SHAに束縛する明示的材料allowlist。"""
+    """外部SHAに束縛する明示的材料allowlist。
+
+    `dense_fp8_components` は配布の dense FP8 変種の成分（空は変種なし）。必須（旧 plan を黙って既定値で通さない）。
+    """
 
     schema_version: Literal[1]
     origin: Literal["production", "toy"]
     budget: int = Field(gt=0)
+    dense_fp8_components: list[str]
     materials: dict[str, Material]
+
+    def components(self) -> tuple[str, ...]:
+        """検査済みの成分集合（昇順）。"""
+        return normalize_components(self.dense_fp8_components)
 
 
 def _plan(path: Path, expected_sha256: str) -> BuildPlan:
-    """plan自身を外部SHAへ束縛し、productionの固定来歴も検査する。"""
+    """plan自身を外部SHAへ束縛し、productionの固定来歴と全成分の要求も検査する。"""
     if re.fullmatch("[0-9a-f]{64}", expected_sha256) is None or file_pin(path)["sha256"] != expected_sha256:
         raise BlockError("外部plan SHA不一致")
     plan = BuildPlan.model_validate(read_json(path))
+    plan.components()
     if set(plan.materials) != ROLES:
         raise BlockError("材料roleの欠け・余り")
     if plan.origin == "production":
-        for role, (repo, revision) in PINS.items():
+        if set(plan.dense_fp8_components) != set(DENSE_FP8_COMPONENTS):
+            raise BlockError("production の dense FP8 は全3成分（lm_head・in_proj_z・hc_low_rank）が必要")
+        for role in PINS:
+            repo, revision = pinned_identity(role)
             m = plan.materials[role]
             if (m.repo_id, m.revision) != (repo, revision):
                 raise BlockError(f"固定材料revision不一致: {role}")
@@ -109,6 +133,7 @@ def _plan(path: Path, expected_sha256: str) -> BuildPlan:
         for name in m.files:
             safe_path(Path(m.root), name)
     return plan
+
 
 
 def _stamp(value: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -208,9 +233,9 @@ def _hash_arrays(tensors: dict[str, Tensor], config: dict[str, Any]) -> None:
             raise BlockError("PLE hash array値がconfig由来の行番地と不一致")
 
 
-def layout(config: dict[str, Any]) -> dict[str, dict[str, TensorSpec]]:
+def layout(config: dict[str, Any], components: tuple[str, ...] = ()) -> dict[str, dict[str, TensorSpec]]:
     """non-routed層別、expert連続のrouted層別、N-gram1fileへ決定的に分ける。"""
-    specs = output_specs(config)
+    specs = output_specs(config, components)
     out: dict[str, dict[str, TensorSpec]] = {}
     key = ngram_geometry(config)[0]
     nk = {key, key.removesuffix("weight") + "weight_scale"}
@@ -310,8 +335,12 @@ def _router_parts(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: 
 
 
 def _prepare(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: int) -> tuple[dict[str, Tensor], dict[str, dict[str, Tensor]], dict[str, Any]]:
-    """全材料検査後にだけ、copy/widen/連結readerを構築する。"""
-    recovery = _read_set(plan, "recovery", recovery_specs(config))
+    """全材料検査後にだけ、copy/widen/連結readerを構築する。
+
+    FP8 の code は評価 snapshot と同じ値（FP8 のまま）で保存する。scale は BF16 から F32 へ厳密拡張する（値は変えない）。
+    """
+    comps = plan.components()
+    recovery = _read_set(plan, "recovery", recovery_specs(config, comps))
     routed = _read_set(plan, "routed", routed_specs(config))
     _gate_up(routed)
     source = _read_set(plan, "source", source_specs(config), subset=True)
@@ -320,16 +349,8 @@ def _prepare(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: int) 
         raise BlockError("source N-gram shard/hash array欠測")
     _hash_arrays(source, config)
     tensors: dict[str, Tensor] = dict(routed)
-    qkv = set(gdn_qkv_names(config))
-    qdq_slot = QdqSlot()
     for name, tensor in recovery.items():
-        if name.endswith(GDN_QKV_SCALE):
-            continue  # QKV の scale は QDQ の入力としてだけ使い、出力には残さない。
-        if name in qkv:
-            scale = recovery[name.removesuffix(".weight") + ".weight_scale_inv"]
-            tensors[name] = qdq_bf16_tensor(tensor, scale, shape=(tensor.spec.shape[0], tensor.spec.shape[1]),
-                                            slot=qdq_slot, key=name)
-        elif name.endswith(".weight_scale_inv"):
+        if name.endswith(".weight_scale_inv"):
             a, b = tensor.spec.shape
             tensors[name.removesuffix("_inv")] = widen_bf16(tensor, (a, 1, b, 1))
         else:
@@ -342,9 +363,10 @@ def _prepare(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: int) 
     for name, tensor in source.items():
         if name.endswith(("ngram_heads_offsets", "ngram_heads_vocab_sizes")):
             tensors[name] = tensor
-    _check_specs(tensors, output_specs(config))
+    _check_specs(tensors, output_specs(config, comps))
     routers, router_configs = _router_parts(plan, config, max_router_bytes=max_router_bytes)
     return tensors, routers, router_configs
+
 
 
 def _atomic_json(path: Path, data: dict[str, Any]) -> None:
@@ -459,7 +481,8 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
     if file_pin(config_path) != plan.materials["source"].files["config.json"].model_dump():
         raise BlockError("材料config SHA/size不一致")
     config = read_json(config_path)
-    require_runtime(config)  # 実RecoveryはここでBLOCK。巨大payloadをまだ読まない。
+    comps = plan.components()
+    require_runtime(config, comps)  # 実RecoveryはここでBLOCK。巨大payloadをまだ読まない。
     for material in plan.materials.values():
         source_root = Path(material.root).absolute()
         destination = output.absolute()
@@ -470,6 +493,7 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
         raise BlockError("配布assetの欠け・余り")
     if plan.origin == "production":
         check_generation_config(read_json(_path(plan, "assets", "generation_config.json")))
+        check_chat_template(_path(plan, "assets", "chat_template.jinja"))
     t = text(config)
     minimum_k = max(10, t["num_experts_per_tok"]) if plan.origin == "production" else t["num_experts_per_tok"]
     if not t["num_hidden_layers"] * minimum_k <= plan.budget <= t["num_hidden_layers"] * t["num_experts"]:
@@ -478,7 +502,7 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
     artifact = read_json(_path(plan, "calibration", "k-calibration.json"))
     kv_policy = validate_calibration(artifact, config, production=plan.origin == "production")
     writer = Writer(output, expected_sha256)
-    groups = layout(config)
+    groups = layout(config, comps)
     for name, specs in groups.items():
         values = {n:tensors[n] for n in specs}
         writer.emit(name, partial(_produce_tensors, tensors=values, chunk_bytes=buffer_bytes))
@@ -489,7 +513,7 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
     index = {"metadata": {"total_size": sum(t.spec.size for t in tensors.values())},
              "weight_map": {n:f for f,specs in groups.items() for n in specs}}
     writer.document("model.safetensors.index.json", index)
-    writer.document("config.json", runtime_config(config))
+    writer.document("config.json", runtime_config(config, comps))
     writer.document("vtrino_config.json", _vtrino_config(plan))
     # 検証で期待集合を独立再構築するため、元の固定configも保存する。
     writer.document("provenance/source-config.json", config)
@@ -509,17 +533,18 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
         source = _path(plan, "assets", name)
         writer.emit(name, partial(_produce_asset, source=source, buffer_bytes=buffer_bytes))
     manifest = {"schema_version": 1, "format": FORMAT, "origin": plan.origin,
-                "plan_sha256": expected_sha256, "budget": plan.budget,
+                "plan_sha256": expected_sha256, "budget": plan.budget, "dense_fp8_components": list(comps),
                 "materials": {role:{"repo_id":m.repo_id, "revision":m.revision,
                                     "files":{n:p.model_dump() for n,p in m.files.items()}} for role,m in plan.materials.items()},
-                "transformations": ["NVFP4の再量子化なし", "N-gramの数値shard順連結", "BF16 scaleのF32厳密拡張",
+                "transformations": ["NVFP4の再量子化なし", "N-gramの数値shard順連結", "BF16 scaleのF32厳密拡張（値不変）",
                                     "dense scaleのModelOpt名/4D化", "最終combined routerのfamily分割",
-                                    "GDN in_proj_qkvのFP8 block128+scaleから厳密BF16 QDQへ変換（融合のdtype統一）"],
-                "precision_changes": precision_changes(config),
+                                    "FP8 code（publication と同じ）をそのまま保存（評価 snapshot の BF16 QDQ 値と bit 一致）"],
+                "precision_changes": precision_changes(config, comps),
                 "files": {n:p for n,p in writer.state["files"].items() if n != "vtrino-manifest.json"}}
     writer.document("vtrino-manifest.json", manifest)
     return verify(output, manifest_sha256=file_pin(safe_path(output, "vtrino-manifest.json"))["sha256"],
                   max_router_bytes=max_router_bytes)
+
 
 
 def _file_names(root: Path) -> set[str]:
@@ -544,10 +569,11 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
     if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
         raise BlockError("外部manifest SHA不一致")
     manifest = read_json(safe_path(root, "vtrino-manifest.json"))
-    if (set(manifest) != {"schema_version", "format", "origin", "plan_sha256", "budget", "materials", "transformations",
-                          "precision_changes", "files"}
+    if (set(manifest) != {"schema_version", "format", "origin", "plan_sha256", "budget", "dense_fp8_components", "materials",
+                          "transformations", "precision_changes", "files"}
             or manifest["schema_version"] != 1 or manifest["format"] != FORMAT or manifest["origin"] not in ("toy", "production")):
         raise BlockError("配布manifest schema不一致")
+    comps = normalize_components(manifest["dense_fp8_components"])
     files = manifest["files"]
     if not isinstance(files, dict) or _file_names(root) != set(files) | {"vtrino-manifest.json"}:
         raise BlockError("配布treeにfileの欠け/余り")
@@ -555,12 +581,12 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         if file_pin(safe_path(root, name)) != Pin.model_validate(pin).model_dump():
             raise BlockError(f"配布file SHA/size不一致: {name}")
     config = read_json(safe_path(root, "provenance/source-config.json"))
-    require_runtime(config)
-    if manifest["precision_changes"] != precision_changes(config):
+    require_runtime(config, comps)
+    if manifest["precision_changes"] != precision_changes(config, comps):
         raise BlockError("manifestの精度変更記録が期待値と不一致")
-    if read_json(safe_path(root, "config.json")) != runtime_config(config):
+    if read_json(safe_path(root, "config.json")) != runtime_config(config, comps):
         raise BlockError("標準vLLM configと独立生成値が不一致")
-    groups = layout(config)
+    groups = layout(config, comps)
     wanted_files = (set(groups) | ASSETS | {"prouter/P1s/model.safetensors", "prouter/P1s/config.json",
         "prouter/D1H/model.safetensors", "prouter/D1H/config.json", "model.safetensors.index.json", "config.json",
         "vtrino_config.json", "provenance/source-config.json", "routed/expert-offsets.json", "ngram/ngram-manifest.json",
@@ -572,7 +598,7 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         raise BlockError("manifest材料role不一致")
     for role, m in materials.items():
         Material.model_validate({**m, "root": "/not-used"})
-        if manifest["origin"] == "production" and role in PINS and (m["repo_id"], m["revision"]) != PINS[role]:
+        if manifest["origin"] == "production" and role in PINS and (m["repo_id"], m["revision"]) != pinned_identity(role):
             raise BlockError("配布材料revision不一致")
     # 保存configのhashはsourceそのものではなくcanonical化済み。canonical値をsource pinに偽装しない。
     index = read_json(safe_path(root, "model.safetensors.index.json"))
@@ -589,6 +615,12 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         combined.update(rows)
     _gate_up(combined)
     _hash_arrays(combined, config)
+    # FP8 weight の ModelOpt 形 scale（F32 の [a,1,b,1]）は BF16 で厳密に表せること（低位16bitが立つ改変を拒否する）。
+    for name, tensor in combined.items():
+        if name.endswith(".weight_scale") and name.removesuffix(".weight_scale") + ".weight" in combined \
+                and combined[name.removesuffix(".weight_scale") + ".weight"].spec.dtype == "F8_E4M3" \
+                and len(tensor.spec.shape) == 4:
+            scale_bits_exact(tensor)
     if read_json(safe_path(root, "routed/expert-offsets.json")) != expert_offsets(config, tensors):
         raise BlockError("expert offset表が実headerと不一致")
     key, ngram_rows, width, _ = ngram_geometry(config)
@@ -629,16 +661,17 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
             "manifest_sha256": manifest_sha256, "gpu_verified": False}
 
 
-def estimate(config: dict[str, Any]) -> dict[str, Any]:
-    """payloadなしで候補layoutのfile別サイズとruntime BLOCKを計算する。"""
+def estimate(config: dict[str, Any], components: tuple[str, ...] = DENSE_FP8_COMPONENTS) -> dict[str, Any]:
+    """payloadなしで候補layoutのfile別サイズとruntime BLOCKを計算する（既定は最終の全3成分）。"""
     blockers = []
     try:
-        require_runtime(config)
+        require_runtime(config, components)
     except BlockError as exc:
         blockers.append(str(exc))
-    groups = layout(config)
+    groups = layout(config, components)
     files = {f:len(tensor_header(s)) + sum(t.size for t in s.values()) for f,s in groups.items()}
     return {"status": "BLOCK" if blockers else "metadata-estimate", "runtime_blockers": blockers,
+            "dense_fp8_components": list(components),
             "files": files, "checkpoint_bytes": sum(files.values()),
             "excluded_from_total": ["router", "KV", "tokenizer/template", "index/manifest/config", "LICENSE/NOTICE/README"],
             "real_conversion_executed": False}

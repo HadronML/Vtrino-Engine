@@ -57,17 +57,24 @@ def test_independent_contract() -> None:
     require_runtime(config)
 
 
-def test_gdn_qkv_qdq_resolves_fusion() -> None:
-    """GDN QKV を BF16 QDQ へ変換した出力では融合 dtype が揃い、runtime 検査を通る。"""
+def test_gdn_qkv_fp8_with_dense_variant_resolves_fusion() -> None:
+    """最終形式（QKV FP8・in_proj_z FP8 の変種）では融合 group の dtype が揃い、runtime 検査を通る。"""
+    from vtrino_engine.dist.contract import DENSE_FP8_COMPONENTS
+
     config = gdn_config()
-    require_runtime(config)
-    out = output_specs(config)
+    require_runtime(config, DENSE_FP8_COMPONENTS)
+    out = output_specs(config, DENSE_FP8_COMPONENTS)
     qkv = "model.language_model.layers.0.linear_attn.in_proj_qkv.weight"
     z = "model.language_model.layers.0.linear_attn.in_proj_z.weight"
-    assert out[qkv].dtype == "BF16" and out[z].dtype == "BF16"
-    assert qkv + "_scale_inv" not in out and qkv.removesuffix(".weight") + ".weight_scale" not in out
-    # 入力（Recovery公開物）は変えない: QKV は FP8＋scale のまま。
-    assert recovery_specs(config)[qkv].dtype == "F8_E4M3"
+    assert out[qkv].dtype == "F8_E4M3" and out[z].dtype == "F8_E4M3"
+    assert recovery_specs(config, DENSE_FP8_COMPONENTS)[qkv].dtype == "F8_E4M3"
+
+
+def test_gdn_qkv_fp8_without_variant_blocks_fusion_mix() -> None:
+    """変種を外して in_proj_z だけ BF16 に残すと、融合 group の dtype 混在として BLOCK する。"""
+    config = gdn_config()
+    with pytest.raises(BlockError, match="dtype 混在"):
+        require_runtime(config, ())
 
 
 def test_fused_dtype_mix_blocks() -> None:
@@ -121,7 +128,8 @@ def test_real_metadata_opt_in() -> None:
     assert all((s.dtype, s.shape, s.size) == (actual[n]["dtype"], tuple(actual[n]["shape"]), actual[n]["bytes"]) for n,s in expected.items())
     assert sum(s.size for s in recovery_specs(config).values()) == 7532457464
     assert ngram_geometry(config)[1:] == (320001536, 160, 128)
-    # GDN QKV の BF16 QDQ 変換により、実 config は融合 dtype が揃い runtime 検査を通る。
-    require_runtime(config)
-    out = output_specs(config)
-    assert out["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"].dtype == "BF16"
+    # 最終形式（QKV FP8・dense 変種3成分）は融合 dtype が揃い runtime 検査を通る。
+    from vtrino_engine.dist.contract import DENSE_FP8_COMPONENTS
+    require_runtime(config, DENSE_FP8_COMPONENTS)
+    out = output_specs(config, DENSE_FP8_COMPONENTS)
+    assert out["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"].dtype == "F8_E4M3"

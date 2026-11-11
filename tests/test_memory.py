@@ -63,10 +63,10 @@ def test_geometry_matches_real_config(text_config: dict[str, Any]) -> None:
 
 
 def _contract_non_routed(config: dict[str, Any]) -> int:
-    """配布出力の非routed・非N-gram の bytes（memory と照合する独立の期待値）。"""
-    from vtrino_engine.dist.contract import ngram_geometry, output_specs, routed_specs
+    """配布出力の非routed・非N-gram の bytes（memory と照合する独立の期待値。最終形式＝dense 変種3成分を含む）。"""
+    from vtrino_engine.dist.contract import DENSE_FP8_COMPONENTS, ngram_geometry, output_specs, routed_specs
 
-    out = output_specs(config)
+    out = output_specs(config, DENSE_FP8_COMPONENTS)
     routed = set(routed_specs(config))
     key, _, _, _ = ngram_geometry(config)
     ngram = {key, key.removesuffix("weight") + "weight_scale"}

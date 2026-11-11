@@ -68,6 +68,20 @@ def exact_bf16_bits(value: np.ndarray) -> np.ndarray:
     return (bits >> np.uint32(16)).astype(np.uint16)
 
 
+def scale_bits_exact(scale: Tensor) -> np.ndarray:
+    """ModelOpt 形の F32 scale [a,1,b,1] を、BF16 bit [a,b]（上位16bit）へ厳密に戻す。
+
+    低位16bit が1つでも立つ（BF16 で丸めが入る）scale は BLOCK する。配布・照合の両方で同じ検査を使う。
+    """
+    if scale.spec.dtype != "F32" or len(scale.spec.shape) != 4 or scale.spec.shape[1] != 1 or scale.spec.shape[3] != 1:
+        raise BlockError("FP8 scale は F32 の [a,1,b,1] が必要")
+    raw = np.frombuffer(scale.read(0, scale.spec.size), "<u4").astype(np.uint32)
+    if np.any(raw & np.uint32(0xFFFF)):
+        raise BlockError("FP8 scale が BF16 で厳密に表せない（丸めが必要）")
+    a, _, b, _ = scale.spec.shape
+    return (raw >> np.uint32(16)).astype("<u2").reshape(a, b)
+
+
 def qdq_bf16_bits(codes: np.ndarray, scale_bits: np.ndarray) -> np.ndarray:
     """FP8 code [r,c] と BF16 scale [ceil(r/128),ceil(c/128)] から BF16 bit [r,c] を作る。
 

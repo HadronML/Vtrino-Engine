@@ -34,18 +34,19 @@ def memory_tensor(spec: TensorSpec, raw: bytes | None = None) -> Tensor:
     return Tensor(spec, lambda o, n: data[o:o+n])
 
 
-def materials(root: Path, *, config: dict | None = None, recovery_raw: dict[str, bytes] | None = None) -> tuple[Path, str]:
+def materials(root: Path, *, config: dict | None = None, recovery_raw: dict[str, bytes] | None = None,
+              components: tuple[str, ...] = ()) -> tuple[Path, str]:
     """小さい層・expert・router・表の固定材料と外部plan SHAを作る。
 
     `config` を渡すと寸法だけ差し替える（既定は toy_config）。`recovery_raw` は recovery の tensor 名→raw payload で、
-    既定の単一値を上書きする（GDN QKV の決定的 code/scale など）。
+    既定の単一値を上書きする（FP8 code と BF16 scale の決定的な値など）。`components` は dense FP8 変種の成分（既定は空）。
     """
     c = toy_config() if config is None else config
     paths = {k: root/k for k in ("recovery", "routed", "source", "router", "calibration", "assets")}
     for p in paths.values():
         p.mkdir(parents=True)
     put_json(paths["source"] / "config.json", c)
-    for role, specs in (("recovery", recovery_specs(c)), ("routed", routed_specs(c))):
+    for role, specs in (("recovery", recovery_specs(c, components)), ("routed", routed_specs(c))):
         raw = recovery_raw or {} if role == "recovery" else {}
         write_tensors(paths[role] / "model.safetensors", {n: memory_tensor(s, raw.get(n)) for n, s in specs.items()}, chunk_bytes=8192)
         put_json(paths[role] / "model.safetensors.index.json", {"weight_map": {n: "model.safetensors" for n in specs},
@@ -89,7 +90,7 @@ def materials(root: Path, *, config: dict | None = None, recovery_raw: dict[str,
         put_json(paths["assets"] / n, {"toy": True})
     for n in ("chat_template.jinja", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "README.md"):
         (paths["assets"] / n).write_text("toy: 公開しない\n")
-    plan = {"schema_version": 1, "origin": "toy", "budget": 2,
+    plan = {"schema_version": 1, "origin": "toy", "budget": 2, "dense_fp8_components": list(components),
             "materials": {role: {"root": str(path), "repo_id": "toy/"+role, "revision": "a"*40,
                                   "files": {p.name: file_pin(p) for p in sorted(path.iterdir())}} for role, path in paths.items()}}
     plan_path = root / "plan.json"

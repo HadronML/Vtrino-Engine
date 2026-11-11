@@ -1,8 +1,15 @@
-"""vLLM 0.31.0 Qwen4Exp の構築式からcheckpoint集合を導出する。"""
+"""vLLM 0.31.0 Qwen4Exp の構築式からcheckpoint集合を導出する。
+
+最終リリースの配布形式は「回復学習 step 155（identity なし）の LoRA マージ＋dense FP8 変種」（2026-11-11 決定）。
+精度の正本は Vtrino-V1-Flash `gb2_recovery_precision.precision`（基準表）と `gb2_dense_fp8_variant`（変種）。
+配布は評価 snapshot と同じ FP8 code・BF16 scale をそのまま保存し、復元値が評価値（exact BF16）と bit 一致する。
+"""
 from __future__ import annotations
 
 import copy
 import math
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,6 +17,14 @@ from vtrino_engine.errors import BlockError
 
 BYTES = {"BF16": 2, "F8_E4M3": 1, "F32": 4, "F64": 8, "I64": 8, "U8": 1}
 PREFIX = "model.language_model."
+# dense FP8 変種の成分（正本 `gb2_dense_fp8_variant.COMPONENTS` と同じ集合）。
+DENSE_FP8_COMPONENTS: tuple[str, ...] = ("lm_head", "in_proj_z", "hc_low_rank")
+# 128 整列の検査（ModelOpt block-FP8 の入力幅）を免除する engine 専用 FP8。vLLM の linear ではない（HC mixer）。
+ENGINE_ONLY_COMPONENTS = frozenset({"hc_low_rank"})
+_LAYER = re.compile(r"model\.language_model\.layers\.\d+\.(.+)")
+_HC_LOW_RANK = re.compile(r"(attn|mlp)_hyper_connection\.(input_mix_weight_down|input_mix_weight_up)\.weight")
+_TOP_HC_LOW_RANK = ("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+                    "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight")
 
 
 @dataclass(frozen=True)
@@ -193,18 +208,48 @@ def source_specs(config: dict[str, Any]) -> dict[str, TensorSpec]:
 
 
 def _fp8(name: str) -> bool:
-    """Recoveryの276対象policyを既知の射影名から判定する。"""
+    """基準の Recovery 公開物で FP8 の射影（精度表の FP8 行）を既知の名前から判定する。"""
     return any(name.endswith(v + ".weight") for v in (
         "linear_attn.in_proj_qkv", "linear_attn.out_proj", "self_attn.q_proj", "self_attn.k_proj",
         "self_attn.v_proj", "self_attn.o_proj", "self_attn.indexer.index_qk_proj",
         "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj"))
 
 
-def recovery_specs(config: dict[str, Any]) -> dict[str, TensorSpec]:
-    """マージ済みRecoveryの既知precision policyを適用する。"""
+def normalize_components(values: Iterable[str]) -> tuple[str, ...]:
+    """dense FP8 成分を既知・重複なし・昇順の tuple にする。空（変種なし）は許す。未知・重複・非文字列は BLOCK。"""
+    items = list(values)
+    if not all(isinstance(v, str) for v in items) or len(set(items)) != len(items) or set(items) - set(DENSE_FP8_COMPONENTS):
+        raise BlockError("dense FP8 成分は既知の重複なし集合が必要")
+    return tuple(sorted(items))
+
+
+def dense_component(name: str) -> str | None:
+    """tensor名を dense FP8 変種の成分へ対応づける（正本 `_component_of` と同じ規則）。対象外は None。"""
+    if name == "lm_head.weight":
+        return "lm_head"
+    if name in _TOP_HC_LOW_RANK:
+        return "hc_low_rank"
+    match = _LAYER.fullmatch(name)
+    if match is None:
+        return None
+    tail = match[1]
+    if tail == "linear_attn.in_proj_z.weight":
+        return "in_proj_z"
+    if _HC_LOW_RANK.fullmatch(tail):
+        return "hc_low_rank"
+    return None
+
+
+def is_fp8(name: str, components: tuple[str, ...] = ()) -> bool:
+    """公開物で FP8（block128・BF16 scale）の tensor か。基準表の FP8 行か、指定した変種成分に属する。"""
+    return _fp8(name) or dense_component(name) in components
+
+
+def recovery_specs(config: dict[str, Any], components: tuple[str, ...] = ()) -> dict[str, TensorSpec]:
+    """Recovery 公開物（入力）の期待集合。指定した変種成分は BF16 ではなく FP8＋BF16 scale。"""
     out = {n: s for n, s in _base(config).items() if ".mlp.experts." not in n and ".ngram" not in n}
     for name, spec in list(out.items()):
-        if _fp8(name):
+        if is_fp8(name, components):
             out[name] = TensorSpec("F8_E4M3", spec.shape)
             out[name.removesuffix(".weight") + ".weight_scale_inv"] = TensorSpec("BF16", tuple((d+127)//128 for d in spec.shape))
     return out
@@ -225,25 +270,11 @@ def routed_specs(config: dict[str, Any]) -> dict[str, TensorSpec]:
     return out
 
 
-GDN_QKV = "linear_attn.in_proj_qkv.weight"
-GDN_QKV_SCALE = "linear_attn.in_proj_qkv.weight_scale_inv"
-# 標準vLLMはこの2つを in_proj_qkvz へ融合する（vLLM 0.31.0 qwen3_5.py:224-227）。両方を BF16 にして融合 shard の dtype を揃える。
-QKV_BF16_MODULES = ("in_proj_qkv", "in_proj_z")
-
-
-def _non_routed_output(config: dict[str, Any]) -> dict[str, TensorSpec]:
-    """routed・N-gram以外の配布出力。GDN QKV は FP8 scale を消費して BF16 の評価値になる。
-
-    入力の `recovery_specs` は変更しない（Recovery 公開物は FP8＋scale のまま）。QKV の変換は
-    `dist_precision.qdq_bf16_tensor` が行い、ここでは出力 shape/dtype だけを定める。
-    """
+def _non_routed_output(config: dict[str, Any], components: tuple[str, ...]) -> dict[str, TensorSpec]:
+    """routed・N-gram以外の配布出力。FP8 の scale は BF16 から ModelOpt 形の F32 へ厳密拡張する（値は変えない）。"""
     out: dict[str, TensorSpec] = {}
-    for name, spec in recovery_specs(config).items():
-        if name.endswith(GDN_QKV_SCALE):
-            continue
-        if name.endswith(GDN_QKV):
-            out[name] = TensorSpec("BF16", spec.shape)
-        elif name.endswith(".weight_scale_inv"):
+    for name, spec in recovery_specs(config, components).items():
+        if name.endswith(".weight_scale_inv"):
             a, b = spec.shape
             out[name.removesuffix("_inv")] = TensorSpec("F32", (a, 1, b, 1))
         else:
@@ -251,9 +282,9 @@ def _non_routed_output(config: dict[str, Any]) -> dict[str, TensorSpec]:
     return out
 
 
-def output_specs(config: dict[str, Any]) -> dict[str, TensorSpec]:
-    """候補配布形式の完全集合。runtime可否は別の必須gateとする。"""
-    out = _non_routed_output(config)
+def output_specs(config: dict[str, Any], components: tuple[str, ...] = ()) -> dict[str, TensorSpec]:
+    """配布形式の完全集合。runtime可否は別の必須gate（require_runtime）とする。"""
+    out = _non_routed_output(config, components)
     out.update(routed_specs(config))
     key, rows, width, _ = ngram_geometry(config)
     out[key] = TensorSpec("F8_E4M3", (rows, width))
@@ -264,11 +295,8 @@ def output_specs(config: dict[str, Any]) -> dict[str, TensorSpec]:
     return out
 
 
-def gdn_qkv_names(config: dict[str, Any]) -> list[str]:
-    """BF16 QDQ へ変換する GDN in_proj_qkv の weight 名（layer 昇順）。"""
-    return sorted(n for n in recovery_specs(config) if n.endswith(GDN_QKV))
-
-
+# vLLM 0.31.0 の packed_modules_mapping（融合 group）は融合後の単一 parameter の dtype 統一を要求する。
+# 自前 engine（vtrino-engine）では融合を使わないため、この検査は「既存 vLLM 互換を残す場合」の制約として残す。
 def _fused_groups(config: dict[str, Any]) -> list[tuple[str, ...]]:
     """vLLM 0.31.0 の packed_modules_mapping（qwen4_exp/qwen3_5）が1 parameterへ融合する重み群。
 
@@ -290,19 +318,18 @@ def _fused_groups(config: dict[str, Any]) -> list[tuple[str, ...]]:
     return groups
 
 
-def precision_changes(config: dict[str, Any]) -> dict[str, Any]:
-    """Recovery入力から配布出力への精度変更の記録（manifest と verify の照合に使う）。
+def precision_changes(config: dict[str, Any], components: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Recovery 公開物から配布出力への精度・形式の変更記録（manifest と verify の照合に使う）。
 
-    変換は GDN の in_proj_qkv（36層）だけ。FP8＋BF16 scale を BF16 の評価値へ置換するため、
-    バイト増分は出力の QKV と入力の QKV（重み＋scale）の差。
+    値は変えない（FP8 code と BF16 scale の厳密な写し）。変わるのは scale の表現（BF16→F32、ModelOpt 形の4D）だけ。
     """
-    rec = recovery_specs(config)
-    out = output_specs(config)
-    names = gdn_qkv_names(config)
-    before = sum(rec[n].size + rec[n.removesuffix(".weight") + ".weight_scale_inv"].size for n in names)
-    after = sum(out[n].size for n in names)
-    return {"recipe": "gdn-in-proj-qkv-fp8-block128-to-bf16-exact-qdq-v1", "tensors": names,
-            "input_bytes": before, "output_bytes": after, "delta_bytes": after - before}
+    rec = recovery_specs(config, components)
+    out = _non_routed_output(config, components)
+    fp8 = sorted(n for n, s in rec.items() if s.dtype == "F8_E4M3")
+    before = sum(s.size for s in rec.values())
+    after = sum(s.size for s in out.values())
+    return {"recipe": "publication-fp8-passthrough-exact-bf16-v1", "dense_fp8_components": list(components),
+            "fp8_tensors": fp8, "input_bytes": before, "output_bytes": after, "delta_bytes": after - before}
 
 
 def check_fused_groups(out: dict[str, TensorSpec], config: dict[str, Any]) -> None:
@@ -316,41 +343,36 @@ def check_fused_groups(out: dict[str, TensorSpec], config: dict[str, Any]) -> No
             raise BlockError(f"融合グループの dtype 混在（標準vLLMは単一 parameter）: {group[0]} {dtypes}")
 
 
-def require_runtime(config: dict[str, Any]) -> None:
-    """既存F配布形式の互換制約を検査する。engineの実行資格ではない。
+def require_runtime(config: dict[str, Any], components: tuple[str, ...] = ()) -> None:
+    """配布形式の互換制約を検査する。engine の実行資格ではない。
 
-    GDN の in_proj_qkv は学習後評価と同じ厳密 BF16 QDQ へ変換するため、in_proj_z と dtype が揃う。
-    変換を外すと QKV が FP8 のまま残り、融合 dtype 混在として BLOCK する。
+    - 融合 group の dtype 統一（vLLM 互換を残す場合の制約。engine 直読みでは必須ではない）。
+    - ModelOpt block-FP8 の入力幅 128 整列（HC mixer は engine 専用 FP8のため免除、`ENGINE_ONLY_COMPONENTS`）。
     """
-    check_fused_groups(output_specs(config), config)
-    for name, spec in recovery_specs(config).items():
-        if spec.dtype == "F8_E4M3" and spec.shape[1] % 128:
+    check_fused_groups(output_specs(config, components), config)
+    for name, spec in recovery_specs(config, components).items():
+        if spec.dtype == "F8_E4M3" and spec.shape[1] % 128 and dense_component(name) not in ENGINE_ONLY_COMPONENTS:
             raise BlockError(f"ModelOpt block-FP8入力幅が128非整列: {name}")
 
 
-def runtime_config(config: dict[str, Any]) -> dict[str, Any]:
+def runtime_config(config: dict[str, Any], components: tuple[str, ...] = ()) -> dict[str, Any]:
     """既存F形式のModelOpt来歴metadataとtext-only構成を返す。
 
-    専用backendはこのmethod名で実行せず、A16計算policyを別に実装する。
-
-    量子化対象は出力の FP8 射影だけ。GDN の in_proj_qkv/in_proj_z は BF16 のため `ignore` へ両方明示する。
+    量子化対象は配布の FP8 射影（engine 専用の HC mixer を除く）。BF16 の線形層は quantized_layers に載せない。
     """
-    require_runtime(config)
+    require_runtime(config, components)
     out = copy.deepcopy(config)
     out["architectures"] = ["Qwen4ExpForCausalLM"]
     out["language_model_only"] = True
     out["text_config"]["ple_embedding_dtype"] = "float8_e4m3fn"
     layers: dict[str, Any] = {}
-    for name, spec in _non_routed_output(config).items():
-        if spec.dtype == "F8_E4M3":
+    for name, spec in _non_routed_output(config, components).items():
+        if spec.dtype == "F8_E4M3" and dense_component(name) not in ENGINE_ONLY_COMPONENTS:
             layers[name.removesuffix(".weight")] = {"quant_algo": "FP8_PB_WO"}
     for name in routed_specs(config):
         if name.endswith(".weight"):
             layers[name.removesuffix(".weight")] = {"quant_algo": "W4A16_NVFP4", "group_size": 16}
-    # quantized_layers と同じ HF 側の完全名（.weight を除く）で、GDN 各層の融合2モジュールを明示する。
-    ignore = sorted(f"{name[:-len('in_proj_qkv.weight')]}{module}" for name in gdn_qkv_names(config)
-                    for module in QKV_BF16_MODULES)
     out["quantization_config"] = {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION",
                                   "group_size": 16, "kv_cache_quant_algo": None,
-                                  "ignore": ignore, "quantized_layers": layers}
+                                  "ignore": [], "quantized_layers": layers}
     return out

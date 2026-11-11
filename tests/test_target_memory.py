@@ -44,7 +44,7 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     plan = compute_plan(s, g, target_hardware("nvidia-32gb-8gb"))
     items = {i.name: i for i in plan.items}
     assert g.expert_nvfp4_bytes == 2764812
-    assert items["embedding_head"].bytes == 2 * 248320 * 2560 * 2
+    assert items["embedding_head"].bytes == 2 * 248320 * 2560 + 248320 * 2560 + 4 * -(-248320 // 128) * -(-2560 // 128)
     assert items["non_routed"].bytes == g.non_routed_bytes() - items["embedding_head"].bytes
     assert items["prompt_pool"].bytes == 6300 * g.expert_nvfp4_bytes
     assert items["prompt_pool"].location == "cpu"
@@ -53,8 +53,10 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     assert items["kv"].bytes == 262144 * 9696
     assert items["kv"].location == "cpu"
     assert items["kv_indexer"].bytes >= 262144 * 768
-    assert sum(i.bytes for i in plan.items if i.location == "cpu") / GiB == pytest.approx(28.957, abs=.002)
-    assert sum(i.bytes for i in plan.items if i.location == "gpu") / GiB == pytest.approx(7.421, abs=.002)
+    # 固定値は最終形式（QKV FP8・dense 変種3成分）の non_routed に基づく。旧値（CPU 28.957/GPU 7.421）からの差は
+    # GPU の non_routed（embedding 除く）−1.998 GiB と CPU の embedding_head（lm_head FP8 化）−0.592 GiB だけで説明できる。
+    assert sum(i.bytes for i in plan.items if i.location == "cpu") / GiB == pytest.approx(28.3655, abs=.002)
+    assert sum(i.bytes for i in plan.items if i.location == "gpu") / GiB == pytest.approx(5.4232, abs=.002)
     assert all(i.alias_of is None for i in plan.items)
     require_fits(plan)
 
@@ -68,7 +70,8 @@ def test_apple_residency_does_not_shrink_logical_pool() -> None:
     assert items["prompt_pool"].bytes == 9 * GiB
     assert plan.resident_pool_slots == 3495
     assert plan.logical_pool_bytes == 6300 * 2764812
-    assert plan.constraints[0].used / GiB == pytest.approx(28.706, abs=.002)
+    # 非 routed の縮小（QKV FP8・変種3成分）だけによる差（−2.5893 GiB）を反映した最終形式の固定値。
+    assert plan.constraints[0].used / GiB == pytest.approx(26.1163, abs=.002)
     assert items["kv"].location == "unified"
     require_fits(plan)
 

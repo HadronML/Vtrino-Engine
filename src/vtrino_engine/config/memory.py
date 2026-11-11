@@ -146,8 +146,13 @@ class Geometry:
 
     @property
     def embedding_head_bytes(self) -> int:
-        """BF16 embeddingと非共有lm_headのbytes。"""
-        return 2 * self.vocab_size * self.hidden * 2
+        """CPU へ置く embedding（BF16）と lm_head（最終形式は FP8＋F32 scale）の bytes。
+
+        最終形式の lm_head は dense FP8 変種（2026-11-11）。scale は ModelOpt 形の F32（4 byte/block）。
+        """
+        embed = 2 * self.vocab_size * self.hidden
+        head = self.vocab_size * self.hidden + 4 * -(-self.vocab_size // 128) * -(-self.hidden // 128)
+        return embed + head
 
     def gdn_state_bytes_per_request(self) -> int:
         """GDN 1 request の状態: recurrent FP32 ＋ conv（conv_kernel−1 の BF16、仮定）。"""
@@ -173,11 +178,12 @@ class Geometry:
         return self.ngram_rows * (self.ple_embed_dim // self.ngram_head_count)
 
     def non_routed_bytes(self) -> int:
-        """常駐 non-routed の配布 bytes（dist_contract の出力集合と一致させる）。
+        """常駐 non-routed の配布 bytes（dist_contract の `output_specs(config, 全3成分)` の非routed・非N-gram と一致させる）。
 
-        精度は vtrino `gb2_recovery_precision.precision` の表と同じ。FP8 行列は1 byte/param に
-        128×128 block の BF16 scale（2 byte）を足す。GDN の in_proj_qkv は学習後評価と同じ厳密 BF16 QDQ で
-        保存するため BF16（scale は無し）。routed・N-gram は含まない（別項目）。
+        最終リリースの精度（2026-11-11 決定）: 基準表の FP8 行（GDN の in_proj_qkv・out_proj、attention 射影、
+        shared expert）と、dense FP8 変種の3成分（lm_head・GDN in_proj_z・HC 低ランク）を FP8＋block128 scale で持つ。
+        FP8 は 1 byte/param に ModelOpt 形の F32 scale（[ob,1,ib,1]、4 byte/block）を足す。
+        embedding と hc_norm・gate・norm・PLE 投影などは BF16。routed・N-gram は含まない（別項目）。
         """
         h, width = self.hidden, self.hidden * self.hc_count
         value = self.gdn_value_heads * self.gdn_value_dim
@@ -195,17 +201,19 @@ class Geometry:
                 n *= d
             return 2 * n
 
-        # 常駐の埋め込み・head・最終 hyper connection（BF16）。
-        total += 2 * bf16(self.vocab_size, h) + bf16(width) + bf16(self.hc_lowrank, width) + bf16(width, self.hc_lowrank)
-        # 全層の hyper connection（attn/mlp の2系統、BF16）と MoE の gate（BF16）・shared gate（BF16）。
-        per_hc = bf16(width) + bf16(self.hc_lowrank, width) + bf16(width, self.hc_lowrank) + bf16(self.hc_count, width)
+        # 常駐の embedding（BF16）・lm_head（変種で FP8）・最終 hyper connection（HC mixer の低ランクは FP8、hc_norm は BF16）。
+        total += bf16(self.vocab_size, h) + fp8(self.vocab_size, h)
+        total += bf16(width) + fp8(self.hc_lowrank, width) + fp8(width, self.hc_lowrank)
+        # 全層の hyper connection（attn/mlp の2系統。低ランク down/up は FP8、他は BF16）と MoE の gate（BF16）・shared gate（BF16）。
+        per_hc = bf16(width) + fp8(self.hc_lowrank, width) + fp8(width, self.hc_lowrank) + bf16(self.hc_count, width)
         total += self.num_layers * (2 * per_hc + bf16(self.routed_experts, h) + bf16(1, h))
         # shared expert（FP8）。
         total += self.num_layers * (2 * fp8(self.shared_intermediate, h) + fp8(h, self.shared_intermediate))
         for kind in self.layer_types:
             if kind == _GDN_TYPE:
                 total += fp8(h, value)  # out_proj
-                total += bf16(channels, h) + bf16(value, h) + 2 * bf16(self.gdn_value_heads, h)  # qkv(BF16 QDQ)/z/a/b
+                total += fp8(channels, h) + fp8(value, h)  # in_proj_qkv（FP8）・in_proj_z（変種で FP8）
+                total += 2 * bf16(self.gdn_value_heads, h)  # in_proj_a/b（BF16）
                 total += 2 * bf16(self.gdn_value_heads) + bf16(self.gdn_value_dim) + bf16(channels, 1, self.gdn_conv_kernel)
             else:
                 total += fp8(2 * q_width, h) + 2 * fp8(self.kv_heads * self.head_dim, h) + fp8(h, q_width)
