@@ -58,3 +58,17 @@ def qwen_text_config() -> dict[str, Any]:
 def text_config() -> dict[str, Any]:
     """テスト用の既定 geometry（toy ではなく実寸法の dict）。"""
     return qwen_text_config()
+
+
+@pytest.fixture(scope="session")
+def byte_tokenizer(tmp_path_factory: pytest.TempPathFactory) -> Any:
+    """合成の byte 単位 tokenizer（merge なし）。特殊 token は配布と同じ ID で登録する。
+
+    byte 0〜255 → ID 0〜255、配布の特殊 token（<|im_start|>=248045 など）は同じ ID。
+    実配布 tokenizer は別の opt-in テストで検査する。
+    """
+    from vtrino_engine.chat.template import ChatTokenizer, build_byte_tokenizer
+
+    path = tmp_path_factory.mktemp("tok") / "tokenizer.json"
+    build_byte_tokenizer(path)
+    return ChatTokenizer(path)

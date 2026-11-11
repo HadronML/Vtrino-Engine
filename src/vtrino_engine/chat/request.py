@@ -1,0 +1,348 @@
+"""OpenAI 互換 request の正規化（検査・既定値の解決・template 入力の作成）。
+
+未対応 field の黙った無視・切詰め・effort の暗黙退避は禁止し、明示の RequestError にする。
+既定 sampling は backends/base.py の Sampling()（Qwen 推奨の思考あり＋presence 1.5）。思考なし用の既定値へは
+自動で切り替えない（決定 2026-11-10）。
+入力の検査規則は既存の学生 API（Vtrino-V1-Flash `src/vtrino/train/gb2_agent_api.py` の normalize_request）に
+合わせる。ただし学習側の journal・評価 hook には依存しない（配布経路では持ち込まない）。
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+from vtrino_engine.backends.base import Sampling
+from vtrino_engine.errors import BlockError
+
+MODEL_NAME = "Vtrino-V1-Flash"
+MAX_OUTPUT_LIMIT = 65_536
+MAX_BODY_BYTES = 8 * 1024 * 1024
+# reasoning_effort の受理語彙 → 思考の有無と template 値（学生 API の EFFORTS と同じ写像）。
+EFFORTS: dict[str, str] = {
+    "none": "non-thinking",
+    "minimal": "low",
+    "low": "low",
+    "medium": "medium",
+    "high": "xhigh",
+    "xhigh": "xhigh",
+    "non-thinking": "non-thinking",
+}
+TOP_FIELDS = {
+    "model", "messages", "tools", "tool_choice", "parallel_tool_calls", "reasoning_effort", "reasoning",
+    "chat_template_kwargs", "max_tokens", "max_completion_tokens", "temperature", "top_p", "top_k", "min_p",
+    "presence_penalty", "frequency_penalty", "repetition_penalty", "seed", "stop", "stream", "stream_options", "n", "user",
+}
+MESSAGE_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content", "reasoning"}
+ROLES = {"system", "developer", "user", "assistant", "tool"}
+
+
+class RequestError(BlockError):
+    """request の検査失敗（HTTP 400 相当）。理由を文字列で持つ。"""
+
+
+@dataclass(frozen=True)
+class NormalizedRequest:
+    """検査済み request。engine と HTTP 層が使う形（表示用の原文は持たない）。"""
+
+    messages: list[dict[str, Any]]
+    tool_schemas: dict[str, dict[str, Any]]
+    tool_order: tuple[str, ...]
+    tools_for_template: list[dict[str, Any]] | None
+    template_kwargs: dict[str, Any]
+    effort: str
+    sampling: Sampling
+    seed: int | None
+    max_tokens: int | None
+    stop: tuple[str, ...]
+    stream: bool
+    include_usage: bool
+    parallel_tool_calls: bool
+    raw_body: dict[str, Any] = field(repr=False)
+
+
+def _int(value: Any, name: str) -> int:
+    """bool を除く整数だけを受け入れる。"""
+    if type(value) is not int:
+        raise RequestError(f"BLOCK {name} は整数が必要")
+    return value
+
+
+def _number(value: Any, name: str, *, lo: float, hi: float) -> float:
+    """有限な数（bool 除く）を範囲内で受け入れる。"""
+    if type(value) not in (int, float) or not math.isfinite(float(value)) or not lo <= float(value) <= hi:
+        raise RequestError(f"BLOCK {name} は {lo}〜{hi} の有限な数が必要")
+    return float(value)
+
+
+def _message_content(content: Any) -> str:
+    """文字列、null、または text block だけの配列を文字列にする（画像などは拒否）。"""
+    if content is None or isinstance(content, str):
+        return "" if content is None else content
+    if not isinstance(content, list):
+        raise RequestError("BLOCK message content の型が不正")
+    parts: list[str] = []
+    for block in content:
+        if not isinstance(block, dict) or set(block) != {"type", "text"} or block["type"] != "text" or not isinstance(block["text"], str):
+            raise RequestError("BLOCK text 以外の content block は未対応")
+        parts.append(block["text"])
+    return "".join(parts)
+
+
+def normalize_request(body: Any, *, max_output_tokens: int = MAX_OUTPUT_LIMIT) -> NormalizedRequest:
+    """JSON 由来の request を検査し、engine 用の形にする。未対応・不正は RequestError。"""
+    if not isinstance(body, dict):
+        raise RequestError("BLOCK request body は JSON object が必要")
+    unknown = set(body) - TOP_FIELDS
+    if unknown:
+        raise RequestError(f"BLOCK 未対応 field: {sorted(unknown)}")
+    if body.get("model") != MODEL_NAME:
+        raise RequestError(f"BLOCK model は {MODEL_NAME} のみ")
+    raw = copy.deepcopy(body)
+    messages = _messages(raw.get("messages"))
+    tool_schemas, tool_order, tools = _tools(raw.get("tools", []))
+    choice = _tool_choice(raw.get("tool_choice", "auto" if tools else "none"), tool_order)
+    if choice == "none":
+        tool_schemas_for_template: dict[str, dict[str, Any]] = {}
+    elif isinstance(choice, dict):
+        name = choice["function"]["name"]
+        tool_schemas_for_template = {name: tool_schemas[name]}
+    else:
+        tool_schemas_for_template = tool_schemas
+    parallel = raw.get("parallel_tool_calls", True)
+    if type(parallel) is not bool:
+        raise RequestError("BLOCK parallel_tool_calls は真偽値が必要")
+    extra = raw.get("chat_template_kwargs", {})
+    if not isinstance(extra, dict):
+        raise RequestError("BLOCK chat_template_kwargs は object が必要")
+    for key, value in extra.items():
+        if not isinstance(value, (bool, int, str)):
+            raise RequestError(f"BLOCK chat_template_kwargs.{key} はスカラーが必要")
+    # enable_thinking だけが明示された時は思考の有無をそれに従わせる（effort は既定の xhigh に任せる）。
+    # effort と enable_thinking の両方が明示され、思考の有無が食い違う時だけ拒否する。
+    explicit_effort = raw.get("reasoning_effort") is not None or (
+        isinstance(raw.get("reasoning"), dict) and raw["reasoning"].get("effort") is not None)
+    effort_name, template_effort = _effort(raw)
+    if "enable_thinking" in extra:
+        wanted = bool(extra["enable_thinking"])
+        if explicit_effort and wanted != (template_effort != "non-thinking"):
+            raise RequestError("BLOCK enable_thinking と reasoning_effort が矛盾する")
+        if not explicit_effort:
+            effort_name = "xhigh" if wanted else "none"
+            template_effort = "xhigh" if wanted else "non-thinking"
+    template_kwargs: dict[str, Any] = {"enable_thinking": template_effort != "non-thinking"}
+    if template_effort != "non-thinking":
+        template_kwargs["reasoning_effort"] = template_effort
+    for key, value in extra.items():
+        if key == "reasoning_effort" and value != template_kwargs.get("reasoning_effort"):
+            raise RequestError("BLOCK chat_template_kwargs.reasoning_effort と reasoning_effort が矛盾する")
+        if key == "enable_thinking":
+            continue
+        template_kwargs[key] = value
+    sampling, seed = _sampling(raw, template_effort)
+    max_tokens = _max_tokens(raw, max_output_tokens)
+    stop = _stop(raw.get("stop"))
+    stream = raw.get("stream", False)
+    if type(stream) is not bool:
+        raise RequestError("BLOCK stream は真偽値が必要")
+    n = raw.get("n", 1)
+    if _int(n, "n") != 1:
+        raise RequestError("BLOCK n は1のみ")
+    options = raw.get("stream_options", {})
+    if not isinstance(options, dict) or set(options) - {"include_usage"}:
+        raise RequestError("BLOCK stream_options は include_usage のみ")
+    include_usage = options.get("include_usage", False)
+    if type(include_usage) is not bool:
+        raise RequestError("BLOCK include_usage は真偽値が必要")
+    if options and not stream:
+        raise RequestError("BLOCK stream_options は stream=true の時だけ指定できる")
+    for unsupported in ("response_format", "logprobs", "top_logprobs", "logit_bias", "functions", "function_call"):
+        if unsupported in raw:
+            raise RequestError(f"BLOCK {unsupported} は未対応")
+    return NormalizedRequest(
+        messages=messages,
+        tool_schemas=tool_schemas_for_template,
+        tool_order=tool_order,
+        tools_for_template=tools if choice != "none" and tools else None,
+        template_kwargs=template_kwargs,
+        effort=effort_name,
+        sampling=sampling,
+        seed=seed,
+        max_tokens=max_tokens,
+        stop=stop,
+        stream=stream,
+        include_usage=include_usage,
+        parallel_tool_calls=parallel,
+        raw_body=raw,
+    )
+
+
+def _messages(value: Any) -> list[dict[str, Any]]:
+    """role・content・tool 結果の対応を検査し、template 用に arguments を mapping へ変換する。"""
+    if not isinstance(value, list) or not value:
+        raise RequestError("BLOCK messages は非空の配列が必要")
+    pending: set[str] = set()
+    seen_calls: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for index, m in enumerate(value):
+        if not isinstance(m, dict) or m.get("role") not in ROLES:
+            raise RequestError("BLOCK message の role が不正")
+        if set(m) - MESSAGE_FIELDS - {"name"}:
+            raise RequestError(f"BLOCK message の未対応 field: {sorted(set(m) - MESSAGE_FIELDS)}")
+        if "name" in m:
+            raise RequestError("BLOCK message.name は未対応（template が描画しない）")
+        role = m["role"]
+        if role == "tool":
+            call_id = m.get("tool_call_id")
+            if call_id not in pending:
+                raise RequestError("BLOCK tool 結果の tool_call_id が直前の tool_calls と対応しない")
+            pending.remove(call_id)
+        elif pending:
+            raise RequestError("BLOCK tool_calls の結果が揃う前に別の message が来た")
+        content = _message_content(m.get("content"))
+        item: dict[str, Any] = {"role": role, "content": content}
+        if m.get("tool_calls"):
+            if role != "assistant" or not isinstance(m["tool_calls"], list):
+                raise RequestError("BLOCK tool_calls は assistant の配列だけ")
+            calls: list[dict[str, Any]] = []
+            for call in m["tool_calls"]:
+                if not isinstance(call, dict) or call.get("type") != "function" or not isinstance(call.get("id"), str):
+                    raise RequestError("BLOCK tool_call は function 型で id が必要")
+                function = call.get("function")
+                if not isinstance(function, dict) or not isinstance(function.get("name"), str) or not isinstance(function.get("arguments"), str):
+                    raise RequestError("BLOCK tool_call.function は name と arguments（文字列）が必要")
+                if call["id"] in seen_calls:
+                    raise RequestError("BLOCK tool_call.id が重複")
+                seen_calls.add(call["id"])
+                pending.add(call["id"])
+                try:
+                    arguments = json.loads(function["arguments"])
+                except json.JSONDecodeError as exc:
+                    raise RequestError(f"BLOCK tool_call.arguments が JSON でない: {exc}") from exc
+                if not isinstance(arguments, dict):
+                    raise RequestError("BLOCK tool_call.arguments は JSON object が必要")
+                calls.append({"type": "function", "function": {"name": function["name"], "arguments": arguments}})
+            item["tool_calls"] = calls
+        if role == "tool":
+            item["content"] = content
+            item["tool_call_id"] = m["tool_call_id"]
+        reasoning = m.get("reasoning_content", m.get("reasoning"))
+        if reasoning is not None:
+            if not isinstance(reasoning, str):
+                raise RequestError("BLOCK reasoning_content は文字列が必要")
+            item["reasoning_content"] = reasoning
+        out.append(item)
+        if index == len(value) - 1 and pending:
+            raise RequestError("BLOCK 最後の message の前に tool 結果が揃っていない")
+    if value[-1]["role"] not in ("user", "tool"):
+        raise RequestError("BLOCK 最後の message は user または tool が必要")
+    if pending:
+        raise RequestError("BLOCK tool 結果が不足")
+    return out
+
+
+def _tools(value: Any) -> tuple[dict[str, dict[str, Any]], tuple[str, ...], list[dict[str, Any]]]:
+    """function tool だけを受け、名前の重複と schema の形を検査する。"""
+    if not isinstance(value, list):
+        raise RequestError("BLOCK tools は配列が必要")
+    schemas: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    listed: list[dict[str, Any]] = []
+    for tool in value:
+        if not isinstance(tool, dict) or tool.get("type") != "function" or not isinstance(tool.get("function"), dict):
+            raise RequestError("BLOCK tools は function 型だけ")
+        function = tool["function"]
+        name = function.get("name")
+        if not isinstance(name, str) or not name:
+            raise RequestError("BLOCK tool 名が不正")
+        if name in schemas:
+            raise RequestError(f"BLOCK tool 名が重複: {name}")
+        parameters = function.get("parameters", {})
+        if not isinstance(parameters, dict):
+            raise RequestError("BLOCK tool.parameters は object が必要")
+        schemas[name] = parameters
+        order.append(name)
+        listed.append(tool)
+    return schemas, tuple(order), listed
+
+
+def _tool_choice(value: Any, names: tuple[str, ...]) -> str | dict[str, Any]:
+    """auto / none / required / 名指し（function）を受ける。未知の tool 名は拒否する。"""
+    if isinstance(value, dict):
+        if value.get("type") != "function" or not isinstance(value.get("function"), dict):
+            raise RequestError("BLOCK tool_choice の object は function 型が必要")
+        name = value["function"].get("name")
+        if name not in names:
+            raise RequestError(f"BLOCK tool_choice の tool 名が提示されていない: {name}")
+        return value
+    if value == "required" and not names:
+        raise RequestError("BLOCK tool_choice=required には tools が必要")
+    if value not in ("auto", "none", "required"):
+        raise RequestError("BLOCK tool_choice は auto/none/required または function 指定")
+    return str(value)
+
+
+def _effort(raw: dict[str, Any]) -> tuple[str, str]:
+    """reasoning_effort と reasoning.effort の矛盾を拒否し、語彙から (要求名, template 値) を得る。"""
+    top = raw.get("reasoning_effort")
+    reasoning = raw.get("reasoning", {})
+    if not isinstance(reasoning, dict) or set(reasoning) - {"effort"}:
+        raise RequestError("BLOCK reasoning は effort だけ指定できる")
+    nested = reasoning.get("effort")
+    if top is not None and nested is not None and top != nested:
+        raise RequestError("BLOCK reasoning_effort と reasoning.effort が矛盾する")
+    name = nested if nested is not None else top
+    if name is None:
+        name = "xhigh"
+    if not isinstance(name, str) or name not in EFFORTS:
+        raise RequestError(f"BLOCK 未対応の reasoning effort: {name!r}")
+    return name, EFFORTS[name]
+
+
+def _sampling(raw: dict[str, Any], template_effort: str) -> tuple[Sampling, int | None]:
+    """既定の Sampling() に request の明示値だけを上書きする。範囲外は拒否する。"""
+    base = Sampling()
+    temperature = _number(raw.get("temperature", base.temperature), "temperature", lo=0.0, hi=2.0)
+    top_p = _number(raw.get("top_p", base.top_p), "top_p", lo=1e-9, hi=1.0)
+    min_p = _number(raw.get("min_p", base.min_p), "min_p", lo=0.0, hi=1.0)
+    presence = _number(raw.get("presence_penalty", base.presence), "presence_penalty", lo=-2.0, hi=2.0)
+    frequency = _number(raw.get("frequency_penalty", base.frequency), "frequency_penalty", lo=-2.0, hi=2.0)
+    repetition = _number(raw.get("repetition_penalty", base.repetition), "repetition_penalty", lo=1e-9, hi=2.0)
+    top_k_raw = raw.get("top_k", base.top_k)
+    top_k = _int(top_k_raw, "top_k")
+    if top_k == -1:
+        top_k = 0
+    elif top_k < 1:
+        raise RequestError("BLOCK top_k は -1（無効）または 1 以上の整数が必要")
+    seed = raw.get("seed")
+    if seed is not None:
+        seed = _int(seed, "seed")
+    sampling = Sampling(temperature=temperature, top_p=top_p, top_k=top_k, min_p=min_p, presence=presence,
+                        frequency=frequency, repetition=repetition)
+    return sampling, seed
+
+
+def _max_tokens(raw: dict[str, Any], limit: int) -> int | None:
+    """max_tokens と max_completion_tokens は同値でなければならない。範囲外は拒否する（黙って縮めない）。"""
+    values = [raw[k] for k in ("max_tokens", "max_completion_tokens") if k in raw]
+    if not values:
+        return None
+    first = _int(values[0], "max_tokens")
+    if any(_int(v, "max_tokens") != first for v in values):
+        raise RequestError("BLOCK max_tokens と max_completion_tokens が矛盾する")
+    if not 1 <= first <= min(limit, MAX_OUTPUT_LIMIT):
+        raise RequestError(f"BLOCK max_tokens は 1〜{min(limit, MAX_OUTPUT_LIMIT)} が必要")
+    return first
+
+
+def _stop(value: Any) -> tuple[str, ...]:
+    """stop は文字列または空でない文字列の配列（最大4個）。"""
+    if value is None:
+        return ()
+    items = [value] if isinstance(value, str) else value
+    if not isinstance(items, list) or len(items) > 4 or any(not isinstance(s, str) or not s for s in items):
+        raise RequestError("BLOCK stop は非空文字列（または最大4個の配列）が必要")
+    return tuple(items)
