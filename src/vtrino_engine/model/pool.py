@@ -87,6 +87,21 @@ class TwoPhasePool:
             self.current = self.decode
         self.phase = phase
 
+    def start_turn(self, prefill: Pool, decide_decode: Callable[[np.ndarray], Pool]) -> int:
+        """新しい request（turn）の prefill pool へ切り替え、decode の決定則を差し替える。読込件数を返す。
+
+        KV を再利用する経路でも、新しい区間はこの turn の pool で計算する（決定 2026-11-10 #100）。
+        前 turn の phase・decode pool・観測 mass は引き継がない。
+        """
+        self._check(prefill)
+        count = self.loader(self.current, prefill)
+        self.loaded += count
+        self.prefill, self.current, self.decide_decode = prefill, prefill, decide_decode
+        self.decode, self.phase = None, "prefill"
+        self.mass = {"prefill": np.zeros((self.layers, self.experts), np.float64),
+                     "decode": np.zeros((self.layers, self.experts), np.float64)}
+        return count
+
     def allowed(self, layer: int) -> tuple[int, ...]:
         """現在の phase の層の許可集合。"""
         if not 0 <= layer < self.layers:
