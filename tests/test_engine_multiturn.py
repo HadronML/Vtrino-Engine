@@ -184,11 +184,10 @@ def test_effort_from_request_reaches_p2t(tokenizer: ChatTokenizer, template: Cha
     assert out.p2t.prefill_pool == _pool_of(prefill_pool(out.prompt_ids, "low", toy_params(), budget=eng.config.p2t_budget_slots))
 
 
-def _segments_expected(tokenizer: ChatTokenizer, prompt: tuple[int, ...]) -> list[int]:
-    """turn の境界（各 `<|im_start|>assistant\\n` の直後、最後の生成プロンプトを除く）。"""
-    marker = tuple(tokenizer.encode("<|im_start|>assistant\n"))
-    ends = [i + len(marker) for i in range(len(prompt) - len(marker) + 1) if prompt[i : i + len(marker)] == marker]
-    return ends[:-1]
+def _segments_expected(tokenizer: ChatTokenizer, template: ChatTemplate, messages: list[dict[str, Any]],
+                       kwargs: dict[str, Any]) -> list[int]:
+    """turn の境界: 各過去 assistant の直前までを生成プロンプト付きで描画した prompt（自前会話の prompt）の長さ。"""
+    return [len(tokenizer.encode(template.render(messages[:i], None, kwargs))) for i, m in enumerate(messages) if m["role"] == "assistant"]
 
 
 @pytest.mark.parametrize("method", ["b", "c"])
@@ -206,8 +205,8 @@ def test_history_without_cache_uses_the_chosen_pool_method(tokenizer: ChatTokeni
                        history_pool=method)
     assert out.cache.path == "new"
     budget = eng.config.p2t_budget_slots
-    ends = _segments_expected(tokenizer, out.prompt_ids)
-    assert len(ends) == 2
+    ends = _segments_expected(tokenizer, template, history, NO_THINK)
+    assert len(ends) == 2 and out.prompt_ids[: ends[1]] == tuple(tokenizer.encode(template.render(history[:3], None, NO_THINK)))
     if method == "b":
         bounds = [(0, len(out.prompt_ids))]
     else:
@@ -229,3 +228,36 @@ def test_default_history_pool_is_c_and_unknown_is_rejected(tokenizer: ChatTokeni
     eng = _engine(tokenizer, template, [[*_ids("Z"), IM_END]])
     with pytest.raises(BlockError):
         eng.generate([{"role": "user", "content": "x"}], sampling=None, max_tokens=None, stop=(), request_id="h9", history_pool="z")
+
+
+def test_history_pool_a_reproduces_the_native_conversation(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    """方式 a: KV の無い会話でも、過去 turn を自前会話と同じ手順でたどり、最後の turn の KV・P2T・pool を自前会話と一致させる。"""
+    native = _engine(tokenizer, template, [[*_ids("A"), IM_END], [*_ids("B"), IM_END], [*_ids("C"), IM_END]])
+    msgs: list[dict[str, Any]] = [{"role": "user", "content": "1"}]
+    out = native.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="n1", template_kwargs=NO_THINK)
+    for i in (2, 3):
+        msgs = [*msgs, {"role": "assistant", "content": out.content}, {"role": "user", "content": str(i)}]
+        out = native.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id=f"n{i}", template_kwargs=NO_THINK)
+    assert out.cache.path == "splice"
+
+    replay = _engine(tokenizer, template, [[*_ids("C"), IM_END]])
+    got = replay.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="r3", template_kwargs=NO_THINK, history_pool="a")
+    assert got.prompt_ids == out.prompt_ids
+    assert got.p2t.has is True and got.p2t.matched_turn_id is not None
+    assert got.p2t.prefill_pool == out.p2t.prefill_pool
+    assert got.p2t.decode_pool == out.p2t.decode_pool
+    assert got.generated == out.generated
+    # 新しい区間は最後の過去応答の後から（自前会話の splice と同じ位置）。
+    assert got.p2t.segments[-1].start == out.cache.reused_tokens
+
+
+def test_history_pool_a_blocks_when_history_cannot_match_the_native_prompt(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    """自前会話の prompt を再現できない履歴（preserve_thinking=false で過去の思考を描かない等）は、黙って b/c に代えず BLOCK。"""
+    from vtrino_engine.errors import BlockError
+
+    eng = _engine(tokenizer, template, [[*_ids("Z"), IM_END]])
+    msgs = [{"role": "user", "content": "1"}, {"role": "assistant", "content": "A", "reasoning_content": "r"},
+            {"role": "user", "content": "2"}]
+    with pytest.raises(BlockError, match="history_pool a"):
+        eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="x1", history_pool="a",
+                     template_kwargs={"enable_thinking": True, "reasoning_effort": "xhigh", "preserve_thinking": False})

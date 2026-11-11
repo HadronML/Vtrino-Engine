@@ -230,7 +230,16 @@ class Engine:
         if limit < 1:
             raise BlockError("BLOCK 出力用の残り長がない")
         executor, cache = self._prepare(prompt, spliced=spliced is not None, effort=_p2t_effort(kwargs))
-        p2t = self._begin_p2t(request_id, prompt, cache.reused_tokens, kwargs)
+        bounds = self._history_bounds(messages, tools, kwargs, prompt, strict=method == "a") if cache.path == "new" else []
+        flow_cached = cache.reused_tokens
+        if method == "a" and bounds:
+            # 方式 a: 過去 turn を自前会話と同じ手順でたどり、KV・P2T 記録を作ってから最後の turn を始める。
+            try:
+                flow_cached = self._replay_history(prompt, bounds, executor, kwargs, request_id)
+            except BaseException:
+                self._conversation = None
+                raise
+        p2t = self._begin_p2t(request_id, prompt, flow_cached, kwargs)
         flow = p2t.flow
 
         def decide(_mass: np.ndarray) -> tuple[tuple[int, ...], ...]:
@@ -256,7 +265,7 @@ class Engine:
         try:
             # 再利用した分を除く新しい区間だけを prefill。最後の位置の logits で最初の token を決める。
             segments: list[Segment] = []
-            for start, end, seg_pool in self._prefill_plan(prompt, cache, method, flow, _p2t_effort(kwargs)):
+            for start, end, seg_pool in self._prefill_plan(prompt, cache, method, flow, _p2t_effort(kwargs), bounds, flow_cached):
                 executor.pool.swap_prefill(seg_pool)
                 chunk = prompt[start:end]
                 forward_flow.begin(chunk, phase_prefill=True)
@@ -416,30 +425,92 @@ class Engine:
             return None
         return (*conv.prefix, *conv.generated, IM_END, *tail)
 
-    def _prefill_plan(self, prompt: tuple[int, ...], cache: CacheReport, method: str, flow: RequestFlow,
-                      effort: str) -> list[tuple[int, int, tuple[tuple[int, ...], ...]]]:
+    def _prefill_plan(self, prompt: tuple[int, ...], cache: CacheReport, method: str, flow: RequestFlow, effort: str,
+                      bounds: list[tuple[int, int]], flow_cached: int) -> list[tuple[int, int, tuple[tuple[int, ...], ...]]]:
         """prefill の区間と pool。KV がある（splice・prompt-prefix）なら新区間を1つ、この turn の P1s pool で。
 
-        KV が無い（new）会話: 方式 b は全体を1区間、c は turn の境界（各 `<|im_start|>assistant\n` の直後。
-        最後の生成プロンプトは除く）で区切り、区間 i はそこまでの prompt の P1s pool。最後の区間は RequestFlow の pool。
-        方式 a（自前会話の完全再現）は未実装で BLOCK する（黙って b/c に代えない）。
+        KV が無い（new）会話: 方式 b は全体を1区間。c は turn の境界（各過去 assistant の直前までの自前会話の prompt の
+        終わり）で区切り、区間 i はそこまでの prompt の P1s pool。a は過去 turn を `_replay_history` でたどり終えた後の
+        新区間だけ。最後の区間はいつも RequestFlow の pool（prompt 全体の P1s）。
         """
         final = _allowed(flow.prefill_pool)
-        if cache.path != "new" or method == "b":
-            return [(cache.reused_tokens, len(prompt), final)]
+        if cache.path != "new" or method == "b" or not bounds:
+            return [(flow_cached, len(prompt), final)]
         if method == "a":
-            raise BlockError("BLOCK history_pool a（自前会話の完全再現）は未実装")
-        marker = tuple(self.tokenizer.encode("<|im_start|>assistant\n"))
-        m = len(marker)
-        ends = [i + m for i in range(len(prompt) - m + 1) if prompt[i : i + m] == marker][:-1]
+            return [(flow_cached, len(prompt), final)]
         plan: list[tuple[int, int, tuple[tuple[int, ...], ...]]] = []
         start = 0
-        for end in ends:
+        for end, _resp_end in bounds:
             pool = _allowed(prefill_pool(prompt[:end], effort, self.params, budget=self.config.p2t_budget_slots))
             plan.append((start, end, pool))
             start = end
         plan.append((start, len(prompt), final))
         return plan
+
+    def _history_bounds(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, kwargs: dict[str, Any],
+                        prompt: tuple[int, ...], *, strict: bool) -> list[tuple[int, int]]:
+        """過去の assistant 発話ごとの (自前会話の prompt の終わり, 応答の終わり＝次の <|im_end|> の位置)。
+
+        自前会話の prompt は、その assistant の直前までを生成プロンプト付きで描画したもの。全体の prompt がそれで
+        始まらない（preserve_thinking=false で過去の思考を描かない等）なら、方式 a（strict）は BLOCK、c は
+        `<|im_start|>assistant\n` の直後を境界にする。
+        """
+        out: list[tuple[int, int]] = []
+        marker = tuple(self.tokenizer.encode("<|im_start|>assistant\n"))
+        search = 0
+        for i, m in enumerate(messages):
+            if m.get("role") != "assistant":
+                continue
+            native = self.tokenizer.encode(self.template.render(messages[:i], tools, kwargs))
+            if prompt[: len(native)] == native and len(native) >= search:
+                end = len(native)
+            elif strict:
+                raise BlockError("BLOCK history_pool a: 履歴の描画が自前会話の prompt と一致しない（preserve_thinking=false 等）")
+            else:
+                hits = [j + len(marker) for j in range(search, len(prompt) - len(marker) + 1) if prompt[j : j + len(marker)] == marker]
+                if not hits:
+                    raise BlockError("BLOCK 履歴の assistant の位置が prompt に見つからない")
+                end = hits[0]
+            try:
+                resp_end = prompt.index(IM_END, end)
+            except ValueError as exc:
+                raise BlockError("BLOCK 過去の assistant 発話の終わり（<|im_end|>）が見つからない") from exc
+            out.append((end, resp_end))
+            search = resp_end
+        return out
+
+    def _replay_history(self, prompt: tuple[int, ...], bounds: list[tuple[int, int]], executor: Executor,
+                        kwargs: dict[str, Any], request_id: str) -> int:
+        """方式 a: 過去 turn ごとに RequestFlow を作り、prompt 区間を P1s pool で prefill、応答を D1H pool で1 token ずつ
+        decode として forward し、完了時に記録を登録する（自前会話と同じ手順）。KV の長さ（最後の応答の終わり）を返す。
+
+        応答を1 token ずつ流すため、この経路の prefill は decode の速さになる（長い履歴では遅い）。
+        """
+        effort = _p2t_effort(kwargs)
+        pos = 0
+        for i, (end, resp_end) in enumerate(bounds):
+            flow = RequestFlow(f"{request_id}#history{i}", self.store, self.params, prompt=prompt[:end], effort=effort,
+                               cached_tokens=pos, expects_past=i > 0, budget=self.config.p2t_budget_slots)
+
+            def decide(_mass: np.ndarray, flow: RequestFlow = flow) -> tuple[tuple[int, ...], ...]:
+                if flow.decode_pool is None:
+                    raise BlockError("BLOCK 履歴の decode pool が決まっていない")
+                return _allowed(flow.decode_pool)
+
+            executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
+            observed = _Observed(self, flow)
+            executor.observer = observed.observe
+            chunk = prompt[pos:end]
+            observed.begin(chunk, phase_prefill=True)
+            executor.forward(chunk, phase="prefill", last_only=True)
+            observed.end()
+            for token in prompt[end:resp_end]:
+                observed.begin((token,), phase_prefill=False)
+                executor.forward((token,), phase="decode", last_only=True)
+                observed.end()
+            flow.complete(generated=np.asarray([*prompt[end:resp_end], IM_END], dtype=np.int64))
+            pos = resp_end
+        return pos
 
     def _begin_p2t(self, request_id: str, prompt: tuple[int, ...], cached: int, kwargs: dict[str, Any]) -> _P2T:
         """過去 turn の記録を引き、この request の RequestFlow を作る（記録が無ければ has=False）。"""
