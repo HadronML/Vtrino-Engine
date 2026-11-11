@@ -1,0 +1,429 @@
+"""1 request の生成経路: template → 正規化 → P2T 文脈 → prefill（KV 再利用）→ decode → 停止判定。
+
+- 会話の prefix（token 列・実行器の状態）は直前の会話 1 本ぶんだけ保持する（同時実行 1 のため）。
+- 新しい request の prompt が保持 prefix で始まれば、その KV・GDN・PLE・pool を再利用し、新しい区間だけを
+  prefill する。一致しなければ保持を捨てて全体を 1 つの pool で prefill する（決定 2026-11-10 #100）。
+- P2T の観測は実行器の observer から、forward ごとに RequestFlow へ渡す（mask 前の定義は routing_observe と同じ）。
+  完了時だけ TurnRecord を登録する（RequestFlow.complete）。
+- 停止: EOS（248044・248046）・stop 文字列・max_tokens・合計長上限。cancel・timeout は scheduler の check が例外で伝える。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Any
+
+import numpy as np
+
+from vtrino_engine.backends.base import Backend, Geometry, Sampling
+from vtrino_engine.chat.parse import Delta, StreamParser, ToolCall, stop_cut, stop_holdback
+from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, IncrementalDecoder
+from vtrino_engine.errors import BlockError
+from vtrino_engine.model.executor import Executor
+from vtrino_engine.model.pool import TwoPhasePool
+from vtrino_engine.p2t import EXPERTS, LAYERS, P2TParams, decode_pool, prefill_pool, toy_params
+from vtrino_engine.p2t.request_flow import RequestFlow
+from vtrino_engine.p2t.turn_store import TurnStore
+
+EOS_TOKENS: tuple[int, ...] = (248044, 248046)
+DEFAULT_MAX_TOTAL_TOKENS = 262_144
+DEFAULT_MAX_OUTPUT_TOKENS = 65_536
+DEFAULT_EFFORT = "xhigh"
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    """engine の設定。既定は配布の長さ（合計 262,144・出力 65,536）と P2T 予算 6,300。"""
+
+    p2t_budget_slots: int = 6300
+    turn_store_max_records: int = 64
+    max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
+    max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
+
+    def __post_init__(self) -> None:
+        """上限を検査する（正の整数・出力 ≤ 合計）。黙って縮めない。"""
+        for name in ("p2t_budget_slots", "turn_store_max_records", "max_total_tokens", "max_output_tokens"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise BlockError(f"BLOCK {name} は正の整数が必要")
+        if self.max_output_tokens > self.max_total_tokens:
+            raise BlockError("BLOCK max_output_tokens は max_total_tokens 以下が必要")
+
+
+@dataclass(frozen=True)
+class Usage:
+    """OpenAI の usage 相当。"""
+
+    prompt_tokens: int
+    completion_tokens: int
+
+    @property
+    def total_tokens(self) -> int:
+        """入力と出力の合計。"""
+        return self.prompt_tokens + self.completion_tokens
+
+
+@dataclass(frozen=True)
+class CacheReport:
+    """KV 再利用の報告（観測・検査用）。"""
+
+    reused_tokens: int
+    forwarded_tokens: int
+    discarded: bool
+
+
+@dataclass(frozen=True)
+class P2TReport:
+    """P2T 文脈の報告（観測・検査用）。"""
+
+    has: bool
+    matched_turn_id: str | None
+    prefill_forward_tokens: int
+    prefill_observed_tokens: int
+
+
+@dataclass(frozen=True)
+class GenerationResult:
+    """1 request の結果。非 stream と SSE の組立ての両方の元になる。"""
+
+    request_id: str
+    prompt_ids: tuple[int, ...]
+    generated: tuple[int, ...]
+    finish_reason: str
+    reasoning: str
+    content: str
+    calls: tuple[ToolCall, ...]
+    usage: Usage
+    cache: CacheReport
+    p2t: P2TReport
+
+
+@dataclass
+class _Conversation:
+    """直前の会話 1 本の状態。prefix は KV に forward 済みの token 列（生成の最後の EOS は含めない）。"""
+
+    prefix: tuple[int, ...]
+    executor: Executor
+    boundary: Any = None
+
+
+class _Stop(Exception):
+    """stop 文字列の一致。生成を止め、一致の手前までを本文にする。"""
+
+
+class Engine:
+    """1 request を実行する。同時実行は scheduler が 1 に制限する前提（この層は再入不可）。"""
+
+    def __init__(
+        self,
+        *,
+        backend: Backend,
+        cfg: Geometry,
+        weights: dict[str, Any],
+        experts: dict[int, dict[int, dict[str, Any]]],
+        kv_scale: dict[int, float],
+        params: P2TParams,
+        tokenizer: ChatTokenizer,
+        template: ChatTemplate,
+        config: EngineConfig,
+        chooser: Callable[[int, tuple[int, ...]], int] | None = None,
+    ) -> None:
+        """依存を受け取る。chooser は検査用の注入点（None なら backend の sample を使う）。"""
+        self.backend = backend
+        self.cfg = cfg
+        self.weights = weights
+        self.experts = experts
+        self.kv_scale = kv_scale
+        self.params = params
+        self.tokenizer = tokenizer
+        self.template = template
+        self.config = config
+        self.chooser = chooser
+        self.store = TurnStore(max_records=config.turn_store_max_records)
+        self._conversation: _Conversation | None = None
+
+    @classmethod
+    def toy(cls, *, tokenizer: ChatTokenizer, template: ChatTemplate, config: EngineConfig,
+            chooser: Callable[[int, tuple[int, ...]], int] | None = None) -> Engine:
+        """CPU 参照 backend と合成 toy 重み（48 層・512 expert、幅だけ縮小）で作る。検査専用。"""
+        from vtrino_engine.backends.reference.ops import ReferenceBackend
+
+        model = _toy_model()
+        return cls(backend=ReferenceBackend(), cfg=model.cfg, weights=model.weights, experts=model.experts,
+                   kv_scale=model.kv_scale, params=toy_params(), tokenizer=tokenizer, template=template,
+                   config=config, chooser=chooser)
+
+    def cache_conversations(self) -> int:
+        """保持している会話数（同時実行 1 のため 0 か 1）。"""
+        return 0 if self._conversation is None else 1
+
+    def generate(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        sampling: Sampling | None,
+        max_tokens: int | None,
+        stop: tuple[str, ...],
+        request_id: str,
+        tools: list[dict[str, Any]] | None = None,
+        template_kwargs: dict[str, Any] | None = None,
+        seed: int | None = None,
+        check: Callable[[], None] | None = None,
+        on_delta: Callable[[Delta], None] | None = None,
+    ) -> GenerationResult:
+        """messages から 1 request を生成する。on_delta は SSE 用の確定差分（非 stream では None）。"""
+        kwargs = template_kwargs if template_kwargs is not None else {"enable_thinking": True, "reasoning_effort": DEFAULT_EFFORT}
+        prompt = self.tokenizer.encode(self.template.render(messages, tools, kwargs))
+        if not prompt:
+            raise BlockError("BLOCK 空の prompt")
+        if len(prompt) >= self.config.max_total_tokens:
+            raise BlockError(f"BLOCK prompt（{len(prompt)} token）が合計上限 {self.config.max_total_tokens} に達する")
+        limit = min(self.config.max_output_tokens, self.config.max_total_tokens - len(prompt))
+        if max_tokens is not None:
+            limit = min(limit, max_tokens)
+        if limit < 1:
+            raise BlockError("BLOCK 出力用の残り長がない")
+        executor, cache = self._prepare(prompt)
+        p2t = self._begin_p2t(request_id, prompt, cache.reused_tokens, kwargs)
+        forward_flow = _Observed(self, p2t.flow)
+        executor.observer = forward_flow.observe
+        sampling = sampling or Sampling()
+        rng = np.random.default_rng(seed)
+        parser = StreamParser(thinking=bool(kwargs.get("enable_thinking", True)), tools=_tool_schemas(tools))
+        decoder = IncrementalDecoder(self.tokenizer)
+        acc = _Accumulator(on_delta)
+        generated: list[int] = []
+        held = ""
+        finish = "length"
+        stop_token: int | None = None
+        try:
+            # 再利用した分を除く新しい区間だけを prefill。最後の位置の logits で最初の token を決める。
+            new = prompt[cache.reused_tokens :]
+            forward_flow.begin(new, phase_prefill=True)
+            logits = executor.forward(new, phase="prefill", last_only=True).logits
+            forward_flow.end()
+            boundary = executor.snapshot()
+            for step in range(limit):
+                if check is not None:
+                    check()
+                token = self._choose(step, logits, tuple(generated), sampling, rng)
+                if token in EOS_TOKENS:
+                    finish = "stop"
+                    stop_token = token
+                    break
+                generated.append(token)
+                piece = decoder.push(token)
+                held += piece
+                try:
+                    held = self._emit(held, stop, parser, acc, final=False)
+                except _Stop:
+                    finish = "stop"
+                    break
+                if step + 1 >= limit:
+                    break
+                forward_flow.begin((token,), phase_prefill=False)
+                logits = executor.forward((token,), phase="decode", last_only=True).logits
+                forward_flow.end()
+            if finish != "stop":
+                held += decoder.flush()
+                held = self._emit(held, stop, parser, acc, final=True)
+                acc.add(parser.finish())
+        except _Stop:
+            finish = "stop"
+            acc.add(parser.finish())  # stop の一致は finish を一度だけ呼ぶ（_emit では呼ばない）
+        except BaseException:
+            self._conversation = None
+            raise
+        calls = acc.calls
+        if finish == "stop" and calls:
+            finish = "tool_calls"
+        self._commit(prompt, generated, executor, p2t, finish, request_id, stop_token, boundary)
+        return GenerationResult(
+            request_id=request_id,
+            prompt_ids=prompt,
+            generated=tuple(generated),
+            finish_reason=finish,
+            reasoning=acc.reasoning,
+            content=acc.content,
+            calls=tuple(calls),
+            usage=Usage(len(prompt), len(generated)),
+            cache=cache,
+            p2t=p2t.report,
+        )
+
+    # --- 内部 -----------------------------------------------------------------------------------
+
+    def _emit(self, held: str, stop: tuple[str, ...], parser: StreamParser, acc: _Accumulator, *, final: bool) -> str:
+        """stop を検査し、確定した文字列だけを parser へ渡す。stop 一致は _Stop を投げる。"""
+        cut = stop_cut(held, stop) if stop else None
+        if cut is not None:
+            acc.add(parser.feed(held[:cut]))
+            raise _Stop()
+        keep = 0 if final else (stop_holdback(held, stop) if stop else 0)
+        out = held[: len(held) - keep]
+        if out:
+            acc.add(parser.feed(out))
+        return held[len(held) - keep :]
+
+    def _choose(self, step: int, logits: Any, history: tuple[int, ...], sampling: Sampling, rng: np.random.Generator) -> int:
+        """次の token。注入 chooser（検査用）が優先。無ければ backend の sample（注入 uniform は seed 由来）。
+
+        実行器は最後の位置の logits を [1, V] で返す。sample は [V] の 1 次元だけを受けるため、ここで1行に絞る。
+        形が合わなければ黙って直さず例外にする。
+        """
+        if self.chooser is not None:
+            return int(self.chooser(step, history))
+        shape = tuple(getattr(logits, "shape", ()))
+        if len(shape) != 2 or shape[0] != 1:
+            raise BlockError(f"BLOCK 最後の位置の logits は [1, V] が必要: {shape}")
+        row = logits[0]
+        uniform = float(rng.random())
+        return self.backend.sample(row, sampling, history, uniform=uniform)
+
+    def _prepare(self, prompt: tuple[int, ...]) -> tuple[Executor, CacheReport]:
+        """保持 prefix が prompt の先頭に一致すれば再利用。一致しなければ捨てて新しい実行器を作る。"""
+        conv = self._conversation
+        if conv is not None and conv.prefix and len(prompt) > len(conv.prefix) and prompt[: len(conv.prefix)] == conv.prefix:
+            # 生成ぶんの KV は次 turn と一致しないので、prompt 境界の checkpoint へ戻す（位置も一致させる）。
+            conv.executor.restore(conv.boundary)
+            return conv.executor, CacheReport(len(conv.prefix), len(prompt) - len(conv.prefix), False)
+        discarded = conv is not None
+        self._conversation = None
+        pool = self._new_pool(prompt)
+        executor = Executor(self.backend, self.cfg, self.weights, self.experts, pool, self.kv_scale, identity="conversation")
+        return executor, CacheReport(0, len(prompt), discarded)
+
+    def _new_pool(self, prompt: tuple[int, ...]) -> TwoPhasePool:
+        """P1s の prefill pool を作り、decode は D1H（観測から）で決める。配分は明示 budget だけ。"""
+        budget = self.config.p2t_budget_slots
+        prefill = prefill_pool(prompt, DEFAULT_EFFORT, self.params, budget=budget)
+        allowed = tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in prefill)
+
+        def decide(mass: np.ndarray) -> tuple[tuple[int, ...], ...]:
+            history = np.zeros((LAYERS, EXPERTS), np.float64)
+            pool = decode_pool(mass, DEFAULT_EFFORT, history, False, self.params, budget=budget)
+            return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in pool)
+
+        return TwoPhasePool(prefill=allowed, decide_decode=decide, layers=LAYERS, experts=EXPERTS)
+
+    def _begin_p2t(self, request_id: str, prompt: tuple[int, ...], cached: int, kwargs: dict[str, Any]) -> _P2T:
+        """過去 turn の記録を引き、この request の RequestFlow を作る（記録が無ければ has=False）。"""
+        effort = DEFAULT_EFFORT if kwargs.get("enable_thinking", True) else "non-thinking"
+        cached_for_flow = min(cached, len(prompt) - 1)
+        flow = RequestFlow(
+            request_id,
+            self.store,
+            self.params,
+            prompt=prompt,
+            effort=effort,
+            cached_tokens=cached_for_flow,
+            expects_past=cached > 0,
+            budget=self.config.p2t_budget_slots,
+        )
+        report = P2TReport(flow.has, flow.lookup.matched_turn_id, len(prompt) - cached_for_flow, flow._prefill_observed_tokens)
+        return _P2T(flow, report)
+
+    def _commit(self, prompt: tuple[int, ...], generated: list[int], executor: Executor, p2t: _P2T, finish: str,
+                request_id: str, stop_token: int | None, boundary: Any) -> None:
+        """完了時に会話の prefix を保持し、P2T の記録を登録する。
+
+        次 turn の template 描画は、この turn の assistant を再描画する（生成の `<think>` 形とは一致しない場合がある）。
+        よって KV の再利用は prompt の verbatim 一致だけで行う。P2T の記録も同じ prompt を prefix として登録する。
+        生成列（stop_token を含む）は RequestFlow.complete の契約に合わせて記録する。
+        """
+        del request_id, finish
+        self._conversation = _Conversation(prefix=tuple(prompt), executor=executor, boundary=boundary)
+        if not generated:
+            p2t.flow.fail("空の生成")
+            return
+        recorded = list(generated) + ([stop_token] if stop_token is not None else [])
+        p2t.flow.complete(generated=np.asarray(recorded, dtype=np.int64))
+
+
+class _Observed:
+    """実行器の observer を RequestFlow へ橋渡しする。forward の境界と層の順序を検査する。"""
+
+    def __init__(self, engine: Engine, flow: RequestFlow) -> None:
+        """対象の flow を持つ。"""
+        self._engine = engine
+        self._flow = flow
+        self._pending: tuple[tuple[int, ...] | None, bool] | None = None
+
+    def begin(self, tokens: tuple[int, ...], *, phase_prefill: bool) -> None:
+        """forward の前に RequestFlow へ forward の開始を伝える。"""
+        n = len(tokens)
+        if phase_prefill:
+            start = self._flow._cached_tokens + self._flow._prefill_seen
+            self._flow.begin_forward(n, token_positions=tuple(range(start, start + n)))
+        else:
+            self._flow.begin_forward(n, tokens)
+
+    def observe(self, layer: int, logits: Any) -> None:
+        """実行器の mask 前 logits を RequestFlow へ渡す（層ごと）。BF16 は FP32 へ戻してから numpy にする。"""
+        self._flow.observe_layer(layer, _to_numpy_fp32(logits))
+
+    def end(self) -> None:
+        """forward の終わりに観測を閉じる。"""
+        self._flow.end_forward()
+
+
+@dataclass
+class _P2T:
+    """1 request の P2T 状態（flow と報告）。"""
+
+    flow: RequestFlow
+    report: P2TReport
+
+
+class _Accumulator:
+    """確定差分（reasoning・content・calls）を積み、必要なら SSE 用に通知する。"""
+
+    def __init__(self, on_delta: Callable[[Delta], None] | None) -> None:
+        """空から始める。"""
+        self._on_delta = on_delta
+        self.reasoning = ""
+        self.content = ""
+        self.calls: list[ToolCall] = []
+
+    def add(self, delta: Delta) -> None:
+        """差分を加え、通知する。"""
+        if not (delta.reasoning or delta.content or delta.calls):
+            return
+        self.reasoning += delta.reasoning
+        self.content += delta.content
+        self.calls.extend(delta.calls)
+        if self._on_delta is not None:
+            self._on_delta(delta)
+
+
+def _to_numpy_fp32(value: Any) -> np.ndarray:
+    """CPU の tensor（BF16 を含む）を FP32 の numpy にする。P2T の観測はこの精度で十分（mass は FP64 で集計）。"""
+    to_float = getattr(value, "float", None)
+    if callable(to_float):
+        return np.asarray(to_float().numpy(), dtype=np.float32)
+    return np.asarray(value, dtype=np.float32)
+
+
+def _tool_schemas(tools: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]] | None:
+    """提示された tool の schema（名前→parameters）。tool 無しは None（tool 解析を行わない）。"""
+    if not tools:
+        return None
+    return {t["function"]["name"]: t["function"].get("parameters", {}) for t in tools}
+
+
+@lru_cache(maxsize=1)
+def _toy_model() -> Any:
+    """合成重みは seed 固定で決定的・読取り専用。プロセス内で1回だけ作る（検査の時間を抑える）。"""
+    from vtrino_engine.backends.reference.synthetic import synthetic_model
+
+    return synthetic_model(toy_geometry())
+
+
+def toy_geometry() -> Geometry:
+    """48 層・512 expert（P2T の寸法と一致）。隠れ幅・語彙だけを縮める。検査専用。"""
+    return Geometry(layers=48, hidden=16, lowrank=8, experts=512, top_k=10, intermediate=16, shared_intermediate=16,
+                    vocab=248320, key_heads=1, value_heads=2, key_dim=8, value_dim=8, query_heads=2, kv_heads=1,
+                    head_dim=16, rotary_dim=4, index_heads=2, index_dim=8, block_budget=2, ple_dim=16,
+                    heads_per_ngram=1, ngram_base=13, vocab_divisor=8, eos=248044, max_tokens=262144)
