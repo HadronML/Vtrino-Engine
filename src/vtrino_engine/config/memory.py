@@ -145,14 +145,12 @@ class Geometry:
         return self.qsa_layers * self.indexer_head_dim * 2 * (blocks + self.indexer_compress_ratio - 1)
 
     @property
-    def embedding_head_bytes(self) -> int:
-        """CPU へ置く embedding（BF16）と lm_head（最終形式は FP8＋F32 scale）の bytes。
+    def embedding_bytes(self) -> int:
+        """CPU へ置く embedding（BF16）の bytes。1 token あたり 1 行しか読まないため CPU に置く。
 
-        最終形式の lm_head は dense FP8 変種（2026-11-11）。scale は ModelOpt 形の F32（4 byte/block）。
+        lm_head（最終形式は FP8＋F32 scale、毎 token 全体を読む）は decode 速度のため GPU 側の non_routed に含める（2026-11-11）。
         """
-        embed = 2 * self.vocab_size * self.hidden
-        head = self.vocab_size * self.hidden + 4 * -(-self.vocab_size // 128) * -(-self.hidden // 128)
-        return embed + head
+        return 2 * self.vocab_size * self.hidden
 
     def gdn_state_bytes_per_request(self) -> int:
         """GDN 1 request の状態: recurrent FP32 ＋ conv（conv_kernel−1 の BF16、仮定）。"""
@@ -407,8 +405,8 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo)
     if apple:
         add("non_routed", "gpu", g.non_routed_bytes())
     else:
-        add("embedding_head", "cpu", g.embedding_head_bytes)
-        add("non_routed", "gpu", g.non_routed_bytes() - g.embedding_head_bytes)
+        add("embedding", "cpu", g.embedding_bytes)
+        add("non_routed", "gpu", g.non_routed_bytes() - g.embedding_bytes)
     pool_place: Literal["gpu", "cpu"] = "gpu" if s.prompt_pool in ("streamed", "gpu") else "cpu"
     add("prompt_pool", pool_place, resident)
     add("expert_cache", "gpu", s.pool_gpu_cache_bytes)

@@ -44,8 +44,10 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     plan = compute_plan(s, g, target_hardware("nvidia-32gb-8gb"))
     items = {i.name: i for i in plan.items}
     assert g.expert_nvfp4_bytes == 2764812
-    assert items["embedding_head"].bytes == 2 * 248320 * 2560 + 248320 * 2560 + 4 * -(-248320 // 128) * -(-2560 // 128)
-    assert items["non_routed"].bytes == g.non_routed_bytes() - items["embedding_head"].bytes
+    # embedding（BF16、1 token 1 行しか読まない）だけ CPU。lm_head（FP8、毎 token 全体を読む）は GPU（2026-11-11）。
+    assert "embedding_head" not in items
+    assert items["embedding"].bytes == 2 * 248320 * 2560 and items["embedding"].location == "cpu"
+    assert items["non_routed"].bytes == g.non_routed_bytes() - items["embedding"].bytes
     assert items["prompt_pool"].bytes == 6300 * g.expert_nvfp4_bytes
     assert items["prompt_pool"].location == "cpu"
     assert items["expert_cache"].location == "gpu"
@@ -53,10 +55,10 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     assert items["kv"].bytes == 262144 * 9696
     assert items["kv"].location == "cpu"
     assert items["kv_indexer"].bytes >= 262144 * 768
-    # 固定値は最終形式（QKV FP8・dense 変種3成分）の non_routed に基づく。旧値（CPU 28.957/GPU 7.421）からの差は
-    # GPU の non_routed（embedding 除く）−1.998 GiB と CPU の embedding_head（lm_head FP8 化）−0.592 GiB だけで説明できる。
-    assert sum(i.bytes for i in plan.items if i.location == "cpu") / GiB == pytest.approx(28.3655, abs=.002)
-    assert sum(i.bytes for i in plan.items if i.location == "gpu") / GiB == pytest.approx(5.4232, abs=.002)
+    # 固定値は最終形式（QKV FP8・dense 変種3成分）の non_routed に基づく。lm_head（FP8＋F32 scale、0.5922 GiB）を
+    # GPU へ移したので、第4段の値（CPU 28.3655/GPU 5.4232）から CPU −0.5922・GPU +0.5922 だけ動く。
+    assert sum(i.bytes for i in plan.items if i.location == "cpu") / GiB == pytest.approx(27.7733, abs=.002)
+    assert sum(i.bytes for i in plan.items if i.location == "gpu") / GiB == pytest.approx(6.0154, abs=.002)
     assert all(i.alias_of is None for i in plan.items)
     require_fits(plan)
 
