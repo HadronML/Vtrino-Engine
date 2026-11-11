@@ -1,0 +1,184 @@
+"""複数 turn: 直前の発話が engine の生成と完全一致する時だけ、生成 token 列をそのまま次 turn の prompt に使う（決定 2026-11-11「C」）。
+
+一致時は KV を生成の終わりまで再利用し、P2T の記録 prefix（prompt＋生成）とも一致して前 turn を引く。
+不一致（本文・reasoning・tool 引数の変更、preserve_thinking=false、template 設定の違い）は template の再描画を使う。
+toy 合成重み（48 層・512 expert）と byte tokenizer。decode は注入 chooser で決める。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer
+from vtrino_engine.engine import Engine, EngineConfig
+
+TEMPLATE = Path(__file__).parent / "fixtures" / "chat" / "chat_template.jinja"
+IM_END = 248046
+THINK_END = 248069
+TOOL_CALL = 248058
+TOOL_CALL_END = 248059
+NO_THINK = {"enable_thinking": False}
+
+
+@pytest.fixture(scope="module")
+def tokenizer(byte_tokenizer: ChatTokenizer) -> ChatTokenizer:
+    return byte_tokenizer
+
+
+@pytest.fixture(scope="module")
+def template() -> ChatTemplate:
+    return ChatTemplate(TEMPLATE.read_text(encoding="utf-8"))
+
+
+def _engine(tokenizer: ChatTokenizer, template: ChatTemplate, turns: list[list[int]]) -> Engine:
+    """turn ごとの token 列を順に返す chooser。各 turn の step 0 で次の列へ進む。"""
+    state = {"turn": -1}
+
+    def choose(step: int, _history: tuple[int, ...]) -> int:
+        if step == 0:
+            state["turn"] += 1
+        seq = turns[state["turn"]]
+        return seq[min(step, len(seq) - 1)]
+
+    cfg = EngineConfig(p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=8192, max_output_tokens=64)
+    return Engine.toy(tokenizer=tokenizer, template=template, config=cfg, chooser=choose)
+
+
+def _ids(text: str) -> list[int]:
+    return list(text.encode("utf-8"))
+
+
+def _turn2(first: list[dict[str, Any]], assistant: dict[str, Any], user: str = "二問目") -> list[dict[str, Any]]:
+    return [*first, assistant, {"role": "user", "content": user}]
+
+
+def test_exact_echo_splices_generated_tokens_and_reuses_kv_to_the_end(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    eng = _engine(tokenizer, template, [[*_ids("AB"), IM_END], [*_ids("C"), IM_END]])
+    msgs = [{"role": "user", "content": "一問目"}]
+    first = eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="t1", template_kwargs=NO_THINK)
+    assert first.content == "AB" and first.finish_reason == "stop"
+    second = eng.generate(_turn2(msgs, {"role": "assistant", "content": "AB"}), sampling=None, max_tokens=None, stop=(),
+                          request_id="t2", template_kwargs=NO_THINK)
+    head = first.prompt_ids + first.generated
+    assert second.cache.path == "splice"
+    assert second.prompt_ids[: len(head) + 1] == (*head, IM_END)
+    assert second.cache.reused_tokens == len(head)
+    assert second.cache.forwarded_tokens == len(second.prompt_ids) - len(head)
+    # template で描画した全体の末尾（新しい user turn 以降）と、つないだ prompt の末尾が一致する。
+    rendered = tokenizer.encode(template.render(_turn2(msgs, {"role": "assistant", "content": "AB"}), None, NO_THINK))
+    tail = second.prompt_ids[len(head) + 1 :]
+    assert rendered[len(rendered) - len(tail) :] == tail
+    # P2T は前 turn の記録（prefix = prompt＋生成）を引く。
+    assert second.p2t.has is True and second.p2t.matched_turn_id == "t1"
+
+
+def test_reasoning_must_be_echoed_exactly(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    turn1 = [*_ids("xy"), THINK_END, *_ids("\n\nZ"), IM_END]
+    msgs = [{"role": "user", "content": "考えて"}]
+    eng = _engine(tokenizer, template, [turn1, [*_ids("ok"), IM_END]])
+    first = eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="r1")
+    assert first.reasoning and first.content
+    echo = {"role": "assistant", "content": first.content, "reasoning_content": first.reasoning}
+    second = eng.generate(_turn2(msgs, echo), sampling=None, max_tokens=None, stop=(), request_id="r2")
+    assert second.cache.path == "splice" and second.p2t.matched_turn_id == "r1"
+
+    eng = _engine(tokenizer, template, [turn1, [*_ids("ok"), IM_END]])
+    first = eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="r3")
+    dropped = {"role": "assistant", "content": first.content}  # reasoning を返さない client
+    second = eng.generate(_turn2(msgs, dropped), sampling=None, max_tokens=None, stop=(), request_id="r4")
+    assert second.cache.path != "splice" and second.p2t.has is False
+
+
+@pytest.mark.parametrize("change", ["content", "kwargs", "preserve_false"])
+def test_mismatch_uses_rendered_prompt(tokenizer: ChatTokenizer, template: ChatTemplate, change: str) -> None:
+    eng = _engine(tokenizer, template, [[*_ids("AB"), IM_END], [*_ids("C"), IM_END]])
+    msgs = [{"role": "user", "content": "一問目"}]
+    eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="m1", template_kwargs=NO_THINK)
+    # 先頭から違う本文（"AB" で始まる本文なら、描画した prompt も記録 prefix で始まり P2T が引けるのは正しい）
+    assistant = {"role": "assistant", "content": "XY" if change == "content" else "AB"}
+    kwargs: dict[str, Any] = dict(NO_THINK)
+    if change == "kwargs":
+        kwargs = {"enable_thinking": True, "reasoning_effort": "low"}
+    if change == "preserve_false":
+        kwargs["preserve_thinking"] = False
+    second = eng.generate(_turn2(msgs, assistant), sampling=None, max_tokens=None, stop=(), request_id="m2", template_kwargs=kwargs)
+    assert second.cache.path != "splice"
+    assert second.prompt_ids == tokenizer.encode(template.render(_turn2(msgs, assistant), None, kwargs))
+    assert second.p2t.has is False
+
+
+def test_tool_call_echo_splices(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    tools = [{"type": "function", "function": {"name": "get", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}}]
+    call = [TOOL_CALL, *_ids("\n<function=get>\n<parameter=q>\nabc\n</parameter>\n</function>\n"), TOOL_CALL_END]
+    eng = _engine(tokenizer, template, [[*call, IM_END], [*_ids("done"), IM_END]])
+    msgs = [{"role": "user", "content": "調べて"}]
+    first = eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="k1", tools=tools, template_kwargs=NO_THINK)
+    assert first.finish_reason == "tool_calls" and first.calls[0].name == "get"
+    args = json.loads(first.calls[0].arguments)
+    assistant = {"role": "assistant", "content": first.content,
+                 "tool_calls": [{"type": "function", "function": {"name": "get", "arguments": args}}]}
+    turn2 = [*msgs, assistant, {"role": "tool", "content": "結果", "tool_call_id": "call_0"}]
+    second = eng.generate(turn2, sampling=None, max_tokens=None, stop=(), request_id="k2", tools=tools, template_kwargs=NO_THINK)
+    assert second.cache.path == "splice" and second.p2t.matched_turn_id == "k1"
+    changed = [*msgs, {**assistant, "tool_calls": [{"type": "function", "function": {"name": "get", "arguments": {"q": "x"}}}]},
+               turn2[-1]]
+    eng = _engine(tokenizer, template, [[*call, IM_END], [*_ids("done"), IM_END]])
+    eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="k3", tools=tools, template_kwargs=NO_THINK)
+    third = eng.generate(changed, sampling=None, max_tokens=None, stop=(), request_id="k4", tools=tools, template_kwargs=NO_THINK)
+    assert third.cache.path != "splice"
+
+
+def test_three_turns_chain_splices_each_time(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    eng = _engine(tokenizer, template, [[*_ids("A"), IM_END], [*_ids("B"), IM_END], [*_ids("C"), IM_END]])
+    msgs: list[dict[str, Any]] = [{"role": "user", "content": "1"}]
+    out = eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="c1", template_kwargs=NO_THINK)
+    for i, rid in ((2, "c2"), (3, "c3")):
+        msgs = [*msgs, {"role": "assistant", "content": out.content}, {"role": "user", "content": str(i)}]
+        prev = out
+        out = eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id=rid, template_kwargs=NO_THINK)
+        assert out.cache.path == "splice"
+        assert out.cache.reused_tokens == len(prev.prompt_ids) + len(prev.generated)
+        assert out.p2t.matched_turn_id == prev.request_id
+
+
+def _pool_of(rows: Any) -> tuple[tuple[int, ...], ...]:
+    import numpy as np
+
+    return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in rows)
+
+
+@pytest.mark.parametrize("path", ["splice", "prompt-prefix", "new"])
+def test_each_turn_uses_its_own_p2t_pools(tokenizer: ChatTokenizer, template: ChatTemplate, path: str) -> None:
+    """どの経路でも、新しい区間はこの turn の P1s pool、decode は RequestFlow の D1H pool で計算する（決定 #100）。
+
+    以前は KV 再利用の経路で前 turn の decode pool のまま prefill し、decode pool も1回目のまま固定だった。
+    実行器の pool も RequestFlow の pool（履歴・effort を使う）ではなく別に作った pool だった。
+    """
+    from vtrino_engine.p2t import prefill_pool, toy_params
+
+    eng = _engine(tokenizer, template, [[*_ids("AB"), IM_END], [*_ids("C"), IM_END]])
+    msgs = [{"role": "user", "content": "一問目"}]
+    eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="p1", template_kwargs=NO_THINK)
+    content = {"splice": "AB", "prompt-prefix": "XY", "new": "AB"}[path]
+    turn2 = _turn2(msgs, {"role": "assistant", "content": content})
+    if path == "new":
+        turn2 = [{"role": "user", "content": "別の会話"}]
+    second = eng.generate(turn2, sampling=None, max_tokens=None, stop=(), request_id="p2", template_kwargs=NO_THINK)
+    assert second.cache.path == path
+    expected = _pool_of(prefill_pool(second.prompt_ids, "non-thinking", toy_params(), budget=eng.config.p2t_budget_slots))
+    assert second.p2t.prefill_pool == expected
+    assert second.p2t.decode_pool is not None and second.p2t.decode_pool == second.p2t.flow_decode_pool
+
+
+def test_effort_from_request_reaches_p2t(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    """P2T の effort は request の reasoning_effort（思考なしは non-thinking）。以前は常に xhigh だった。"""
+    from vtrino_engine.p2t import prefill_pool, toy_params
+
+    eng = _engine(tokenizer, template, [[*_ids("A"), IM_END]])
+    kwargs = {"enable_thinking": True, "reasoning_effort": "low"}
+    out = eng.generate([{"role": "user", "content": "q"}], sampling=None, max_tokens=None, stop=(), request_id="e1", template_kwargs=kwargs)
+    assert out.p2t.prefill_pool == _pool_of(prefill_pool(out.prompt_ids, "low", toy_params(), budget=eng.config.p2t_budget_slots))

@@ -289,8 +289,8 @@ def completion_body(request_id: str, result: GenerationResult, req: NormalizedRe
         "choices": [{"index": 0, "message": message, "finish_reason": result.finish_reason}],
         "usage": {"prompt_tokens": result.usage.prompt_tokens, "completion_tokens": result.usage.completion_tokens,
                   "total_tokens": result.usage.total_tokens},
-        "x_vtrino": {"kv_reused_tokens": result.cache.reused_tokens, "p2t_matched_turn": result.p2t.matched_turn_id,
-                     "p2t_has_history": result.p2t.has},
+        "x_vtrino": {"kv_reused_tokens": result.cache.reused_tokens, "kv_path": result.cache.path,
+                     "p2t_matched_turn": result.p2t.matched_turn_id, "p2t_has_history": result.p2t.has},
     }
 
 

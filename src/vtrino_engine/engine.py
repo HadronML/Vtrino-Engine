@@ -1,8 +1,11 @@
 """1 request の生成経路: template → 正規化 → P2T 文脈 → prefill（KV 再利用）→ decode → 停止判定。
 
 - 会話の prefix（token 列・実行器の状態）は直前の会話 1 本ぶんだけ保持する（同時実行 1 のため）。
-- 新しい request の prompt が保持 prefix で始まれば、その KV・GDN・PLE・pool を再利用し、新しい区間だけを
-  prefill する。一致しなければ保持を捨てて全体を 1 つの pool で prefill する（決定 2026-11-10 #100）。
+- 次 turn の直前の assistant 発話（本文・reasoning・tool_calls）と template の設定が engine の生成と完全一致し、
+  前 turn が `<|im_end|>` で終わっていれば、その発話部分は再描画せず生成 token 列のまま使う（決定 2026-11-11「C」、
+  経路 `splice`）。KV は生成の終わりまで再利用し、P2T の記録 prefix（prompt＋生成）とも一致して前 turn を引く。
+- 一致しなければ template の再描画を使う。その prompt が前 turn の prompt で始まれば prompt 境界まで再利用し
+  （経路 `prompt-prefix`）、それも無ければ保持を捨てて全体を新しい pool で prefill する（経路 `new`）。
 - P2T の観測は実行器の observer から、forward ごとに RequestFlow へ渡す（mask 前の定義は routing_observe と同じ）。
   完了時だけ TurnRecord を登録する（RequestFlow.complete）。
 - 停止: EOS（248044・248046）・stop 文字列・max_tokens・合計長上限。cancel・timeout は scheduler の check が例外で伝える。
@@ -10,8 +13,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any
 
@@ -23,11 +27,12 @@ from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, Incremental
 from vtrino_engine.errors import BlockError
 from vtrino_engine.model.executor import Executor
 from vtrino_engine.model.pool import TwoPhasePool
-from vtrino_engine.p2t import EXPERTS, LAYERS, P2TParams, decode_pool, prefill_pool, toy_params
+from vtrino_engine.p2t import EFFORTS, EXPERTS, LAYERS, P2TParams, decode_pool, prefill_pool, toy_params
 from vtrino_engine.p2t.request_flow import RequestFlow
 from vtrino_engine.p2t.turn_store import TurnStore
 
 EOS_TOKENS: tuple[int, ...] = (248044, 248046)
+IM_END = 248046
 DEFAULT_MAX_TOTAL_TOKENS = 262_144
 DEFAULT_MAX_OUTPUT_TOKENS = 65_536
 DEFAULT_EFFORT = "xhigh"
@@ -72,16 +77,21 @@ class CacheReport:
     reused_tokens: int
     forwarded_tokens: int
     discarded: bool
+    path: str = "new"  # "splice"（生成 token 列をそのまま使う）・"prompt-prefix"・"new"
 
 
 @dataclass(frozen=True)
 class P2TReport:
-    """P2T 文脈の報告（観測・検査用）。"""
+    """P2T 文脈の報告（観測・検査用）。pool は層ごとの許可 expert ID（実行器が実際に使ったもの）。"""
 
     has: bool
     matched_turn_id: str | None
     prefill_forward_tokens: int
     prefill_observed_tokens: int
+    prefill_pool: tuple[tuple[int, ...], ...] = ()
+    decode_pool: tuple[tuple[int, ...], ...] | None = None
+    flow_decode_pool: tuple[tuple[int, ...], ...] | None = None
+    loaded_experts: int = 0
 
 
 @dataclass(frozen=True)
@@ -102,11 +112,25 @@ class GenerationResult:
 
 @dataclass
 class _Conversation:
-    """直前の会話 1 本の状態。prefix は KV に forward 済みの token 列（生成の最後の EOS は含めない）。"""
+    """直前の会話 1 本の状態。
+
+    - prefix: 前 turn の prompt（境界 checkpoint `boundary` の位置）。
+    - generated: 前 turn で forward 済みの生成 token（実行器は生成の終わりの状態にある）。
+    - stop_token: 前 turn の終端 token（`<|im_end|>` の時だけ splice できる）。
+    - messages・tools・kwargs・reasoning・content・calls: 次 turn の発話と照合するための前 turn の入力と出力。
+    """
 
     prefix: tuple[int, ...]
     executor: Executor
     boundary: Any = None
+    generated: tuple[int, ...] = ()
+    stop_token: int | None = None
+    messages: list[dict[str, Any]] | None = None
+    tools: list[dict[str, Any]] | None = None
+    kwargs: dict[str, Any] | None = None
+    reasoning: str = ""
+    content: str = ""
+    calls: tuple[tuple[str, Any], ...] = ()
 
 
 class _Stop(Exception):
@@ -175,7 +199,9 @@ class Engine:
     ) -> GenerationResult:
         """messages から 1 request を生成する。on_delta は SSE 用の確定差分（非 stream では None）。"""
         kwargs = template_kwargs if template_kwargs is not None else {"enable_thinking": True, "reasoning_effort": DEFAULT_EFFORT}
-        prompt = self.tokenizer.encode(self.template.render(messages, tools, kwargs))
+        rendered = self.tokenizer.encode(self.template.render(messages, tools, kwargs))
+        spliced = self._splice(messages, tools, kwargs, rendered)
+        prompt = rendered if spliced is None else spliced
         if not prompt:
             raise BlockError("BLOCK 空の prompt")
         if len(prompt) >= self.config.max_total_tokens:
@@ -185,8 +211,19 @@ class Engine:
             limit = min(limit, max_tokens)
         if limit < 1:
             raise BlockError("BLOCK 出力用の残り長がない")
-        executor, cache = self._prepare(prompt)
+        executor, cache = self._prepare(prompt, spliced=spliced is not None, effort=_p2t_effort(kwargs))
         p2t = self._begin_p2t(request_id, prompt, cache.reused_tokens, kwargs)
+        flow = p2t.flow
+
+        def decide(_mass: np.ndarray) -> tuple[tuple[int, ...], ...]:
+            # RequestFlow が prefill の観測と過去 turn の鎖から D1H で決めた pool をそのまま使う。
+            if flow.decode_pool is None:
+                raise BlockError("BLOCK decode の前に RequestFlow の decode pool が決まっていない")
+            return _allowed(flow.decode_pool)
+
+        loaded_before = executor.pool.loaded
+        loaded = executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
+        loaded_before += loaded
         forward_flow = _Observed(self, p2t.flow)
         executor.observer = forward_flow.observe
         sampling = sampling or Sampling()
@@ -240,6 +277,13 @@ class Engine:
         if finish == "stop" and calls:
             finish = "tool_calls"
         self._commit(prompt, generated, executor, p2t, finish, request_id, stop_token, boundary)
+        if self._conversation is not None:
+            conv = self._conversation
+            conv.messages = [dict(m) for m in messages]
+            conv.tools = tools
+            conv.kwargs = dict(kwargs)
+            conv.reasoning, conv.content = acc.reasoning, acc.content
+            conv.calls = tuple((c.name, json.loads(c.arguments)) for c in calls)
         return GenerationResult(
             request_id=request_id,
             prompt_ids=prompt,
@@ -250,7 +294,9 @@ class Engine:
             calls=tuple(calls),
             usage=Usage(len(prompt), len(generated)),
             cache=cache,
-            p2t=p2t.report,
+            p2t=replace(p2t.report, prefill_pool=executor.pool.prefill, decode_pool=executor.pool.decode,
+                        flow_decode_pool=None if flow.decode_pool is None else _allowed(flow.decode_pool),
+                        loaded_experts=loaded + (executor.pool.loaded - loaded_before)),
         )
 
     # --- 内部 -----------------------------------------------------------------------------------
@@ -282,35 +328,74 @@ class Engine:
         uniform = float(rng.random())
         return self.backend.sample(row, sampling, history, uniform=uniform)
 
-    def _prepare(self, prompt: tuple[int, ...]) -> tuple[Executor, CacheReport]:
-        """保持 prefix が prompt の先頭に一致すれば再利用。一致しなければ捨てて新しい実行器を作る。"""
+    def _prepare(self, prompt: tuple[int, ...], *, spliced: bool = False, effort: str = DEFAULT_EFFORT) -> tuple[Executor, CacheReport]:
+        """splice なら生成の終わりの状態をそのまま使う。保持 prompt が先頭に一致すれば prompt 境界まで再利用。
+
+        どちらでもなければ保持を捨てて新しい実行器を作る。
+        """
         conv = self._conversation
+        if spliced:
+            assert conv is not None  # _splice が一致を確かめた時だけ真
+            head = len(conv.prefix) + len(conv.generated)
+            return conv.executor, CacheReport(head, len(prompt) - head, False, "splice")
         if conv is not None and conv.prefix and len(prompt) > len(conv.prefix) and prompt[: len(conv.prefix)] == conv.prefix:
-            # 生成ぶんの KV は次 turn と一致しないので、prompt 境界の checkpoint へ戻す（位置も一致させる）。
+            # 再描画した生成ぶんは生成 token と一致しないので、prompt 境界の checkpoint へ戻す（位置も一致させる）。
             conv.executor.restore(conv.boundary)
-            return conv.executor, CacheReport(len(conv.prefix), len(prompt) - len(conv.prefix), False)
+            return conv.executor, CacheReport(len(conv.prefix), len(prompt) - len(conv.prefix), False, "prompt-prefix")
         discarded = conv is not None
         self._conversation = None
-        pool = self._new_pool(prompt)
+        pool = self._new_pool(prompt, effort)
         executor = Executor(self.backend, self.cfg, self.weights, self.experts, pool, self.kv_scale, identity="conversation")
         return executor, CacheReport(0, len(prompt), discarded)
 
-    def _new_pool(self, prompt: tuple[int, ...]) -> TwoPhasePool:
-        """P1s の prefill pool を作り、decode は D1H（観測から）で決める。配分は明示 budget だけ。"""
+    def _new_pool(self, prompt: tuple[int, ...], effort: str) -> TwoPhasePool:
+        """P1s の prefill pool で新しい実行器の pool を作る（request の effort）。decode の決定則は start_turn で差し替える。"""
         budget = self.config.p2t_budget_slots
-        prefill = prefill_pool(prompt, DEFAULT_EFFORT, self.params, budget=budget)
+        prefill = prefill_pool(prompt, effort, self.params, budget=budget)
         allowed = tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in prefill)
 
         def decide(mass: np.ndarray) -> tuple[tuple[int, ...], ...]:
             history = np.zeros((LAYERS, EXPERTS), np.float64)
-            pool = decode_pool(mass, DEFAULT_EFFORT, history, False, self.params, budget=budget)
+            pool = decode_pool(mass, effort, history, False, self.params, budget=budget)
             return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in pool)
 
         return TwoPhasePool(prefill=allowed, decide_decode=decide, layers=LAYERS, experts=EXPERTS)
 
+    def _splice(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, kwargs: dict[str, Any],
+                rendered: tuple[int, ...]) -> tuple[int, ...] | None:
+        """直前の発話が engine の生成と完全一致する時だけ「前 prompt＋生成＋<|im_end|>＋描画の続き」を返す。
+
+        一致の条件（曖昧なら不一致）: 前 turn が `<|im_end|>` で終わった・前 turn の messages が先頭に完全一致・
+        次の message が assistant で本文・reasoning・tool_calls（名前と JSON 引数）が生成と同じ・tools と template の
+        設定が同じ・描画の続きの token 列が全体の描画の末尾と一致する。どれかが崩れれば None（再描画の経路）。
+        """
+        conv = self._conversation
+        if conv is None or conv.stop_token != IM_END or conv.messages is None or not conv.generated:
+            return None
+        n = len(conv.messages)
+        if len(messages) <= n + 1 or messages[:n] != conv.messages or tools != conv.tools or dict(kwargs) != conv.kwargs:
+            return None
+        echo = messages[n]
+        if echo.get("role") != "assistant" or set(echo) - {"role", "content", "reasoning_content", "tool_calls"}:
+            return None
+        if echo.get("content", "") != conv.content or echo.get("reasoning_content", "") != conv.reasoning:
+            return None
+        calls = tuple((c["function"]["name"], c["function"]["arguments"]) for c in echo.get("tool_calls") or ())
+        if calls != conv.calls:
+            return None
+        prefix_text = self.template.render(messages[: n + 1], tools, kwargs, add_generation_prompt=False)
+        full_text = self.template.render(messages, tools, kwargs)
+        if not prefix_text.endswith("<|im_end|>\n") or not full_text.startswith(prefix_text):
+            return None
+        tail = self.tokenizer.encode("\n" + full_text[len(prefix_text):])
+        # 続きの tokenize が全体の描画と同じ境界になること（<|im_end|> の直後から）を確かめる。
+        if len(rendered) <= len(tail) or rendered[len(rendered) - len(tail):] != tail or rendered[len(rendered) - len(tail) - 1] != IM_END:
+            return None
+        return (*conv.prefix, *conv.generated, IM_END, *tail)
+
     def _begin_p2t(self, request_id: str, prompt: tuple[int, ...], cached: int, kwargs: dict[str, Any]) -> _P2T:
         """過去 turn の記録を引き、この request の RequestFlow を作る（記録が無ければ has=False）。"""
-        effort = DEFAULT_EFFORT if kwargs.get("enable_thinking", True) else "non-thinking"
+        effort = _p2t_effort(kwargs)
         cached_for_flow = min(cached, len(prompt) - 1)
         flow = RequestFlow(
             request_id,
@@ -334,7 +419,10 @@ class Engine:
         生成列（stop_token を含む）は RequestFlow.complete の契約に合わせて記録する。
         """
         del request_id, finish
-        self._conversation = _Conversation(prefix=tuple(prompt), executor=executor, boundary=boundary)
+        # 実行器は生成の終わりの状態のまま保持する（splice で再利用）。prompt 境界は boundary で戻せる。
+        forwarded = tuple(generated) if stop_token is not None else ()
+        self._conversation = _Conversation(prefix=tuple(prompt), executor=executor, boundary=boundary,
+                                           generated=forwarded, stop_token=stop_token)
         if not generated:
             p2t.flow.fail("空の生成")
             return
@@ -396,6 +484,19 @@ class _Accumulator:
         self.calls.extend(delta.calls)
         if self._on_delta is not None:
             self._on_delta(delta)
+
+
+def _p2t_effort(kwargs: dict[str, Any]) -> str:
+    """P2T の effort: 思考ありは request の reasoning_effort（既定 xhigh）、思考なしは non-thinking。語彙外は BLOCK。"""
+    effort = str(kwargs.get("reasoning_effort", DEFAULT_EFFORT)) if kwargs.get("enable_thinking", True) else "non-thinking"
+    if effort not in EFFORTS:
+        raise BlockError(f"BLOCK P2T の effort が語彙外: {effort!r}")
+    return effort
+
+
+def _allowed(rows: np.ndarray) -> tuple[tuple[int, ...], ...]:
+    """P2T の層×expert の pool（bool）を、層ごとの許可 expert ID の tuple にする。"""
+    return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in rows)
 
 
 def _to_numpy_fp32(value: Any) -> np.ndarray:

@@ -50,10 +50,15 @@ class ChatTemplate:
         self._env.globals["raise_exception"] = _raise
         self._template = self._env.from_string(source)
 
-    def render(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, kwargs: Mapping[str, Any]) -> str:
-        """messages・tools・template の追加変数から、生成プロンプト付きで描画する。失敗は TemplateInputError。"""
+    def render(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, kwargs: Mapping[str, Any],
+               *, add_generation_prompt: bool = True) -> str:
+        """messages・tools・template の追加変数から描画する（既定は生成プロンプト付き）。失敗は TemplateInputError。
+
+        add_generation_prompt=False は、直前の assistant 発話までの描画（複数 turn の token 列のつなぎ目の検査）に使う。
+        """
         try:
-            return self._template.render(messages=messages, tools=tools, add_generation_prompt=True, **dict(kwargs))
+            return self._template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                         **dict(kwargs))
         except TemplateError as exc:
             raise TemplateInputError(f"BLOCK chat template が入力を拒否: {exc}") from exc
 

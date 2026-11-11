@@ -219,17 +219,29 @@ def test_invalid_request_is_400_with_reason(tokenizer: ChatTokenizer, template: 
 
 
 def test_multi_turn_over_http_reuses_prefix(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
-    server, addr = _serve(tokenizer, template, _text_script("A"))
+    """client が前の応答（reasoning_content を含む）をそのまま返せば splice（決定「C」）、変えれば再描画。"""
+    ids = list(b"A") + [248046]  # 通常の assistant turn は <|im_end|> で終わる（splice はこの時だけ）
+
+    def script(i: int, _: tuple[int, ...]) -> int:
+        return ids[min(i, len(ids) - 1)]
+
+    server, addr = _serve(tokenizer, template, script)
     try:
-        _post(addr, {"model": "Vtrino-V1-Flash", "messages": [{"role": "user", "content": "一問目"}]})
-        status, second = _post(addr, {"model": "Vtrino-V1-Flash", "messages": [
-            {"role": "user", "content": "一問目"}, {"role": "assistant", "content": "A"}, {"role": "user", "content": "二問目"}]})
+        user1 = {"role": "user", "content": "一問目"}
+        _, first = _post(addr, {"model": "Vtrino-V1-Flash", "messages": [user1]})
+        echo = {k: v for k, v in first["choices"][0]["message"].items() if k in ("role", "content", "reasoning_content")}
+        status, second = _post(addr, {"model": "Vtrino-V1-Flash", "messages": [user1, echo, {"role": "user", "content": "二問目"}]})
         assert status == 200
         assert second["usage"]["prompt_tokens"] > 0
-        assert second["x_vtrino"]["kv_reused_tokens"] > 0
-        # cross-turn の P2T 照合は未決定（報告参照）。現状は一致せず has=False として件数化される。
-        assert second["x_vtrino"]["p2t_matched_turn"] is None
-        assert second["x_vtrino"]["p2t_has_history"] is False
+        assert second["x_vtrino"]["kv_path"] == "splice"
+        assert second["x_vtrino"]["kv_reused_tokens"] == first["usage"]["prompt_tokens"] + first["usage"]["completion_tokens"]
+        assert second["x_vtrino"]["p2t_matched_turn"] == first["id"]
+        assert second["x_vtrino"]["p2t_has_history"] is True
+        edited = {**echo, "content": "別の答え"}
+        status, third = _post(addr, {"model": "Vtrino-V1-Flash", "messages": [
+            user1, echo, {"role": "user", "content": "二問目"}, edited, {"role": "user", "content": "三問目"}]})
+        assert status == 200
+        assert third["x_vtrino"]["kv_path"] != "splice"
     finally:
         server.shutdown()
         server.server_close()
