@@ -15,7 +15,7 @@ prefill と decode は同じ手順（token 数だけが違う）。投機的デ�
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -57,6 +57,7 @@ class Executor:
     kv_scale: Mapping[int, float]
     identity: str
     spec_taps: tuple[int, ...] = SPEC_TAP_LAYERS
+    observer: Callable[[int, Any], None] | None = None
     state: StateHandle = field(init=False)
     position: int = field(default=0, init=False)
     observed_tokens: int = field(default=0, init=False)
@@ -112,6 +113,8 @@ class Executor:
         mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
         logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
         self.pool.observe(layer, b.observe(logits))  # mask 前の観測（許可集合の選択より前）
+        if self.observer is not None:
+            self.observer(layer, logits)  # P2T 記録用の mask 前 logits（同じ点・読取りのみ）
         route: Route = b.route(logits, self.pool.allowed(layer))
         routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
         shared = b.shared_expert(mixed_m, w, p + "mlp.")
