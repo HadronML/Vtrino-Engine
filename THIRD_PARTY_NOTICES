@@ -31,3 +31,20 @@ preadv reader・FP8変換・TP4 launcherは流用していない。共通mmap/LR
 
 本通知はコードに関するもので、Qwen由来モデル重みのライセンスとは別である。
 実行時の外部依存ライブラリはそれぞれのライセンスに従う。
+
+3. 配布エンジンの chat 出力解析（第3段）
+
+(a) mlx-lm 0.31.1 `mlx_lm/tool_parsers/qwen3_coder.py`（MIT License、Copyright © 2023 Apple Inc. の配布物。
+    当該ファイルは Copyright © 2025 Apple Inc.、Qwen3-Coder の parser（HuggingFace qwen3coder_tool_parser.py）から改変）
+出典: https://github.com/ml-explore/mlx-lm （v0.31.1）
+ライセンス: MIT（全文は mlx-lm 配布物 licenses/LICENSE）
+対象: src/vtrino_engine/chat/parse.py の tool call の XML 文法（`<tool_call>`・`<function=名>`・`<parameter=名>`、
+      前後の改行の除去、閉じタグの検査）。
+変更点: 値の型変換は schema の型で行い、schema に無い引数・型に合わない値は明示エラーにする。
+        mlx-lm の ast.literal_eval による推測は採らない。逐次（token 境界をまたぐ差分）解析と、stop 文字列の保留を追加した。
+
+(b) vLLM 0.31.0 `vllm/reasoning/qwen3_reasoning_parser.py`（Apache License 2.0。全文は本リポジトリの LICENSE）
+出典: https://github.com/vllm-project/vllm/tree/v0.31.0
+Copyright contributors to the vLLM project
+対象: src/vtrino_engine/chat/parse.py の reasoning の分離規則（`</think>` までを reasoning、以降を本文）。
+      コードは写していない（規則のみ）。区切りの改行の扱いは配布 chat template の出力形に合わせて独立に実装した。

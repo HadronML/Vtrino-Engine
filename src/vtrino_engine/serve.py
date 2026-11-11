@@ -1,0 +1,41 @@
+"""`vtrino serve --toy` の起動経路。検査用の合成モデル（48層・512 expert）と合成 byte tokenizer で engine を作り、HTTP を開く。
+
+実重み・実 tokenizer は範囲外（配布の tokenizer.json は読込口だけ契約として置く）。よって起動時に
+「合成 tokenizer を使う」ことを標準エラーへ明示し、黙って本番経路を装わない。
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, build_byte_tokenizer
+from vtrino_engine.engine import Engine, EngineConfig
+from vtrino_engine.server.app import ServerConfig, make_server
+
+CHAT_TEMPLATE = Path(__file__).parent / "chat" / "assets" / "chat_template.jinja"
+
+
+def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float) -> int:
+    """合成モデルで engine を作り、serve_forever を回す。Ctrl-C で終了する。"""
+    print(
+        "vtrino serve --toy: 合成 tokenizer（byte 単位・検査専用）と合成重みで起動する。"
+        "実モデルの応答ではない。",
+        file=sys.stderr,
+    )
+    with tempfile.TemporaryDirectory(prefix="vtrino-toy-") as tmp:
+        tok_path = Path(tmp) / "tokenizer.json"
+        build_byte_tokenizer(tok_path)
+        tokenizer = ChatTokenizer(tok_path)
+        template = ChatTemplate(CHAT_TEMPLATE.read_text(encoding="utf-8"))
+        engine = Engine.toy(tokenizer=tokenizer, template=template, config=EngineConfig(max_output_tokens=512))
+        server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
+        print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+    return 0

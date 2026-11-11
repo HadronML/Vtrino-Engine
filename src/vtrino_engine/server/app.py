@@ -1,0 +1,328 @@
+"""OpenAI 互換 HTTP 層（標準ライブラリのみ・loopback 既定）。
+
+再利用元: Vtrino-V1-Flash `src/vtrino/train/gb2_agent_api.py`（commit 1c73045）の HTTP 形式と SSE の組立て
+（completion_chunks 150-167、ステータス写像 340-342、loopback bind 286）。学習側の journal・評価 hook・
+public_response（scripts/vastai/p30_causal_proxy）は配布経路に持ち込まない（依存を切るため、写しは最小に留める）。
+
+SSE は完了後の buffered 送信ではなく、scheduler の確定差分を順に送る（遅い client で無制限に溜めない: 送信は
+1 chunk ずつ同期的に書き、切断は BrokenPipe/ConnectionReset で cancel に変換する）。
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+import uuid
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from vtrino_engine.chat.parse import Delta
+from vtrino_engine.chat.request import MAX_BODY_BYTES, MODEL_NAME, NormalizedRequest, RequestError, normalize_request
+from vtrino_engine.engine import Engine, GenerationResult
+from vtrino_engine.errors import BlockError
+from vtrino_engine.scheduler import Cancelled, GenerationEvent, QueueFull, RequestHandle, Scheduler, SchedulerError, Timeout
+
+
+@dataclass(frozen=True)
+class ServerConfig:
+    """待受けの設定。既定は loopback のみ（外部公開は明示の指定が必要）。"""
+
+    host: str = "127.0.0.1"
+    port: int = 18085
+    max_queue: int = 4
+    request_timeout: float = 600.0
+
+    def __post_init__(self) -> None:
+        """待ち上限と期限の正値を検査する。"""
+        if type(self.max_queue) is not int or self.max_queue < 1:
+            raise BlockError("BLOCK max_queue は1以上の整数が必要")
+        if not self.request_timeout > 0:
+            raise BlockError("BLOCK request_timeout は正の数が必要")
+
+
+class _App:
+    """Engine と Scheduler を HTTP から使う薄い層。会話状態は Engine が持つ（ここでは持たない）。"""
+
+    def __init__(self, engine: Engine, config: ServerConfig) -> None:
+        """scheduler を1つだけ作る（同時実行 1）。"""
+        self.engine = engine
+        self.config = config
+        self.scheduler = Scheduler(self._run, max_queue=config.max_queue)
+        self._lock = threading.Lock()
+        self._requests: dict[str, _Job] = {}
+
+    def _run(self, request_id: str, prompt: tuple[int, ...], check: Callable[[], None]) -> Iterator[GenerationEvent]:
+        """生成本体。Engine.generate は同期的なので別スレッドで回し、差分を queue 経由で順に返す。
+
+        cancel・timeout の検査（check）は生成スレッド側で token 境界ごとに呼ばれ、例外は呼出側へ伝える。
+        """
+        del prompt
+        with self._lock:
+            job = self._requests[request_id]
+        q: queue.Queue[object] = queue.Queue()
+        box: dict[str, object] = {}
+
+        def work() -> None:
+            try:
+                req = job.req
+                box["result"] = self.engine.generate(
+                    req.messages,
+                    sampling=req.sampling,
+                    max_tokens=req.max_tokens,
+                    stop=req.stop,
+                    request_id=request_id,
+                    tools=req.tools_for_template,
+                    template_kwargs=req.template_kwargs,
+                    seed=req.seed,
+                    check=check,
+                    on_delta=lambda d: q.put(d),
+                )
+            except BaseException as exc:  # noqa: BLE001  生成スレッドの例外は呼出側（scheduler）へそのまま渡す
+                box["error"] = exc
+            finally:
+                q.put(_DONE)
+
+        worker = threading.Thread(target=work, name="vtrino-generate", daemon=True)
+        worker.start()
+        while True:
+            item = q.get()
+            if item is _DONE:
+                break
+            yield GenerationEvent(delta=item)
+        worker.join()
+        if "error" in box:
+            raise box["error"]  # type: ignore[misc]
+        job.result = box["result"]  # type: ignore[assignment]
+        yield GenerationEvent(finished="done")
+
+    def submit(self, body: Any) -> tuple[str, NormalizedRequest, RequestHandle]:
+        """request を検査して scheduler へ入れる。検査失敗は RequestError、待ち満杯は QueueFull。"""
+        req = normalize_request(body, max_output_tokens=self.engine.config.max_output_tokens)
+        request_id = "chatcmpl-" + uuid.uuid4().hex
+        job = _Job(req)
+        with self._lock:
+            self._requests[request_id] = job
+        try:
+            handle = self.scheduler.submit(request_id, (1,), timeout=self.config.request_timeout)
+        except BaseException:
+            with self._lock:
+                self._requests.pop(request_id, None)
+            raise
+        return request_id, req, handle
+
+    def forget(self, request_id: str) -> None:
+        """終端後に request の記録を捨てる。"""
+        with self._lock:
+            self._requests.pop(request_id, None)
+
+    def job(self, request_id: str) -> _Job:
+        """request の作業情報（終端後は result が入る）。"""
+        with self._lock:
+            return self._requests[request_id]
+
+
+@dataclass
+class _Job:
+    """1 request の入力と結果。result は生成が正常終了した時だけ入る。"""
+
+    req: NormalizedRequest
+    result: GenerationResult | None = None
+
+
+_DONE = object()
+
+
+def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
+    """loopback だけで待ち受ける HTTP サーバを作る（serve_forever は呼出側）。"""
+    app = _App(engine, config)
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args: Any) -> None:
+            return
+
+        def _json(self, status: int, value: dict[str, Any]) -> None:
+            raw = json.dumps(value, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _error(self, status: int, kind: str, message: str) -> None:
+            self._json(status, {"error": {"message": message, "type": kind, "code": status}})
+
+        def do_GET(self) -> None:
+            if self.path == "/health":
+                self._json(200, {"status": "ok"})
+            elif self.path == "/v1/models":
+                self._json(200, {"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "created": 0, "owned_by": "HadronML"}]})
+            else:
+                self._error(404, "not_found", "not found")
+
+        def do_POST(self) -> None:
+            if self.path != "/v1/chat/completions":
+                self._error(404, "not_found", "not found")
+                return
+            try:
+                body = self._read_body()
+                request_id, req, handle = app.submit(body)
+            except RequestError as exc:
+                self._error(400, "invalid_request", str(exc))
+                return
+            except QueueFull as exc:
+                self._error(429, "queue_full", str(exc))
+                return
+            except SchedulerError as exc:
+                self._error(503, "engine_unavailable", str(exc))
+                return
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._error(400, "invalid_request", f"BLOCK {exc}")
+                return
+            try:
+                if req.stream:
+                    self._stream(request_id, req, handle)
+                else:
+                    self._whole(request_id, req, handle)
+            except (BrokenPipeError, ConnectionResetError):
+                handle.cancel()
+                self._drain(handle)
+            finally:
+                app.forget(request_id)
+
+        def _read_body(self) -> Any:
+            if self.headers.get("Transfer-Encoding"):
+                raise ValueError("chunked request は未対応")
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= MAX_BODY_BYTES:
+                raise ValueError("request size は 1〜8MiB")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("request body が不完全")
+            return json.loads(raw.decode("utf-8"))
+
+        def _drain(self, handle: RequestHandle) -> None:
+            try:
+                for _ in handle.events(timeout=app.config.request_timeout):
+                    pass
+            except (Cancelled, Timeout, SchedulerError):
+                return
+
+        def _whole(self, request_id: str, req: NormalizedRequest, handle: RequestHandle) -> None:
+            try:
+                for _ in handle.events(timeout=app.config.request_timeout):
+                    pass
+            except Cancelled as exc:
+                self._error(499, "cancelled", str(exc))
+                return
+            except Timeout as exc:
+                self._error(504, "timeout", str(exc))
+                return
+            except SchedulerError as exc:
+                self._error(502, "vtrino_engine_error", str(exc))
+                return
+            result = app.job(request_id).result
+            if result is None:
+                self._error(502, "vtrino_engine_error", "生成結果が無い")
+                return
+            self._json(200, completion_body(request_id, result, req))
+
+        def _stream(self, request_id: str, req: NormalizedRequest, handle: RequestHandle) -> None:
+            created = int(time.time())
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self._write(chunk_event(request_id, created, {"role": "assistant"}))
+            try:
+                for event in handle.events(timeout=app.config.request_timeout):
+                    if isinstance(event.delta, Delta):
+                        for raw in delta_events(request_id, created, event.delta):
+                            self._write(raw)
+            except Cancelled:
+                return
+            except Timeout:
+                self._write(error_event("timeout"))
+                return
+            except SchedulerError:
+                self._write(error_event("vtrino_engine_error"))
+                return
+            result = app.job(request_id).result
+            if result is None:
+                self._write(error_event("vtrino_engine_error"))
+                return
+            self._write(chunk_event(request_id, created, {}, finish=result.finish_reason))
+            if req.include_usage:
+                self._write(usage_event(request_id, created, result))
+            self._write(b"data: [DONE]\n\n")
+
+        def _write(self, raw: bytes) -> None:
+            self.wfile.write(raw)
+            self.wfile.flush()
+
+    return ThreadingHTTPServer((config.host, config.port), Handler)
+
+
+def completion_body(request_id: str, result: GenerationResult, req: NormalizedRequest) -> dict[str, Any]:
+    """非 stream の応答（OpenAI chat.completion 形）。reasoning は reasoning_content に分ける。"""
+    del req
+    message: dict[str, Any] = {"role": "assistant", "content": result.content or None}
+    if result.reasoning:
+        message["reasoning_content"] = result.reasoning
+    if result.calls:
+        message["tool_calls"] = [
+            {"id": f"call_{i}", "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+            for i, c in enumerate(result.calls)
+        ]
+    return {
+        "id": request_id,
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": MODEL_NAME,
+        "choices": [{"index": 0, "message": message, "finish_reason": result.finish_reason}],
+        "usage": {"prompt_tokens": result.usage.prompt_tokens, "completion_tokens": result.usage.completion_tokens,
+                  "total_tokens": result.usage.total_tokens},
+        "x_vtrino": {"kv_reused_tokens": result.cache.reused_tokens, "p2t_matched_turn": result.p2t.matched_turn_id,
+                     "p2t_has_history": result.p2t.has},
+    }
+
+
+def chunk_event(request_id: str, created: int, delta: dict[str, Any], *, finish: str | None = None) -> bytes:
+    """SSE の1 event（chat.completion.chunk）。"""
+    payload = {"id": request_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+    return b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n"
+
+
+def delta_events(request_id: str, created: int, delta: Delta) -> list[bytes]:
+    """確定差分を OpenAI の delta へ変換する（reasoning_content・content・tool_calls）。"""
+    events: list[bytes] = []
+    if delta.reasoning:
+        events.append(chunk_event(request_id, created, {"reasoning_content": delta.reasoning}))
+    if delta.content:
+        events.append(chunk_event(request_id, created, {"content": delta.content}))
+    for index, call in enumerate(delta.calls):
+        events.append(chunk_event(request_id, created, {"tool_calls": [{"index": index, "id": f"call_{index}", "type": "function",
+                                                                          "function": {"name": call.name, "arguments": call.arguments}}]}))
+    return events
+
+
+def usage_event(request_id: str, created: int, result: GenerationResult) -> bytes:
+    """stream_options.include_usage の最後の usage event（choices は空）。"""
+    payload = {"id": request_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME, "choices": [],
+               "usage": {"prompt_tokens": result.usage.prompt_tokens, "completion_tokens": result.usage.completion_tokens,
+                         "total_tokens": result.usage.total_tokens}}
+    return b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n"
+
+
+def error_event(kind: str) -> bytes:
+    """stream 途中の失敗（HTTP ステータスは既に 200 のため event で伝える）。"""
+    payload = {"error": {"message": kind, "type": kind}}
+    return b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n"

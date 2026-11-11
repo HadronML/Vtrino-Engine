@@ -48,7 +48,8 @@ def test_real_engine_cli_capacity(target: str) -> None:
         assert out["capacity_status"] == "PASS" and out["runtime_status"] == "BLOCK"
 
 
-def test_serve_is_not_a_stub_success() -> None:
-    """後段のサーバを実装済みと誤認させず、未対応コマンドを拒否する。"""
+def test_serve_without_toy_is_refused_not_faked() -> None:
+    """実重みの読込は未実装。serve は --toy なしで非 0 終了し、成功を装わない（検査は test_cli_serve）。"""
     result = subprocess.run([sys.executable, "-m", "vtrino_engine", "serve"], capture_output=True, text=True, check=False)
     assert result.returncode != 0
+    assert "--toy" in result.stderr
