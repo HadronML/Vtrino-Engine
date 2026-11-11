@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 
@@ -94,6 +94,76 @@ class Geometry:
                    vocab=32, key_heads=1, value_heads=2, key_dim=8, value_dim=8, query_heads=2, kv_heads=1,
                    head_dim=16, rotary_dim=4, index_heads=2, index_dim=8, block_budget=2, ple_dim=16,
                    heads_per_ngram=1, ngram_base=13, vocab_divisor=8, eos=31, max_tokens=4096)
+
+
+def geometry_from_hf(config: Mapping[str, Any]) -> Geometry:
+    """配布 config.json（qwen4_exp）から Geometry を作る。実行器が対応しない構造は丸めず BLOCK する。
+
+    構造の検査は配布の契約（`dist.contract.text`）を使い回し、加えて実行器の前提（QSA は 4 層ごと・HC 4 stream・
+    indexer の圧縮 4・PLE 1 層）を確かめる。ngram_seed は config に無い定数（Geometry の既定）を使う。
+    """
+    from vtrino_engine.dist.contract import text
+    from vtrino_engine.errors import BlockError
+
+    t = text(dict(config))
+    layers = int(t["num_hidden_layers"])
+    full = [i for i, kind in enumerate(t["layer_types"]) if kind == "full_attention"]
+    if full != [i for i in range(layers) if i % 4 == 3] or t.get("full_attention_interval", 4) != 4:
+        raise BlockError("BLOCK 全体注意（QSA）は 4 層ごと（layer % 4 == 3）だけ対応")
+    if t.get("hc_count") != 4 or t.get("indexer_compress_ratio", 4) != 4:
+        raise BlockError("BLOCK HC 4 stream・indexer 圧縮 4 だけ対応")
+    budget, ratio = int(t.get("indexer_budget", 2048)), int(t.get("indexer_compress_ratio", 4))
+    if budget % ratio:
+        raise BlockError("BLOCK indexer_budget が圧縮比で割り切れない")
+    rope = t.get("rope_parameters") or {}
+    factor = float(rope.get("partial_rotary_factor", t.get("partial_rotary_factor", 0.25)))
+    head_dim = int(t["head_dim"])
+    rotary = head_dim * factor
+    if rotary != int(rotary):
+        raise BlockError("BLOCK partial_rotary_factor が head_dim と整数で合わない")
+    return Geometry(
+        layers=layers, hidden=int(t["hidden_size"]), lowrank=int(t["hc_lowrank"]), experts=int(t["num_experts"]),
+        top_k=int(t["num_experts_per_tok"]), intermediate=int(t["moe_intermediate_size"]),
+        shared_intermediate=int(t["shared_expert_intermediate_size"]), vocab=int(t["vocab_size"]),
+        key_heads=int(t["linear_num_key_heads"]), value_heads=int(t["linear_num_value_heads"]),
+        key_dim=int(t["linear_key_head_dim"]), value_dim=int(t["linear_value_head_dim"]),
+        query_heads=int(t["num_attention_heads"]), kv_heads=int(t["num_key_value_heads"]), head_dim=head_dim,
+        rotary_dim=int(rotary), index_heads=int(t["indexer_n_heads"]), index_dim=int(t["indexer_head_dim"]),
+        block_budget=budget // ratio, ple_layers=tuple(int(i) - 1 for i in t["ple_layer_ids"]),
+        ple_dim=int(t["ple_embed_dim"]), ngram_size=int(t["ngram_size"]), heads_per_ngram=int(t["heads_per_ngram"]),
+        ngram_base=int(t["ngram_vocab_size_base"]), vocab_divisor=int(t["make_ngram_vocab_size_divisible_by"]),
+        eos=int(t["eos_token_id"]), conv_width=int(t["linear_conv_kernel_dim"]), ple_conv=int(t["ple_conv_kernel_size"]),
+        eps=float(t["rms_norm_eps"]), theta=float(rope.get("rope_theta", t.get("rope_theta", 10000000.0))),
+        max_tokens=int(t["max_position_embeddings"]))
+
+
+def hf_config(g: Geometry, *, split_ngram_parts: int = 1) -> dict[str, Any]:
+    """Geometry → 配布 config.json 全体（`model_type: qwen4_exp` と text_config）。toy 配布の作成・往復検査用。"""
+    return {"model_type": "qwen4_exp", "architectures": ["Qwen4ExpForCausalLM"], "tie_word_embeddings": False,
+            "text_config": hf_text_config(g, split_ngram_parts=split_ngram_parts)}
+
+
+def hf_text_config(g: Geometry, *, split_ngram_parts: int = 1) -> dict[str, Any]:
+    """Geometry → 配布 config の text_config（toy 配布の作成・往復検査用）。geometry_from_hf の逆。"""
+    return {
+        "model_type": "qwen4_exp_text", "num_hidden_layers": g.layers,
+        "layer_types": ["full_attention" if g.is_qsa(i) else "linear_attention" for i in range(g.layers)],
+        "full_attention_interval": 4, "hidden_size": g.hidden, "hc_count": g.streams, "hc_lowrank": g.lowrank,
+        "num_experts": g.experts, "num_experts_per_tok": g.top_k, "moe_intermediate_size": g.intermediate,
+        "shared_expert_intermediate_size": g.shared_intermediate, "vocab_size": g.vocab,
+        "linear_num_key_heads": g.key_heads, "linear_num_value_heads": g.value_heads,
+        "linear_key_head_dim": g.key_dim, "linear_value_head_dim": g.value_dim, "linear_conv_kernel_dim": g.conv_width,
+        "num_attention_heads": g.query_heads, "num_key_value_heads": g.kv_heads, "head_dim": g.head_dim,
+        "rope_parameters": {"partial_rotary_factor": g.rotary_dim / g.head_dim, "rope_theta": g.theta},
+        "indexer_n_heads": g.index_heads, "indexer_head_dim": g.index_dim, "indexer_kv_heads": 1,
+        "indexer_budget": g.block_budget * 4, "indexer_compress_ratio": 4,
+        "ple_layer_ids": [i + 1 for i in g.ple_layers], "ple_embed_dim": g.ple_dim, "ngram_size": g.ngram_size,
+        "heads_per_ngram": g.heads_per_ngram, "ngram_vocab_size_base": g.ngram_base,
+        "make_ngram_vocab_size_divisible_by": g.vocab_divisor, "split_ngram_parts": split_ngram_parts,
+        "ple_conv_kernel_size": g.ple_conv, "eos_token_id": g.eos, "rms_norm_eps": g.eps,
+        "max_position_embeddings": g.max_tokens, "attention_bias": False, "output_gate_type": "sigmoid",
+        "mlp_only_layers": [], "decoder_sparse_step": 1, "tie_word_embeddings": False,
+    }
 
 
 @dataclass(frozen=True)
