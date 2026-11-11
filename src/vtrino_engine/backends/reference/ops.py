@@ -199,22 +199,9 @@ class ReferenceBackend:
     def linear(self, x: TensorHandle, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
         """BF16 重み、または E4M3 block128（scale は BF16）。FP8 は厳密 BF16 に復元できる時だけ受理する。"""
         a = check_tensor(x, "linear 入力")
-        w = check_tensor(weights[name], name)
         if a.dtype != BF or a.ndim != 2:
             raise ValueError("linear 入力は BF16[N,I] が必要")
-        if w.dtype == BF:
-            if name + ".scale" in weights:
-                raise ValueError("BF16 重みに scale が混入")
-            wf = w.float()
-        elif w.dtype == torch.uint8:
-            scale = check_tensor(weights[name + ".scale"], name + ".scale")
-            if scale.dtype != BF:
-                raise ValueError("FP8 block scale は BF16 が必要")
-            wf = block_dequant(w, scale)
-            if not torch.equal(bf(wf).float(), wf):
-                raise ValueError(f"{name}: FP8 復元値が BF16 で厳密に表せない（丸めが入るため BLOCK）")
-        else:
-            raise ValueError(f"{name}: 未対応の重み dtype")
+        wf = dense_matrix(weights, name)
         if a.shape[1] != wf.shape[1]:
             raise ValueError("linear の内側次元が一致しない")
         return bf(matmul_rows(a.float(), wf))
@@ -241,8 +228,8 @@ class ReferenceBackend:
         if s.dtype != BF or s.shape[1] != width:
             raise ValueError("hc_mix 入力は BF16[N,C*H] が必要")
         normed = group_rms(s, check_tensor(weights[prefix + "norm"], "norm"), cfg.hidden, cfg.eps)
-        down = check_tensor(weights[prefix + "down"], "down").float()
-        up = check_tensor(weights[prefix + "up"], "up").float()
+        down = dense_matrix(weights, prefix + "down")
+        up = dense_matrix(weights, prefix + "up")
         z = bf(matmul_rows(normed.float(), down) / cfg.streams)
         s1 = bf(torch.nn.functional.silu(z.float()))
         mix_pre = bf(matmul_rows(s1.float(), up))
@@ -250,7 +237,7 @@ class ReferenceBackend:
         mixed = bf((mix.float() * normed.float().reshape(len(s), cfg.streams, cfg.hidden)).mean(dim=1))
         if final:
             return mixed, None
-        inject = check_tensor(weights[prefix + "inject"], "inject").float()
+        inject = dense_matrix(weights, prefix + "inject")
         logits = bf(matmul_rows(normed.float(), inject) / cfg.streams)
         injection = bf(2.0 * torch.sigmoid(logits.float()))
         return mixed, injection
@@ -348,7 +335,7 @@ class ReferenceBackend:
         a = check_tensor(x, "indexer 入力")
         p = f"layers.{layer}.self_attn.indexer."
         ih, idim, budget = cfg.index_heads, cfg.index_dim, cfg.block_budget
-        proj_w = check_tensor(weights[p + "index_qk_proj.weight"], "index proj").float()
+        proj_w = dense_matrix(weights, p + "index_qk_proj.weight")
         q_norm = check_tensor(weights[p + "q_layernorm.weight"], "index q norm")
         k_norm = check_tensor(weights[p + "k_layernorm.weight"], "index k norm")
         width = budget * 4 + 4
@@ -498,9 +485,9 @@ class ReferenceBackend:
         if emb.shape[1] != cfg.ple_dim:
             raise ValueError("PLE 埋込幅が ple_dim と一致しない")
         emb_b = bf(emb)
-        key = group_rms(bf(matmul_rows(emb_b.float(), check_tensor(weights[p + "key_proj"], "key").float())),
+        key = group_rms(bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "key_proj"))),
                         check_tensor(weights[p + "norm_key"], "norm_key"), cfg.hidden, cfg.eps)
-        value = bf(matmul_rows(emb_b.float(), check_tensor(weights[p + "value_proj"], "value").float()))
+        value = bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "value_proj")))
         query = group_rms(h, check_tensor(weights[p + "norm_query"], "norm_query"), cfg.hidden, cfg.eps)
         key3 = key.float().reshape(n, cfg.streams, cfg.hidden)
         query3 = query.float().reshape(n, cfg.streams, cfg.hidden)
@@ -641,6 +628,30 @@ class ReferenceBackend:
         probs = probs / probs.sum()
         index = int(torch.searchsorted(probs.cumsum(0), torch.tensor(uniform, dtype=torch.float64), right=True))
         return int(order[min(index, len(order) - 1)])
+
+
+def dense_matrix(weights: Mapping[str, TensorHandle], name: str) -> Tensor:
+    """行列として読む重みを FP32 で返す。BF16 はそのまま、E4M3 code は name+'.scale'（BF16 block128）で復元する。
+
+    FP8 の復元値が BF16 で厳密に表せない時・scale が無い時・BF16 に scale が混入した時は拒否する
+    （code の値をそのまま掛ける誤りを黙って通さない）。linear・HC・indexer・PLE の射影が共通に使う。
+    """
+    w = check_tensor(weights[name], name)
+    if w.dtype == BF:
+        if name + ".scale" in weights:
+            raise ValueError(f"{name}: BF16 重みに scale が混入")
+        return w.float()
+    if w.dtype == torch.uint8:
+        if name + ".scale" not in weights:
+            raise ValueError(f"{name}: FP8 code に block scale が無い")
+        scale = check_tensor(weights[name + ".scale"], name + ".scale")
+        if scale.dtype != BF:
+            raise ValueError(f"{name}: FP8 block scale は BF16 が必要")
+        wf = block_dequant(w, scale)
+        if not torch.equal(bf(wf).float(), wf):
+            raise ValueError(f"{name}: FP8 復元値が BF16 で厳密に表せない（丸めが入るため BLOCK）")
+        return wf
+    raise ValueError(f"{name}: 未対応の重み dtype {w.dtype}")
 
 
 def block_dequant(codes: Tensor, scale: Tensor) -> Tensor:
