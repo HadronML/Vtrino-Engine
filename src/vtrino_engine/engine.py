@@ -398,7 +398,8 @@ class Engine:
         """直前の発話が engine の生成と完全一致する時だけ「前 prompt＋生成＋<|im_end|>＋描画の続き」を返す。
 
         一致の条件（曖昧なら不一致）: 前 turn が `<|im_end|>` で終わった・前 turn の messages が先頭に完全一致・
-        次の message が assistant で本文・reasoning・tool_calls（名前と JSON 引数）が生成と同じ・tools と template の
+        次の message が assistant で本文・tool_calls（名前と JSON 引数）が生成と同じ・reasoning は生成と同じか欠落／空
+        （client が思考を返さない場合も生成時の token 列＝思考込みを使う、決定 2026-11-11「後者」）・tools と template の
         設定が同じ・描画の続きの token 列が全体の描画の末尾と一致する。どれかが崩れれば None（再描画の経路）。
         """
         conv = self._conversation
@@ -410,7 +411,9 @@ class Engine:
         echo = messages[n]
         if echo.get("role") != "assistant" or set(echo) - {"role", "content", "reasoning_content", "tool_calls"}:
             return None
-        if echo.get("content", "") != conv.content or echo.get("reasoning_content", "") != conv.reasoning:
+        # reasoning は欠落・空を許す（直前の turn だけ、決定 2026-11-11「後者」）。別の reasoning を返したら不一致。
+        echoed_reasoning = echo.get("reasoning_content", "")
+        if echo.get("content", "") != conv.content or echoed_reasoning not in ("", conv.reasoning):
             return None
         calls = tuple((c["function"]["name"], c["function"]["arguments"]) for c in echo.get("tool_calls") or ())
         if calls != conv.calls:

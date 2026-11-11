@@ -76,21 +76,25 @@ def test_exact_echo_splices_generated_tokens_and_reuses_kv_to_the_end(tokenizer:
     assert second.p2t.has is True and second.p2t.matched_turn_id == "t1"
 
 
-def test_reasoning_must_be_echoed_exactly(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+def test_reasoning_may_be_omitted_but_not_changed(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    """直前の turn に限り、client が reasoning_content を返さなくても splice する（決定 2026-11-11「後者」）。
+
+    本文・tool_calls・template 設定が一致すれば、生成時の token 列（思考込み）を使う。別の reasoning を返せば不一致。
+    """
     turn1 = [*_ids("xy"), THINK_END, *_ids("\n\nZ"), IM_END]
     msgs = [{"role": "user", "content": "考えて"}]
-    eng = _engine(tokenizer, template, [turn1, [*_ids("ok"), IM_END]])
-    first = eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="r1")
-    assert first.reasoning and first.content
-    echo = {"role": "assistant", "content": first.content, "reasoning_content": first.reasoning}
-    second = eng.generate(_turn2(msgs, echo), sampling=None, max_tokens=None, stop=(), request_id="r2")
-    assert second.cache.path == "splice" and second.p2t.matched_turn_id == "r1"
-
-    eng = _engine(tokenizer, template, [turn1, [*_ids("ok"), IM_END]])
-    first = eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="r3")
-    dropped = {"role": "assistant", "content": first.content}  # reasoning を返さない client
-    second = eng.generate(_turn2(msgs, dropped), sampling=None, max_tokens=None, stop=(), request_id="r4")
-    assert second.cache.path != "splice" and second.p2t.has is False
+    for echo_reasoning, expect_splice in ((None, True), ("", True), ("same", True), ("別の思考", False)):
+        eng = _engine(tokenizer, template, [turn1, [*_ids("ok"), IM_END]])
+        first = eng.generate(msgs, sampling=None, max_tokens=None, stop=(), request_id="r1")
+        assert first.reasoning and first.content
+        echo: dict[str, Any] = {"role": "assistant", "content": first.content}
+        if echo_reasoning == "same":
+            echo["reasoning_content"] = first.reasoning
+        elif echo_reasoning is not None:
+            echo["reasoning_content"] = echo_reasoning
+        second = eng.generate(_turn2(msgs, echo), sampling=None, max_tokens=None, stop=(), request_id="r2")
+        assert (second.cache.path == "splice") is expect_splice, echo_reasoning
+        assert (second.p2t.matched_turn_id == "r1") is expect_splice
 
 
 @pytest.mark.parametrize("change", ["content", "kwargs", "preserve_false"])
