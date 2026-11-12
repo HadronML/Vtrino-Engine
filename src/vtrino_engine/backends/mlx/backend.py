@@ -53,6 +53,9 @@ QSA_ATTN_TILE = 8
 # 第3段: FP8 block128 の dense 重みは行 tile ごとに BF16 へ復元して matmul する（全体の復元を作らない）。
 # 行数は block128 の倍数（scale の格子に揃える）。既定 256 行（2 格子）。
 DENSE_TILE_ROWS = 256
+# routed の 1 回の gather_qmm に入れる (token, expert) 対の上限。MLX 0.32.4 の sorted_indices=True は、1 回の対が
+# 128 以上だと結果を誤るため（最小再現: 昇順・乱順とも P>=128 で誤差。127 以下は正解と一致）。127 で分割する。
+GATHER_PAIRS = 127
 HOST_RESIDENT_SUFFIXES: tuple[str, ...] = ("embed.weight", ".ple.table")
 _DTYPE_NAMES = {"bfloat16": "BF16", "float32": "F32", "uint8": "U8", "int64": "I64", "int32": "I32"}
 _MATERIALIZE = {"BF16": (np.uint16, BF), "F32": (np.float32, F32), "U8": (np.uint8, U8), "I64": (np.int64, I64)}
@@ -839,15 +842,17 @@ class MLXBackend:
             blk = pool.blocks[int(b)]
             if blk is None:
                 raise BlockError("BLOCK resident block is empty (pool miss)")
-            xr = mx.take(a, mx.array((sel // 10).astype(np.int64)), axis=0)[:, None, :]
-            rhs = mx.array(local[sel])
-            gate = self._gather_proj(xr, blk, "gate", rhs)
-            up = self._gather_proj(xr, blk, "up", rhs)
-            mixed = _bf(_f(_bf(_silu(_f(gate)))) * _f(up))
-            down = self._gather_proj(mixed, blk, "down", rhs)
-            wgt = mx.array(weights_flat[sel].astype(np.float32))
-            contribs.append(_f(down.reshape(len(sel), -1)) * wgt[:, None])
-            pair_index.append(sel)
+            for c0 in range(0, len(sel), GATHER_PAIRS):
+                part = sel[c0:c0 + GATHER_PAIRS]
+                xr = mx.take(a, mx.array((part // 10).astype(np.int64)), axis=0)[:, None, :]
+                rhs = mx.array(local[part])
+                gate = self._gather_proj(xr, blk, "gate", rhs)
+                up = self._gather_proj(xr, blk, "up", rhs)
+                mixed = _bf(_f(_bf(_silu(_f(gate)))) * _f(up))
+                down = self._gather_proj(mixed, blk, "down", rhs)
+                wgt = mx.array(weights_flat[part].astype(np.float32))
+                contribs.append(_f(down.reshape(len(part), -1)) * wgt[:, None])
+                pair_index.append(part)
         order = np.concatenate(pair_index)
         cat = mx.concatenate(contribs, axis=0)
         flat = mx.take(cat, mx.array(np.argsort(order).astype(np.int64)), axis=0).reshape(n, 10, -1)
@@ -859,12 +864,11 @@ class MLXBackend:
     def _gather_proj(self, x: mx.array, blk: Any, proj: str, rhs: mx.array) -> mx.array:
         """常駐 block の1射影（nvfp4・per-slot global）を gather_qmm で計算する。出力は BF16（参照 packed_linear と同じ丸め）。
 
-        sorted_indices=False: True は rhs が長い（約 128 対以上）と結果を誤る（MLX 0.32.4 で、対を 1 つずつ計算した
-        正解との差が、昇順の rhs で 0.0156、乱順で約 4.5）。False は正解と bit 一致（検査: 合成 block で P=40〜1000）。
+        rhs は昇順に並べてあり、1 回の対数は GATHER_PAIRS 以下であること（sorted_indices=True の前提。呼出し側が分割する）。
         """
         out: mx.array = mx.gather_qmm(x, blk.w[proj], blk.s[proj], None, rhs_indices=rhs, transpose=True,
                                       group_size=q.GROUP_FP4, bits=4, mode="nvfp4", global_scale=blk.g[proj],
-                                      sorted_indices=False)
+                                      sorted_indices=True)
         return out
 
 
