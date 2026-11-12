@@ -227,7 +227,12 @@ class Engine:
             if loaded.resident is None:
                 raise BlockError("BLOCK hybrid backend には常駐 pool（resident_slots）が必要")
             attach(loaded.resident)
-        return cls(backend=chosen, cfg=loaded.cfg, weights=loaded.weights, experts=loaded.experts,
+        weights = loaded.weights
+        place = getattr(chosen, "place_weights", None)
+        if callable(place):
+            # device 実行の backend: loader が CPU に読んだ non-routed を device へ（host 常駐の表は除く）。
+            weights, _kept = place(loaded.weights)
+        return cls(backend=chosen, cfg=loaded.cfg, weights=weights, experts=loaded.experts,
                    kv_scale=loaded.kv_scale, params=loaded.params, tokenizer=tokenizer, template=template, config=config,
                    residency=loaded.resident)
 
@@ -676,10 +681,10 @@ def _allowed(rows: np.ndarray) -> tuple[tuple[int, ...], ...]:
 
 
 def _to_numpy_fp32(value: Any) -> np.ndarray:
-    """CPU の tensor（BF16 を含む）を FP32 の numpy にする。P2T の観測はこの精度で十分（mass は FP64 で集計）。"""
+    """tensor（BF16 を含む、device 上も可）を host の FP32 numpy にする。P2T の観測はこの精度で十分（mass は FP64 で集計）。"""
     to_float = getattr(value, "float", None)
     if callable(to_float):
-        return np.asarray(to_float().numpy(), dtype=np.float32)
+        return np.asarray(to_float().detach().cpu().numpy(), dtype=np.float32)
     return np.asarray(value, dtype=np.float32)
 
 

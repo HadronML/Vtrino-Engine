@@ -50,6 +50,10 @@ def expert_tiles(experts: list[int], *, tile: int) -> list[list[int]]:
     return [ordered[i:i + tile] for i in range(0, len(ordered), tile)]
 
 
+# host（CPU RAM）に置いたまま行だけ引く表。embedding（32GB＋8GB 構成の配置、design §2.2）と PLE の N-gram 表（memmap、約 51GB）。
+HOST_RESIDENT_SUFFIXES: tuple[str, ...] = ("embed.weight", ".ple.table")
+
+
 class TorchDeviceBackend(ReferenceBackend):
     """指定 device 上で `ReferenceBackend` の全操作を実行する。routed MoE は hybrid（経路を記録する）。"""
 
@@ -95,6 +99,28 @@ class TorchDeviceBackend(ReferenceBackend):
             out: Tensor = self.hooks.call("qsa_triton", q, gate, selection, state, layer, positions, cfg)
             return out
         return super().qsa_attention(q, gate, selection, state, layer, positions, cfg)
+
+    def place_weights(self, weights: Mapping[str, Tensor]) -> tuple[dict[str, Tensor], list[str]]:
+        """non-routed の重みを device へ置く。host 常駐の表（HOST_RESIDENT_SUFFIXES）は CPU のまま（行だけ引く）。
+
+        loader は全部を CPU に読むため、cuda では呼出し側（`Engine.from_distribution`）がこれを必ず通す。
+        戻り値は（置いた後の重み, host に残した名前）。
+        """
+        placed: dict[str, Tensor] = {}
+        kept: list[str] = []
+        for name, value in weights.items():
+            if name.endswith(HOST_RESIDENT_SUFFIXES):
+                placed[name] = value
+                kept.append(name)
+            else:
+                placed[name] = value if value.device == self.device else value.to(self.device)
+        return placed, kept
+
+    def host_rows(self, table: TensorHandle, ids: Tensor, name: str) -> Tensor:
+        """host 常駐の表なら CPU で行を引いてから device へ送る（値は同じ）。device にある表は参照と同じ。"""
+        if isinstance(table, Tensor) and table.device.type == "cpu" and self.device.type != "cpu":
+            return check_tensor(table, name, torch.device("cpu"))[ids.to("cpu")].to(self.device)
+        return super().host_rows(table, ids, name)
 
     def attach_residency(self, resident: ResidentPool, cpu_moe: NativeMoE | None = None) -> None:
         """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。"""
@@ -182,4 +208,4 @@ class TorchDeviceBackend(ReferenceBackend):
         return {k: v.to(self.device) for k, v in tensors.items()}
 
 
-__all__ = ["DEVICE_TILE_EXPERTS", "RoutedResult", "TorchDeviceBackend", "expert_tiles"]
+__all__ = ["DEVICE_TILE_EXPERTS", "HOST_RESIDENT_SUFFIXES", "RoutedResult", "TorchDeviceBackend", "expert_tiles"]

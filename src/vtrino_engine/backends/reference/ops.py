@@ -195,17 +195,23 @@ class ReferenceBackend:
 
     def embedding(self, tokens: tuple[int, ...], weight: TensorHandle) -> Tensor:
         """BF16 の行 lookup。範囲外 token は拒否する。"""
-        w = check_tensor(weight, "embedding", self.device)
+        if not isinstance(weight, Tensor):
+            raise TypeError("embedding: tensor handle が必要")
+        w = weight
         if w.dtype != BF or w.ndim != 2 or not tokens or any(type(t) is not int or not 0 <= t < w.shape[0] for t in tokens):
             raise ValueError("embedding の token/dtype/shape が不正")
-        return w[torch.tensor(tokens, dtype=torch.int64, device=self.device)].clone()
+        return self.host_rows(w, torch.tensor(tokens, dtype=torch.int64), "embedding").clone()
+
+    def host_rows(self, table: TensorHandle, ids: Tensor, name: str) -> Tensor:
+        """表（embedding・PLE の N-gram 表）から行を引き、backend の device で返す。参照は表も同じ device にある。"""
+        return check_tensor(table, name, self.device)[ids.to(self.device)]
 
     def linear(self, x: TensorHandle, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
         """BF16 重み、または E4M3 block128（scale は BF16）。FP8 は厳密 BF16 に復元できる時だけ受理する。"""
         a = check_tensor(x, "linear 入力", self.device)
         if a.dtype != BF or a.ndim != 2:
             raise ValueError("linear 入力は BF16[N,I] が必要")
-        wf = dense_matrix(weights, name)
+        wf = dense_matrix(weights, name, self.device)
         if a.shape[1] != wf.shape[1]:
             raise ValueError("linear の内側次元が一致しない")
         return bf(matmul_rows(a.float(), wf))
@@ -232,8 +238,8 @@ class ReferenceBackend:
         if s.dtype != BF or s.shape[1] != width:
             raise ValueError("hc_mix 入力は BF16[N,C*H] が必要")
         normed = group_rms(s, check_tensor(weights[prefix + "norm"], "norm", self.device), cfg.hidden, cfg.eps)
-        down = dense_matrix(weights, prefix + "down")
-        up = dense_matrix(weights, prefix + "up")
+        down = dense_matrix(weights, prefix + "down", self.device)
+        up = dense_matrix(weights, prefix + "up", self.device)
         z = bf(matmul_rows(normed.float(), down) / cfg.streams)
         s1 = bf(torch.nn.functional.silu(z.float()))
         mix_pre = bf(matmul_rows(s1.float(), up))
@@ -241,7 +247,7 @@ class ReferenceBackend:
         mixed = bf((mix.float() * normed.float().reshape(len(s), cfg.streams, cfg.hidden)).mean(dim=1))
         if final:
             return mixed, None
-        inject = dense_matrix(weights, prefix + "inject")
+        inject = dense_matrix(weights, prefix + "inject", self.device)
         logits = bf(matmul_rows(normed.float(), inject) / cfg.streams)
         injection = bf(2.0 * torch.sigmoid(logits.float()))
         return mixed, injection
@@ -339,7 +345,7 @@ class ReferenceBackend:
         a = check_tensor(x, "indexer 入力", self.device)
         p = f"layers.{layer}.self_attn.indexer."
         ih, idim, budget = cfg.index_heads, cfg.index_dim, cfg.block_budget
-        proj_w = dense_matrix(weights, p + "index_qk_proj.weight")
+        proj_w = dense_matrix(weights, p + "index_qk_proj.weight", self.device)
         q_norm = check_tensor(weights[p + "q_layernorm.weight"], "index q norm", self.device)
         k_norm = check_tensor(weights[p + "k_layernorm.weight"], "index k norm", self.device)
         width = budget * 4 + 4
@@ -483,15 +489,15 @@ class ReferenceBackend:
         if len(tokens) != n or any(type(t) is not int or not 0 <= t < cfg.vocab for t in tokens):
             raise ValueError("PLE token が不正")
         ids: Tensor = ngram_rows(cfg, tokens, st, layer, self.device)
-        table_codes = check_tensor(weights[p + "table"], "ple table", self.device)
+        table_rows = self.host_rows(weights[p + "table"], ids.reshape(-1), "ple table")
         table_global = float(check_tensor(weights[p + "table.global"], "ple global", self.device).float())
-        emb = (e4m3_decode(table_codes[ids.reshape(-1)]) * table_global).reshape(n, -1)
+        emb = (e4m3_decode(table_rows) * table_global).reshape(n, -1)
         if emb.shape[1] != cfg.ple_dim:
             raise ValueError("PLE 埋込幅が ple_dim と一致しない")
         emb_b = bf(emb)
-        key = group_rms(bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "key_proj"))),
+        key = group_rms(bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "key_proj", self.device))),
                         check_tensor(weights[p + "norm_key"], "norm_key", self.device), cfg.hidden, cfg.eps)
-        value = bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "value_proj")))
+        value = bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "value_proj", self.device)))
         query = group_rms(h, check_tensor(weights[p + "norm_query"], "norm_query", self.device), cfg.hidden, cfg.eps)
         key3 = key.float().reshape(n, cfg.streams, cfg.hidden)
         query3 = query.float().reshape(n, cfg.streams, cfg.hidden)
