@@ -94,6 +94,10 @@ def target_hardware(target: str) -> HardwareInfo:
         return HardwareInfo(32_000_000_000, 32_000_000_000, 32_000_000_000, 0, True,
                             "設計対象 Apple unified32GB（実機未検出）", metal_working_set_bytes=24_000_000_000,
                             nvme_capacity_known=False)
+    if target == "apple-36gb":
+        return HardwareInfo(36_000_000_000, 36_000_000_000, 36_000_000_000, 0, True,
+                            "設計対象 Apple unified36GB（M6 36GB・実機未検出）", metal_working_set_bytes=27_000_000_000,
+                            nvme_capacity_known=False)
     raise BlockError(f"未知の設計target: {target}")
 
 

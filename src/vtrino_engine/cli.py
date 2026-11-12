@@ -31,7 +31,7 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--root", help="配布 root（vtrino-engine の配布物。--manifest-sha256 の外部 pin が必須）")
     parser.add_argument("--manifest-sha256", help="配布 vtrino-manifest.json の SHA-256（外部 pin、不一致は起動しない）")
     parser.add_argument("--expert-cache-bytes", type=int, default=2**30, help="routed expert の CPU cache 上限（bytes）")
-    parser.add_argument("--backend", choices=["reference", "torch"], help="計算 backend（reference: CPU 参照、torch: device 汎用 torch）")
+    parser.add_argument("--backend", choices=["reference", "torch", "mlx"], help="計算 backend（reference: CPU 参照、torch: device 汎用 torch、mlx: Apple Metal の MLX）")
     parser.add_argument("--device", help="backend=torch の計算 device（cpu か cuda:N）。torch 以外では指定できない")
     parser.add_argument("--toy", action="store_true", help="検査用の合成モデル（48層・512 expert・幅は縮小）で起動する")
     parser.add_argument("--host", default="127.0.0.1", help="待受 host（既定 loopback）")
@@ -52,10 +52,13 @@ def _serve(arguments: list[str]) -> int:
         print("BLOCK --root には --manifest-sha256（配布 manifest の外部 pin）が必要。", file=sys.stderr)
         return 2
     if args.backend is None:
-        print("BLOCK --backend（reference か torch）を明示する（黙って既定の計算を選ばない）。", file=sys.stderr)
+        print("BLOCK --backend（reference・torch・mlx のどれか）を明示する（黙って既定の計算を選ばない）。", file=sys.stderr)
         return 2
     if args.backend == "torch" and args.device is None:
         print("BLOCK --backend torch には --device（cpu か cuda:N）が必要。", file=sys.stderr)
+        return 2
+    if args.backend == "mlx" and args.toy:
+        print("BLOCK --backend mlx は --root（配布物）だけ対応する（--toy の合成モデルは CPU 参照で作る）。", file=sys.stderr)
         return 2
     if args.backend != "torch" and args.device is not None:
         print("BLOCK --device は --backend torch のときだけ指定できる。", file=sys.stderr)

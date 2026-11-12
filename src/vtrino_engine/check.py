@@ -13,6 +13,11 @@ from vtrino_engine.config.hardware import GiB, detect_hardware, load_hardware_js
 from vtrino_engine.config.memory import MemoryPlan, compute_plan, geometry_from_config, require_fits, target_geometry
 from vtrino_engine.errors import BlockError
 
+APPLE_TARGETS = frozenset({"apple-32gb", "apple-36gb"})
+# 36GB の常駐 pool の既定: 常駐 expert 数（Metal working set 27e9 bytes の仮定の下での最大。実測ではない）。
+APPLE36_RESIDENT_EXPERTS = 6127
+APPLE_METAL_WORKING_SET: dict[str, int] = {"apple-32gb": 24_000_000_000, "apple-36gb": 27_000_000_000}
+
 # 全schema項目へ同じ命名でCLIを提供する。型・値域の正本はPydantic schema。
 _CLI_OPTIONS: dict[str, str] = {name: "--vtrino-" + name.replace("_", "-") for name in VtrinoSettings.model_fields}
 _STRING_OPTIONS = frozenset({"backend", "routed_all", "prompt_pool", "token_active", "ngram", "nvme_dir", "kv_mode",
@@ -23,7 +28,7 @@ _FLOAT_OPTIONS = frozenset({"gpu_memory_utilization", "workspace_reserve_gib", "
 def _parser() -> argparse.ArgumentParser:
     """未指定CLI値はNoneとし、ファイルの明示値を保持する。"""
     p = argparse.ArgumentParser(prog="vtrino check", description="Vtrino専用engineの設定・理論容量検査（CPU-only）")
-    p.add_argument("--target", choices=["nvidia-32gb-8gb", "apple-32gb"],
+    p.add_argument("--target", choices=["nvidia-32gb-8gb", "apple-32gb", "apple-36gb"],
                    help="設計対象。model config・実機検出なし。終了コードは理論容量の判定")
     p.add_argument("--config", type=Path, default=None, help="設定ファイル（JSON/YAML）")
     p.add_argument("--model-config", type=Path, default=None, help="既存のmodel config指定経路")
@@ -84,10 +89,15 @@ def run(argv: list[str] | None = None) -> int:
         if not args.target and not args.model_config:
             raise BlockError("--target または --model-config が必要")
         # targetはprofileの基底値。ファイルやCLIの明示backendを黙って変更しない。
-        if args.target == "apple-32gb" and overrides["backend"] is None:
+        if args.target in APPLE_TARGETS and overrides["backend"] is None:
             base = load_settings(args.config, {})
             if "backend" not in base.model_fields_set:
                 overrides["backend"] = "mlx"
+        if args.target == "apple-36gb" and overrides["pool_resident_bytes"] is None:
+            # 36GB の常駐 pool は理論上の既定（Metal working set 27e9 bytes の仮定の下での最大）。明示の値は変えない。
+            preset_base = load_settings(args.config, {"backend": overrides["backend"] or "mlx"})
+            if "pool_resident_bytes" not in preset_base.model_fields_set:
+                overrides["pool_resident_bytes"] = APPLE36_RESIDENT_EXPERTS * target_geometry().expert_nvfp4_bytes
         settings = load_settings(args.config, overrides)
         result["settings"] = settings.model_dump()
         result["warnings"] = list(settings_warnings(settings))
@@ -100,11 +110,11 @@ def run(argv: list[str] | None = None) -> int:
         if args.target:
             geometry = target_geometry()
             hw = load_hardware_json(args.hardware_json) if args.hardware_json else target_hardware(args.target)
-            expected_backend = "mlx" if args.target == "apple-32gb" else "cuda"
+            expected_backend = "mlx" if args.target in APPLE_TARGETS else "cuda"
             if settings.backend != expected_backend:
                 raise BlockError(f"target={args.target} は backend={expected_backend} の設計対象。明示backendを変更せずBLOCK")
-            if args.target == "apple-32gb" and not args.hardware_json:
-                result["warnings"].append("設計対象のMetal working setは24,000,000,000 bytesと仮定。実測値ではない")
+            if args.target in APPLE_TARGETS and not args.hardware_json:
+                result["warnings"].append(f"設計対象のMetal working setは{APPLE_METAL_WORKING_SET[args.target]:,} bytesと仮定。実測値ではない（M6 では mx.device_info で確認する）")
         else:
             model = json.loads(args.model_config.read_text(encoding="utf-8"))
             if not isinstance(model, dict):

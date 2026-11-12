@@ -29,7 +29,7 @@ class RejectTensor(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, RejectTensor())
 import vtrino_engine
 for entry in pkgutil.walk_packages(vtrino_engine.__path__, 'vtrino_engine.'):
-    if not entry.name.startswith(('vtrino_engine.backends.cuda', 'vtrino_engine.backends.reference', 'vtrino_engine.backends.torch_device')):
+    if not entry.name.startswith(('vtrino_engine.backends.cuda', 'vtrino_engine.backends.reference', 'vtrino_engine.backends.torch_device', 'vtrino_engine.backends.mlx')):
         importlib.import_module(entry.name)
 assert not {'torch', 'mlx', 'vllm'} & sys.modules.keys()
 """

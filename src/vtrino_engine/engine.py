@@ -681,10 +681,17 @@ def _allowed(rows: np.ndarray) -> tuple[tuple[int, ...], ...]:
 
 
 def _to_numpy_fp32(value: Any) -> np.ndarray:
-    """tensor（BF16 を含む、device 上も可）を host の FP32 numpy にする。P2T の観測はこの精度で十分（mass は FP64 で集計）。"""
+    """tensor（BF16 を含む、device 上も可）を host の FP32 numpy にする。P2T の観測はこの精度で十分（mass は FP64 で集計）。
+
+    torch は .float() と .cpu()、MLX の配列は astype(float32) で同じ値を得る（MLX の値は変えない）。
+    """
     to_float = getattr(value, "float", None)
     if callable(to_float):
         return np.asarray(to_float().detach().cpu().numpy(), dtype=np.float32)
+    if type(value).__module__.startswith("mlx."):
+        import mlx.core as mx
+
+        return np.asarray(mx.array(value).astype(mx.float32), dtype=np.float32)
     return np.asarray(value, dtype=np.float32)
 
 

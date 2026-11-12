@@ -21,21 +21,22 @@ Resolution = Literal["reference", "registered"]
 class KernelHooks:
     """名前付きの差し込み口の登録簿。既定は空（全て参照）。"""
 
-    def __init__(self) -> None:
-        """登録を空で始める。"""
+    def __init__(self, known: frozenset[str] = KNOWN_HOOKS) -> None:
+        """登録を空で始める。known は backend ごとの語彙（既定は torch 系の3名）。"""
+        self._known = known
         self._table: dict[str, Callable[..., Any]] = {}
 
     def register(self, name: str, fn: Callable[..., Any]) -> None:
         """既知の名前だけ登録できる（語彙外は BLOCK）。同名の二重登録も BLOCK する（黙って上書きしない）。"""
-        if name not in KNOWN_HOOKS:
-            raise BlockError(f"BLOCK 未知の hook 名: {name}（既知: {sorted(KNOWN_HOOKS)}）")
+        if name not in self._known:
+            raise BlockError(f"BLOCK 未知の hook 名: {name}（既知: {sorted(self._known)}）")
         if name in self._table:
             raise BlockError(f"BLOCK hook {name} は登録済み（二重登録は拒否）")
         self._table[name] = fn
 
     def resolve(self, name: str) -> Resolution:
         """登録が無ければ参照（reference）、あれば registered を返す。語彙外は BLOCK。"""
-        if name not in KNOWN_HOOKS:
+        if name not in self._known:
             raise BlockError(f"BLOCK 未知の hook 名: {name}")
         return "registered" if name in self._table else "reference"
 

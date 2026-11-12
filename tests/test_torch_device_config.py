@@ -30,11 +30,20 @@ def test_torch_backend_drops_only_the_backend_reason_from_the_gate() -> None:
     assert "kv_mode=k_fp8_v_nvfp4 は部品DのCPU参照のみ" in message
 
 
-@pytest.mark.parametrize("backend", ["cuda", "mlx"])
-def test_cuda_and_mlx_stay_unimplemented(backend: str) -> None:
-    """既存の cuda・mlx の未実装拒否は変えない（torch の追加で既存挙動を変えない）。"""
+@pytest.mark.parametrize("backend", ["cuda"])
+def test_cuda_stays_unimplemented(backend: str) -> None:
+    """既存の cuda の未実装拒否は変えない（torch・mlx の追加で既存挙動を変えない）。"""
     with pytest.raises(BlockError, match=f"backend={backend}.*未実装"):
         require_supported(load_settings(None, {"backend": backend, "nvme_dir": "/not-read"}))
+
+
+def test_mlx_gate_clears_only_with_supported_kv_and_nvme_dir() -> None:
+    """mlx は KV k_fp8_v_nvfp4 と nvme_dir の指定で gate を通る。bf16（比較用）は理由付きで止まる。"""
+    require_supported(load_settings(None, {"backend": "mlx", "nvme_dir": "/not-read"}))
+    with pytest.raises(BlockError, match="backend=mlx.*kv_mode"):
+        require_supported(load_settings(None, {"backend": "mlx", "kv_mode": "bf16", "nvme_dir": "/not-read"}))
+    with pytest.raises(BlockError, match="nvme_dir"):
+        require_supported(load_settings(None, {"backend": "mlx"}))
 
 
 def test_torch_device_must_be_cpu_or_cuda_index() -> None:

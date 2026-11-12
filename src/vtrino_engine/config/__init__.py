@@ -170,16 +170,21 @@ def require_supported(settings: VtrinoSettings) -> None:
     他の未対応の理由は cuda と同じく残す（黙って通さない）。
     """
     reasons: list[str] = []
-    if settings.backend != "torch":
-        reasons.append(f"backend={settings.backend} は未実装（専用モデル実行器・A16 kernel・KV格納・転送の接続が未完了）")
+    if settings.backend == "cuda":
+        reasons.append("backend=cuda は未実装（専用モデル実行器・A16 kernel・KV格納・転送の接続が未完了）")
+    if settings.backend == "mlx" and settings.kv_mode != "k_fp8_v_nvfp4":
+        reasons.append("backend=mlx は kv_mode=k_fp8_v_nvfp4 だけ対応（bf16 は比較用で MLX 未実装）")
     if settings.tensor_parallel != 1:
         reasons.append("tensor_parallel は1のみ。複数GPUは対象外")
     if settings.max_num_seqs != 1:
         reasons.append("max_num_seqs は1のみ。並列requestは対象外")
     if (settings.routed_all == "nvme" or settings.ngram == "nvme") and not settings.nvme_dir:
         reasons.append("NVMe実行には nvme_dir が必要（設計容量の計算だけなら不要）")
-    if settings.kv_mode == "k_fp8_v_nvfp4":
+    if settings.kv_mode == "k_fp8_v_nvfp4" and settings.backend != "mlx":
+        # mlx は KV の格納式（K FP8・V NVFP4）を MLX の演算で実装済み（正しさの版。Metal 専用 kernel ではない）。
         reasons.append("kv_mode=k_fp8_v_nvfp4 は部品DのCPU参照のみ。CUDA/Metal格納kernelは未実装")
+    if not reasons:
+        return
     raise BlockError("BLOCK " + "; ".join(reasons))
 
 

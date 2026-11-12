@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, build_byte_tokenizer
 from vtrino_engine.engine import Engine, EngineConfig
@@ -41,6 +42,19 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
     return 0
 
 
+def _mlx_backend() -> object:
+    """MLX backend を作る。mlx が無い・Metal GPU で無い環境は理由付きで BLOCK（CPU へ黙って落とさない）。"""
+    import importlib.util
+
+    from vtrino_engine.errors import BlockError
+
+    if importlib.util.find_spec("mlx") is None:
+        raise BlockError("BLOCK backend=mlx には mlx が必要（uv sync --extra mlx）。CPU へ黙って切り替えない")
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+
+    return MLXBackend()
+
+
 def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port: int, max_queue: int,
                             request_timeout: float, history_pool: str = "c", expert_cache_bytes: int = 2**30,
                             backend: str = "reference", device: str | None = None) -> int:
@@ -51,20 +65,23 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     from vtrino_engine.errors import BlockError
 
     try:
-        chosen = None
+        chosen: Any = None
         if backend == "torch":
             from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
 
             if device is None:
                 raise BlockError("BLOCK backend=torch には device が必要")
             chosen = TorchDeviceBackend(device)
+        elif backend == "mlx":
+            chosen = _mlx_backend()
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
                                           config=EngineConfig(history_pool=history_pool),
                                           expert_cache_bytes=expert_cache_bytes, backend=chosen)
     except BlockError as exc:
         print(f"{exc}", file=sys.stderr)
         return 2
-    label = "CPU 参照 backend（遅い。数値の正本・検証用）" if backend == "reference" else f"torch backend（device={device}）"
+    label = {"reference": "CPU 参照 backend（遅い。数値の正本・検証用）", "mlx": "MLX backend（Metal・正しさの版）"}.get(
+        backend, f"torch backend（device={device}）")
     print(f"vtrino serve: {label}で配布物を読み込んだ。", file=sys.stderr)
     server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
     print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)

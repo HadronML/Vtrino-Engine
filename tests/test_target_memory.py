@@ -29,7 +29,7 @@ def test_target_cli_needs_neither_device_nor_model(
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == out["capacity_status"] == "PASS"
     assert out["runtime_status"] == "BLOCK"
-    assert "未実装" in out["runtime_block_reason"]
+    assert ("nvme_dir" in out["runtime_block_reason"]) if out["settings"]["backend"] == "mlx" else ("未実装" in out["runtime_block_reason"])
     assert out["settings"]["backend"] == backend
     assert out["settings"]["p2t_budget_slots"] == 6300
     assert out["settings"]["max_total_tokens"] == 262144

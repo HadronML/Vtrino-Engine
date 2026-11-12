@@ -19,7 +19,9 @@ dependencies = [
 # CUDAの候補runtime版だけを固定する。kernel接続・GPU資格は後段であり、coreには入れない。
 cuda = ["torch==2.13.0"]
 # MLX/Metalのruntime版・kernel依存は後段で確定する。
-mlx = []
+mlx = [
+    "mlx==0.32.4",
+]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "types-PyYAML>=6", "torch==2.13.0"]
 cpu = []
 
