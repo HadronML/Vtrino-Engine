@@ -11,9 +11,9 @@ import pytest
 
 
 def test_package_metadata_has_only_engine_entrypoints() -> None:
-    """旧general pluginを登録せずCUDA/MLX/dev extraを提供する。"""
+    """旧general pluginを登録せずCUDA/MLX/CPU（numba）/dev extraを提供する。"""
     package = distribution("vtrino-engine")
-    assert set(package.metadata.get_all("Provides-Extra") or []) == {"cuda", "mlx", "dev"}
+    assert set(package.metadata.get_all("Provides-Extra") or []) == {"cuda", "mlx", "cpu", "dev"}
     assert any(e.group == "console_scripts" and e.name == "vtrino" for e in package.entry_points)
     assert not any(e.group.startswith("vllm.") for e in package.entry_points)
 
