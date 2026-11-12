@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import platform
 import time
@@ -42,9 +43,14 @@ def probe_geometry(layers: int, experts: int, vocab: int) -> Geometry:
 def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab: int, seed: int) -> dict[str, object]:
     """合成重みで prefill（chunk ごと）と decode を流し、作業領域の peak を測る。"""
     cfg = probe_geometry(layers, experts, vocab)
+    # 測定中の Mac を swap させない: MLX の buffer cache を小さく保ち、MLX へ写した後の torch の重みを解放する。
+    mx.set_cache_limit(64 * 2**20)
     backend = MLXBackend()
     model = synthetic_model(cfg, seed=seed)
-    weights, _kept = backend.place_weights(model.weights)
+    weights, kept = backend.place_weights(model.weights)
+    for name in [n for n in model.weights if n not in kept]:
+        del model.weights[name]
+    gc.collect()
     allowed = tuple(tuple(range(cfg.experts)) for _ in range(cfg.layers))
     pool = TwoPhasePool(allowed, lambda _m: allowed, cfg.layers, full_diff_loader, cfg.experts)
     ex = Executor(backend, cfg, weights, model.experts, pool, model.kv_scale, "probe")
@@ -59,6 +65,7 @@ def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab:
         out = ex.forward(tuple(tokens[start:start + chunk]), phase="prefill", last_only=True)
         mx.eval(out.logits)
         chunk_peaks.append(mx.get_peak_memory() - before)
+        mx.clear_cache()
     prefill_s = time.perf_counter() - t0
     decode_peaks: list[int] = []
     t1 = time.perf_counter()
@@ -68,6 +75,7 @@ def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab:
         out = ex.forward((tokens[context + i],), phase="decode")
         mx.eval(out.logits)
         decode_peaks.append(mx.get_peak_memory() - before)
+        mx.clear_cache()
     decode_s = time.perf_counter() - t1
     return {
         "device": mx.device_info().get("device_name", platform.machine()),
