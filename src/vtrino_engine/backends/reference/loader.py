@@ -182,25 +182,43 @@ class RoutedExperts(Mapping[int, dict[str, Tensor]]):
         return value
 
 
-def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray) -> dict[str, Tensor]:
-    """expert の連続 bytes を 9 tensor に分ける。packed code と block scale はコピーしない（置き場の view）。"""
-    out: dict[str, Tensor] = {}
+@dataclass(frozen=True)
+class ExpertPiece:
+    """expert の連続 bytes の中の1 tensor（参照 loader と device 経路が共有する切出し規則）。"""
+
+    key: str
+    begin: int
+    size: int
+    dtype: str
+    shape: tuple[int, ...]
+
+
+def expert_pieces(layer: int, expert: int, record: ExpertRecord) -> list[ExpertPiece]:
+    """expert の9 tensor の位置と key を返す（expert 先頭からの byte 位置）。名前・個数が違えば BLOCK する。"""
+    out: list[ExpertPiece] = []
     pattern = rf"{re.escape(PREFIX)}layers\.{layer}\.mlp\.experts\.{expert}\.(gate|up|down)_proj\.(weight|weight_scale|weight_scale_2)"
     for t in record.tensors:
         m = re.fullmatch(pattern, t.name)
         if m is None:
             raise BlockError(f"BLOCK unexpected routed tensor name: {t.name}")
         key = m[1] + {"weight": "", "weight_scale": ".scale", "weight_scale_2": ".global"}[m[2]]
-        begin = t.offset - record.offset
-        chunk = raw[begin:begin + t.size]
-        if t.dtype in ("U8", "F8_E4M3"):
-            out[key] = torch.from_numpy(chunk).reshape(t.shape)
-        elif t.dtype == "F32":
-            out[key] = torch.from_numpy(np.frombuffer(chunk.tobytes(), dtype="<f4").copy()).reshape(t.shape)
-        else:
+        if t.dtype not in ("U8", "F8_E4M3", "F32"):
             raise BlockError(f"BLOCK unexpected routed tensor dtype: {t.name} {t.dtype}")
+        out.append(ExpertPiece(key=key, begin=t.offset - record.offset, size=t.size, dtype=t.dtype, shape=t.shape))
     if len(out) != 9:
         raise BlockError(f"BLOCK routed expert does not have 9 tensors: layer {layer} expert {expert}")
+    return out
+
+
+def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray) -> dict[str, Tensor]:
+    """expert の連続 bytes を 9 tensor に分ける。packed code と block scale はコピーしない（置き場の view）。"""
+    out: dict[str, Tensor] = {}
+    for p in expert_pieces(layer, expert, record):
+        chunk = raw[p.begin:p.begin + p.size]
+        if p.dtype in ("U8", "F8_E4M3"):
+            out[p.key] = torch.from_numpy(chunk).reshape(p.shape)
+        else:
+            out[p.key] = torch.from_numpy(np.frombuffer(chunk.tobytes(), dtype="<f4").copy()).reshape(p.shape)
     return out
 
 

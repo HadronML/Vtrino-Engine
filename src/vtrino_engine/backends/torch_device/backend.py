@@ -13,12 +13,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch import Tensor
 
 from vtrino_engine.backends.base import Capabilities, Geometry, Route
 from vtrino_engine.backends.cpu.native import NativeMoE
+from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.reference.ops import ReferenceBackend, bf, packed_linear
 from vtrino_engine.backends.reference.state import check_tensor
@@ -65,6 +67,8 @@ class TorchDeviceBackend(ReferenceBackend):
         self.policy = HybridPolicy() if policy is None else policy
         self._resident: ResidentPool | None = None
         self._cpu_moe: NativeMoE | None = None
+        self._stage: Stage | None = None  # device 経路の常駐 staging（初回の device 経路で確保）
+        self._guards: list[Any] = []  # slot ごとに、直前の計算の完了 event（次の copy の guard）
         self.route_counts: dict[str, int] = {"cpu": 0, "device": 0}  # 経路の観測（検査用。どちらを何回使ったか）
         self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
         if spec.kind == "cuda":
@@ -123,9 +127,14 @@ class TorchDeviceBackend(ReferenceBackend):
         return super().host_rows(table, ids, name)
 
     def attach_residency(self, resident: ResidentPool, cpu_moe: NativeMoE | None = None) -> None:
-        """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。"""
+        """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。
+
+        staging は pool の expert bytes で作るので、結び直すと破棄して次の device 経路で作り直す。
+        """
         self._resident = resident
         self._cpu_moe = cpu_moe
+        self._stage = None
+        self._guards = []
 
     def routed_moe(self, x: TensorHandle, route: Route, experts: Mapping[int, Mapping[str, TensorHandle]],
                    expert_map: Mapping[int, int]) -> Tensor:
@@ -173,39 +182,69 @@ class TorchDeviceBackend(ReferenceBackend):
     def _device_routed(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
         """device 経路: expert を tile に分け、tile ごとに復元して BF16 で積和する（logical ID 昇順の FP32 加算）。
 
-        数式は参照 routed_moe と同じ（packed_linear・nvfp4_decode の正本）。ここでは expert の数値を device へ送る
-        staging の単位と、加算順の固定だけを持つ。
+        expert の packed bytes は常駐 staging（ring）の行を経由して device の slot へ送る。slot ごとに直前の計算の完了を
+        guard にして copy を発行するので、次の expert を詰める copy と、前の expert の計算が重なる。
+        数式は参照 routed_moe と同じ（packed_linear・nvfp4_decode の正本）。ここでは staging の単位と、加算順の固定だけを持つ。
         """
         assert self._resident is not None
         n = int(x.shape[0])
         ids = ids.to(self.device)
         rw = rw.to(self.device)
+        stage = self._device_stage()
+        xd = x.to(self.device)
         out = torch.zeros(n, int(x.shape[1]), dtype=torch.float32, device=self.device)
         chosen = sorted({int(e) for e in ids.reshape(-1).tolist()})
         for tile in expert_tiles(chosen, tile=DEVICE_TILE_EXPERTS):
-            for e in tile:
+            copies: list[Any] = [None] * len(tile)
+            copies[0] = self._submit_expert(stage, layer, tile[0], slot=0)
+            for i, e in enumerate(tile):
+                if i + 1 < len(tile):
+                    copies[i + 1] = self._submit_expert(stage, layer, tile[i + 1], slot=i + 1)  # 次を詰めながら今を計算する
+                stage.lane.wait_for_copy(copies[i])
+                w = self._device_pieces(layer, e, stage.buffer[i])
                 mask = ids == e
                 rows = torch.nonzero(mask.any(dim=1)).flatten()
                 weight = (rw * mask.float()).sum(dim=1)[rows]
-                w = self._expert_on_device(layer, e)
-                xr = x.to(self.device)[rows]
+                xr = xd[rows]
                 gate = packed_linear(xr, w, "gate")
                 up = packed_linear(xr, w, "up")
                 mixed = bf(bf(torch.nn.functional.silu(gate.float())).float() * up.float())
                 down = packed_linear(mixed, w, "down")
                 out[rows] = out[rows] + down.float() * weight[:, None]
+                self._guards[i] = stage.lane.mark_compute()  # slot i はこの計算が読み終えてから次に上書きする
+        stage.ring.drain()
         return bf(out)
 
-    def _expert_on_device(self, layer: int, expert: int) -> dict[str, Tensor]:
-        """常駐 pool の packed bytes を device へ送り、参照 packed_linear が読む形（code・scale・global）にする。"""
-        assert self._resident is not None
-        from vtrino_engine.backends.reference.loader import _split_expert
+    def _device_stage(self) -> Stage:
+        """device 経路の常駐 staging（slot 48 個・1 expert 分の bytes）。初回に1回だけ確保する。"""
+        if self._stage is None:
+            if self._resident is None:
+                raise BlockError("BLOCK attach_residency (resident pool) is required before the device path")
+            self._stage = open_stage(self.device, slots=DEVICE_TILE_EXPERTS, payload_bytes=self._resident.expert_bytes)
+            self._guards = [None] * DEVICE_TILE_EXPERTS
+        return self._stage
 
+    def _submit_expert(self, stage: Stage, layer: int, expert: int, *, slot: int) -> Any:
+        """expert の packed bytes（常駐 pool の行）を staging へ詰め、device の slot へ copy を発行する。"""
+        assert self._resident is not None
         raw = self._resident.raw(layer, expert)
         if raw is None:
             raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert}). The device path also does not read from a file")
-        tensors = _split_expert(layer, expert, self._resident.source.record(layer, expert), raw)
-        return {k: v.to(self.device) for k, v in tensors.items()}
+        return stage.ring.submit(slot, raw, after=self._guards[slot])
+
+    def _device_pieces(self, layer: int, expert: int, row: Tensor) -> dict[str, Tensor]:
+        """device の slot 行（expert の連続 bytes）を、参照 packed_linear が読む9 tensor に切る（code・scale はコピーしない view）。"""
+        assert self._resident is not None
+        from vtrino_engine.backends.reference.loader import expert_pieces
+
+        out: dict[str, Tensor] = {}
+        for p in expert_pieces(layer, expert, self._resident.source.record(layer, expert)):
+            chunk = row[p.begin:p.begin + p.size]
+            if p.dtype == "F32":
+                out[p.key] = chunk.clone().view(torch.float32).reshape(p.shape)  # 整列のためコピーしてから読む（小さい）
+            else:
+                out[p.key] = chunk.reshape(p.shape)
+        return out
 
 
 __all__ = ["DEVICE_TILE_EXPERTS", "HOST_RESIDENT_SUFFIXES", "RoutedResult", "TorchDeviceBackend", "expert_tiles"]
