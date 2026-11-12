@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, field_validator, model_validator
 
 from vtrino_engine.errors import BlockError
 
@@ -47,6 +47,9 @@ class VtrinoSettings(BaseModel):
     token_active: Literal["gpu", "cpu", "hybrid"] = "hybrid"
     # 物理cacheと論理許可集合は独立。Noneは論理pool全体のcanonical bytesを意味する。
     pool_resident_bytes: StrictInt | None = Field(default=None, ge=0)
+    # 方針 A（2026-11-12 ユーザー決定）: 論理 pool を全部メモリに置く。足りなければ起動時に BLOCK し、Metal の上限を
+    # 上げる sysctl の値を示す（engine は wired limit を自動で変えない）。pool_resident_bytes とは同時に指定できない。
+    pool_resident_all: StrictBool = False
     pool_gpu_cache_bytes: StrictInt = Field(default=2**28, ge=0)
     decode_miss_compute: Literal["cpu", "gpu"] = "cpu"
     prefill_compute: Literal["gpu", "cpu"] = "gpu"
@@ -93,6 +96,8 @@ class VtrinoSettings(BaseModel):
             "workspace_reserve_gib": 1.0, "file_cache_reserve_bytes": 3 * 2**28,
             "extra_reserve_bytes": 2**29, "driver_reserve_bytes": 0, "repack_reserve_bytes": 0,
         }
+        if value.get("pool_resident_all") is True:
+            defaults.pop("pool_resident_bytes")  # 全部常駐の時は部分常駐の既定を入れない
         return {**defaults, **value}
 
     @field_validator("tensor_parallel")
@@ -108,6 +113,8 @@ class VtrinoSettings(BaseModel):
         """出力上限と device の構文だけを検査する。CUDA の有無などの実行時検査は実行の段で行う（core は torch を読まない）。"""
         if self.max_output_tokens > self.max_total_tokens:
             raise ValueError("max_output_tokens は max_total_tokens 以下である必要がある")
+        if self.pool_resident_all and self.pool_resident_bytes is not None:
+            raise ValueError("pool_resident_all と pool_resident_bytes は同時に指定できない（全部常駐か、bytes 指定の部分常駐か）")
         if self.backend == "torch":
             if self.device is None or not _DEVICE_SYNTAX.fullmatch(self.device):
                 raise ValueError("backend=torch は device が必要（cpu か cuda:N）")

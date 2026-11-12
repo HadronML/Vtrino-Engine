@@ -101,8 +101,39 @@ def target_hardware(target: str) -> HardwareInfo:
     raise BlockError(f"未知の設計target: {target}")
 
 
+def _iogpu_wired_limit_mb() -> int:
+    """macOS の `sysctl iogpu.wired_limit_mb`（0 は既定＝未設定）。読めなければ BLOCK（黙って 0 にしない）。"""
+    import subprocess
+
+    done = subprocess.run(["sysctl", "-n", "iogpu.wired_limit_mb"], capture_output=True, text=True, check=False)
+    if done.returncode != 0 or not done.stdout.strip().isdigit():
+        raise BlockError(f"sysctl iogpu.wired_limit_mb を読めない: {done.stderr.strip() or done.stdout.strip()}")
+    return int(done.stdout.strip())
+
+
+def _detect_mlx(nvme_dir: str | None) -> HardwareInfo:
+    """Apple unified の実機容量。Metal の上限は wired limit（設定時）か recommended working set（既定）。"""
+    try:
+        import mlx.core as mx  # type: ignore[import-not-found, unused-ignore]  # mlx extra でのみ入る
+    except ImportError as exc:
+        raise BlockError("mlx が無いため Metal の容量を判定できない（uv sync --extra mlx）") from exc
+    info = mx.device_info()
+    memory = int(info["memory_size"])
+    recommended = int(info["max_recommended_working_set_size"])
+    wired_mb = _iogpu_wired_limit_mb()
+    metal = wired_mb * 2**20 if wired_mb > 0 else recommended
+    nvme_free = shutil.disk_usage(nvme_dir).free if nvme_dir else 0
+    if nvme_dir and not Path(nvme_dir).is_dir():
+        raise BlockError(f"nvme_dir が存在しない: {nvme_dir}")
+    name = f"{info.get('device_name', 'Apple')}（recommended={recommended}, wired_limit_mb={wired_mb}）"
+    return HardwareInfo(gpu_total_bytes=memory, gpu_free_bytes=memory, host_ram_bytes=memory, nvme_free_bytes=int(nvme_free),
+                        unified=True, device_name=name, metal_working_set_bytes=metal, nvme_capacity_known=bool(nvme_dir))
+
+
 def detect_hardware(*, nvme_dir: str | None = None, backend: str = "cuda") -> HardwareInfo:
-    """明示されたbackendだけを照会する。MLX検出は未実装でありCUDAへfallbackしない。"""
+    """明示されたbackendだけを照会する（cuda は torch、mlx は mlx.core と sysctl）。他へ fallback しない。"""
+    if backend == "mlx":
+        return _detect_mlx(nvme_dir)
     if backend != "cuda":
         raise BlockError(f"backend={backend} の実機検出は未実装。--target または --hardware-json を使う")
     if nvme_dir and not Path(nvme_dir).is_dir():

@@ -55,6 +55,28 @@ def _mlx_backend() -> object:
     return MLXBackend()
 
 
+def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None) -> Any:
+    """MLX の起動前容量判定（方針 A: pool を全部常駐）。配布 config の寸法と実機の Metal 上限で計算し、足りなければ BLOCK。
+
+    manifest の SHA を外部 pin と照合してから config を読む（loader と同じ順序。pin 前に配布物を読まない）。
+    BLOCK の文面に、上限を上げる `sudo sysctl iogpu.wired_limit_mb=<値>` を示す（engine は自動で変えない）。
+    """
+    from vtrino_engine.config import load_settings
+    from vtrino_engine.config.hardware import detect_hardware
+    from vtrino_engine.config.memory import compute_plan, geometry_from_config, require_fits
+    from vtrino_engine.dist.io import file_pin, read_json, safe_path
+    from vtrino_engine.errors import BlockError
+
+    if file_pin(safe_path(Path(root), "vtrino-manifest.json"))["sha256"] != manifest_sha256:
+        raise BlockError("BLOCK 配布 manifest の SHA が外部 pin と不一致")
+    settings = load_settings(None, {"backend": "mlx", "pool_resident_all": True})
+    geometry = geometry_from_config(read_json(safe_path(Path(root), "config.json")))
+    hw = (detect or detect_hardware)(backend="mlx")
+    plan = compute_plan(settings, geometry, hw)
+    require_fits(plan)
+    return plan
+
+
 def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port: int, max_queue: int,
                             request_timeout: float, history_pool: str = "c", expert_cache_bytes: int = 2**30,
                             backend: str = "reference", device: str | None = None) -> int:
@@ -74,6 +96,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             chosen = TorchDeviceBackend(device)
         elif backend == "mlx":
             chosen = _mlx_backend()
+            plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256)
+            print(f"vtrino serve: MLX 容量 OK（pool {plan.resident_pool_slots} expert を全部常駐、{plan.hardware.device_name}）",
+                  file=sys.stderr)
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
                                           config=EngineConfig(history_pool=history_pool),
                                           expert_cache_bytes=expert_cache_bytes, backend=chosen)

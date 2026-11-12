@@ -14,8 +14,6 @@ from vtrino_engine.config.memory import MemoryPlan, compute_plan, geometry_from_
 from vtrino_engine.errors import BlockError
 
 APPLE_TARGETS = frozenset({"apple-32gb", "apple-36gb"})
-# 36GB の常駐 pool の既定: 常駐 expert 数（Metal working set 27e9 bytes の仮定の下での最大。実測ではない）。
-APPLE36_RESIDENT_EXPERTS = 6127
 APPLE_METAL_WORKING_SET: dict[str, int] = {"apple-32gb": 24_000_000_000, "apple-36gb": 27_000_000_000}
 
 # 全schema項目へ同じ命名でCLIを提供する。型・値域の正本はPydantic schema。
@@ -23,6 +21,7 @@ _CLI_OPTIONS: dict[str, str] = {name: "--vtrino-" + name.replace("_", "-") for n
 _STRING_OPTIONS = frozenset({"backend", "routed_all", "prompt_pool", "token_active", "ngram", "nvme_dir", "kv_mode",
                              "kv_placement", "decode_miss_compute", "prefill_compute"})
 _FLOAT_OPTIONS = frozenset({"gpu_memory_utilization", "workspace_reserve_gib", "host_reserve_gib"})
+_BOOL_OPTIONS = frozenset({"pool_resident_all"})
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -38,6 +37,8 @@ def _parser() -> argparse.ArgumentParser:
     for key, option in _CLI_OPTIONS.items():
         if key in _STRING_OPTIONS:
             p.add_argument(option, default=None)
+        elif key in _BOOL_OPTIONS:
+            p.add_argument(option, choices=["true", "false"], default=None)
         elif key in _FLOAT_OPTIONS:
             p.add_argument(option, type=float, default=None)
         else:
@@ -74,6 +75,9 @@ def run(argv: list[str] | None = None) -> int:
     overrides: dict[str, object] = {
         key: getattr(args, option.removeprefix("--").replace("-", "_")) for key, option in _CLI_OPTIONS.items()
     }
+    for key in _BOOL_OPTIONS:
+        if overrides[key] is not None:
+            overrides[key] = overrides[key] == "true"
     overrides["nvme_dir"] = args.vtrino_nvme_dir if args.vtrino_nvme_dir is not None else args.nvme_dir
     overrides["backend"] = args.vtrino_backend if args.vtrino_backend is not None else args.backend
     capacity_only = bool(args.target or args.capacity_only)
@@ -93,11 +97,11 @@ def run(argv: list[str] | None = None) -> int:
             base = load_settings(args.config, {})
             if "backend" not in base.model_fields_set:
                 overrides["backend"] = "mlx"
-        if args.target == "apple-36gb" and overrides["pool_resident_bytes"] is None:
-            # 36GB の常駐 pool は理論上の既定（Metal working set 27e9 bytes の仮定の下での最大）。明示の値は変えない。
-            preset_base = load_settings(args.config, {"backend": overrides["backend"] or "mlx"})
-            if "pool_resident_bytes" not in preset_base.model_fields_set:
-                overrides["pool_resident_bytes"] = APPLE36_RESIDENT_EXPERTS * target_geometry().expert_nvfp4_bytes
+        if args.target == "apple-36gb" and overrides["pool_resident_bytes"] is None and overrides["pool_resident_all"] is None:
+            # 36GB の既定は方針 A（pool を全部常駐、2026-11-12 ユーザー決定）。設定ファイルの明示値は変えない。
+            explicit = load_settings(args.config, {}).model_fields_set
+            if not {"pool_resident_bytes", "pool_resident_all"} & explicit:
+                overrides["pool_resident_all"] = True
         settings = load_settings(args.config, overrides)
         result["settings"] = settings.model_dump()
         result["warnings"] = list(settings_warnings(settings))

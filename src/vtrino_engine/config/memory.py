@@ -480,6 +480,14 @@ def require_fits(plan: MemoryPlan) -> None:
     if plan.fits:
         return
     lines = ["BLOCK 起動時メモリ不足（設定は変更していない）"]
+    metal = next((c for c in plan.constraints if c.name == "Metal recommended working set"), None)
+    if metal is not None and not metal.ok:
+        need_mb = -(-(metal.used + GiB) // 2**20)  # 使用量＋1 GiB の余裕（MiB、切上げ）
+        lines.append(f"  Metal の上限が足りない（使用 {metal.used / GiB:.2f} GiB / 上限 {metal.capacity / GiB:.2f} GiB）。"
+                     f"上限を上げるには手動で: sudo sysctl iogpu.wired_limit_mb={need_mb} "
+                     "（再起動で戻る。OS と他アプリの使える量が減る。engine は自動で変えない）")
+        if plan.settings.pool_resident_all:
+            lines.append("  または pool の全部常駐をやめる（pool_resident_all=false で部分常駐。未常駐分は NVMe から読む）")
     for c in plan.constraints:
         mark = "OK" if c.ok else "超過"
         lines.append(f"  [{mark}] {c.name}: 使用 {c.used / GiB:.2f} GiB / 容量 {c.capacity / GiB:.2f} GiB")
