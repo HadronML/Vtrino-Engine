@@ -60,7 +60,7 @@ E2M1_TABLE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 def e2m1_encode(x: Tensor) -> Tensor:
     """正規化済みの値を E2M1 の 4bit code へ RNE で量子化する（kv/quant.py と同じ判定）。"""
-    table = torch.tensor(E2M1_TABLE, dtype=F32)
+    table = torch.tensor(E2M1_TABLE, dtype=F32, device=x.device)
     mag = x.float().abs().clamp(0.0, 6.0)
     hi = torch.searchsorted(table, mag).clamp(1, 7)
     lo = hi - 1
@@ -72,7 +72,7 @@ def e2m1_encode(x: Tensor) -> Tensor:
 
 def e2m1_decode(code: Tensor) -> Tensor:
     """E2M1 の 4bit code を FP32 へ復元する（符号は bit3）。"""
-    table = torch.tensor(E2M1_TABLE, dtype=F32)
+    table = torch.tensor(E2M1_TABLE, dtype=F32, device=code.device)
     mag = table[(code & 7).long()]
     return torch.where((code & 8) != 0, -mag, mag)
 
@@ -127,8 +127,8 @@ def group_rms(x: Tensor, weight: Tensor, group: int, eps: float) -> Tensor:
 
 def neox_rope(x: Tensor, positions: tuple[int, ...], rotary: int, theta: float) -> Tensor:
     """x[N,H,D] の先頭 rotary 幅に NeoX partial RoPE を掛け BF16 へ丸める（text は3軸同位置）。"""
-    inv = torch.tensor(theta, dtype=F32) ** (-torch.arange(0, rotary, 2, dtype=F32) / rotary)
-    pos = torch.tensor(positions, dtype=F32)
+    inv = torch.tensor(theta, dtype=F32, device=x.device) ** (-torch.arange(0, rotary, 2, dtype=F32, device=x.device) / rotary)
+    pos = torch.tensor(positions, dtype=F32, device=x.device)
     angles = pos[:, None] * inv[None, :]
     cos, sin = torch.cos(angles)[:, None, :], torch.sin(angles)[:, None, :]
     xf = x.float().clone()
