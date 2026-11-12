@@ -32,7 +32,7 @@ def test_defaults_are_the_documented_values() -> None:
 
 def test_bf16_combination_still_blocks_unimplemented_backend() -> None:
     """BF16を明示しても専用backendの実装完了にはならない。"""
-    with pytest.raises(BlockError, match="backend=cuda.*未実装"):
+    with pytest.raises(BlockError, match="backend=cuda.*not implemented"):
         require_supported(load_settings(None, {"kv_mode": "bf16"}))
 
 
@@ -99,7 +99,7 @@ def test_planned_combinations_are_blocked_with_reason(overrides: dict[str, objec
     with pytest.raises(BlockError) as info:
         require_supported(s)
     assert "backend=cuda" in str(info.value)
-    assert "未実装" in str(info.value)
+    assert "not implemented" in str(info.value)
 
 
 def test_json_file_is_read(tmp_path: Path) -> None:
@@ -149,12 +149,12 @@ def test_default_kv_mode_is_blocked_until_part_d() -> None:
     assert s.kv_mode == "k_fp8_v_nvfp4"
     with pytest.raises(BlockError, match="kv_mode") as info:
         require_supported(s)
-    assert "部品D" in str(info.value)
+    assert "component D" in str(info.value)
 
 
 def test_bf16_kv_mode_does_not_enable_legacy_vllm_runtime() -> None:
     """旧vLLM標準KVを理由に新engineを実行可能とは扱わない。"""
-    with pytest.raises(BlockError, match="backend=cuda.*未実装"):
+    with pytest.raises(BlockError, match="backend=cuda.*not implemented"):
         require_supported(load_settings(None, {"kv_mode": "bf16"}))
 
 

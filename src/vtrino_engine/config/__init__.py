@@ -105,29 +105,29 @@ class VtrinoSettings(BaseModel):
     def _tp_range(cls, value: int) -> int:
         """TP は 1 か 2 のみ。"""
         if value not in (1, 2):
-            raise ValueError("tensor_parallel は 1 か 2 のみ")
+            raise ValueError("tensor_parallel must be 1 or 2")
         return value
 
     @model_validator(mode="after")
     def _cross_check(self) -> VtrinoSettings:
         """出力上限と device の構文だけを検査する。CUDA の有無などの実行時検査は実行の段で行う（core は torch を読まない）。"""
         if self.max_output_tokens > self.max_total_tokens:
-            raise ValueError("max_output_tokens は max_total_tokens 以下である必要がある")
+            raise ValueError("max_output_tokens must be ≤ max_total_tokens")
         if self.pool_resident_all and self.pool_resident_bytes is not None:
-            raise ValueError("pool_resident_all と pool_resident_bytes は同時に指定できない（全部常駐か、bytes 指定の部分常駐か）")
+            raise ValueError("pool_resident_all and pool_resident_bytes cannot be set together (all resident, or partial residency by bytes)")
         if self.backend == "torch":
             if self.device is None or not _DEVICE_SYNTAX.fullmatch(self.device):
-                raise ValueError("backend=torch は device が必要（cpu か cuda:N）")
+                raise ValueError("backend=torch requires device (cpu or cuda:N)")
         elif self.device is not None:
-            raise ValueError(f"device は backend=torch のときだけ指定できる（backend={self.backend}）")
+            raise ValueError(f"device can only be set when backend=torch (backend={self.backend})")
         return self
 
 
 # 専用backendの実行能力。旧pluginのBF16経路はengineの実装済み能力とは扱わない。
 IMPLEMENTED: dict[str, frozenset[object]] = {"backend": frozenset()}
 PLANNED: dict[tuple[str, object], str] = {
-    ("backend", "cuda"): "CUDA専用実行器・CPU W4A16 lane・pinned KV gather",
-    ("backend", "mlx"): "MLX専用実行器・bounded cache/tile・Metal KV kernel",
+    ("backend", "cuda"): "CUDA-only executor, CPU W4A16 lane, pinned KV gather",
+    ("backend", "mlx"): "MLX-only executor, bounded cache/tile, Metal KV kernel",
 }
 
 
@@ -141,13 +141,13 @@ def _load_file(path: Path) -> dict[str, Any]:
         elif suffix in (".yaml", ".yml"):
             data = yaml.safe_load(text)
         else:
-            raise BlockError(f"設定ファイルは .json / .yaml / .yml のみ: {path.name}")
+            raise BlockError(f"config file must be .json, .yaml, or .yml only: {path.name}")
     except (OSError, json.JSONDecodeError, yaml.YAMLError) as exc:
-        raise BlockError(f"設定ファイルを読めない: {path.name}: {exc}") from exc
+        raise BlockError(f"cannot read config file: {path.name}: {exc}") from exc
     if data is None:
         return {}
     if not isinstance(data, dict):
-        raise BlockError("設定ファイルの最上位は object（mapping）である必要がある")
+        raise BlockError("the top level of the config file must be an object (mapping)")
     return data
 
 
@@ -159,14 +159,14 @@ def load_settings(path: Path | None, overrides: Mapping[str, object]) -> VtrinoS
         return VtrinoSettings.model_validate(merged)
     except ValidationError as exc:
         details = "; ".join(f"{'.'.join(str(p) for p in e['loc']) or 'settings'}: {e['msg']}" for e in exc.errors())
-        raise BlockError(f"設定が不正: {details}") from exc
+        raise BlockError(f"invalid config: {details}") from exc
 
 
 def settings_warnings(settings: VtrinoSettings) -> tuple[str, ...]:
     """BLOCK しない注意事項。262K 超の長さは警告だけで許可する。"""
     messages: list[str] = []
     if settings.max_total_tokens > NATIVE_CONTEXT_LENGTH:
-        messages.append(f"max_total_tokens={settings.max_total_tokens} は元モデルの文脈長 {NATIVE_CONTEXT_LENGTH} を超える（警告のみで許可）")
+        messages.append(f"max_total_tokens={settings.max_total_tokens} exceeds the original model context length {NATIVE_CONTEXT_LENGTH} (warning only; allowed)")
     return tuple(messages)
 
 
@@ -178,18 +178,18 @@ def require_supported(settings: VtrinoSettings) -> None:
     """
     reasons: list[str] = []
     if settings.backend == "cuda":
-        reasons.append("backend=cuda は未実装（専用モデル実行器・A16 kernel・KV格納・転送の接続が未完了）")
+        reasons.append("backend=cuda is not implemented (dedicated model executor, A16 kernel, KV storage, and transfer wiring are incomplete)")
     if settings.backend == "mlx" and settings.kv_mode != "k_fp8_v_nvfp4":
-        reasons.append("backend=mlx は kv_mode=k_fp8_v_nvfp4 だけ対応（bf16 は比較用で MLX 未実装）")
+        reasons.append("backend=mlx supports only kv_mode=k_fp8_v_nvfp4 (bf16 is for comparison and is not implemented in MLX)")
     if settings.tensor_parallel != 1:
-        reasons.append("tensor_parallel は1のみ。複数GPUは対象外")
+        reasons.append("tensor_parallel must be 1; multiple GPUs are out of scope")
     if settings.max_num_seqs != 1:
-        reasons.append("max_num_seqs は1のみ。並列requestは対象外")
+        reasons.append("max_num_seqs must be 1; parallel requests are out of scope")
     if (settings.routed_all == "nvme" or settings.ngram == "nvme") and not settings.nvme_dir:
-        reasons.append("NVMe実行には nvme_dir が必要（設計容量の計算だけなら不要）")
+        reasons.append("NVMe execution requires nvme_dir (not needed for design-capacity calculation alone)")
     if settings.kv_mode == "k_fp8_v_nvfp4" and settings.backend != "mlx":
         # mlx は KV の格納式（K FP8・V NVFP4）を MLX の演算で実装済み（正しさの版。Metal 専用 kernel ではない）。
-        reasons.append("kv_mode=k_fp8_v_nvfp4 は部品DのCPU参照のみ。CUDA/Metal格納kernelは未実装")
+        reasons.append("kv_mode=k_fp8_v_nvfp4 is a CPU reference only (component D). CUDA/Metal storage kernels are not implemented")
     if not reasons:
         return
     raise BlockError("BLOCK " + "; ".join(reasons))

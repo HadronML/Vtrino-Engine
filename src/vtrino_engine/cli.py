@@ -19,55 +19,55 @@ def main(argv: list[str] | None = None) -> int:
         return check_main(arguments[1:])
     if arguments and arguments[0] == "serve":
         return _serve(arguments[1:])
-    parser = argparse.ArgumentParser(prog="vtrino", description="Vtrino-V1-Flash専用engine（開発中）")
-    parser.add_argument("command", choices=["check", "serve"], help="check: 設定・理論容量を検査 / serve: OpenAI 互換 API")
+    parser = argparse.ArgumentParser(prog="vtrino", description="Vtrino-V1-Flash-only engine (in development)")
+    parser.add_argument("command", choices=["check", "serve"], help="check: verify config and theoretical capacity / serve: OpenAI-compatible API")
     parser.parse_args(arguments)
     return 0
 
 
 def _serve(arguments: list[str]) -> int:
     """serve の引数を検査して起動する（--root は配布物、--toy は検査用の合成モデル）。"""
-    parser = argparse.ArgumentParser(prog="vtrino serve", description="OpenAI 互換 API を起動する（loopback 既定）")
-    parser.add_argument("--root", help="配布 root（vtrino-engine の配布物。--manifest-sha256 の外部 pin が必須）")
-    parser.add_argument("--manifest-sha256", help="配布 vtrino-manifest.json の SHA-256（外部 pin、不一致は起動しない）")
-    parser.add_argument("--expert-cache-bytes", type=int, default=2**30, help="routed expert の CPU cache 上限（bytes）")
-    parser.add_argument("--backend", choices=["reference", "torch", "mlx"], help="計算 backend（reference: CPU 参照、torch: device 汎用 torch、mlx: Apple Metal の MLX）")
-    parser.add_argument("--device", help="backend=torch の計算 device（cpu か cuda:N）。torch 以外では指定できない")
-    parser.add_argument("--toy", action="store_true", help="検査用の合成モデル（48層・512 expert・幅は縮小）で起動する")
-    parser.add_argument("--host", default="127.0.0.1", help="待受 host（既定 loopback）")
-    parser.add_argument("--port", type=int, default=18085, help="待受 port")
-    parser.add_argument("--allow-remote", action="store_true", help="loopback 以外の bind を明示的に許可する")
-    parser.add_argument("--max-queue", type=int, default=4, help="待ち行列の上限（超えたら 429）")
-    parser.add_argument("--request-timeout", type=float, default=600.0, help="1 request の制限時間（秒）")
+    parser = argparse.ArgumentParser(prog="vtrino serve", description="Start the OpenAI-compatible API (loopback by default)")
+    parser.add_argument("--root", help="distribution root (vtrino-engine distribution; an external pin via --manifest-sha256 is required)")
+    parser.add_argument("--manifest-sha256", help="SHA-256 of the distribution vtrino-manifest.json (external pin; does not start on mismatch)")
+    parser.add_argument("--expert-cache-bytes", type=int, default=2**30, help="CPU cache limit for routed experts (bytes)")
+    parser.add_argument("--backend", choices=["reference", "torch", "mlx"], help="compute backend (reference: CPU reference; torch: generic torch on a device; mlx: MLX on Apple Metal)")
+    parser.add_argument("--device", help="compute device for backend=torch (cpu or cuda:N); cannot be specified for other backends")
+    parser.add_argument("--toy", action="store_true", help="start with a synthetic check model (48 layers, 512 experts, reduced width)")
+    parser.add_argument("--host", default="127.0.0.1", help="listen host (default: loopback)")
+    parser.add_argument("--port", type=int, default=18085, help="listen port")
+    parser.add_argument("--allow-remote", action="store_true", help="explicitly allow binding to non-loopback addresses")
+    parser.add_argument("--max-queue", type=int, default=4, help="queue limit (429 when exceeded)")
+    parser.add_argument("--request-timeout", type=float, default=600.0, help="time limit per request (seconds)")
     parser.add_argument("--history-pool", choices=["a", "b", "c"], default="c",
-                        help="KV の無い会話の prefill の pool（a: 自前会話の再現・b: 全体1 pool・c: turn ごとの P pool、既定 c）")
+                        help="prefill pool for conversations without KV (a: reproduce own conversation; b: one pool for all; c: P pool per turn; default c)")
     args = parser.parse_args(arguments)
     if args.root is not None and args.toy:
-        print("BLOCK --root と --toy は同時に指定できない（どちらで起動したかを曖昧にしない）。", file=sys.stderr)
+        print("BLOCK --root and --toy cannot be specified together (the start mode must not be ambiguous).", file=sys.stderr)
         return 2
     if args.root is None and not args.toy:
-        print("BLOCK serve には --root（配布物）か --toy（検査用の合成モデル）が必要。", file=sys.stderr)
+        print("BLOCK serve requires --root (distribution) or --toy (synthetic check model).", file=sys.stderr)
         return 2
     if args.root is not None and not args.manifest_sha256:
-        print("BLOCK --root には --manifest-sha256（配布 manifest の外部 pin）が必要。", file=sys.stderr)
+        print("BLOCK --root requires --manifest-sha256 (external pin of the distribution manifest).", file=sys.stderr)
         return 2
     if args.backend is None:
-        print("BLOCK --backend（reference・torch・mlx のどれか）を明示する（黙って既定の計算を選ばない）。", file=sys.stderr)
+        print("BLOCK --backend (reference, torch, or mlx) must be specified explicitly (no silent default).", file=sys.stderr)
         return 2
     if args.backend == "torch" and args.device is None:
-        print("BLOCK --backend torch には --device（cpu か cuda:N）が必要。", file=sys.stderr)
+        print("BLOCK --backend torch requires --device (cpu or cuda:N).", file=sys.stderr)
         return 2
     if args.backend == "mlx" and args.toy:
-        print("BLOCK --backend mlx は --root（配布物）だけ対応する（--toy の合成モデルは CPU 参照で作る）。", file=sys.stderr)
+        print("BLOCK --backend mlx supports only --root (distribution); the --toy synthetic model is built as a CPU reference.", file=sys.stderr)
         return 2
     if args.backend != "torch" and args.device is not None:
-        print("BLOCK --device は --backend torch のときだけ指定できる。", file=sys.stderr)
+        print("BLOCK --device can only be specified with --backend torch.", file=sys.stderr)
         return 2
     if args.toy and args.backend != "reference":
-        print("BLOCK --toy は --backend reference だけ対応する（検査用の合成モデルは CPU 参照で作る）。", file=sys.stderr)
+        print("BLOCK --toy supports only --backend reference (the synthetic check model is built as a CPU reference).", file=sys.stderr)
         return 2
     if args.host not in LOOPBACK_HOSTS and not args.allow_remote:
-        print(f"BLOCK {args.host} は loopback 以外。外部待受けは --allow-remote の明示が必要。", file=sys.stderr)
+        print(f"BLOCK {args.host} is not loopback. External listening requires explicit --allow-remote.", file=sys.stderr)
         return 2
     if args.root is not None:
         from vtrino_engine.serve import run_distribution_server

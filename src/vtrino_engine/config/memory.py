@@ -33,7 +33,7 @@ def _int(text: Mapping[str, Any], key: str) -> int:
     """正の整数（bool 除く）を取り出す。"""
     value = text.get(key)
     if type(value) is not int or value <= 0:
-        raise GeometryError(f"config の正整数が欠けている・不正: {key}={value!r}")
+        raise GeometryError(f"config positive integer missing or invalid: {key}={value!r}")
     return value
 
 
@@ -90,19 +90,19 @@ class Geometry:
                 continue
             value = getattr(self, field.name)
             if type(value) is not int or value <= 0:
-                raise GeometryError(f"geometry.{field.name} は正整数が必要")
+                raise GeometryError(f"geometry.{field.name} must be a positive integer")
         if len(self.layer_types) != self.num_layers or set(self.layer_types) - (_QSA_TYPES | {_GDN_TYPE}):
-            raise GeometryError("geometry.layer_types が層数・対応種別と一致しない")
+            raise GeometryError("geometry.layer_types does not match the layer count or types")
         if self.top_k > self.routed_experts:
-            raise GeometryError("top_k は routed_experts 以下が必要")
+            raise GeometryError("top_k must be ≤ routed_experts")
         if self.head_dim % _NVFP4_GROUP or (self.hidden * self.moe_intermediate) % _NVFP4_GROUP:
-            raise GeometryError("NVFP4の寸法はgroup16で割り切れる必要がある")
+            raise GeometryError("NVFP4 dimensions must be divisible by group16")
         if self.ngram_size < 2 or self.ple_embed_dim % self.ngram_head_count:
-            raise GeometryError("N-gram head数とPLE幅が割り切れない")
+            raise GeometryError("N-gram head count and PLE width are not divisible")
         if any(type(i) is not int or not 1 <= i <= self.num_layers for i in self.ple_layer_ids):
-            raise GeometryError("ple_layer_ids は1始まりの層番号が必要")
+            raise GeometryError("ple_layer_ids must be 1-based layer numbers")
         if len(set(self.ple_layer_ids)) != len(self.ple_layer_ids):
-            raise GeometryError("ple_layer_ids の重複は許可しない")
+            raise GeometryError("duplicate ple_layer_ids are not allowed")
 
     @property
     def qsa_layers(self) -> int:
@@ -132,7 +132,7 @@ class Geometry:
         elif kv_mode == "bf16":
             per_head = self.head_dim * 2 * 2
         else:
-            raise GeometryError(f"未知の kv_mode: {kv_mode}")
+            raise GeometryError(f"unknown kv_mode: {kv_mode}")
         return self.qsa_layers * self.kv_heads * per_head
 
     def indexer_bytes_per_token(self) -> int:
@@ -228,23 +228,23 @@ class Geometry:
 def geometry_from_config(config: Mapping[str, Any]) -> Geometry:
     """model config（top-level に model_type と text_config）から Geometry を作る。欠けた key は拒否する。"""
     if config.get("model_type") != "qwen4_exp":
-        raise GeometryError("model_type が qwen4_exp ではない")
+        raise GeometryError("model_type is not qwen4_exp")
     text = config.get("text_config")
     if not isinstance(text, Mapping):
-        raise GeometryError("text_config が無い")
+        raise GeometryError("text_config is missing")
     num_layers = _int(text, "num_hidden_layers")
     layer_types = text.get("layer_types")
     if not isinstance(layer_types, list) or len(layer_types) != num_layers or any(type(t) is not str for t in layer_types):
-        raise GeometryError("layer_types が num_hidden_layers と一致しない")
+        raise GeometryError("layer_types does not match num_hidden_layers")
     unknown = {t for t in layer_types} - (_QSA_TYPES | {_GDN_TYPE})
     if unknown:
-        raise GeometryError(f"未知の layer_type: {sorted(unknown)}")
+        raise GeometryError(f"unknown layer_type: {sorted(unknown)}")
     ple_ids = text.get("ple_layer_ids", [])
     if not isinstance(ple_ids, list) or any(type(x) is not int for x in ple_ids):
-        raise GeometryError("ple_layer_ids が不正")
+        raise GeometryError("invalid ple_layer_ids")
     rope = text.get("rope_parameters")
     if not isinstance(rope, Mapping):
-        raise GeometryError("rope_parameters が無い")
+        raise GeometryError("rope_parameters is missing")
     return Geometry(
         hidden=_int(text, "hidden_size"),
         num_layers=num_layers,
@@ -362,29 +362,29 @@ def _capacity_constraints(
     unified = hw.unified
     host_location = "unified" if unified else "cpu"
     host_used = sum(i.bytes for i in items if i.location == host_location)
-    result = [Constraint("unified RAM（total）" if unified else "cpu RAM（total）", host_used,
+    result = [Constraint("unified RAM (total)" if unified else "cpu RAM (total)", host_used,
                          unified_capacity(hw) if unified else hw.host_ram_bytes)]
     if hw.host_available_bytes is not None:
-        result.append(Constraint("RAM available（OS reserve以外）", max(0, host_used - settings.os_reserve_bytes),
+        result.append(Constraint("RAM available (excluding OS reserve)", max(0, host_used - settings.os_reserve_bytes),
                                  hw.host_available_bytes))
     if unified:
         # 実行時free量が与えられた場合もOS予備枠と重ねて減算しない。
-        result.append(Constraint("unified available（OS reserve以外）", max(0, host_used - settings.os_reserve_bytes),
+        result.append(Constraint("unified available (excluding OS reserve)", max(0, host_used - settings.os_reserve_bytes),
                                  hw.gpu_free_bytes))
         metal_used = sum(i.bytes for i in items if i.declared == "gpu")
         if hw.metal_working_set_bytes is not None:
             result.append(Constraint("Metal recommended working set", metal_used, hw.metal_working_set_bytes))
-        result.append(Constraint("gpu 側の設定上限", metal_used,
+        result.append(Constraint("GPU-side configured limit", metal_used,
                                  int(unified_capacity(hw) * settings.gpu_memory_utilization)))
     else:
         gpu_used = sum(i.bytes for i in items if i.location == "gpu")
-        result.extend((Constraint("gpu VRAM（total×util）", gpu_used,
+        result.extend((Constraint("gpu VRAM (total×util)", gpu_used,
                                   int(hw.gpu_total_bytes * settings.gpu_memory_utilization)),
-                       Constraint("gpu available（driver reserve以外）", max(0, gpu_used - settings.driver_reserve_bytes),
+                       Constraint("gpu available (excluding driver reserve)", max(0, gpu_used - settings.driver_reserve_bytes),
                                   hw.gpu_free_bytes)))
     nvme_used = sum(i.bytes for i in items if i.location == "nvme")
     if nvme_used and hw.nvme_capacity_known:
-        result.append(Constraint("nvme（free、重みpayload最低量）", nvme_used, hw.nvme_free_bytes))
+        result.append(Constraint("nvme (free; minimum weight payload)", nvme_used, hw.nvme_free_bytes))
     return result
 
 
@@ -454,24 +454,24 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo)
     items = tuple(rows)
     constraints = _capacity_constraints(s, hw, items)
     constraints.extend((Constraint("N-gram bounded cache/metadata/staging", ngram_required, s.ngram_memory_budget_bytes),
-                        Constraint("workspace内のN-gram staging", staging, workspace)))
+                        Constraint("N-gram staging inside workspace", staging, workspace)))
     if s.prompt_pool != "streamed":
-        constraints.append(Constraint("常駐poolは論理pool全量を保持（streamed以外）", logical, resident))
+        constraints.append(Constraint("the resident pool holds the full logical pool (except streamed)", logical, resident))
     if s.kv_placement == "unified" and not hw.unified:
-        constraints.append(Constraint("kv_placement=unifiedには共有メモリが必要", 1, 0))
+        constraints.append(Constraint("kv_placement=unified requires shared memory", 1, 0))
     if apple and not hw.unified:
-        constraints.append(Constraint("MLX配置には共有メモリが必要", 1, 0))
+        constraints.append(Constraint("MLX placement requires shared memory", 1, 0))
     warnings = [
-        "metadata寸法による理論容量のみ。workspace/repack/CPU tile/MLX過渡peakは未実測。backend実行可否とは別判定",
-        f"配置: routed_all={s.routed_all}, N-gram={s.ngram}。page cacheはOS管理であり、計画余裕は強制上限ではない",
-        f"KVはkv_mode={s.kv_mode}の格納式、indexerは圧縮key＋未完block。raw key全履歴やcache全体の複製は許容しない",
+        "theoretical capacity from metadata dimensions only. Workspace, repack, CPU tile, and MLX transient peak are not measured. Judged separately from backend executability",
+        f"placement: routed_all={s.routed_all}, N-gram={s.ngram}. Page cache is managed by the OS; planned headroom is not a hard limit",
+        f"KV uses kv_mode={s.kv_mode} storage formula; the indexer keeps compressed keys plus an incomplete block. Full raw key history or duplicating the whole cache is not allowed",
     ]
     if hw.host_available_bytes is None:
-        warnings.append("RAM availableは未取得。搭載容量とOS reserveだけによる理論判定")
+        warnings.append("RAM available not obtained. Theoretical judgment from installed capacity and OS reserve only")
     if apple and hw.metal_working_set_bytes is None:
-        warnings.append("Metal recommended working setは未取得。実行時の上限照会は未完了")
+        warnings.append("Metal recommended working set not obtained. Runtime limit query not yet done")
     if not hw.nvme_capacity_known:
-        warnings.append("NVMe空き容量は未指定。nvme_required_bytesは重みpayloadの最低必要量であり容量PASSの対象外")
+        warnings.append("NVMe free space not specified. nvme_required_bytes is the minimum weight payload requirement and is excluded from the capacity PASS")
     return MemoryPlan(s, g, hw, items, tuple(constraints), tuple(warnings))
 
 
@@ -479,19 +479,19 @@ def require_fits(plan: MemoryPlan) -> None:
     """容量を超えたら内訳付きで BLOCK する。長さ・配置は変えない。"""
     if plan.fits:
         return
-    lines = ["BLOCK 起動時メモリ不足（設定は変更していない）"]
+    lines = ["BLOCK insufficient memory at startup (configuration not changed)"]
     metal = next((c for c in plan.constraints if c.name == "Metal recommended working set"), None)
     if metal is not None and not metal.ok:
         need_mb = -(-(metal.used + GiB) // 2**20)  # 使用量＋1 GiB の余裕（MiB、切上げ）
-        lines.append(f"  Metal の上限が足りない（使用 {metal.used / GiB:.2f} GiB / 上限 {metal.capacity / GiB:.2f} GiB）。"
-                     f"上限を上げるには手動で: sudo sysctl iogpu.wired_limit_mb={need_mb} "
-                     "（再起動で戻る。OS と他アプリの使える量が減る。engine は自動で変えない）")
+        lines.append(f"  Metal limit is insufficient (used {metal.used / GiB:.2f} GiB / limit {metal.capacity / GiB:.2f} GiB). "
+                     f"To raise the limit manually: sudo sysctl iogpu.wired_limit_mb={need_mb} "
+                     "(reverts on reboot; reduces memory available to the OS and other apps. The engine does not change it automatically)")
         if plan.settings.pool_resident_all:
-            lines.append("  または pool の全部常駐をやめる（pool_resident_all=false で部分常駐。未常駐分は NVMe から読む）")
+            lines.append("  or stop keeping the whole pool resident (pool_resident_all=false for partial residency; non-resident parts are read from NVMe)")
     for c in plan.constraints:
-        mark = "OK" if c.ok else "超過"
-        lines.append(f"  [{mark}] {c.name}: 使用 {c.used / GiB:.2f} GiB / 容量 {c.capacity / GiB:.2f} GiB")
+        mark = "OK" if c.ok else "exceeds"
+        lines.append(f"  [{mark}] {c.name}: used {c.used / GiB:.2f} GiB / capacity {c.capacity / GiB:.2f} GiB")
     for item in plan.items:
-        alias = f"（{item.alias_of} と共有）" if item.alias_of else ""
+        alias = f" (shared with {item.alias_of})" if item.alias_of else ""
         lines.append(f"    - {item.name} ({item.location}): {item.bytes / GiB:.2f} GiB{alias}")
     raise BlockError("\n".join(lines))

@@ -44,17 +44,17 @@ class HardwareInfo:
         for name in ("gpu_total_bytes", "gpu_free_bytes", "host_ram_bytes", "nvme_free_bytes"):
             value = getattr(self, name)
             if type(value) is not int or value < 0:
-                raise ValueError(f"{name} は0以上の整数が必要")
+                raise ValueError(f"{name} must be an integer ≥ 0")
         if type(self.unified) is not bool or type(self.nvme_capacity_known) is not bool:
-            raise ValueError("unified / nvme_capacity_known は bool が必要")
+            raise ValueError("unified and nvme_capacity_known must be bool")
         for name in ("host_available_bytes", "metal_working_set_bytes"):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 0):
-                raise ValueError(f"{name} は0以上の整数かNoneが必要")
+                raise ValueError(f"{name} must be an integer ≥ 0 or None")
         if self.host_available_bytes is not None and self.host_available_bytes > self.host_ram_bytes:
-            raise ValueError("host_available_bytes は host_ram_bytes 以下が必要")
+            raise ValueError("host_available_bytes must be ≤ host_ram_bytes")
         if self.gpu_free_bytes > self.gpu_total_bytes:
-            raise ValueError("gpu_free_bytes は gpu_total_bytes 以下が必要")
+            raise ValueError("gpu_free_bytes must be ≤ gpu_total_bytes")
 
 
 def is_unified(hw: HardwareInfo) -> bool:
@@ -65,7 +65,7 @@ def is_unified(hw: HardwareInfo) -> bool:
 def unified_capacity(hw: HardwareInfo) -> int:
     """ユニファイド時の共有容量。GPU と CPU が同じ物理メモリを指すため、二重に足さず小さい方（同一値）を使う。"""
     if not hw.unified:
-        raise ValueError("ユニファイドでない機器では unified_capacity を使わない")
+        raise ValueError("do not use unified_capacity on a non-unified device")
     return min(hw.gpu_total_bytes, hw.host_ram_bytes)
 
 
@@ -76,29 +76,29 @@ def load_hardware_json(path: Path) -> HardwareInfo:
     try:
         data: Any = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise BlockError(f"ハードウェア JSON を読めない: {exc}") from exc
+        raise BlockError(f"cannot read hardware JSON: {exc}") from exc
     if not isinstance(data, dict):
-        raise BlockError("ハードウェア JSON は object が必要")
+        raise BlockError("hardware JSON must be an object")
     try:
         return HardwareInfo(**data)
     except (TypeError, ValueError) as exc:
-        raise BlockError(f"ハードウェア JSON が不正: {exc}") from exc
+        raise BlockError(f"invalid hardware JSON: {exc}") from exc
 
 
 def target_hardware(target: str) -> HardwareInfo:
     """設計対象の容量だけを作る。実機照会・NVMe容量の仮定をしない。"""
     if target == "nvidia-32gb-8gb":
         return HardwareInfo(8_000_000_000, 8_000_000_000, 32_000_000_000, 0, False,
-                            "設計対象 NVIDIA RAM32GB/VRAM8GB（実機未検出）", nvme_capacity_known=False)
+                            "design target NVIDIA RAM 32GB / VRAM 8GB (no hardware detected)", nvme_capacity_known=False)
     if target == "apple-32gb":
         return HardwareInfo(32_000_000_000, 32_000_000_000, 32_000_000_000, 0, True,
-                            "設計対象 Apple unified32GB（実機未検出）", metal_working_set_bytes=24_000_000_000,
+                            "design target Apple unified 32GB (no hardware detected)", metal_working_set_bytes=24_000_000_000,
                             nvme_capacity_known=False)
     if target == "apple-36gb":
         return HardwareInfo(36_000_000_000, 36_000_000_000, 36_000_000_000, 0, True,
-                            "設計対象 Apple unified36GB（M6 36GB・実機未検出）", metal_working_set_bytes=27_000_000_000,
+                            "design target Apple unified 36GB (M6 36GB; no hardware detected)", metal_working_set_bytes=27_000_000_000,
                             nvme_capacity_known=False)
-    raise BlockError(f"未知の設計target: {target}")
+    raise BlockError(f"unknown design target: {target}")
 
 
 def _iogpu_wired_limit_mb() -> int:
@@ -107,7 +107,7 @@ def _iogpu_wired_limit_mb() -> int:
 
     done = subprocess.run(["sysctl", "-n", "iogpu.wired_limit_mb"], capture_output=True, text=True, check=False)
     if done.returncode != 0 or not done.stdout.strip().isdigit():
-        raise BlockError(f"sysctl iogpu.wired_limit_mb を読めない: {done.stderr.strip() or done.stdout.strip()}")
+        raise BlockError(f"cannot read sysctl iogpu.wired_limit_mb: {done.stderr.strip() or done.stdout.strip()}")
     return int(done.stdout.strip())
 
 
@@ -116,7 +116,7 @@ def _detect_mlx(nvme_dir: str | None) -> HardwareInfo:
     try:
         import mlx.core as mx  # type: ignore[import-not-found, unused-ignore]  # mlx extra でのみ入る
     except ImportError as exc:
-        raise BlockError("mlx が無いため Metal の容量を判定できない（uv sync --extra mlx）") from exc
+        raise BlockError("mlx is not installed, so Metal capacity cannot be determined (uv sync --extra mlx)") from exc
     info = mx.device_info()
     memory = int(info["memory_size"])
     recommended = int(info["max_recommended_working_set_size"])
@@ -124,8 +124,8 @@ def _detect_mlx(nvme_dir: str | None) -> HardwareInfo:
     metal = wired_mb * 2**20 if wired_mb > 0 else recommended
     nvme_free = shutil.disk_usage(nvme_dir).free if nvme_dir else 0
     if nvme_dir and not Path(nvme_dir).is_dir():
-        raise BlockError(f"nvme_dir が存在しない: {nvme_dir}")
-    name = f"{info.get('device_name', 'Apple')}（recommended={recommended}, wired_limit_mb={wired_mb}）"
+        raise BlockError(f"nvme_dir does not exist: {nvme_dir}")
+    name = f"{info.get('device_name', 'Apple')} (recommended={recommended}, wired_limit_mb={wired_mb})"
     return HardwareInfo(gpu_total_bytes=memory, gpu_free_bytes=memory, host_ram_bytes=memory, nvme_free_bytes=int(nvme_free),
                         unified=True, device_name=name, metal_working_set_bytes=metal, nvme_capacity_known=bool(nvme_dir))
 
@@ -135,21 +135,21 @@ def detect_hardware(*, nvme_dir: str | None = None, backend: str = "cuda") -> Ha
     if backend == "mlx":
         return _detect_mlx(nvme_dir)
     if backend != "cuda":
-        raise BlockError(f"backend={backend} の実機検出は未実装。--target または --hardware-json を使う")
+        raise BlockError(f"backend={backend} hardware detection is not implemented. Use --target or --hardware-json")
     if nvme_dir and not Path(nvme_dir).is_dir():
-        raise BlockError(f"nvme_dir が存在しない: {nvme_dir}")
+        raise BlockError(f"nvme_dir does not exist: {nvme_dir}")
     try:
         import torch  # type: ignore[import-not-found, unused-ignore]  # GPU extra でのみ入る（core 依存にしない）
     except ImportError as exc:
-        raise BlockError("torch が無いため GPU 容量を判定できない（CPU 環境では --hardware-json を使う）") from exc
+        raise BlockError("torch is not installed, so GPU capacity cannot be determined (use --hardware-json in CPU environments)") from exc
     if not torch.cuda.is_available():
-        raise BlockError("CUDA デバイスが無い")
+        raise BlockError("no CUDA device")
     props = torch.cuda.get_device_properties(0)
     free, total = torch.cuda.mem_get_info(0)
     unified = bool(getattr(props, "is_integrated", False))
     host_ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     nvme_free = shutil.disk_usage(nvme_dir).free if nvme_dir else 0
     if nvme_dir and not Path(nvme_dir).is_dir():
-        raise BlockError(f"nvme_dir が存在しない: {nvme_dir}")
+        raise BlockError(f"nvme_dir does not exist: {nvme_dir}")
     return HardwareInfo(gpu_total_bytes=int(total), gpu_free_bytes=int(free), host_ram_bytes=int(host_ram),
                         nvme_free_bytes=int(nvme_free), unified=unified, device_name=str(props.name))

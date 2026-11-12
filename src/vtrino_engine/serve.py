@@ -21,8 +21,8 @@ CHAT_TEMPLATE = Path(__file__).parent / "chat" / "assets" / "chat_template.jinja
 def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float, history_pool: str = "c") -> int:
     """合成モデルで engine を作り、serve_forever を回す。Ctrl-C で終了する。"""
     print(
-        "vtrino serve --toy: 合成 tokenizer（byte 単位・検査専用）と合成重みで起動する。"
-        "実モデルの応答ではない。",
+        "vtrino serve --toy: starts with a synthetic tokenizer (byte-level, for checks only) and synthetic weights."
+        "Responses are not from a real model.",
         file=sys.stderr,
     )
     with tempfile.TemporaryDirectory(prefix="vtrino-toy-") as tmp:
@@ -49,7 +49,7 @@ def _mlx_backend() -> object:
     from vtrino_engine.errors import BlockError
 
     if importlib.util.find_spec("mlx") is None:
-        raise BlockError("BLOCK backend=mlx には mlx が必要（uv sync --extra mlx）。CPU へ黙って切り替えない")
+        raise BlockError("BLOCK backend=mlx requires mlx (uv sync --extra mlx). Does not silently switch to CPU")
     from vtrino_engine.backends.mlx.backend import MLXBackend
 
     return MLXBackend()
@@ -68,7 +68,7 @@ def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None) -
     from vtrino_engine.errors import BlockError
 
     if file_pin(safe_path(Path(root), "vtrino-manifest.json"))["sha256"] != manifest_sha256:
-        raise BlockError("BLOCK 配布 manifest の SHA が外部 pin と不一致")
+        raise BlockError("BLOCK distribution manifest SHA does not match external pin")
     settings = load_settings(None, {"backend": "mlx", "pool_resident_all": True})
     geometry = geometry_from_config(read_json(safe_path(Path(root), "config.json")))
     hw = (detect or detect_hardware)(backend="mlx")
@@ -92,12 +92,12 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
 
             if device is None:
-                raise BlockError("BLOCK backend=torch には device が必要")
+                raise BlockError("BLOCK backend=torch requires device")
             chosen = TorchDeviceBackend(device)
         elif backend == "mlx":
             chosen = _mlx_backend()
             plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256)
-            print(f"vtrino serve: MLX 容量 OK（pool {plan.resident_pool_slots} expert を全部常駐、{plan.hardware.device_name}）",
+            print(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident,{plan.hardware.device_name})",
                   file=sys.stderr)
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
                                           config=EngineConfig(history_pool=history_pool),
@@ -105,9 +105,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     except BlockError as exc:
         print(f"{exc}", file=sys.stderr)
         return 2
-    label = {"reference": "CPU 参照 backend（遅い。数値の正本・検証用）", "mlx": "MLX backend（Metal・正しさの版）"}.get(
-        backend, f"torch backend（device={device}）")
-    print(f"vtrino serve: {label}で配布物を読み込んだ。", file=sys.stderr)
+    label = {"reference": "CPU reference backend (slow; numerical reference for verification)", "mlx": "MLX backend (Metal; correctness version)"}.get(
+        backend, f"torch backend (device={device})")
+    print(f"vtrino serve: {label}: loaded the distribution.", file=sys.stderr)
     server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
     print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
     try:

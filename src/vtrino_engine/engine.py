@@ -55,9 +55,9 @@ class EngineConfig:
         for name in ("p2t_budget_slots", "turn_store_max_records", "max_total_tokens", "max_output_tokens"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
-                raise BlockError(f"BLOCK {name} は正の整数が必要")
+                raise BlockError(f"BLOCK {name} must be a positive integer")
         if self.max_output_tokens > self.max_total_tokens:
-            raise BlockError("BLOCK max_output_tokens は max_total_tokens 以下が必要")
+            raise BlockError("BLOCK max_output_tokens must be ≤ max_total_tokens")
 
 
 @dataclass(frozen=True)
@@ -220,12 +220,12 @@ class Engine:
         loaded = load_distribution(root, manifest_sha256=manifest_sha256, expert_cache_bytes=expert_cache_bytes,
                                    resident_slots=config.p2t_budget_slots)
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
-            raise BlockError(f"BLOCK P2T は {LAYERS} 層×{EXPERTS} expert 固定（配布は {loaded.cfg.layers}×{loaded.cfg.experts}）")
+            raise BlockError(f"BLOCK P2T requires {LAYERS} layers ×{EXPERTS} experts fixed (distribution uses {loaded.cfg.layers}×{loaded.cfg.experts})")
         chosen: Backend = ReferenceBackend() if backend is None else backend
         attach = getattr(chosen, "attach_residency", None)
         if callable(attach):
             if loaded.resident is None:
-                raise BlockError("BLOCK hybrid backend には常駐 pool（resident_slots）が必要")
+                raise BlockError("BLOCK hybrid backend requires a resident pool (resident_slots)")
             attach(loaded.resident)
         weights = loaded.weights
         place = getattr(chosen, "place_weights", None)
@@ -265,14 +265,14 @@ class Engine:
         spliced = self._splice(messages, tools, kwargs, rendered)
         prompt = rendered if spliced is None else spliced
         if not prompt:
-            raise BlockError("BLOCK 空の prompt")
+            raise BlockError("BLOCK empty prompt")
         if len(prompt) >= self.config.max_total_tokens:
-            raise BlockError(f"BLOCK prompt（{len(prompt)} token）が合計上限 {self.config.max_total_tokens} に達する")
+            raise BlockError(f"BLOCK prompt ({len(prompt)} tokens) reaches the total limit {self.config.max_total_tokens}")
         limit = min(self.config.max_output_tokens, self.config.max_total_tokens - len(prompt))
         if max_tokens is not None:
             limit = min(limit, max_tokens)
         if limit < 1:
-            raise BlockError("BLOCK 出力用の残り長がない")
+            raise BlockError("BLOCK no remaining length for output")
         executor, cache = self._prepare(prompt, spliced=spliced is not None, effort=_p2t_effort(kwargs))
         bounds = self._history_bounds(messages, tools, kwargs, prompt, strict=method == "a") if cache.path == "new" else []
         flow_cached = cache.reused_tokens
@@ -289,7 +289,7 @@ class Engine:
         def decide(_mass: np.ndarray) -> tuple[tuple[int, ...], ...]:
             # RequestFlow が prefill の観測と過去 turn の鎖から D1H で決めた pool をそのまま使う。
             if flow.decode_pool is None:
-                raise BlockError("BLOCK decode の前に RequestFlow の decode pool が決まっていない")
+                raise BlockError("BLOCK RequestFlow's decode pool is not decided before decode")
             return _allowed(flow.decode_pool)
 
         loaded_before = executor.pool.loaded
@@ -400,7 +400,7 @@ class Engine:
             return int(self.chooser(step, history))
         shape = tuple(getattr(logits, "shape", ()))
         if len(shape) != 2 or shape[0] != 1:
-            raise BlockError(f"BLOCK 最後の位置の logits は [1, V] が必要: {shape}")
+            raise BlockError(f"BLOCK logits at the last position must be [1, V]: {shape}")
         row = logits[0]
         uniform = float(rng.random())
         return self.backend.sample(row, sampling, history, uniform=uniform)
@@ -517,16 +517,16 @@ class Engine:
             if prompt[: len(native)] == native and len(native) >= search:
                 end = len(native)
             elif strict:
-                raise BlockError("BLOCK history_pool a: 履歴の描画が自前会話の prompt と一致しない（preserve_thinking=false 等）")
+                raise BlockError("BLOCK history_pool a: rendered history does not match the prompt of the own conversation (e.g. preserve_thinking=false)")
             else:
                 hits = [j + len(marker) for j in range(search, len(prompt) - len(marker) + 1) if prompt[j : j + len(marker)] == marker]
                 if not hits:
-                    raise BlockError("BLOCK 履歴の assistant の位置が prompt に見つからない")
+                    raise BlockError("BLOCK assistant position in history not found in prompt")
                 end = hits[0]
             try:
                 resp_end = prompt.index(IM_END, end)
             except ValueError as exc:
-                raise BlockError("BLOCK 過去の assistant 発話の終わり（<|im_end|>）が見つからない") from exc
+                raise BlockError("BLOCK end of past assistant turn (<|im_end|>) not found") from exc
             out.append((end, resp_end))
             search = resp_end
         return out
@@ -546,7 +546,7 @@ class Engine:
 
             def decide(_mass: np.ndarray, flow: RequestFlow = flow) -> tuple[tuple[int, ...], ...]:
                 if flow.decode_pool is None:
-                    raise BlockError("BLOCK 履歴の decode pool が決まっていない")
+                    raise BlockError("BLOCK history decode pool is not decided")
                 return _allowed(flow.decode_pool)
 
             executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
@@ -595,7 +595,7 @@ class Engine:
         self._conversation = _Conversation(prefix=tuple(prompt), executor=executor, boundary=boundary,
                                            generated=forwarded, stop_token=stop_token)
         if not generated:
-            p2t.flow.fail("空の生成")
+            p2t.flow.fail("empty generation")
             return
         recorded = list(generated) + ([stop_token] if stop_token is not None else [])
         p2t.flow.complete(generated=np.asarray(recorded, dtype=np.int64))
@@ -663,7 +663,7 @@ HISTORY_POOLS: tuple[str, ...] = ("a", "b", "c")
 def _check_history_pool(value: object) -> str:
     """KV の無い会話の pool の方式（a・b・c）。語彙外は BLOCK。"""
     if value not in HISTORY_POOLS:
-        raise BlockError(f"BLOCK history_pool は {HISTORY_POOLS} のどれか: {value!r}")
+        raise BlockError(f"BLOCK history_pool must be {HISTORY_POOLS} one of: {value!r}")
     return str(value)
 
 
@@ -671,7 +671,7 @@ def _p2t_effort(kwargs: dict[str, Any]) -> str:
     """P2T の effort: 思考ありは request の reasoning_effort（既定 xhigh）、思考なしは non-thinking。語彙外は BLOCK。"""
     effort = str(kwargs.get("reasoning_effort", DEFAULT_EFFORT)) if kwargs.get("enable_thinking", True) else "non-thinking"
     if effort not in EFFORTS:
-        raise BlockError(f"BLOCK P2T の effort が語彙外: {effort!r}")
+        raise BlockError(f"BLOCK P2T effort is outside the vocabulary: {effort!r}")
     return effort
 
 

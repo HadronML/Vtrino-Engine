@@ -29,7 +29,7 @@ def test_target_cli_needs_neither_device_nor_model(
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == out["capacity_status"] == "PASS"
     assert out["runtime_status"] == "BLOCK"
-    assert ("nvme_dir" in out["runtime_block_reason"]) if out["settings"]["backend"] == "mlx" else ("未実装" in out["runtime_block_reason"])
+    assert ("nvme_dir" in out["runtime_block_reason"]) if out["settings"]["backend"] == "mlx" else ("not implemented" in out["runtime_block_reason"])
     assert out["settings"]["backend"] == backend
     assert out["settings"]["p2t_budget_slots"] == 6300
     assert out["settings"]["max_total_tokens"] == 262144
@@ -87,7 +87,7 @@ def test_capacity_shortage_has_reason_and_preserves_settings(axis: str) -> None:
         changes["gpu_free_bytes"] = GiB
     s = VtrinoSettings()
     plan = compute_plan(s, target_geometry(), replace(hw, **changes))
-    with pytest.raises(BlockError, match="超過"):
+    with pytest.raises(BlockError, match="exceeds"):
         require_fits(plan)
     assert plan.settings is s and s.p2t_budget_slots == 6300 and s.max_total_tokens == 262144
 
@@ -124,7 +124,7 @@ def test_overlarge_resident_cache_blocks_instead_of_clamping() -> None:
 def test_backend_not_implemented_even_when_memory_fits(backend: str) -> None:
     """BF16比較設定でも未実装backendを実行可能とはしない。"""
     s = load_settings(None, {"backend": backend, "kv_mode": "bf16", "nvme_dir": "/not-read"})
-    with pytest.raises(BlockError, match="backend=.*未実装"):
+    with pytest.raises(BlockError, match="backend=.*not implemented"):
         require_supported(s)
 
 

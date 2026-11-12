@@ -26,12 +26,12 @@ _BOOL_OPTIONS = frozenset({"pool_resident_all"})
 
 def _parser() -> argparse.ArgumentParser:
     """未指定CLI値はNoneとし、ファイルの明示値を保持する。"""
-    p = argparse.ArgumentParser(prog="vtrino check", description="Vtrino専用engineの設定・理論容量検査（CPU-only）")
+    p = argparse.ArgumentParser(prog="vtrino check", description="Vtrino-only engine config and theoretical capacity check (CPU-only)")
     p.add_argument("--target", choices=["nvidia-32gb-8gb", "apple-32gb", "apple-36gb"],
-                   help="設計対象。model config・実機検出なし。終了コードは理論容量の判定")
-    p.add_argument("--config", type=Path, default=None, help="設定ファイル（JSON/YAML）")
-    p.add_argument("--model-config", type=Path, default=None, help="既存のmodel config指定経路")
-    p.add_argument("--hardware-json", type=Path, default=None, help="容量を注入し実機検出を行わない")
+                   help="Design target. No model config or hardware detection. Exit code is the theoretical capacity verdict")
+    p.add_argument("--config", type=Path, default=None, help="config file (JSON/YAML)")
+    p.add_argument("--model-config", type=Path, default=None, help="existing model config path")
+    p.add_argument("--hardware-json", type=Path, default=None, help="inject capacity; no hardware detection")
     p.add_argument("--backend", choices=["cuda", "mlx"], default=None)
     p.add_argument("--nvme-dir", default=None)
     for key, option in _CLI_OPTIONS.items():
@@ -43,8 +43,8 @@ def _parser() -> argparse.ArgumentParser:
             p.add_argument(option, type=float, default=None)
         else:
             p.add_argument(option, type=int, default=None)
-    p.add_argument("--capacity-only", action="store_true", help="終了コードを容量だけで判定。実行BLOCKは別欄に表示")
-    p.add_argument("--json", action="store_true", help="JSONを出力する")
+    p.add_argument("--capacity-only", action="store_true", help="exit code is decided by capacity only; execution BLOCK is shown in a separate field")
+    p.add_argument("--json", action="store_true", help="output JSON")
     return p
 
 
@@ -65,7 +65,7 @@ def _plan_dict(plan: MemoryPlan) -> dict[str, Any]:
         "nvme_capacity_checked": plan.hardware.nvme_capacity_known,
         "selected_kv_transfer_bytes_per_token": (2048 + g.indexer_compress_ratio - 1)
         * g.kv_bytes_per_token(kv_mode=plan.settings.kv_mode),
-        "evidence": "metadata寸法による理論計算。実機・backend・性能は未検証",
+        "evidence": "theoretical calculation from metadata dimensions. Hardware, backend, and performance not verified",
     }
 
 
@@ -89,9 +89,9 @@ def run(argv: list[str] | None = None) -> int:
     }
     try:
         if args.target and args.model_config:
-            raise BlockError("--target と --model-config は同時指定できない。設計寸法と実configを混同しない")
+            raise BlockError("--target and --model-config cannot be used together. Do not mix design dimensions with a real config")
         if not args.target and not args.model_config:
-            raise BlockError("--target または --model-config が必要")
+            raise BlockError("--target or --model-config is required")
         # targetはprofileの基底値。ファイルやCLIの明示backendを黙って変更しない。
         if args.target in APPLE_TARGETS and overrides["backend"] is None:
             base = load_settings(args.config, {})
@@ -116,13 +116,13 @@ def run(argv: list[str] | None = None) -> int:
             hw = load_hardware_json(args.hardware_json) if args.hardware_json else target_hardware(args.target)
             expected_backend = "mlx" if args.target in APPLE_TARGETS else "cuda"
             if settings.backend != expected_backend:
-                raise BlockError(f"target={args.target} は backend={expected_backend} の設計対象。明示backendを変更せずBLOCK")
+                raise BlockError(f"target={args.target} is backend={expected_backend} . Design target; the explicit backend is not changed: BLOCK")
             if args.target in APPLE_TARGETS and not args.hardware_json:
-                result["warnings"].append(f"設計対象のMetal working setは{APPLE_METAL_WORKING_SET[args.target]:,} bytesと仮定。実測値ではない（M6 では mx.device_info で確認する）")
+                result["warnings"].append(f"Design-target Metal working set is {APPLE_METAL_WORKING_SET[args.target]:,} bytes (assumed). Not measured; verify with mx.device_info on M6")
         else:
             model = json.loads(args.model_config.read_text(encoding="utf-8"))
             if not isinstance(model, dict):
-                raise BlockError("model config は object が必要")
+                raise BlockError("model config must be an object")
             geometry = geometry_from_config(model)
             hw = load_hardware_json(args.hardware_json) if args.hardware_json else detect_hardware(
                 nvme_dir=settings.nvme_dir, backend=settings.backend)
@@ -157,7 +157,7 @@ def _print_text(result: dict[str, Any]) -> None:
         print(result["runtime_block_reason"])
     if result["plan"] and not result["capacity_block_reason"]:
         for c in result["plan"]["constraints"]:
-            print(f"  [{'OK' if c['ok'] else '超過'}] {c['name']}: {c['used_bytes'] / GiB:.3f} / {c['capacity_bytes'] / GiB:.3f} GiB")
+            print(f"  [{'OK' if c['ok'] else 'exceeds'}] {c['name']}: {c['used_bytes'] / GiB:.3f} / {c['capacity_bytes'] / GiB:.3f} GiB")
         for item in result["plan"]["items"]:
             print(f"    - {item['name']} ({item['location']}): {item['gib']:.3f} GiB")
         print(f"logical pool: {result['plan']['logical_pool_slots']}; resident slots: {result['plan']['resident_pool_slots']}")
