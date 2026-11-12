@@ -31,7 +31,8 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--root", help="配布 root（vtrino-engine の配布物。--manifest-sha256 の外部 pin が必須）")
     parser.add_argument("--manifest-sha256", help="配布 vtrino-manifest.json の SHA-256（外部 pin、不一致は起動しない）")
     parser.add_argument("--expert-cache-bytes", type=int, default=2**30, help="routed expert の CPU cache 上限（bytes）")
-    parser.add_argument("--backend", choices=["reference"], help="計算 backend（現段階は reference のみ）")
+    parser.add_argument("--backend", choices=["reference", "torch"], help="計算 backend（reference: CPU 参照、torch: device 汎用 torch）")
+    parser.add_argument("--device", help="backend=torch の計算 device（cpu か cuda:N）。torch 以外では指定できない")
     parser.add_argument("--toy", action="store_true", help="検査用の合成モデル（48層・512 expert・幅は縮小）で起動する")
     parser.add_argument("--host", default="127.0.0.1", help="待受 host（既定 loopback）")
     parser.add_argument("--port", type=int, default=18085, help="待受 port")
@@ -50,8 +51,17 @@ def _serve(arguments: list[str]) -> int:
     if args.root is not None and not args.manifest_sha256:
         print("BLOCK --root には --manifest-sha256（配布 manifest の外部 pin）が必要。", file=sys.stderr)
         return 2
-    if args.backend != "reference":
-        print("BLOCK --backend reference を明示する（黙って既定の計算を選ばない）。", file=sys.stderr)
+    if args.backend is None:
+        print("BLOCK --backend（reference か torch）を明示する（黙って既定の計算を選ばない）。", file=sys.stderr)
+        return 2
+    if args.backend == "torch" and args.device is None:
+        print("BLOCK --backend torch には --device（cpu か cuda:N）が必要。", file=sys.stderr)
+        return 2
+    if args.backend != "torch" and args.device is not None:
+        print("BLOCK --device は --backend torch のときだけ指定できる。", file=sys.stderr)
+        return 2
+    if args.toy and args.backend != "reference":
+        print("BLOCK --toy は --backend reference だけ対応する（検査用の合成モデルは CPU 参照で作る）。", file=sys.stderr)
         return 2
     if args.host not in LOOPBACK_HOSTS and not args.allow_remote:
         print(f"BLOCK {args.host} は loopback 以外。外部待受けは --allow-remote の明示が必要。", file=sys.stderr)
@@ -61,7 +71,8 @@ def _serve(arguments: list[str]) -> int:
 
         return run_distribution_server(root=args.root, manifest_sha256=args.manifest_sha256, host=args.host, port=args.port,
                                        max_queue=args.max_queue, request_timeout=args.request_timeout,
-                                       history_pool=args.history_pool, expert_cache_bytes=args.expert_cache_bytes)
+                                       history_pool=args.history_pool, expert_cache_bytes=args.expert_cache_bytes,
+                                       backend=args.backend, device=args.device)
     from vtrino_engine.serve import run_toy_server
 
     return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=args.request_timeout,

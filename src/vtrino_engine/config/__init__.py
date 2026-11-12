@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -24,6 +25,8 @@ NATIVE_CONTEXT_LENGTH = 262_144
 NATIVE_LAYERS = 48
 NATIVE_TOP_K = 10
 DEFAULT_P2T_BUDGET_SLOTS = 6_300
+# device の構文（parse_device と同じ語彙）。CUDA の有無は実行時に parse_device が検査する。
+_DEVICE_SYNTAX = re.compile(r"cpu|cuda:(0|[1-9][0-9]*)")
 # 48 層 × 512 expert の全 slot 数。budget は各層 K≥10 を満たす必要があるため下限は 48×10。
 MIN_P2T_BUDGET_SLOTS = NATIVE_LAYERS * NATIVE_TOP_K
 MAX_P2T_BUDGET_SLOTS = NATIVE_LAYERS * 512
@@ -34,7 +37,9 @@ class VtrinoSettings(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False, validate_default=True)
 
-    backend: Literal["cuda", "mlx"] = "cuda"
+    backend: Literal["cuda", "mlx", "torch"] = "cuda"
+    # 計算 device（backend=torch のときだけ使う）。cpu か cuda:N。torch 以外での指定は拒否する（_cross_check）。
+    device: str | None = None
     max_total_tokens: StrictInt = Field(default=DEFAULT_MAX_TOTAL_TOKENS, ge=1)
     max_output_tokens: StrictInt = Field(default=DEFAULT_MAX_OUTPUT_TOKENS, ge=1)
     routed_all: Literal["cpu", "nvme"] = "nvme"
@@ -100,9 +105,14 @@ class VtrinoSettings(BaseModel):
 
     @model_validator(mode="after")
     def _cross_check(self) -> VtrinoSettings:
-        """出力上限だけを構文検査し、未実装やpath要件は実行検査へ分離する。"""
+        """出力上限と device の構文だけを検査する。CUDA の有無などの実行時検査は実行の段で行う（core は torch を読まない）。"""
         if self.max_output_tokens > self.max_total_tokens:
             raise ValueError("max_output_tokens は max_total_tokens 以下である必要がある")
+        if self.backend == "torch":
+            if self.device is None or not _DEVICE_SYNTAX.fullmatch(self.device):
+                raise ValueError("backend=torch は device が必要（cpu か cuda:N）")
+        elif self.device is not None:
+            raise ValueError(f"device は backend=torch のときだけ指定できる（backend={self.backend}）")
         return self
 
 
@@ -154,8 +164,14 @@ def settings_warnings(settings: VtrinoSettings) -> tuple[str, ...]:
 
 
 def require_supported(settings: VtrinoSettings) -> None:
-    """理論上収まっても、専用backendが未実装なら理由を全て列挙して拒否する。"""
-    reasons = [f"backend={settings.backend} は未実装（専用モデル実行器・A16 kernel・KV格納・転送の接続が未完了）"]
+    """理論上収まっても、専用backendが未実装なら理由を全て列挙して拒否する。
+
+    backend=torch は「backend 未実装」の理由を出さない（device 汎用の torch backend が実装済み）。KV の格納 kernel 等、
+    他の未対応の理由は cuda と同じく残す（黙って通さない）。
+    """
+    reasons: list[str] = []
+    if settings.backend != "torch":
+        reasons.append(f"backend={settings.backend} は未実装（専用モデル実行器・A16 kernel・KV格納・転送の接続が未完了）")
     if settings.tensor_parallel != 1:
         reasons.append("tensor_parallel は1のみ。複数GPUは対象外")
     if settings.max_num_seqs != 1:

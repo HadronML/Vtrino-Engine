@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import numpy as np
@@ -31,9 +32,13 @@ HERE = Path(__file__).parent
 
 
 @pytest.fixture(scope="module")
-def moe(tmp_path_factory: pytest.TempPathFactory) -> native.NativeMoE:
-    lib = native.build(tmp_path_factory.mktemp("lib") / native.LIB_NAME)
-    return native.NativeMoE(threads=4, lib=lib)
+def moe() -> Iterator[native.NativeMoE]:
+    """process で共有する NativeMoE（既定の lib）。終了時に経路を自動値へ戻す（共有 instance の経路を後続へ漏らさない）。"""
+    if not Path(native.__file__).with_name(native.LIB_NAME).is_file():
+        native.build()
+    shared = native.NativeMoE.shared()
+    yield shared
+    shared.set_path(shared.auto_path)
 
 
 def _expert(rng: np.random.Generator, hidden: int, inter: int) -> dict[str, object]:

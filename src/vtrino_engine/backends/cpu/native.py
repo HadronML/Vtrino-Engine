@@ -94,13 +94,27 @@ def build(out: Path | None = None, *, cc: str | None = None, arch: str | None = 
 
 
 class NativeMoE:
-    """C kernel の routed MoE。thread pool は process で 1 つ（2 個目の生成は BLOCK）。"""
+    """C kernel の routed MoE。thread pool は process で 1 つ（2 個目の直接生成は BLOCK）。
+
+    process 内で共有する口は `NativeMoE.shared()`。初回だけ生成し、以降は同じ instance を返す（threads が違えば BLOCK）。
+    """
 
     _created = False
+    _shared: NativeMoE | None = None
+
+    @classmethod
+    def shared(cls, *, threads: int | None = None) -> NativeMoE:
+        """process で共有する instance を返す。初回だけ作り、threads が初回と違えば BLOCK する（黙って作り直さない）。"""
+        if cls._shared is None:
+            cls._shared = cls(threads=threads)
+            return cls._shared
+        if threads is not None and threads != cls._shared.threads:
+            raise BlockError(f"BLOCK 共有 NativeMoE は threads={cls._shared.threads} で作成済み（要求 {threads}）")
+        return cls._shared
 
     def __init__(self, *, threads: int | None = None, lib: Path | None = None) -> None:
         if NativeMoE._created:
-            raise BlockError("BLOCK NativeMoE は process で 1 つだけ（thread pool を共有する）")
+            raise BlockError("BLOCK NativeMoE は process で 1 つだけ（NativeMoE.shared() を使う）")
         path = lib or Path(__file__).with_name(LIB_NAME)
         if not path.is_file():
             raise BlockError(f"BLOCK CPU kernel が無い: {path}（python -m vtrino_engine.backends.cpu.native build）")

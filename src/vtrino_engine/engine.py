@@ -202,11 +202,12 @@ class Engine:
 
     @classmethod
     def from_distribution(cls, root: Path, *, manifest_sha256: str, config: EngineConfig,
-                          expert_cache_bytes: int = 2**30) -> Engine:
-        """配布物から CPU 参照 backend の engine を作る。manifest の SHA は外部 pin で照合する。
+                          expert_cache_bytes: int = 2**30, backend: Backend | None = None) -> Engine:
+        """配布物から engine を作る。manifest の SHA は外部 pin で照合する。
 
-        chat template が同梱版と byte 一致することを、重みを読む前に検査する（ずれは BLOCK）。P2T は 48 層×512 expert
-        固定なので、それ以外の配布は BLOCK（黙って縮めない）。tokenizer は配布の tokenizer.json。
+        backend を省略すると CPU 参照（従来どおり）。TorchDeviceBackend を渡すと、その backend に常駐 pool を結び付ける
+        （decode の CPU 経路が読む）。chat template が同梱版と byte 一致することを、重みを読む前に検査する（ずれは BLOCK）。
+        P2T は 48 層×512 expert 固定なので、それ以外の配布は BLOCK（黙って縮めない）。tokenizer は配布の tokenizer.json。
         """
         from vtrino_engine.backends.reference.loader import load_distribution
         from vtrino_engine.backends.reference.ops import ReferenceBackend
@@ -220,7 +221,13 @@ class Engine:
                                    resident_slots=config.p2t_budget_slots)
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T は {LAYERS} 層×{EXPERTS} expert 固定（配布は {loaded.cfg.layers}×{loaded.cfg.experts}）")
-        return cls(backend=ReferenceBackend(), cfg=loaded.cfg, weights=loaded.weights, experts=loaded.experts,
+        chosen: Backend = ReferenceBackend() if backend is None else backend
+        attach = getattr(chosen, "attach_residency", None)
+        if callable(attach):
+            if loaded.resident is None:
+                raise BlockError("BLOCK hybrid backend には常駐 pool（resident_slots）が必要")
+            attach(loaded.resident)
+        return cls(backend=chosen, cfg=loaded.cfg, weights=loaded.weights, experts=loaded.experts,
                    kv_scale=loaded.kv_scale, params=loaded.params, tokenizer=tokenizer, template=template, config=config,
                    residency=loaded.resident)
 

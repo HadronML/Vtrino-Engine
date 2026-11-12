@@ -1,0 +1,185 @@
+"""device 汎用の torch backend（`ReferenceBackend` を指定 device で使い、routed MoE を hybrid にする）。
+
+- 式は `ReferenceBackend`（backends/reference/ops.py）と module 関数（nvfp4_decode・packed_linear 等）の正本を使う。
+  ここでは device の解決、GPU 固有の設定（TF32 の無効化）、経路の選択と記録、staging の tile 分割だけを持つ。
+- routed MoE の hybrid:
+  - decode（token 数 < しきい値）: CPU 経路 `cpu_routed_moe`（常駐 pool の slot を `NativeMoE` が直接読む）。
+  - prefill（token 数 ≥ しきい値）: device 経路。使う expert を logical ID 昇順の tile に分け、各 tile の packed bytes を
+    device へ送って NVFP4 を復元し BF16 で積和する。出力は logical ID 昇順の FP32 加算（参照と同じ順）。
+- どちらの経路を使ったかは `RoutedResult.route` に記録する（silent fallback 禁止）。
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import torch
+from torch import Tensor
+
+from vtrino_engine.backends.base import Capabilities, Geometry, Route
+from vtrino_engine.backends.cpu.native import NativeMoE
+from vtrino_engine.backends.handles import StateHandle, TensorHandle
+from vtrino_engine.backends.reference.ops import ReferenceBackend, bf, packed_linear
+from vtrino_engine.backends.reference.state import check_tensor
+from vtrino_engine.backends.torch_device.cpu_route import cpu_routed_moe
+from vtrino_engine.backends.torch_device.device import parse_device
+from vtrino_engine.backends.torch_device.hooks import KernelHooks
+from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
+from vtrino_engine.backends.torch_device.hybrid import Route as RouteKind
+from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.resident import ResidentPool
+
+# device 経路の staging 上限（tile あたりの expert 数）。§2.2 の 48 expert 二重 buffer（約 253MiB）を目安にする。
+DEVICE_TILE_EXPERTS = 48
+
+
+@dataclass(frozen=True)
+class RoutedResult:
+    """routed MoE の結果と、選んだ経路（観測・検査用。silent fallback を見えるようにする）。"""
+
+    output: Tensor
+    route: RouteKind
+
+
+def expert_tiles(experts: list[int], *, tile: int) -> list[list[int]]:
+    """expert ID を昇順に並べ、tile 個ずつに分ける（決定的）。空・tile<1 は BLOCK する。"""
+    if type(tile) is not int or tile < 1:
+        raise BlockError("BLOCK tile は正の整数が必要")
+    ordered = sorted(set(experts))
+    return [ordered[i:i + tile] for i in range(0, len(ordered), tile)]
+
+
+class TorchDeviceBackend(ReferenceBackend):
+    """指定 device 上で `ReferenceBackend` の全操作を実行する。routed MoE は hybrid（経路を記録する）。"""
+
+    def __init__(self, device: str = "cpu", *, policy: HybridPolicy | None = None) -> None:
+        """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。"""
+        spec = parse_device(device)
+        super().__init__(spec.torch_device)
+        self.spec = spec
+        self.policy = HybridPolicy() if policy is None else policy
+        self._resident: ResidentPool | None = None
+        self._cpu_moe: NativeMoE | None = None
+        self.route_counts: dict[str, int] = {"cpu": 0, "device": 0}  # 経路の観測（検査用。どちらを何回使ったか）
+        self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
+        if spec.kind == "cuda":
+            # FP32 積和の定義を保つ（TF32 は仮数を削るため参照と違う数値になる）。
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+
+    def capabilities(self) -> Capabilities:
+        """実行 device を申告する。数値 policy は参照と同じ。"""
+        base = super().capabilities()
+        return Capabilities(str(self.device), base.formats, base.compute, base.max_tokens)
+
+    def linear(self, x: TensorHandle, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
+        """dense 線形。登録済みの Marlin hook があれば使い、無ければ参照（super）を使う（式は参照の正本）。"""
+        if self.hooks.resolve("linear_fp8_marlin") == "registered":
+            out: Tensor = self.hooks.call("linear_fp8_marlin", x, weights, name)
+            return out
+        return super().linear(x, weights, name)
+
+    def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
+            cfg: Geometry) -> Tensor:
+        """GDN。登録済みの FLA hook があれば使い、無ければ参照（super）を使う。"""
+        if self.hooks.resolve("gdn_fla") == "registered":
+            out: Tensor = self.hooks.call("gdn_fla", x, weights, state, layer, cfg)
+            return out
+        return super().gdn(x, weights, state, layer, cfg)
+
+    def qsa_attention(self, q: TensorHandle, gate: TensorHandle, selection: TensorHandle, state: StateHandle,
+                      layer: int, positions: tuple[int, ...], cfg: Geometry) -> Tensor:
+        """QSA の attention。登録済みの Triton hook があれば使い、無ければ参照（super）を使う。"""
+        if self.hooks.resolve("qsa_triton") == "registered":
+            out: Tensor = self.hooks.call("qsa_triton", q, gate, selection, state, layer, positions, cfg)
+            return out
+        return super().qsa_attention(q, gate, selection, state, layer, positions, cfg)
+
+    def attach_residency(self, resident: ResidentPool, cpu_moe: NativeMoE | None = None) -> None:
+        """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。"""
+        self._resident = resident
+        self._cpu_moe = cpu_moe
+
+    def routed_moe(self, x: TensorHandle, route: Route, experts: Mapping[int, Mapping[str, TensorHandle]],
+                   expert_map: Mapping[int, int]) -> Tensor:
+        """Protocol の routed_moe。layer は expert 群（RoutedExperts）が持つ値を使い、hybrid の経路で計算する。
+
+        expert_map は全 expert の恒等写像（`Executor` が渡す）。hybrid は常駐 pool の slot を直接読むため、
+        pool の外の expert・恒等でない写像は BLOCK する（黙って別の expert を読まない）。
+        """
+        layer = getattr(experts, "layer", None)
+        if type(layer) is not int:
+            raise BlockError("BLOCK hybrid routed は RoutedExperts（層を持つ expert 群）が必要")
+        if any(expert_map.get(e) != e for e in experts):
+            raise BlockError("BLOCK hybrid routed は恒等の expert_map だけ対応（黙って slot を読み替えない）")
+        return self.routed_moe_hybrid(x, route, layer=layer).output
+
+    def routed_moe_hybrid(self, x: TensorHandle, route: Route, *, layer: int) -> RoutedResult:
+        """token 数で経路を選び、routed MoE を計算する。経路は結果に記録する。
+
+        CPU 経路は常駐 pool が必須（無ければ BLOCK）。device 経路は pool の bytes を CPU から読んで device へ送る。
+        """
+        if self._resident is None:
+            raise BlockError("BLOCK hybrid routed の前に attach_residency（常駐 pool）が必要")
+        xt = check_tensor(x, "routed 入力", self.device)
+        ids = check_tensor(route.ids, "route ids", self.device)
+        rw = check_tensor(route.weights, "route weights", self.device)
+        kind = select_route(int(xt.shape[0]), self.policy)
+        self.route_counts[kind] += 1
+        if kind == "cpu":
+            moe = self._cpu_moe if self._cpu_moe is not None else NativeMoE.shared(threads=None)
+            out = cpu_routed_moe(moe, xt.to("cpu"), Route(ids.to("cpu"), rw.to("cpu")), self._resident, layer=layer,
+                                 hidden=int(xt.shape[1]), inter=self._inter())
+            return RoutedResult(out.to(self.device), "cpu")
+        return RoutedResult(self._device_routed(xt, ids, rw, layer=layer), "device")
+
+    def _inter(self) -> int:
+        """中間幅（常駐 pool の layout から決める）。pool が無ければ BLOCK。"""
+        if self._resident is None:
+            raise BlockError("BLOCK 中間幅を決める常駐 pool が無い")
+        record = self._resident.source.record(0, 0)
+        for entry in record.tensors:
+            if entry.name.endswith("gate_proj.weight"):
+                return int(entry.shape[0])
+        raise BlockError("BLOCK gate_proj が配布の位置表に無い")
+
+    def _device_routed(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
+        """device 経路: expert を tile に分け、tile ごとに復元して BF16 で積和する（logical ID 昇順の FP32 加算）。
+
+        数式は参照 routed_moe と同じ（packed_linear・nvfp4_decode の正本）。ここでは expert の数値を device へ送る
+        staging の単位と、加算順の固定だけを持つ。
+        """
+        assert self._resident is not None
+        n = int(x.shape[0])
+        ids = ids.to(self.device)
+        rw = rw.to(self.device)
+        out = torch.zeros(n, int(x.shape[1]), dtype=torch.float32, device=self.device)
+        chosen = sorted({int(e) for e in ids.reshape(-1).tolist()})
+        for tile in expert_tiles(chosen, tile=DEVICE_TILE_EXPERTS):
+            for e in tile:
+                mask = ids == e
+                rows = torch.nonzero(mask.any(dim=1)).flatten()
+                weight = (rw * mask.float()).sum(dim=1)[rows]
+                w = self._expert_on_device(layer, e)
+                xr = x.to(self.device)[rows]
+                gate = packed_linear(xr, w, "gate")
+                up = packed_linear(xr, w, "up")
+                mixed = bf(bf(torch.nn.functional.silu(gate.float())).float() * up.float())
+                down = packed_linear(mixed, w, "down")
+                out[rows] = out[rows] + down.float() * weight[:, None]
+        return bf(out)
+
+    def _expert_on_device(self, layer: int, expert: int) -> dict[str, Tensor]:
+        """常駐 pool の packed bytes を device へ送り、参照 packed_linear が読む形（code・scale・global）にする。"""
+        assert self._resident is not None
+        from vtrino_engine.backends.reference.loader import _split_expert
+
+        raw = self._resident.raw(layer, expert)
+        if raw is None:
+            raise BlockError(f"BLOCK expert が常駐 pool の外（layer={layer} expert={expert}）。device 経路も file から読まない")
+        tensors = _split_expert(layer, expert, self._resident.source.record(layer, expert), raw)
+        return {k: v.to(self.device) for k, v in tensors.items()}
+
+
+__all__ = ["DEVICE_TILE_EXPERTS", "RoutedResult", "TorchDeviceBackend", "expert_tiles"]
