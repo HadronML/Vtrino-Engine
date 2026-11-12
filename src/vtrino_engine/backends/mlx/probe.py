@@ -79,6 +79,8 @@ class _Profiler:
         self.seconds: dict[str, float] = {}
         self.calls: dict[str, int] = {}
         self.peak_bytes: dict[str, int] = {}
+        # forward 全体の絶対 peak（各操作の開始で reset されるため、forward 末尾の get_peak_memory() は最後の操作だけを表す）。
+        self.max_abs_peak = 0
 
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._inner, name)
@@ -92,6 +94,7 @@ class _Profiler:
             t0 = time.perf_counter()
             out = attr(*args, **kwargs)
             _sync(out)
+            self.max_abs_peak = max(self.max_abs_peak, mx.get_peak_memory())
             dt = time.perf_counter() - t0
             self.seconds[key] = self.seconds.get(key, 0.0) + dt
             self.calls[key] = self.calls.get(key, 0) + 1
@@ -155,12 +158,21 @@ def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab:
     tokens = [(i * 7919 + 13) % (cfg.vocab - 1) for i in range(context + decode)]
     chunk_peaks: list[int] = []
     t0 = time.perf_counter()
+    def _forward_peak(before: int) -> int:
+        """forward の絶対 peak から before を引く。profile 時は各操作の peak の最大も含める（末尾の get_peak は最後の操作だけ）。"""
+        peak = mx.get_peak_memory()
+        if prof is not None:
+            peak = max(peak, prof.max_abs_peak)
+        return peak - before
+
     for start in range(0, context, chunk):
         before = mx.get_active_memory()
         mx.reset_peak_memory()
+        if prof is not None:
+            prof.max_abs_peak = 0
         out = ex.forward(tuple(tokens[start:start + chunk]), phase="prefill", last_only=True)
         mx.eval(out.logits)
-        chunk_peaks.append(mx.get_peak_memory() - before)
+        chunk_peaks.append(_forward_peak(before))
         mx.clear_cache()
     prefill_s = time.perf_counter() - t0
     decode_peaks: list[int] = []
@@ -168,9 +180,11 @@ def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab:
     for i in range(decode):
         before = mx.get_active_memory()
         mx.reset_peak_memory()
+        if prof is not None:
+            prof.max_abs_peak = 0
         out = ex.forward((tokens[context + i],), phase="decode")
         mx.eval(out.logits)
-        decode_peaks.append(mx.get_peak_memory() - before)
+        decode_peaks.append(_forward_peak(before))
         mx.clear_cache()
     decode_s = time.perf_counter() - t1
     report: dict[str, object] = {
