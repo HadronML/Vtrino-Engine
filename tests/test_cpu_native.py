@@ -178,3 +178,17 @@ def test_raw_slot_path_blocks_missing_slot(moe: native.NativeMoE) -> None:
     bases[int(route.ids[0, 3])] = 0  # pool 外（置き場に無い）
     with pytest.raises(ValueError, match="置き場に無い"):
         moe.routed_moe_raw(x, route.ids.numpy(), route.weights.numpy(), bases, layout)
+
+
+def test_physical_cores_counts_cores_not_smt_threads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux の topology から（package, core）の組を数える。SMT の兄弟 CPU は 1 コア。"""
+    for cpu, core in enumerate([0, 0, 1, 1, 2, 3]):  # 2 コアに SMT、2 コアは単独
+        topo = tmp_path / f"cpu{cpu}" / "topology"
+        topo.mkdir(parents=True)
+        (topo / "physical_package_id").write_text("0\n")
+        (topo / "core_id").write_text(f"{core}\n")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(6)), raising=False)
+    assert native.physical_cores(tmp_path) == 4
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2}, raising=False)  # affinity の範囲だけ
+    assert native.physical_cores(tmp_path) == 2

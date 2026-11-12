@@ -51,6 +51,26 @@ class ExpertLayout:
         return cls(np.array([offsets[k] for k in LAYOUT_KEYS], np.int64), hidden, inter, spans[-1][1])
 
 
+def physical_cores(sysfs: Path = Path("/sys/devices/system/cpu")) -> int:
+    """既定の thread 数＝この process が使える物理コア数（SMT を数えない）。
+
+    x86 実機（Ryzen 7945HX・i9-14900K）で、SMT を含む論理 CPU 数より物理コア数の方が速かった（帯域で決まる処理）。
+    Linux は topology（package・core）を affinity の範囲で数え、macOS は hw.physicalcpu。読めなければ論理 CPU 数。
+    """
+    if sys.platform == "darwin":
+        done = subprocess.run(["sysctl", "-n", "hw.physicalcpu"], capture_output=True, text=True, check=False)
+        return int(done.stdout) if done.returncode == 0 and done.stdout.strip().isdigit() else (os.cpu_count() or 1)
+    cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 1))
+    cores = set()
+    for cpu in cpus:
+        topo = sysfs / f"cpu{cpu}" / "topology"
+        try:
+            cores.add(((topo / "physical_package_id").read_text().strip(), (topo / "core_id").read_text().strip()))
+        except OSError:
+            return len(cpus) or 1
+    return len(cores) or 1
+
+
 class _Expert(ctypes.Structure):
     _fields_ = [(name, ctypes.c_void_p) for name in ("gate", "gate_s", "up", "up_s", "down", "down_s")] + [
         (name, ctypes.c_float) for name in ("g_gate", "g_up", "g_down")]
@@ -95,7 +115,7 @@ class NativeMoE:
         self.lib.vt_scratch_bytes.restype = ctypes.c_long
         self.lib.vt_dot_rows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float,
                                          ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-        count = threads or os.cpu_count() or 1
+        count = threads or physical_cores()
         chosen = self.lib.vt_init(int(count))
         if chosen < 0:
             raise BlockError(f"BLOCK CPU kernel の初期化に失敗（{chosen}）")
