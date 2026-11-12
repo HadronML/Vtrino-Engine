@@ -18,9 +18,9 @@ def output_limit(request: Any, resolved: int, settings: VtrinoSettings) -> int:
     """元の明示値を標準のcontext切詰めより独立に検査し、未指定時だけ上限を解決する。"""
     explicit = request.max_completion_tokens if request.max_completion_tokens is not None else request.max_tokens
     if explicit is not None and (type(explicit) is not int or not 1 <= explicit <= settings.max_output_tokens):
-        raise BlockError(f"BLOCK max_tokens/max_completion_tokens は1..{settings.max_output_tokens}が必要")
+        raise BlockError(f"BLOCK max_tokens/max_completion_tokens must be 1..{settings.max_output_tokens}")
     if type(resolved) is not int or resolved < 1:
-        raise BlockError("BLOCK 出力用のcontext残量が無い")
+        raise BlockError("BLOCK no context remaining for output")
     return min(resolved, settings.max_output_tokens, explicit if explicit is not None else resolved)
 
 
@@ -89,7 +89,7 @@ class WorkerBridge:
     def active_request_id(self) -> str:
         """実行中（begin 済み）の forward の request ID。forward の外では BLOCK（pool の所有者の決定に使う）。"""
         if self._active is None:
-            raise BlockError("BLOCK forwardが無いので request ID を決められない")
+            raise BlockError("BLOCK cannot determine request ID without a forward")
         return self._active[1].request_id
 
     @property
@@ -100,14 +100,14 @@ class WorkerBridge:
     def accept(self, info: RequestInfo) -> None:
         """初回受付で作り、preempt後の再受付では同じflow・累積・decode履歴を保持する。"""
         if self._active is not None:
-            raise BlockError("BLOCK forward中のrequest受付")
+            raise BlockError("BLOCK request accepted during forward")
         if info.effort not in EFFORTS or type(info.expects_past) is not bool:
-            raise BlockError("BLOCK workerのP2T metadataが不正")
+            raise BlockError("BLOCK invalid worker P2T metadata")
         token_array(info.prompt)
         if type(info.max_tokens) is not int or not 1 <= info.max_tokens <= self.settings.max_output_tokens:
-            raise BlockError("BLOCK workerのmax_tokensが出力上限外")
+            raise BlockError("BLOCK worker max_tokens outside the output limit")
         if len(info.prompt) + info.max_tokens > self.settings.max_total_tokens:
-            raise BlockError("BLOCK workerの入力＋出力が合計上限外")
+            raise BlockError("BLOCK worker input + output outside the total limit")
         existing = self._states.get(info.request_id)
         if existing is not None:
             old = existing.info
@@ -119,11 +119,11 @@ class WorkerBridge:
                 or type(info.cached_tokens) is not int
                 or not 0 <= info.cached_tokens <= existing.cursor
             ):
-                raise BlockError("BLOCK resumeのrequest identity/位置が不一致")
+                raise BlockError("BLOCK resume request identity/position mismatch")
             existing.suspended = False
             return
         if self._states:
-            raise BlockError("BLOCK 専用engineは保留中も含めrequestが1件のみ。別requestはFIFOで待機する")
+            raise BlockError("BLOCK the dedicated engine allows only one request at a time, including pending ones; other requests wait in FIFO order")
         flow = RequestFlow(
             info.request_id,
             self.store,
@@ -139,7 +139,7 @@ class WorkerBridge:
     def preempt(self, request_id: str) -> None:
         """KV破棄は観測の失敗にしない。同一flowを保留し、再計算を位置で除外する。"""
         if self._active is not None:
-            raise BlockError("BLOCK forward中のpreempt")
+            raise BlockError("BLOCK preempt during forward")
         state = self._states.get(request_id)
         if state is not None:
             state.suspended = True
@@ -147,13 +147,13 @@ class WorkerBridge:
     def begin(self, item: ForwardInput) -> None:
         """実forwardの新規suffixだけをRequestFlowへ渡す。再計算tokenの同一性も検査する。"""
         if self._active is not None:
-            raise BlockError("BLOCK 前のforwardが未終了")
+            raise BlockError("BLOCK previous forward has not finished")
         state = self._states.get(item.request_id)
         if state is None or state.suspended:
-            raise BlockError("BLOCK 未受付または保留中のrequest")
+            raise BlockError("BLOCK request not accepted or still pending")
         token_array(item.tokens)
         if type(item.start) is not int or not 0 <= item.start <= state.cursor:
-            raise BlockError("BLOCK token位置に欠落・範囲外がある")
+            raise BlockError("BLOCK token positions missing or out of range")
         prompt_len = len(state.info.prompt)
         for row, token in enumerate(item.tokens):
             pos = item.start + row
@@ -164,7 +164,7 @@ class WorkerBridge:
             else:
                 continue
             if token != expected:
-                raise BlockError("BLOCK 再計算tokenが既存のtokenと不一致")
+                raise BlockError("BLOCK recomputed token does not match the existing token")
         skip = min(len(item.tokens), state.cursor - item.start)
         novel = item.tokens[skip:]
         if novel:
@@ -178,7 +178,7 @@ class WorkerBridge:
     def pool_spans(self) -> tuple[PoolSpan, ...]:
         """mask配置用の行区間。再計算でも元のprefill/decodeのpoolを選ぶ。"""
         if self._active is None:
-            raise BlockError("BLOCK forwardが無い")
+            raise BlockError("BLOCK no forward")
         state, item, _ = self._active
         boundary = max(0, min(len(item.tokens), len(state.info.prompt) - item.start))
         spans: list[PoolSpan] = []
@@ -187,20 +187,20 @@ class WorkerBridge:
         if boundary < len(item.tokens):
             pool = state.flow.decode_pool
             if pool is None:
-                raise BlockError("BLOCK prefill完了前にdecode位置がある")
+                raise BlockError("BLOCK decode position before prefill completion")
             spans.append(PoolSpan(boundary, len(item.tokens), pool))
         return tuple(spans)
 
     def observe_layer(self, layer: int, logits: np.ndarray) -> None:
         """paddingを除くmask前logitを受け、再計算行も検査して新規suffixだけ集約する。"""
         if self._active is None:
-            raise BlockError("BLOCK forwardが無い")
+            raise BlockError("BLOCK no forward")
         state, item, skip = self._active
         x = np.asarray(logits)
         if type(layer) is not int or not 0 <= layer < LAYERS or layer in self._layers:
-            raise BlockError("BLOCK 観測層の重複・範囲外")
+            raise BlockError("BLOCK observed layer duplicated or out of range")
         if x.shape != (len(item.tokens), EXPERTS) or not np.issubdtype(x.dtype, np.floating) or not np.all(np.isfinite(x)):
-            raise BlockError("BLOCK 観測logitのshape/dtype/有限性が不正")
+            raise BlockError("BLOCK invalid observed logits shape/dtype/finiteness")
         if skip < len(item.tokens):
             state.flow.observe_layer(layer, x[skip:])
         self._layers.add(layer)
@@ -208,7 +208,7 @@ class WorkerBridge:
     def end(self) -> None:
         """全層のforward成功後にだけ観測位置を進める。"""
         if self._active is None or self._layers != set(range(LAYERS)):
-            raise BlockError("BLOCK forwardまたは全層の観測が無い")
+            raise BlockError("BLOCK no forward or observations for all layers")
         state, item, skip = self._active
         if skip < len(item.tokens):
             is_decode = state.flow.prefill_done
@@ -221,7 +221,7 @@ class WorkerBridge:
     def finish(self, event: Completion) -> None:
         """schedulerが確定した正常終了だけcommitする。未実行中断は何も保存しない。"""
         if self._active is not None:
-            raise BlockError("BLOCK forward中の完了")
+            raise BlockError("BLOCK completion during forward")
         state = self._states.get(event.request_id)
         if state is None:
             return
@@ -231,7 +231,7 @@ class WorkerBridge:
             else:
                 state.flow.fail(event.status)
         except BaseException:
-            state.flow.fail("完了検証失敗")
+            state.flow.fail("completion verification failed")
             raise
         finally:
             del self._states[event.request_id]

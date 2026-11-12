@@ -60,7 +60,7 @@ class ChatTemplate:
             return self._template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                          **dict(kwargs))
         except TemplateError as exc:
-            raise TemplateInputError(f"BLOCK chat template が入力を拒否: {exc}") from exc
+            raise TemplateInputError(f"BLOCK chat template rejected the input: {exc}") from exc
 
 
 class ChatTokenizer:
@@ -69,7 +69,7 @@ class ChatTokenizer:
     def __init__(self, path: Path) -> None:
         """tokenizer.json を読む。無ければ BLOCK。"""
         if not path.is_file():
-            raise BlockError(f"BLOCK tokenizer.json が無い: {path}")
+            raise BlockError(f"BLOCK tokenizer.json is missing: {path}")
         self._tok = Tokenizer.from_file(str(path))
         self._tok.no_padding()
         self._tok.no_truncation()
@@ -86,7 +86,7 @@ class ChatTokenizer:
         """単一 token の ID。単一 token にならない時は BLOCK。"""
         ids = self.encode(token)
         if len(ids) != 1:
-            raise BlockError(f"BLOCK {token!r} が単一 token にならない: {ids}")
+            raise BlockError(f"BLOCK {token!r} does not become a single token: {ids}")
         return ids[0]
 
 

@@ -44,42 +44,42 @@ class ExpertRecord:
 def parse_offsets(doc: dict[str, Any], *, layers: int, experts: int, tensors_per_expert: int) -> dict[tuple[int, int], ExpertRecord]:
     """offset 表を検査し、(層, expert) → 範囲 の辞書を返す。形・被覆・連続性が外れたら BLOCK する。"""
     if doc.get("schema_version") != OFFSET_SCHEMA_VERSION or doc.get("offset_origin") != OFFSET_ORIGIN:
-        raise BlockError("BLOCK expert offset 表の schema_version・offset_origin が期待と不一致")
+        raise BlockError("BLOCK expert offset table schema_version/offset_origin does not match the expectation")
     rows = doc.get("experts")
     if not isinstance(rows, list) or len(rows) != layers * experts:
-        raise BlockError("BLOCK expert offset 表の行数が層×expert と不一致")
+        raise BlockError("BLOCK expert offset table row count does not match layers×experts")
     table: dict[tuple[int, int], ExpertRecord] = {}
     for row in rows:
         layer, expert = row.get("layer"), row.get("expert")
         if type(layer) is not int or type(expert) is not int or not (0 <= layer < layers and 0 <= expert < experts):
-            raise BlockError("BLOCK expert offset 表の層・expert が範囲外")
+            raise BlockError("BLOCK expert offset table layer/expert out of range")
         if (layer, expert) in table:
-            raise BlockError("BLOCK expert offset 表に重複がある")
+            raise BlockError("BLOCK expert offset table has duplicates")
         tensors = row.get("tensors")
         if not isinstance(tensors, list) or len(tensors) != tensors_per_expert:
-            raise BlockError("BLOCK expert の tensor 数が期待と不一致")
+            raise BlockError("BLOCK expert tensor count does not match the expectation")
         cursor = row.get("offset")
         begin = cursor
         entries: list[TensorEntry] = []
         for entry in tensors:
             if entry.get("offset") != cursor:
-                raise BlockError("BLOCK expert の tensor が連続していない（隙間・重なり）")
+                raise BlockError("BLOCK expert tensors are not contiguous (gap or overlap)")
             size = entry.get("size")
             if type(size) is not int or size <= 0:
-                raise BlockError("BLOCK tensor の size が正でない")
+                raise BlockError("BLOCK tensor size is not positive")
             name, dtype, shape = entry.get("name"), entry.get("dtype"), entry.get("shape")
             if not isinstance(name, str) or not isinstance(dtype, str) or not isinstance(shape, list):
-                raise BlockError("BLOCK tensor の name・dtype・shape が不正")
+                raise BlockError("BLOCK invalid tensor name, dtype, or shape")
             entries.append(TensorEntry(name, cursor, size, dtype, tuple(int(d) for d in shape)))
             cursor += size
         if row.get("size") != cursor - begin or type(begin) is not int or begin < 0:
-            raise BlockError("BLOCK expert の範囲（offset・size）が tensor の合計と不一致")
+            raise BlockError("BLOCK expert range (offset, size) does not match the sum of tensors")
         file = row.get("file")
         if file != f"routed/layer-{layer:03d}.safetensors":
-            raise BlockError("BLOCK expert の file 名が層と不一致")
+            raise BlockError("BLOCK expert file name does not match the layer")
         table[(layer, expert)] = ExpertRecord(layer, expert, file, begin, cursor - begin, tuple(entries))
     if len(table) != layers * experts:
-        raise BlockError("BLOCK expert offset 表の被覆が不完全")
+        raise BlockError("BLOCK expert offset table coverage is incomplete")
     return table
 
 
@@ -95,7 +95,7 @@ class ExpertSource:
         """(層, expert) の範囲を返す。範囲外は BLOCK。"""
         record = self._table.get((layer, expert))
         if record is None:
-            raise BlockError(f"BLOCK expert の範囲外: layer={layer} expert={expert}")
+            raise BlockError(f"BLOCK expert out of range: layer={layer} expert={expert}")
         return record
 
     def read(self, layer: int, expert: int) -> bytes:
@@ -107,7 +107,7 @@ class ExpertSource:
                 handle.seek(record.offset)
                 raw = handle.read(record.size)
         except OSError as exc:
-            raise BlockError(f"BLOCK routed file を読めない: {record.file}: {exc}") from exc
+            raise BlockError(f"BLOCK cannot read routed file: {record.file}: {exc}") from exc
         if len(raw) != record.size:
-            raise BlockError(f"BLOCK routed file が短い（表の範囲 {record.offset}+{record.size} を満たさない）: {record.file}")
+            raise BlockError(f"BLOCK routed file is too short (table range {record.offset}+{record.size} is not satisfied): {record.file}")
         return raw

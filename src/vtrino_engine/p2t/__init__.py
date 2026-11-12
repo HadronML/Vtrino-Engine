@@ -47,7 +47,7 @@ MASS_ATOL = 2e-6
 def _check_effort(effort: str) -> None:
     """語彙外の effort を拒否する（黙った既定値へ退避しない）。"""
     if effort not in EFFORTS:
-        raise ValueError(f"BLOCK unknown effort: {effort!r}（語彙は {EFFORTS}）")
+        raise ValueError(f"BLOCK unknown effort: {effort!r} (vocabulary {EFFORTS})")
 
 
 def effort_one_hot(effort: str) -> np.ndarray:
@@ -66,14 +66,14 @@ def token_tf(tokens: list[int] | np.ndarray) -> np.ndarray:
     """
     if isinstance(tokens, list):
         if len(tokens) == 0 or any(type(t) is not int for t in tokens):
-            raise ValueError("BLOCK input_token_ids は非空の整数列が必要")
+            raise ValueError("BLOCK input_token_ids must be a non-empty integer sequence")
         a = np.asarray(tokens, dtype=np.int64)
     else:
         a = np.asarray(tokens)
         if a.ndim != 1 or a.size == 0 or not np.issubdtype(a.dtype, np.integer):
-            raise ValueError("BLOCK input_token_ids は非空の整数1次元配列が必要")
+            raise ValueError("BLOCK input_token_ids must be a non-empty 1-D integer array")
     if np.any(a < 0):
-        raise ValueError("BLOCK token ID は非負が必要")
+        raise ValueError("BLOCK token ID must be non-negative")
     ids = ((a.astype(np.uint64) * np.uint64(HASH_MULTIPLIER)) & np.uint64(HASH_BUCKETS - 1)).astype(np.int64)
     return np.bincount(ids, minlength=HASH_BUCKETS).astype(np.float32) / np.float32(a.size)
 
@@ -89,7 +89,7 @@ def normalize_mass(mass: np.ndarray) -> np.ndarray:
     """routing mass（48×512）を層L1にする。欠測・負・非有限・shape違いは拒否する。"""
     a = np.asarray(mass, np.float64)
     if a.shape != (LAYERS, EXPERTS) or not np.isfinite(a).all() or np.any(a < 0):
-        raise ValueError("BLOCK invalid routing mass（48×512・非負・有限が必要）")
+        raise ValueError("BLOCK invalid routing mass (must be 48×512, non-negative, finite)")
     return _layer_l1(a)
 
 
@@ -103,10 +103,10 @@ def allocate_pool(utility: np.ndarray, budget: int, minimum_k: int = MIN_K) -> n
     """
     u = np.asarray(utility, dtype=np.float64)
     if u.ndim != 2 or not np.isfinite(u).all():
-        raise ValueError("BLOCK utility は有限な2次元配列が必要")
+        raise ValueError("BLOCK utility must be a finite 2-D array")
     layers, experts = u.shape
     if type(budget) is not int or not layers * minimum_k <= budget <= layers * experts:
-        raise ValueError("BLOCK budget が層数×K 以上・全 expert 以下の範囲外")
+        raise ValueError("BLOCK budget out of range: must be at least layers×K and at most all experts")
     order = np.argsort(-u, axis=1, kind="stable")
     pool = np.zeros((layers, experts), dtype=bool)
     pool[np.arange(layers)[:, None], order[:, :minimum_k]] = True
@@ -124,7 +124,7 @@ def mask_logits(logits: np.ndarray, allowed: np.ndarray) -> np.ndarray:
     x = np.asarray(logits, np.float64)
     m = np.asarray(allowed, dtype=bool)
     if x.shape != m.shape:
-        raise ValueError("BLOCK logits と pool の shape が不一致")
+        raise ValueError("BLOCK logits and pool shape mismatch")
     return np.where(m, x, -np.inf)
 
 
@@ -133,7 +133,7 @@ def top_k_after_mask(logits: np.ndarray, allowed: np.ndarray, k: int = TOP_K) ->
     masked = mask_logits(logits, allowed)
     ids = np.argsort(-masked, axis=-1, kind="stable")[..., :k]
     if not np.all(np.take_along_axis(np.asarray(allowed, dtype=bool), ids, axis=-1)):
-        raise ValueError("BLOCK mask 違反: pool 外の expert が top-k に入った")
+        raise ValueError("BLOCK mask violation: an expert outside the pool entered top-k")
     return ids
 
 
@@ -145,7 +145,7 @@ def _validate_tokens(token_ids: tuple[int, ...], tokens: int) -> None:
     if (type(tokens) is not int or tokens < 0
             or not all(type(t) is int and t >= 0 for t in token_ids)
             or not tokens <= len(token_ids) <= tokens + 1):
-        raise ValueError("BLOCK complete token_ids（decode_tokens ≤ 長さ ≤ decode_tokens+1）が必要")
+        raise ValueError("BLOCK complete token_ids required (decode_tokens ≤ length ≤ decode_tokens+1)")
 
 
 def is_loop(token_ids: tuple[int, ...], tokens: int) -> bool:
@@ -170,7 +170,7 @@ class EpisodeHistory:
         a = np.asarray(mass, np.float64)
         normalize_mass(a)  # 形状・有限・非負の検査だけ。EMAにはraw massを使う。
         if not np.allclose(a.sum(axis=1), tokens, rtol=MASS_RTOL, atol=MASS_ATOL):
-            raise ValueError("BLOCK decode mass と decode_tokens の分母が不一致")
+            raise ValueError("BLOCK decode mass and decode_tokens denominator mismatch")
         if tokens < 1 or is_loop(token_ids, tokens):
             return
         demand = a / tokens
@@ -184,14 +184,14 @@ def causal_history(current_invocation_index: int, turns: tuple[HistoryTurn, ...]
     出典: pool_builder.causal_history（episode・split の一致は呼出側が保証する）。
     """
     if type(current_invocation_index) is not int or current_invocation_index < 0 or not isinstance(turns, tuple):
-        raise ValueError("BLOCK 当該 invocation 番号と turn の tuple が必要")
+        raise ValueError("BLOCK invocation number and a tuple of turns required")
     state = EpisodeHistory()
     seen: set[int] = set()
     for turn in sorted(turns, key=lambda t: t.invocation_index):
         if turn.invocation_index >= current_invocation_index:
-            raise ValueError("BLOCK 当該 invocation 以後の turn を history に入れた（未来情報）")
+            raise ValueError("BLOCK turn at or after the current invocation put into history (future information)")
         if turn.invocation_index in seen:
-            raise ValueError("BLOCK 同じ invocation の turn が重複")
+            raise ValueError("BLOCK duplicate turn for the same invocation")
         seen.add(turn.invocation_index)
         state.observe(tokens=turn.decode_tokens, mass=turn.mass, token_ids=turn.token_ids)
     return state.history.copy(), state.has
@@ -209,7 +209,7 @@ class HistoryTurn:
     def __post_init__(self) -> None:
         """時刻・分母・token 長・mass 契約を検査し、配列を独立コピーにする。"""
         if type(self.invocation_index) is not int or self.invocation_index < 0:
-            raise ValueError("BLOCK turn の時刻は非負整数が必要")
+            raise ValueError("BLOCK turn timestamp must be a non-negative integer")
         _validate_tokens(self.token_ids, self.decode_tokens)
         m = np.array(self.mass, dtype=np.float64, copy=True)
         normalize_mass(m)
@@ -253,7 +253,7 @@ def p1s_utility(prompt_tokens: tuple[int, ...], effort: str, params: P2TParams) 
     出典: HF PromptRouter-P1s/inference.py と prouter_prefill_small.PrefillRouter（MLP・bias/base の加算）。
     """
     if not prompt_tokens:
-        raise ValueError("BLOCK prompt_tokens は非空が必要")
+        raise ValueError("BLOCK prompt_tokens must be non-empty")
     p = params.p1s
     tf = token_tf(list(prompt_tokens)) * np.float32(p.tf_scale)
     meta = effort_one_hot(effort)[:-1].astype(np.float32)
@@ -261,11 +261,11 @@ def p1s_utility(prompt_tokens: tuple[int, ...], effort: str, params: P2TParams) 
     hidden = np.maximum(x @ p.trunk, 0)
     out = (hidden @ p.head + p.bias) / np.float32(p.head_divisor) + p.base
     if not np.isfinite(out).all():
-        raise ValueError("BLOCK P1s 予測が非有限")
+        raise ValueError("BLOCK P1s prediction is not finite")
     out = np.maximum(out.reshape(LAYERS, EXPERTS).astype(np.float64), 0)
     sums = out.sum(axis=1, keepdims=True)
     if np.any(sums <= 0):
-        raise ValueError("BLOCK P1s 予測に空の層")
+        raise ValueError("BLOCK P1s prediction has an empty layer")
     return np.asarray((out / sums).astype(np.float32).astype(np.float64), dtype=np.float64)
 
 
@@ -278,7 +278,7 @@ def d1h_utility(mass: np.ndarray, effort: str, history: np.ndarray, has: bool, p
     h = np.asarray(history, np.float64)
     if h.shape != (LAYERS, EXPERTS) or not np.isfinite(h).all() or np.any(h < 0) or (not has and np.any(h)) \
             or np.any(h.sum(axis=1) > HISTORY_ROW_SUM_MAX):
-        raise ValueError("BLOCK invalid history（形状・非負・has との整合・層和上限）")
+        raise ValueError("BLOCK invalid history (shape, non-negative, consistency with has, layer-sum limit)")
     meta = np.tile(effort_one_hot(effort), (LAYERS, 1))
     z = np.concatenate([np.sqrt(x), np.sqrt(h), np.full((LAYERS, 1), float(has)), meta], axis=1)
     prior = params.d1h.prior[EFFORTS.index(effort)]
@@ -290,7 +290,7 @@ def mixed_utility(mass: np.ndarray, effort: str, history: np.ndarray, has: bool,
                   *, beta: float = D1H_BETA) -> np.ndarray:
     """(1-β)·D1H＋β·EMA。配布の既定 β=0.6（自由な β は受理しない）。"""
     if type(beta) not in (float, int) or not np.isfinite(beta) or float(beta) != D1H_BETA:
-        raise ValueError("BLOCK 混合係数 β は配布の既定 0.6 のみ（自由な値は拒否）")
+        raise ValueError("BLOCK mixing coefficient β must be the distributed default 0.6 (arbitrary values rejected)")
     h = np.asarray(history, np.float64)
     return (1 - beta) * d1h_utility(mass, effort, h, has, params) + beta * h
 
@@ -367,11 +367,11 @@ def load_hf_p1s(root: Path, *, expected_layers: int = LAYERS, expected_experts: 
     buckets, width, efforts = int(config["hash_buckets"]), int(config["hidden_size"]), len(config["effort_vocab"])
     if buckets != expected_buckets:
         # 推論の hash は HASH_BUCKETS 固定。違う config を読込で通すと推論時に形エラーか誤った値になる。
-        raise ValueError(f"BLOCK P1s の hash_buckets {buckets} が推論の固定値 {expected_buckets} と不一致")
+        raise ValueError(f"BLOCK P1s hash_buckets {buckets} differs from the fixed inference value {expected_buckets}")
     expected = {"trunk": (buckets + efforts, width), "head": (width, expected_layers * expected_experts),
                 "bias": (expected_layers * expected_experts,), "base": (expected_layers * expected_experts,)}
     if set(tensors) != set(expected) or any(tensors[k].shape != s or tensors[k].dtype != np.float32 for k, s in expected.items()):
-        raise ValueError("BLOCK P1s の tensor 集合・shape・dtype が期待と不一致")
+        raise ValueError("BLOCK P1s tensor set, shape, or dtype does not match the expectation")
     return P1sParams(trunk=tensors["trunk"], head=tensors["head"], bias=tensors["bias"], base=tensors["base"],
                      tf_scale=float(config["tf_scale"]), head_divisor=float(config["head_divisor"]))
 
@@ -384,13 +384,13 @@ def load_hf_d1h(root: Path, *, expected_layers: int = LAYERS, expected_experts: 
     tensors = load_file(str(root / "model.safetensors"))
     efforts, width = len(config["effort_vocab"]), int(config["feature_width"])
     if width != 2 * expected_experts + 6:
-        raise ValueError("BLOCK D1H feature_width がexpert数と不一致")
+        raise ValueError("BLOCK D1H feature_width does not match the expert count")
     expected = {"prior": ((efforts, expected_layers, expected_experts), np.float64),
                 "weights": ((expected_layers, width, expected_experts), np.float32)}
     if set(tensors) != set(expected) or any(tensors[k].shape != s or tensors[k].dtype != d for k, (s, d) in expected.items()):
-        raise ValueError("BLOCK D1H の tensor 集合・shape・dtype が期待と不一致")
+        raise ValueError("BLOCK D1H tensor set, shape, or dtype does not match the expectation")
     if float(config["beta"]) != D1H_BETA:
-        raise ValueError("BLOCK D1H の beta が配布の既定 0.6 と不一致")
+        raise ValueError("BLOCK D1H beta does not match the distributed default 0.6")
     return D1HParams(prior=tensors["prior"], weights=tensors["weights"])
 
 
@@ -398,8 +398,8 @@ def _read_router_config(root: Path, family: str, *, expected_layers: int, expect
     """config.json を読み、router 名・語彙・対象 model が family と一致することを要求する。"""
     config: dict[str, Any] = json.loads((root / "config.json").read_text(encoding="utf-8"))
     if config.get("router") != f"PromptRouter-{family}" or tuple(config.get("effort_vocab", ())) != EFFORTS:
-        raise ValueError(f"BLOCK config が PromptRouter-{family} の期待と不一致")
+        raise ValueError(f"BLOCK config for PromptRouter-{family} does not match the expected value")
     if (type(expected_layers) is not int or type(expected_experts) is not int or min(expected_layers, expected_experts) <= 0
             or config.get("layers") != expected_layers or config.get("experts") != expected_experts):
-        raise ValueError("BLOCK config の layers/experts が明示期待値と不一致（既定48×512）")
+        raise ValueError("BLOCK config layers/experts do not match the explicit expected values (default 48×512)")
     return config

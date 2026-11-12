@@ -32,16 +32,16 @@ def token_array(tokens: object) -> np.ndarray:
     values: np.ndarray
     if isinstance(tokens, np.ndarray):
         if tokens.ndim != 1 or tokens.size == 0 or not np.issubdtype(tokens.dtype, np.integer):
-            raise BlockError("BLOCK token 列は非空の整数1次元配列が必要")
+            raise BlockError("BLOCK token sequence must be a non-empty 1-D integer array")
         values = tokens.astype(np.int64)
     elif isinstance(tokens, (list, tuple)):
         if len(tokens) == 0 or any(type(t) is not int for t in tokens):
-            raise BlockError("BLOCK token 列は非空の整数列が必要")
+            raise BlockError("BLOCK token sequence must be a non-empty integer sequence")
         values = np.asarray(list(tokens), dtype=np.int64)
     else:
-        raise BlockError("BLOCK token 列の型が不正")
+        raise BlockError("BLOCK invalid token sequence type")
     if np.any(values < 0):
-        raise BlockError("BLOCK token ID は非負が必要")
+        raise BlockError("BLOCK token ID must be non-negative")
     return values
 
 
@@ -76,25 +76,25 @@ class TurnRecord:
     def __post_init__(self) -> None:
         """ID・鎖・prefix を検査し、prefix を独立コピーにする（自己参照・重複 ID は拒否）。"""
         if not self.turn_id or not isinstance(self.turn_id, str):
-            raise BlockError("BLOCK turn_id は非空の文字列が必要")
+            raise BlockError("BLOCK turn_id must be a non-empty string")
         if type(self.past_ids) is not tuple or any(not isinstance(p, str) or not p for p in self.past_ids):
-            raise BlockError("BLOCK past_ids は非空文字列の tuple が必要")
+            raise BlockError("BLOCK past_ids must be a tuple of non-empty strings")
         if self.turn_id in self.past_ids or len(set(self.past_ids)) != len(self.past_ids):
-            raise BlockError("BLOCK past_ids に自身または重複がある")
+            raise BlockError("BLOCK past_ids contains itself or duplicates")
         if type(self.chain_complete) is not bool or not isinstance(self.turn, HistoryTurn):
-            raise BlockError("BLOCK chain_complete と turn の型が不正")
+            raise BlockError("BLOCK invalid types for chain_complete and turn")
         prefix = token_array(self.prefix).copy()
         if type(self.cumulative_tokens) is not int or self.cumulative_tokens != len(prefix):
-            raise BlockError("BLOCK cumulative_tokens は記録の prefix 長と一致が必要")
+            raise BlockError("BLOCK cumulative_tokens must match the record's prefix length")
         if type(self.cumulative_observed_tokens) is not int or not 0 <= self.cumulative_observed_tokens <= self.cumulative_tokens:
-            raise BlockError("BLOCK 累積の観測 token 数が範囲外")
+            raise BlockError("BLOCK cumulative observed token count out of range")
         mass = np.asarray(self.cumulative_mass)
         if mass.shape != (LAYERS, EXPERTS) or not np.issubdtype(mass.dtype, np.floating):
-            raise BlockError("BLOCK cumulative_mass は浮動小数の48×512が必要")
+            raise BlockError("BLOCK cumulative_mass must be a float 48×512 array")
         if not np.all(np.isfinite(mass)) or np.any(mass < 0):
-            raise BlockError("BLOCK cumulative_mass は非負・有限が必要")
+            raise BlockError("BLOCK cumulative_mass must be non-negative and finite")
         if not np.allclose(mass.sum(axis=1), self.cumulative_observed_tokens, rtol=1e-9, atol=1e-9):
-            raise BlockError("BLOCK cumulative_mass の層和と観測 token 数が不一致")
+            raise BlockError("BLOCK cumulative_mass layer sums and observed token count mismatch")
         mass = mass.astype(np.float64, copy=True)
         mass.flags.writeable = False
         prefix.flags.writeable = False
@@ -127,7 +127,7 @@ class TurnStore:
     def __init__(self, max_records: int) -> None:
         """最大記録数を検査する（正の整数のみ）。"""
         if type(max_records) is not int or max_records < 1:
-            raise BlockError("BLOCK LRU の上限記録数は正の整数が必要")
+            raise BlockError("BLOCK LRU record limit must be a positive integer")
         self._max = max_records
         self._records: OrderedDict[str, TurnRecord] = OrderedDict()
         self.evicted = 0
@@ -141,12 +141,12 @@ class TurnStore:
     def commit(self, record: TurnRecord) -> None:
         """完了 turn の記録を登録する。同じ turn_id の二重登録は BLOCK し、上限超過は最も古い記録から退避する。"""
         if record.turn_id in self._records:
-            raise BlockError(f"BLOCK 同じ turn の二重登録: {record.turn_id}")
+            raise BlockError(f"BLOCK duplicate registration of the same turn: {record.turn_id}")
         self._records[record.turn_id] = record
         while len(self._records) > self._max:
             old_id, _ = self._records.popitem(last=False)
             self.evicted += 1
-            logger.info("LRU 退避: 記録 %s（退避計 %d 件）", old_id, self.evicted)
+            logger.info("LRU eviction: record %s (%d evicted in total)", old_id, self.evicted)
 
     def lookup(self, prompt: object, *, expects_past: bool) -> LookupResult:
         """prompt の先頭に一致する最長の記録から過去 turn の鎖を引く。
@@ -162,14 +162,14 @@ class TurnStore:
                 best = record
         if best is None:
             if expects_past:
-                self._count_missing("一致する記録なし")
+                self._count_missing("no matching record")
             return LookupResult(False, None, (), (), 0, (), not expects_past)
 
         self._records.move_to_end(best.turn_id)
         index = best.turn.invocation_index + 1
         broken = [tid for tid in best.past_ids if tid not in self._records]
         if not best.chain_complete or broken:
-            reason = "鎖が不完全（登録時に欠落）" if not best.chain_complete else f"鎖の記録が欠落: {broken}"
+            reason = "chain incomplete (missing at registration)" if not best.chain_complete else f"chain record missing: {broken}"
             self._count_missing(f"{best.turn_id}: {reason}")
             return LookupResult(False, best.turn_id, (), (), index, best.past_ids + (best.turn_id,), False, best)
 
@@ -178,14 +178,14 @@ class TurnStore:
         try:
             causal_history(index, turns)  # 未来・重複の検査（EMA の値は呼出側が作る）
         except ValueError as exc:
-            raise BlockError(f"BLOCK 過去 turn の因果検査に失敗: {exc}") from exc
+            raise BlockError(f"BLOCK past-turn causal check failed: {exc}") from exc
         return LookupResult(True, best.turn_id, chain_ids, turns, index, chain_ids, True, best)
 
     def count_incomplete_prefill(self, request_id: str, missing_tokens: int) -> None:
         """cache があるのに累積で補えない prompt 観測を件数化する（BLOCK しない）。"""
         self.incomplete_prefill_lookups += 1
         logger.warning(
-            "request %s: prompt 全体の観測を取得できない（cache 内 %d token の観測欠落）。得られた分だけで D1H を決める",
+            "request %s: cannot obtain observations for the whole prompt (%d cached tokens lack observations). D1H is decided from the observations obtained",
             request_id,
             missing_tokens,
         )
@@ -193,4 +193,4 @@ class TurnStore:
     def _count_missing(self, reason: str) -> None:
         """欠落を1件数え、ログに出す（黙って has=False にしない）。"""
         self.missing_lookups += 1
-        logger.warning("過去 turn の記録が欠落（%s）。履歴なし（has=False）として D1H を使う", reason)
+        logger.warning("past-turn record missing (%s). Using D1H with no history (has=False)", reason)

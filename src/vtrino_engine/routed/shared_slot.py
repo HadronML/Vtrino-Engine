@@ -38,25 +38,25 @@ class SharedStore:
         """寸法と範囲を検査する（黙って範囲を変えない）。"""
         for name, value in (("slots", self.slots), ("layers", self.layers), ("experts", self.experts), ("min_k", self.min_k)):
             if type(value) is not int:
-                raise BlockError(f"BLOCK {name} は int が必要")
+                raise BlockError(f"BLOCK {name} must be an int")
         if self.layers <= 0 or self.experts <= 0 or self.min_k <= 0:
-            raise BlockError("BLOCK layers・experts・min_k は正が必要")
+            raise BlockError("BLOCK layers, experts, and min_k must be positive")
         if not self.layers * self.min_k <= self.slots <= self.layers * self.experts:
             raise BlockError(
-                f"BLOCK budget {self.slots} が層数×K（{self.layers * self.min_k}）以上・層数×expert（{self.layers * self.experts}）以下の範囲外"
+                f"BLOCK budget {self.slots} out of range: must be ≥ layers×K ({self.layers * self.min_k}) and ≤ layers×expert ({self.layers * self.experts})"
             )
 
     def check_pool(self, pool: np.ndarray) -> None:
         """pool（層×expert の bool）を検査する。形・K 下限・総数（≤ slots）を満たさなければ BLOCK する。"""
         p = np.asarray(pool)
         if p.dtype != np.bool_ or p.shape != (self.layers, self.experts):
-            raise BlockError(f"BLOCK pool は（{self.layers}×{self.experts}）の bool が必要")
+            raise BlockError(f"BLOCK pool must be a bool of shape ({self.layers}×{self.experts})")
         counts = p.sum(axis=1)
         if bool((counts < self.min_k).any()):
-            raise BlockError(f"BLOCK 層の K が下限 {self.min_k} 未満の pool（最小 {int(counts.min())}）")
+            raise BlockError(f"BLOCK layer K is below minimum {self.min_k} (pool minimum {int(counts.min())})")
         total = int(counts.sum())
         if total > self.slots:
-            raise BlockError(f"BLOCK pool の総数 {total} が共有置き場の slot 数 {self.slots} を超える")
+            raise BlockError(f"BLOCK total pool count {total} exceeds the shared store slot count {self.slots}")
 
 
 @dataclass(frozen=True)
@@ -113,7 +113,7 @@ def diff_pool(plan: SharedSlotPlan, new_pool: np.ndarray, store: SharedStore) ->
     新 pool の検査（形・K 下限・総数）は `store.check_pool` が行う。計画の寸法と store が一致しなければ BLOCK する。
     """
     if plan.store != store:
-        raise BlockError("BLOCK 置き場の寸法が計画と一致しない")
+        raise BlockError("BLOCK store dimensions do not match the plan")
     store.check_pool(new_pool)
     new_keys = np.flatnonzero(np.asarray(new_pool).reshape(-1)).astype(np.int64)
     new_set = {int(k) for k in new_keys}
@@ -123,7 +123,7 @@ def diff_pool(plan: SharedSlotPlan, new_pool: np.ndarray, store: SharedStore) ->
     evictable = [int(s) for s in np.flatnonzero(plan.slot_key >= 0) if int(plan.slot_key[s]) not in new_set]
     targets = free + evictable
     if len(needed) > len(targets):
-        raise BlockError("BLOCK 必要 expert が置き場の空き・追い出し候補を超える（容量検査の不整合）")
+        raise BlockError("BLOCK required experts exceed the store's free slots and eviction candidates (capacity check inconsistency)")
     moves: list[Move] = []
     for key, slot in zip(needed, targets, strict=False):
         old = int(plan.slot_key[slot])

@@ -66,9 +66,9 @@ class _Check:
     def __call__(self) -> None:
         """cancel 要求・期限切れなら例外を投げる（engine はそこで生成を止める）。"""
         if self._h._cancel.is_set():
-            raise Cancelled("request が cancel された")
+            raise Cancelled("request was cancelled")
         if time.monotonic() > self._h.deadline:
-            raise Timeout("request の制限時間を超えた")
+            raise Timeout("request exceeded its time limit")
 
 
 EngineRun = Callable[[str, tuple[int, ...], Callable[[], None]], Iterator[GenerationEvent]]
@@ -96,7 +96,7 @@ class RequestHandle:
             try:
                 item = self._events.get(timeout=timeout)
             except queue.Empty as exc:
-                raise Timeout("イベントの待機が制限時間を超えた") from exc
+                raise Timeout("waiting for an event exceeded the time limit") from exc
             if item is _END:
                 if self._error is not None:
                     raise self._error
@@ -114,7 +114,7 @@ class Scheduler:
     def __init__(self, run: EngineRun, *, max_queue: int) -> None:
         """待ち上限（1 以上）を検査し、worker を起動する。"""
         if type(max_queue) is not int or max_queue < 1:
-            raise ValueError("max_queue は1以上の整数が必要")
+            raise ValueError("max_queue must be an integer ≥ 1")
         self._run = run
         self._queue: queue.Queue[tuple[RequestHandle, tuple[int, ...]] | None] = queue.Queue(maxsize=max_queue)
         self._broken: str | None = None
@@ -125,19 +125,19 @@ class Scheduler:
     def submit(self, request_id: str, prompt: tuple[int, ...], *, timeout: float) -> RequestHandle:
         """request を待ち行列へ入れる。上限超過は QueueFull、停止後は SchedulerError。"""
         if not request_id or not isinstance(request_id, str):
-            raise ValueError("request_id は非空の文字列が必要")
+            raise ValueError("request_id must be a non-empty string")
         if not prompt or any(type(t) is not int or t < 0 for t in prompt):
-            raise ValueError("prompt は非空の非負整数列が必要")
+            raise ValueError("prompt must be a non-empty sequence of non-negative integers")
         if not timeout > 0:
-            raise ValueError("timeout は正の数が必要")
+            raise ValueError("timeout must be a positive number")
         with self._lock:
             if self._broken is not None:
-                raise SchedulerError(f"BLOCK scheduler は停止中: {self._broken}")
+                raise SchedulerError(f"BLOCK scheduler is stopped: {self._broken}")
             handle = RequestHandle(request_id, time.monotonic() + timeout)
             try:
                 self._queue.put_nowait((handle, prompt))
             except queue.Full as exc:
-                raise QueueFull(f"BLOCK 待ち行列が上限 {self._queue.maxsize} に達した") from exc
+                raise QueueFull(f"BLOCK queue limit {self._queue.maxsize} reached") from exc
         return handle
 
     def close(self) -> None:
@@ -154,7 +154,7 @@ class Scheduler:
             handle, prompt = item
             if handle._cancel.is_set():
                 handle.state = State.CANCELLED
-                handle._error = Cancelled("待ち中に cancel された")
+                handle._error = Cancelled("cancelled while waiting")
                 handle._events.put(_END)
                 continue
             handle.state = State.RUNNING
@@ -175,7 +175,7 @@ class Scheduler:
             handle.state, handle._error = State.TIMEOUT, exc
         except BaseException as exc:  # noqa: BLE001  engine 障害は再実行せず停止として伝える（全例外を捕まえる設計）
             handle.state = State.FAILED
-            handle._error = SchedulerError(f"engine 障害: {exc}")
+            handle._error = SchedulerError(f"engine failure: {exc}")
             with self._lock:
                 self._broken = str(exc)
         finally:

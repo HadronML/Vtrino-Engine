@@ -22,7 +22,7 @@ class ResidentPool:
         """置き場を確保する。expert の bytes は全 expert で同じことを要求する（違えば BLOCK）。"""
         sizes = {source.record(layer, expert).size for layer in range(store.layers) for expert in range(store.experts)}
         if len(sizes) != 1:
-            raise BlockError("BLOCK routed expert の bytes が expert ごとに違う（共有 slot に入らない）")
+            raise BlockError("BLOCK routed expert bytes differ per expert (do not fit the shared slot)")
         self.expert_bytes = sizes.pop()
         self.source, self.store = source, store
         self.buffer = np.empty((store.slots, self.expert_bytes), dtype=np.uint8)

@@ -77,7 +77,7 @@ def test_lookup_without_any_record_counts_only_when_past_is_expected(caplog: pyt
         second = store.lookup((1, 2), expects_past=True)
     assert not second.found
     assert store.missing_lookups == 1
-    assert "欠落" in caplog.text
+    assert "missing" in caplog.text
 
 
 def test_evicted_middle_turn_gives_has_false_and_is_counted(caplog: pytest.LogCaptureFixture) -> None:
@@ -101,7 +101,7 @@ def test_commit_rejects_duplicate_turn_id() -> None:
     """同じ turn の二重登録は拒否する（COMPLETE の二重出版を防ぐ）。"""
     store = TurnStore(max_records=4)
     store.commit(_record("t0", 0, (1,)))
-    with pytest.raises(BlockError, match="二重"):
+    with pytest.raises(BlockError, match="duplicate registration"):
         store.commit(_record("t0", 0, (1,)))
 
 
@@ -110,7 +110,7 @@ def test_lookup_blocks_future_turn_in_chain() -> None:
     store = TurnStore(max_records=8)
     store.commit(_record("t5", 5, (1, 2)))
     store.commit(_record("t6", 3, (1, 2, 3, 4), past_ids=("t5",)))
-    with pytest.raises(BlockError, match="因果"):
+    with pytest.raises(BlockError, match="causal check"):
         store.lookup((1, 2, 3, 4, 7), expects_past=True)
 
 

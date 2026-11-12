@@ -94,14 +94,14 @@ class StreamParser:
     def feed(self, text: str) -> Delta:
         """新しい生成テキストを加え、確定した差分を返す。"""
         if self._finished:
-            raise OutputError("BLOCK finish 後の入力")
+            raise OutputError("BLOCK input after finish")
         self._buf += text
         return self._drain(final=False)
 
     def finish(self) -> Delta:
         """生成終了。未完成の tool call・reasoning の残りを確定し、矛盾があれば OutputError。"""
         if self._finished:
-            raise OutputError("BLOCK finish が二回呼ばれた")
+            raise OutputError("BLOCK finish was called twice")
         self._finished = True
         return self._drain(final=True)
 
@@ -136,7 +136,7 @@ class StreamParser:
                 j = self._buf.find(CALL_CLOSE, i)
                 if j < 0:
                     if final:
-                        raise OutputError("BLOCK tool_call が閉じていない")
+                        raise OutputError("BLOCK tool_call is not closed")
                     self._buf = self._buf[i:]
                     break
                 calls.append(self._call(self._buf[i + len(CALL_OPEN) : j]))
@@ -156,32 +156,32 @@ class StreamParser:
         assert self.tools is not None
         match = _FUNCTION_OPEN.search(body)
         if match is None or body[: match.start()].strip() or "</function>" not in body:
-            raise OutputError("BLOCK tool_call の <function=> が無い・閉じていない")
+            raise OutputError("BLOCK tool_call <function=> is missing or not closed")
         name = match.group(1).strip()
         if name not in self.tools:
-            raise OutputError(f"BLOCK 提示されていない tool: {name}")
+            raise OutputError(f"BLOCK tool was not offered: {name}")
         inner = body[match.end() : body.rfind("</function>")]
         if inner.strip() and not inner.lstrip().startswith("<parameter="):
-            raise OutputError("BLOCK <function> の中身が parameter 以外")
+            raise OutputError("BLOCK <function> contains something other than parameter")
         schema = self.tools[name]
         props = schema.get("properties", {}) if isinstance(schema, dict) else {}
         arguments: dict[str, Any] = {}
         for pm in _PARAM_OPEN.finditer(inner):
             end = inner.find("</parameter>", pm.end())
             if end < 0:
-                raise OutputError("BLOCK <parameter> が閉じていない")
+                raise OutputError("BLOCK <parameter> is not closed")
             key = pm.group(1).strip()
             if key in arguments:
-                raise OutputError(f"BLOCK parameter が重複: {key}")
+                raise OutputError(f"BLOCK duplicate parameter: {key}")
             if props and key not in props:
-                raise OutputError(f"BLOCK schema に無い parameter: {key}")
+                raise OutputError(f"BLOCK parameter not in schema: {key}")
             value = inner[pm.end() : end]
             value = value.removeprefix("\n")
             value = value.removesuffix("\n")
             arguments[key] = _typed(value, props.get(key, {}), key)
         for req in schema.get("required", []) if isinstance(schema, dict) else []:
             if req not in arguments:
-                raise OutputError(f"BLOCK 必須 parameter が無い: {req}")
+                raise OutputError(f"BLOCK required parameter missing: {req}")
         return ToolCall(name, json.dumps(arguments, ensure_ascii=False))
 
 
@@ -194,26 +194,26 @@ def _typed(value: str, spec: Any, key: str) -> Any:
         try:
             return int(value.strip())
         except ValueError as exc:
-            raise OutputError(f"BLOCK {key} は整数が必要: {value!r}") from exc
+            raise OutputError(f"BLOCK {key} must be an integer: {value!r}") from exc
     if kind in _NUM_TYPES:
         try:
             x = float(value.strip())
         except ValueError as exc:
-            raise OutputError(f"BLOCK {key} は数が必要: {value!r}") from exc
+            raise OutputError(f"BLOCK {key} must be a number: {value!r}") from exc
         return int(x) if x.is_integer() and "." not in value else x
     if kind in _BOOL_TYPES:
         low = value.strip().lower()
         if low not in ("true", "false"):
-            raise OutputError(f"BLOCK {key} は true/false が必要: {value!r}")
+            raise OutputError(f"BLOCK {key} must be true/false: {value!r}")
         return low == "true"
     if kind in ("object", "array"):
         try:
             return json.loads(value)
         except json.JSONDecodeError as exc:
-            raise OutputError(f"BLOCK {key} は JSON が必要: {exc}") from exc
+            raise OutputError(f"BLOCK {key} must be JSON: {exc}") from exc
     if value.strip().lower() == "null":
         return None
-    raise OutputError(f"BLOCK {key} の型 {kind!r} は未対応")
+    raise OutputError(f"BLOCK {key} type {kind!r} is not supported")
 
 
 def _partial_suffix(text: str, token: str) -> int:

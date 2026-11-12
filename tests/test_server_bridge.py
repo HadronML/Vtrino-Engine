@@ -137,7 +137,7 @@ def test_gap_changed_replay_and_missing_layer_block(params: Any) -> None:
     with pytest.raises(BlockError):
         bridge.begin(ForwardInput("a", 0, (99,)))
     bridge.begin(ForwardInput("a", 0, (1, 2)))
-    with pytest.raises(BlockError, match="層"):
+    with pytest.raises(BlockError, match="all layers"):
         bridge.end()
 
 
@@ -149,7 +149,7 @@ def test_suspended_request_keeps_single_pool_ownership(params: Any) -> None:
     bridge.accept(first)
     observe(bridge, ForwardInput("a", 0, (1, 2)))
     bridge.preempt("a")
-    with pytest.raises(BlockError, match="1件"):
+    with pytest.raises(BlockError, match="one request at a time"):
         bridge.accept(RequestInfo("b", (5, 6), "low", False, 0, 3))
     bridge.accept(first)
     observe(bridge, ForwardInput("a", 0, (1, 2, 3, 4)))

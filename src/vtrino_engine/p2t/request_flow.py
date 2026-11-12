@@ -45,16 +45,16 @@ class RequestFlow:
         expects_past は会話に過去 turn があるはずのときだけ真（欠落の件数化に使う）。
         """
         if not request_id or not isinstance(request_id, str):
-            raise BlockError("BLOCK request_id は非空の文字列が必要")
+            raise BlockError("BLOCK request_id must be a non-empty string")
         if effort not in EFFORTS:
             raise BlockError(f"BLOCK unknown effort: {effort!r}")
         if type(budget) is not int or not LAYERS * MIN_K <= budget <= LAYERS * EXPERTS:
-            raise BlockError("BLOCK budget が層数×K 以上・全 expert 以下の範囲外")
+            raise BlockError("BLOCK budget out of range: must be at least layers×K and at most all experts")
         if type(cached_tokens) is not int:
-            raise BlockError("BLOCK cached_tokens は整数が必要")
+            raise BlockError("BLOCK cached_tokens must be an integer")
         tokens = token_array(prompt)
         if not 0 <= cached_tokens < len(tokens):
-            raise BlockError("BLOCK cached_tokens は 0 以上 prompt 長未満が必要（少なくとも1 token は forward する）")
+            raise BlockError("BLOCK cached_tokens must be ≥ 0 and less than the prompt length (at least 1 token must be forwarded)")
         self.request_id = request_id
         self.effort = effort
         self.budget = budget
@@ -120,14 +120,14 @@ class RequestFlow:
         """
         self._check_open()
         if self._in_forward:
-            raise BlockError("BLOCK 前の forward が end_forward されていない")
+            raise BlockError("BLOCK previous forward has not been closed with end_forward")
         if type(n) is not int or n < 1:
-            raise BlockError("BLOCK forward の token 数は正の整数が必要")
+            raise BlockError("BLOCK forward token count must be a positive integer")
         if not self.prefill_done:
             if token_ids is not None:
-                raise BlockError("BLOCK prefill 中に decode の token 指定は不可")
+                raise BlockError("BLOCK decode token specification is not allowed during prefill")
             if n > self._new_tokens - self._prefill_seen:
-                raise BlockError("BLOCK prefill が残りの新 token 数を超える")
+                raise BlockError("BLOCK prefill exceeds the remaining number of new tokens")
             start = self._cached_tokens + self._prefill_seen
             if (
                 type(token_positions) is not tuple
@@ -135,12 +135,12 @@ class RequestFlow:
                 or any(type(p) is not int for p in token_positions)
                 or token_positions != tuple(range(start, start + n))
             ):
-                raise BlockError("BLOCK prefill の token_positions は次の連続した絶対 token 位置が必要")
+                raise BlockError("BLOCK prefill token_positions must be the next consecutive absolute token positions")
             self._forward_observe_start = min(n, max(0, self._record_prefix_tokens - token_positions[0]))
             self._forward_is_decode = False
         else:
             if n != 1 or token_ids is None or len(token_ids) != 1 or token_positions is not None:
-                raise BlockError("BLOCK decode は1 token ずつ、token_ids 付きで forward する")
+                raise BlockError("BLOCK decode must forward one token at a time, with token_ids")
             self._forward_is_decode = True
             self._decode_fed.append(int(token_ids[0]))
         self._in_forward = True
@@ -150,15 +150,15 @@ class RequestFlow:
     def observe_layer(self, layer: int, logits: np.ndarray) -> None:
         """現在の forward の 1 層ぶんの mask 前 logit（token×512）を観測する。層の重複・shape 違いは BLOCK。"""
         if not self._in_forward:
-            raise BlockError("BLOCK begin_forward より前に観測した")
+            raise BlockError("BLOCK observed before begin_forward")
         if type(layer) is not int or not 0 <= layer < LAYERS or layer in self._seen_layers:
-            raise BlockError(f"BLOCK 層が範囲外または重複: {layer}")
+            raise BlockError(f"BLOCK layers out of range or duplicated: {layer}")
         x = np.asarray(logits)
         if x.shape != (self._forward_n, EXPERTS):
-            raise BlockError(f"BLOCK logits の shape が ({self._forward_n}, {EXPERTS}) と不一致: {x.shape}")
+            raise BlockError(f"BLOCK logits shape ({self._forward_n}, {EXPERTS}) does not match: {x.shape}")
         # 除外する再計算分も不正値を黙って通さない。
         if not np.issubdtype(x.dtype, np.floating) or not np.all(np.isfinite(x)):
-            raise BlockError("BLOCK logits は有限な浮動小数が必要")
+            raise BlockError("BLOCK logits must be finite floats")
         target = self.decode_mass if self._forward_is_decode else self.prefill_mass
         start = 0 if self._forward_is_decode else self._forward_observe_start
         if start < self._forward_n:
@@ -168,9 +168,9 @@ class RequestFlow:
     def end_forward(self) -> None:
         """forward を閉じる。全 48 層の観測が揃っていなければ BLOCK。prefill が終われば D1H の decode pool を決める。"""
         if not self._in_forward:
-            raise BlockError("BLOCK 開いていない forward を閉じようとした")
+            raise BlockError("BLOCK tried to close a forward that is not open")
         if self._seen_layers != set(range(LAYERS)):
-            raise BlockError(f"BLOCK 観測されていない層がある: {sorted(set(range(LAYERS)) - self._seen_layers)}")
+            raise BlockError(f"BLOCK layers without observation: {sorted(set(range(LAYERS)) - self._seen_layers)}")
         self._in_forward = False
         if not self._forward_is_decode:
             self._prefill_seen += self._forward_n
@@ -184,11 +184,11 @@ class RequestFlow:
         """
         self._check_open()
         if self._in_forward or not self.prefill_done:
-            raise BlockError("BLOCK prefill が終わる前、または forward の途中に完了した")
+            raise BlockError("BLOCK completed before prefill finished or in the middle of a forward")
         gen = token_array(generated)
         expected_fed = [int(t) for t in gen[:-1]]
         if self._decode_fed != expected_fed:
-            raise BlockError(f"BLOCK decode の入力が生成列と不一致（fed {len(self._decode_fed)}、期待 {len(expected_fed)}）")
+            raise BlockError(f"BLOCK decode input does not match the generated sequence (fed {len(self._decode_fed)}, expected {len(expected_fed)})")
         index = self.lookup.invocation_index
         turn = HistoryTurn(
             invocation_index=index, decode_tokens=len(gen) - 1, token_ids=tuple(int(t) for t in gen), mass=self.decode_mass.copy()
@@ -215,4 +215,4 @@ class RequestFlow:
     def _check_open(self) -> None:
         """完了・失敗後の操作を拒否する。"""
         if self._finished:
-            raise BlockError("BLOCK 完了または失敗済みの request は操作できない")
+            raise BlockError("BLOCK a completed or failed request cannot be operated on")

@@ -65,18 +65,18 @@ class Executor:
     def __post_init__(self) -> None:
         """設定の整合（層数・QSA の K scale・expert の所在）を先に検査する。"""
         if self.pool.layers != self.cfg.layers or self.pool.experts != self.cfg.experts:
-            raise ValueError("pool の層数・expert 数と geometry が不一致")
+            raise ValueError("pool layer count and expert count do not match geometry")
         for layer in range(self.cfg.layers):
             if self.cfg.is_qsa(layer) and layer not in self.kv_scale:
-                raise ValueError(f"QSA 層 {layer} の K scale が無い")
+                raise ValueError(f"QSA layer {layer} has no K scale")
             if len(self.experts.get(layer, {})) != self.cfg.experts:
-                raise ValueError(f"層 {layer} の routed expert 数が一致しない")
+                raise ValueError(f"layer {layer} routed expert count mismatch")
         self.state = self.backend.new_state(self.cfg, self.identity)
 
     def forward(self, tokens: tuple[int, ...], *, phase: Phase, last_only: bool = False) -> StepResult:
         """token 列を 1 forward する。phase は pool の選択だけに使い、計算手順は同一。"""
         if not tokens:
-            raise ValueError("空の token 列は実行しない")
+            raise ValueError("empty token sequence is not executed")
         b, cfg = self.backend, self.cfg
         positions = tuple(range(self.position, self.position + len(tokens)))
         self.pool.begin(phase)

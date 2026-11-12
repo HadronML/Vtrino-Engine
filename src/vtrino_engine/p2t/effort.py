@@ -30,15 +30,15 @@ def effort_from_chat_kwargs(kwargs: Mapping[str, object] | None) -> str:
     values: Mapping[str, object] = {} if kwargs is None else kwargs
     thinking: object = values.get("enable_thinking", True)
     if type(thinking) is not bool:
-        raise BlockError(f"BLOCK enable_thinking は bool が必要: {thinking!r}")
+        raise BlockError(f"BLOCK enable_thinking must be a bool: {thinking!r}")
     has_effort = "reasoning_effort" in values
     if not thinking:
         if has_effort:
-            logger.info("enable_thinking=false のため reasoning_effort を無視し、non-thinking を使う")
+            logger.info("enable_thinking=false: ignore reasoning_effort and use non-thinking")
         return NON_THINKING
     if not has_effort:
         return DEFAULT_EFFORT
     effort = values["reasoning_effort"]
     if type(effort) is not str or effort not in THINKING_EFFORTS:
-        raise BlockError(f"BLOCK reasoning_effort は {THINKING_EFFORTS} のいずれかが必要: {effort!r}")
+        raise BlockError(f"BLOCK reasoning_effort must be one of {THINKING_EFFORTS} : {effort!r}")
     return effort

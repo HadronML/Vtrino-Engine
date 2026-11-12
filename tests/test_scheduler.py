@@ -143,13 +143,13 @@ def test_queued_request_cancelled_before_start_never_runs() -> None:
 
 def test_engine_exception_is_reported_not_swallowed() -> None:
     def broken(request_id: str, prompt: tuple[int, ...], check: Any) -> Iterator[GenerationEvent]:
-        yield GenerationEvent(token=1)
+        yield GenerationEvent(delta=1)
         raise RuntimeError("engine 障害")
 
     sch = Scheduler(broken, max_queue=2)
     try:
         h = sch.submit("x", (1,), timeout=10)
-        with pytest.raises(SchedulerError, match="engine 障害"):
+        with pytest.raises(SchedulerError, match="engine failure"):
             _drain(sch, h)
         # 障害後は新規 request を受けない（再実行しない・黙って続けない）
         with pytest.raises(SchedulerError):

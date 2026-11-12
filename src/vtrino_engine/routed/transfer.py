@@ -12,7 +12,7 @@ def transfer_seconds(*, experts: int, bytes_per_expert: int, bandwidth_gbps: flo
     件数・bytes は非負、帯域は正が必要で、外れたら BLOCK する（黙って 0 や無限大にしない）。
     """
     if experts < 0 or bytes_per_expert <= 0:
-        raise BlockError("BLOCK 転送件数は0以上、1 expert の bytes は正が必要")
+        raise BlockError("BLOCK transfer count must be ≥ 0; bytes per expert must be positive")
     if bandwidth_gbps <= 0:
-        raise BlockError("BLOCK 転送帯域は正の値が必要")
+        raise BlockError("BLOCK transfer bandwidth must be a positive value")
     return experts * bytes_per_expert / (bandwidth_gbps * 1e9)

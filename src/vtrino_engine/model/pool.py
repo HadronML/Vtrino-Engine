@@ -31,7 +31,7 @@ class PoolLoader(Protocol):
 def full_diff_loader(old: Pool, new: Pool) -> int:
     """既定: 切替え時に全差分を一度に読み、戻る前に完了させる。読込件数だけを返す。"""
     if len(old) != len(new):
-        raise ValueError("pool の層数が一致しない")
+        raise ValueError("pool layer count mismatch")
     count = 0
     for before, after in zip(old, new, strict=True):
         count += len(set(after) - set(before))
@@ -41,7 +41,7 @@ def full_diff_loader(old: Pool, new: Pool) -> int:
 def top_k_by_mass(mass: np.ndarray, k: int) -> Pool:
     """層ごとに mass の大きい順 k 個（同値は expert ID 昇順）を選ぶ既定の decode 決定則（検査用）。"""
     if mass.ndim != 2 or mass.shape[1] < k or k < TOP_K or not np.isfinite(mass).all():
-        raise ValueError("mass は有限な [層, E] で、K>=10 かつ E>=K が必要")
+        raise ValueError("mass must be a finite [layers, E] with K>=10 and E>=K")
     pools = []
     for row in mass:
         order = np.lexsort((np.arange(len(row)), -row))[:k]
@@ -73,10 +73,10 @@ class TwoPhasePool:
 
     def _check(self, pool: Pool) -> None:
         if len(pool) != self.layers:
-            raise ValueError("pool の層数が不一致")
+            raise ValueError("pool layer count mismatch")
         for allowed in pool:
             if len(set(allowed)) != len(allowed) or len(allowed) < TOP_K or any(not 0 <= e < self.experts for e in allowed):
-                raise ValueError("pool の許可集合は重複なし・K>=10・範囲内が必要")
+                raise ValueError("pool allowed set must have no duplicates, K>=10, and be within range")
 
     def begin(self, phase: Phase) -> None:
         """forward の開始時に呼ぶ。prefill から decode への切替えで decode pool を決めて差分を読む。"""
@@ -105,7 +105,7 @@ class TwoPhasePool:
     def swap_prefill(self, pool: Pool) -> int:
         """prefill の途中で許可集合を差し替える（KV の無い会話の turn ごとの pool、方式 c）。読込件数を返す。"""
         if self.phase != "prefill" or self.decode is not None:
-            raise ValueError("prefill 中だけ差し替えられる")
+            raise ValueError("can be replaced only during prefill")
         self._check(pool)
         count = self.loader(self.current, pool)
         self.loaded += count
@@ -115,14 +115,14 @@ class TwoPhasePool:
     def allowed(self, layer: int) -> tuple[int, ...]:
         """現在の phase の層の許可集合。"""
         if not 0 <= layer < self.layers:
-            raise ValueError("層番号が範囲外")
+            raise ValueError("layer number out of range")
         return self.current[layer]
 
     def observe(self, layer: int, mass_rows: tuple[tuple[float, ...], ...]) -> None:
         """mask 前の token 行 mass を現在 phase の層へ加算する。"""
         arr = np.asarray(mass_rows, np.float64)
         if arr.ndim != 2 or arr.shape[1] != self.experts or not np.isfinite(arr).all():
-            raise ValueError("観測 mass の shape/有限性が不正")
+            raise ValueError("invalid observed mass shape or finiteness")
         self.mass[self.phase][layer] += arr.sum(axis=0)
 
     def snapshot(self) -> tuple[Phase, Pool, Pool | None, dict[str, np.ndarray], int]:

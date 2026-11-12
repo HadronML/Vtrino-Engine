@@ -62,7 +62,7 @@ def test_finish_blocks_when_a_layer_is_missing(params: Any) -> None:
     backend.prepare(bridge)
     for layer in range(LAYERS - 1):
         backend.stage_layer(layer, np.zeros((4, EXPERTS)))
-    with pytest.raises(BlockError, match="観測されていない"):
+    with pytest.raises(BlockError, match="without observation"):
         backend.finish(bridge)
 
 
@@ -95,7 +95,7 @@ def test_finish_with_another_bridge_is_blocked(params: Any) -> None:
     backend.prepare(bridge)
     for layer in range(LAYERS):
         backend.stage_layer(layer, np.zeros((4, EXPERTS)))
-    with pytest.raises(BlockError, match="不一致"):
+    with pytest.raises(BlockError, match="mismatch"):
         backend.finish(other)
 
 

@@ -22,7 +22,7 @@ from vtrino_engine.server.contracts import WorkerBridge
 def load_prouter_params(prouter_root: Path) -> P2TParams:
     """配布形式 F の `prouter/P1s` と `prouter/D1H` を読み、検査付きの P2TParams を返す。"""
     if not (prouter_root / "P1s").is_dir() or not (prouter_root / "D1H").is_dir():
-        raise BlockError("BLOCK prouter/P1s または prouter/D1H が無い")
+        raise BlockError("BLOCK prouter/P1s or prouter/D1H is missing")
     return P2TParams(p1s=load_hf_p1s(prouter_root / "P1s"), d1h=load_hf_d1h(prouter_root / "D1H"))
 
 
@@ -44,20 +44,20 @@ class P2TRoutingBackend:
     def stage_layer(self, layer: int, logits: np.ndarray) -> None:
         """層 layer の mask 前 logits（paddingを除く）を一時的に保持する。全層揃うまで bridge へは渡さない。"""
         if self._bridge is None:
-            raise BlockError("BLOCK prepare の前の観測")
+            raise BlockError("BLOCK observation before prepare")
         if not 0 <= layer < LAYERS or layer in self._pending_layers:
-            raise BlockError("BLOCK 観測層の範囲外・重複")
+            raise BlockError("BLOCK observed layer out of range or duplicated")
         if logits.shape[1] != EXPERTS:
-            raise BlockError("BLOCK 観測 logits の expert 幅が不一致")
+            raise BlockError("BLOCK observed logits expert width mismatch")
         self._pending_layers[layer] = np.asarray(logits)
 
     def finish(self, bridge: WorkerBridge) -> None:
         """全層の mask 前観測を bridge へ渡し終える。欠けた層があれば BLOCK（部分観測を黙って通さない）。"""
         if bridge is not self._bridge:
-            raise BlockError("BLOCK prepare と finish の bridge が不一致")
+            raise BlockError("BLOCK prepare and finish bridge mismatch")
         if set(self._pending_layers) != set(range(LAYERS)):
             missing = sorted(set(range(LAYERS)) - set(self._pending_layers))
-            raise BlockError(f"BLOCK 観測されていない層がある: {missing}")
+            raise BlockError(f"BLOCK layers without observation: {missing}")
         for layer in range(LAYERS):
             bridge.observe_layer(layer, self._pending_layers[layer])
         self._pending_layers = {}

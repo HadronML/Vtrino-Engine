@@ -119,7 +119,7 @@ def test_cache_without_record_is_counted_and_not_blocked(params: P2TParams, capl
         flow = _flow(store, params, (1, 2, 3, 4, 5), 3, 1)
     assert not flow.has
     assert store.incomplete_prefill_lookups == 1
-    assert "prompt 全体" in caplog.text
+    assert "whole prompt" in caplog.text
     _forward(flow, (3, 4))
     assert flow.decode_pool is not None
     np.testing.assert_allclose(flow.prefill_mass.sum(axis=1), 2)
@@ -156,7 +156,7 @@ def test_cache_longer_than_record_reports_gap(params: P2TParams, caplog: pytest.
     _forward(flow, (8,))
     np.testing.assert_allclose(flow.prefill_mass.sum(axis=1), 7)
     assert store.incomplete_prefill_lookups == 1
-    assert "2 token" in caplog.text
+    assert "2 cached tokens" in caplog.text
     assert flow.complete(generated=(99,)).cumulative_observed_tokens == 7
 
 
@@ -224,4 +224,4 @@ def test_non_thinking_ignores_effort_and_logs(effort: object, caplog: pytest.Log
     with caplog.at_level(logging.INFO, logger="vtrino_engine.p2t.effort"):
         result = effort_from_chat_kwargs({"enable_thinking": False, "reasoning_effort": effort})
     assert result == "non-thinking"
-    assert "reasoning_effort" in caplog.text and "無視" in caplog.text
+    assert "reasoning_effort" in caplog.text and "ignore reasoning_effort" in caplog.text

@@ -39,9 +39,9 @@ class ServerConfig:
     def __post_init__(self) -> None:
         """待ち上限と期限の正値を検査する。"""
         if type(self.max_queue) is not int or self.max_queue < 1:
-            raise BlockError("BLOCK max_queue は1以上の整数が必要")
+            raise BlockError("BLOCK max_queue must be an integer ≥ 1")
         if not self.request_timeout > 0:
-            raise BlockError("BLOCK request_timeout は正の数が必要")
+            raise BlockError("BLOCK request_timeout must be a positive number")
 
 
 class _App:
@@ -198,13 +198,13 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
 
         def _read_body(self) -> Any:
             if self.headers.get("Transfer-Encoding"):
-                raise ValueError("chunked request は未対応")
+                raise ValueError("chunked requests are not supported")
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= MAX_BODY_BYTES:
-                raise ValueError("request size は 1〜8MiB")
+                raise ValueError("request size must be 1 to 8MiB")
             raw = self.rfile.read(length)
             if len(raw) != length:
-                raise ValueError("request body が不完全")
+                raise ValueError("incomplete request body")
             return json.loads(raw.decode("utf-8"))
 
         def _drain(self, handle: RequestHandle) -> None:
@@ -229,7 +229,7 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
                 return
             result = app.job(request_id).result
             if result is None:
-                self._error(502, "vtrino_engine_error", "生成結果が無い")
+                self._error(502, "vtrino_engine_error", "no generation result")
                 return
             self._json(200, completion_body(request_id, result, req))
 

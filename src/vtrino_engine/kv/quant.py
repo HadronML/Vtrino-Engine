@@ -61,7 +61,7 @@ def _e4m3_encode(value: np.ndarray) -> np.ndarray:
     """
     x = np.asarray(value, dtype=np.float64)
     if not np.isfinite(x).all():
-        raise ValueError("E4M3 encode は有限値のみ")
+        raise ValueError("E4M3 encode accepts finite values only")
     a = np.minimum(np.abs(x), E4M3_MAX)
     table = _E4M3_POSITIVE_TABLE
     hi = np.clip(np.searchsorted(table, a), 1, 126)
@@ -99,10 +99,10 @@ def encode_k_fp8(k: np.ndarray, scale: float) -> np.ndarray:
     scale は正の有限 float32 値（正本の `c.positive(scale)` と同じ検査）。
     """
     if not math.isfinite(scale) or scale <= 0 or float(np.float32(scale)) != scale:
-        raise ValueError("K の scale は正の有限な float32 値である必要がある")
+        raise ValueError("K scale must be a positive finite float32 value")
     x = np.asarray(k, dtype=np.float64)
     if x.shape != (HEAD_DIM,) or not np.isfinite(x).all():
-        raise ValueError(f"K は有限な shape {(HEAD_DIM,)} のみ（受領 {x.shape}）")
+        raise ValueError(f"K must have a finite shape {(HEAD_DIM,)} only (received {x.shape})")
     normalized = np.clip(x / scale, -E4M3_MAX, E4M3_MAX)
     return _e4m3_encode(normalized)
 
@@ -134,12 +134,12 @@ def encode_v_nvfp4(v: np.ndarray) -> NVFP4Head:
     """
     x = np.asarray(v, dtype=np.float32)
     if x.shape != (HEAD_DIM,) or not np.isfinite(x).all():
-        raise ValueError(f"V は有限な shape {(HEAD_DIM,)} のみ（受領 {x.shape}）")
+        raise ValueError(f"V must have a finite shape {(HEAD_DIM,)} only (received {x.shape})")
     # 正本 torch_qdq と同じ float32 の演算順序（float64 だと中点付近で E2M1 の code が変わる）。
     amax = np.float32(np.max(np.abs(x)))
     global_scale = np.float32(amax / np.float32(NVFP4_GLOBAL_DIVISOR)) if amax > 0 else np.float32(1.0)
     if not math.isfinite(float(global_scale)) or global_scale <= 0:
-        raise ValueError("NVFP4 の global が非有限・非正")
+        raise ValueError("NVFP4 global is non-finite or non-positive")
     groups = x.reshape(-1, GROUP)
     raw = np.clip(np.max(np.abs(groups), axis=-1) / (np.float32(E2M1_MAX) * global_scale), 0.0, E4M3_MAX)
     block_scale = _e4m3_encode(raw)
@@ -154,11 +154,11 @@ def encode_v_nvfp4(v: np.ndarray) -> NVFP4Head:
 def decode_v_nvfp4(enc: NVFP4Head) -> np.ndarray:
     """NVFP4 の格納から V を float32 に戻す（E2M1 × dec(block scale) × global）。"""
     if enc.data.dtype != np.uint8 or enc.data.shape != (V_DATA_BYTES,):
-        raise ValueError("NVFP4 data は HEAD_DIM/2 の uint8")
+        raise ValueError("NVFP4 data must be uint8 of length HEAD_DIM/2")
     if enc.block_scale.dtype != np.uint8 or enc.block_scale.shape != (V_SCALE_BYTES,):
-        raise ValueError("NVFP4 block scale は group 数の uint8")
+        raise ValueError("NVFP4 block scale must be uint8, one per group")
     if not math.isfinite(enc.global_scale) or enc.global_scale <= 0:
-        raise ValueError("NVFP4 の global が非有限・非正")
+        raise ValueError("NVFP4 global is non-finite or non-positive")
     codes = np.empty(HEAD_DIM, dtype=np.uint8)
     codes[0::2] = enc.data & 15
     codes[1::2] = enc.data >> 4
@@ -173,18 +173,18 @@ def decode_v_nvfp4(enc: NVFP4Head) -> np.ndarray:
 def pack_kv_token_head(k_code: np.ndarray, v: NVFP4Head) -> np.ndarray:
     """1 token・1 head の byte 列（404 B）を作る。順序は K(256)・V data(128)・V scale(16)・V global(4, FP32 LE)。"""
     if k_code.dtype != np.uint8 or k_code.shape != (K_BYTES,):
-        raise ValueError("K code は HEAD_DIM の uint8")
+        raise ValueError("K code must be uint8 of length HEAD_DIM")
     global_bytes = np.frombuffer(np.float32(v.global_scale).tobytes(), dtype=np.uint8)
     blob: np.ndarray = np.concatenate([k_code, v.data, v.block_scale, global_bytes]).astype(np.uint8)
     if blob.shape != (KV_BYTES_PER_HEAD,):
-        raise AssertionError("layout の byte 数が 404 と一致しない")
+        raise AssertionError("layout byte count does not equal 404")
     return blob
 
 
 def unpack_kv_token_head(blob: np.ndarray) -> tuple[np.ndarray, NVFP4Head]:
     """pack_kv_token_head の逆。byte 数を検査してから分解する（fail-closed）。"""
     if blob.dtype != np.uint8 or blob.shape != (KV_BYTES_PER_HEAD,):
-        raise ValueError(f"layout は {KV_BYTES_PER_HEAD} B の uint8 のみ")
+        raise ValueError(f"layout must be {KV_BYTES_PER_HEAD} uint8 B only")
     k = blob[:K_BYTES].copy()
     o = K_BYTES
     data = blob[o : o + V_DATA_BYTES].copy()

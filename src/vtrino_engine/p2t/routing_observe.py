@@ -23,10 +23,10 @@ def accumulate_top10(mass: np.ndarray, logits: np.ndarray) -> None:
     失敗時には mass を変更しない。
     """
     if mass.shape != (EXPERTS,) or mass.dtype != np.float64:
-        raise BlockError("BLOCK mass は float64 の expert 長（512）の1次元配列が必要")
+        raise BlockError("BLOCK mass must be a 1-D float64 array of expert length (512)")
     x = np.asarray(logits, dtype=np.float64)
     if x.ndim != 2 or x.shape[1] != EXPERTS or x.shape[0] < 1 or not np.isfinite(x).all():
-        raise BlockError("BLOCK logits は非空・有限の token×512 配列が必要")
+        raise BlockError("BLOCK logits must be a non-empty, finite token×512 array")
     top = np.argsort(-x, axis=1, kind="stable")[:, :TOP_K]
     vals = np.take_along_axis(x, top, axis=1)
     weights = np.exp(vals - vals.max(axis=1, keepdims=True))
