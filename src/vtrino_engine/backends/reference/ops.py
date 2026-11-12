@@ -24,6 +24,9 @@ from torch import Tensor
 
 from vtrino_engine.backends.base import Capabilities, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
+
+# GAMMA・MASK64・ngram_multipliers・ngram_sizes は既存の公開名（loader・tests が import）として再 export する。
+from vtrino_engine.backends.ngram_math import GAMMA, MASK64, ngram_multipliers, ngram_row_ids, ngram_sizes  # noqa: F401
 from vtrino_engine.backends.reference.state import RefState, check_state, check_tensor, clone_data, state_nbytes
 
 BF = torch.bfloat16
@@ -32,10 +35,6 @@ E4M3_MAX = 448.0
 NVFP4_GLOBAL_DIVISOR = 2688.0
 BLOCK_FP8 = 128
 GROUP_FP4 = 16
-GAMMA = 0x9E3779B97F4A7C15
-MASK64 = (1 << 64) - 1
-
-
 def bf(x: Tensor) -> Tensor:
     """BF16 格納境界（RNE）。"""
     return x.to(BF)
@@ -144,29 +143,6 @@ def l2_rows(x: Tensor, eps: float) -> Tensor:
     """最後の軸の L2 正規化（FP32 計算、BF16 格納）。"""
     xf = x.float()
     return bf(xf * torch.rsqrt(xf.square().sum(dim=-1, keepdim=True) + eps))
-
-
-def ngram_multipliers(seed: int, vocab: int, size: int) -> tuple[int, ...]:
-    """上流 ga2_group.ngram_multipliers と同じ 64bit 混合式（layer index 0）。"""
-    bound = max(1, (((1 << 63) - 1) // vocab) // 2)
-    result = []
-    for j in range(size):
-        value = (seed + GAMMA * (j + 2)) & MASK64
-        value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & MASK64
-        value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & MASK64
-        result.append(2 * (((value ^ (value >> 31)) & MASK64) % bound) + 1)
-    return tuple(result)
-
-
-def ngram_sizes(base: int, count: int) -> tuple[int, ...]:
-    """base 以上の素数列（先頭 count 個）。上流 ngram_head_sizes と同じ。"""
-    primes: list[int] = []
-    candidate = base
-    while len(primes) < count:
-        if candidate >= 2 and all(candidate % d for d in range(2, math.isqrt(candidate) + 1)):
-            primes.append(candidate)
-        candidate += 1
-    return tuple(primes)
 
 
 class ReferenceBackend:
@@ -683,33 +659,13 @@ def packed_linear(x: Tensor, w: Mapping[str, TensorHandle], proj: str) -> Tensor
 
 
 def ngram_rows(cfg: Geometry, tokens: tuple[int, ...], st: RefState, layer: int, device: torch.device) -> Tensor:
-    """N-gram の全体行 ID を、token 履歴の状態付きで求める（上流 ngram_row_ids と同じ式）。"""
-    heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
-    sizes = ngram_sizes(cfg.ngram_base, heads)
-    offsets = [0]
-    for s in sizes[:-1]:
-        offsets.append(offsets[-1] + s)
-    mults = ngram_multipliers(cfg.ngram_seed, cfg.vocab, cfg.ngram_size)
+    """N-gram の全体行 ID を、token 履歴の状態付きで求める（式は ngram_math.ngram_row_ids が正本）。"""
     key = f"ngram.{layer}.history"
     history: list[int] = list(cast(list[int], st.data.get(key, [cfg.eos] * (cfg.ngram_size - 1))))
-    rows = torch.zeros(len(tokens), heads, dtype=torch.int64, device=device)
-    for t, token in enumerate(tokens):
-        previous = [token]
-        for old in reversed(history):
-            if old == cfg.eos:
-                break
-            previous.append(old)
-        previous += [cfg.eos] * (cfg.ngram_size - len(previous))
-        for n in range(2, cfg.ngram_size + 1):
-            mixed = 0
-            for j in range(n):
-                mixed ^= previous[j] * mults[j]
-            start = (n - 2) * cfg.heads_per_ngram
-            for head in range(start, start + cfg.heads_per_ngram):
-                rows[t, head] = mixed % sizes[head] + offsets[head]
-        history = (history + [token])[-(cfg.ngram_size - 1):]
+    rows, history = ngram_row_ids(cfg, tokens, history)
     st.data[key] = history
-    return rows
+    heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
+    return torch.tensor(rows, dtype=torch.int64, device=device).reshape(len(tokens), heads)
 
 
 def _state_tensor(st: RefState, key: str, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> Tensor:

@@ -17,7 +17,8 @@ import torch
 from torch import Tensor
 
 from vtrino_engine.backends.base import Geometry
-from vtrino_engine.backends.reference.ops import e4m3_encode, ngram_sizes, nvfp4_encode
+from vtrino_engine.backends.ngram_math import ngram_sizes
+from vtrino_engine.backends.reference.ops import e4m3_encode, nvfp4_encode
 
 BF = torch.bfloat16
 SEED = 20261110

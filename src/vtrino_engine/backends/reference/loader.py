@@ -24,7 +24,7 @@ import torch
 from torch import Tensor
 
 from vtrino_engine.backends.base import Geometry, geometry_from_hf
-from vtrino_engine.backends.reference.ops import ngram_multipliers, ngram_sizes
+from vtrino_engine.backends.ngram_math import ngram_multipliers, ngram_sizes
 from vtrino_engine.dist.contract import ngram_geometry
 from vtrino_engine.dist.io import Tensor as DistTensor
 from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
