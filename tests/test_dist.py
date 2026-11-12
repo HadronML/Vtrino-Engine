@@ -109,7 +109,7 @@ def test_build_verify_loaders_expert_bytes_resume(tmp_path: Path) -> None:
     before = {p: p.stat().st_mtime_ns for p in out.rglob("*") if p.is_file()}
     build(plan, expected_sha256=digest, output=out, buffer_bytes=11)
     assert before == {p:p.stat().st_mtime_ns for p in before}
-    assert load_hf_p1s(out / "prouter/P1s", expected_layers=2, expected_experts=2).head.shape == (3, 4)
+    assert load_hf_p1s(out / "prouter/P1s", expected_layers=2, expected_experts=2, expected_buckets=8).head.shape == (3, 4)
     assert load_hf_d1h(out / "prouter/D1H", expected_layers=2, expected_experts=2).weights.shape == (2, 10, 2)
     with pytest.raises(ValueError):
         load_hf_p1s(out / "prouter/P1s")

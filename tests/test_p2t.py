@@ -230,3 +230,25 @@ def test_real_p1s_d1h_match_hf_reference_inference() -> None:
     np.testing.assert_array_equal(ours_mixed, hf_d1h.mixed_utility(mass, "xhigh", history, True))
     np.testing.assert_array_equal(allocate_pool(ours_mixed, 8154, MIN_K),
                                   hf_d1h.pool(mass, "xhigh", history, True))
+
+
+def test_p1s_hash_buckets_must_match_the_inference_constant(tmp_path: Path) -> None:
+    """推論は HASH_BUCKETS（16384）固定。config の hash_buckets が違えば読込で BLOCK（推論時の形エラーにしない）。"""
+    import json
+
+    from safetensors.numpy import save_file
+
+    from vtrino_engine.p2t import EFFORTS, HASH_BUCKETS, load_hf_p1s
+
+    d = tmp_path / "P1s"
+    d.mkdir()
+    n = 48 * 512
+    save_file({"trunk": np.zeros((8 + len(EFFORTS), 3), np.float32), "head": np.zeros((3, n), np.float32),
+               "bias": np.zeros(n, np.float32), "base": np.zeros(n, np.float32)}, str(d / "model.safetensors"))
+    (d / "config.json").write_text(json.dumps({"router": "PromptRouter-P1s", "effort_vocab": list(EFFORTS), "layers": 48,
+                                               "experts": 512, "hash_buckets": 8, "hidden_size": 3, "tf_scale": 32,
+                                               "head_divisor": 512}))
+    with pytest.raises(ValueError, match="hash_buckets"):
+        load_hf_p1s(d)
+    assert load_hf_p1s(d, expected_buckets=8).trunk.shape == (8 + len(EFFORTS), 3)  # 読込形の検査専用（推論はしない）
+    assert HASH_BUCKETS == 16384

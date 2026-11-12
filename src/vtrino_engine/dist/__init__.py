@@ -634,7 +634,11 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         spec = read_tensors(router)
         if sum(t.spec.size for t in spec.values()) > max_router_bytes:
             raise BlockError("router読込payload上限超過")
-        loader(router.parent, expected_layers=text(config)["num_hidden_layers"], expected_experts=text(config)["num_experts"])
+        dims = {"expected_layers": text(config)["num_hidden_layers"], "expected_experts": text(config)["num_experts"]}
+        if family == "P1s" and manifest["origin"] != "production":
+            # toy は読込形の検査だけ（推論の hash 固定値 16384 は production で必ず要求する）。
+            dims["expected_buckets"] = int(read_json(safe_path(root, "prouter/P1s/config.json"))["hash_buckets"])
+        loader(router.parent, **dims)
         for tensor in spec.values():
             # A loaderはshape/dtype検査。値の非有限も小分けで検査する。
             for offset in range(0, tensor.spec.size, CHUNK):

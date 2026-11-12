@@ -354,7 +354,8 @@ def sha256_of(array: np.ndarray) -> str:
 # --- HF 配布物の読込（P1s・D1H の config・safetensors） ----------------------------------------
 
 
-def load_hf_p1s(root: Path, *, expected_layers: int = LAYERS, expected_experts: int = EXPERTS) -> P1sParams:
+def load_hf_p1s(root: Path, *, expected_layers: int = LAYERS, expected_experts: int = EXPERTS,
+                expected_buckets: int = HASH_BUCKETS) -> P1sParams:
     """HF 配布の P1s（config.json＋model.safetensors）を読み、期待 router 名と tensor 形状を検査する。
 
     safetensors は遅延 import。toy の明示寸法は読込検査専用で、推論式の48×512は変更しない。
@@ -364,6 +365,9 @@ def load_hf_p1s(root: Path, *, expected_layers: int = LAYERS, expected_experts: 
     config = _read_router_config(root, "P1s", expected_layers=expected_layers, expected_experts=expected_experts)
     tensors = load_file(str(root / "model.safetensors"))
     buckets, width, efforts = int(config["hash_buckets"]), int(config["hidden_size"]), len(config["effort_vocab"])
+    if buckets != expected_buckets:
+        # 推論の hash は HASH_BUCKETS 固定。違う config を読込で通すと推論時に形エラーか誤った値になる。
+        raise ValueError(f"BLOCK P1s の hash_buckets {buckets} が推論の固定値 {expected_buckets} と不一致")
     expected = {"trunk": (buckets + efforts, width), "head": (width, expected_layers * expected_experts),
                 "bias": (expected_layers * expected_experts,), "base": (expected_layers * expected_experts,)}
     if set(tensors) != set(expected) or any(tensors[k].shape != s or tensors[k].dtype != np.float32 for k, s in expected.items()):
