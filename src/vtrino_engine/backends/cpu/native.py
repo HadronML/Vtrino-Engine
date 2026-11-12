@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ctypes
+import itertools
 import os
 import platform
 import subprocess
@@ -21,10 +22,33 @@ import numpy as np
 
 from vtrino_engine.errors import BlockError
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2}
 CSRC = Path(__file__).with_name("csrc") / "vt_nvfp4_moe.c"
 LIB_NAME = "_vt_nvfp4_moe" + (".dylib" if sys.platform == "darwin" else ".so")
+
+
+LAYOUT_KEYS = ("gate", "gate.scale", "gate.global", "up", "up.scale", "up.global", "down", "down.scale", "down.global")
+
+
+class ExpertLayout:
+    """1 expert の連続 byte 列の中の 9 tensor の位置（全 expert で共通）。寸法と並びの前提を作成時に検査する。"""
+
+    def __init__(self, offsets: np.ndarray, hidden: int, inter: int, nbytes: int) -> None:
+        self.offsets, self.hidden, self.inter, self.nbytes = offsets, hidden, inter, nbytes
+
+    @classmethod
+    def from_offsets(cls, offsets: Mapping[str, int], *, hidden: int, inter: int) -> ExpertLayout:
+        """key → byte 位置から作る。各 tensor の大きさ（packed code・scale・global）が寸法と合い、重ならないこと。"""
+        if set(offsets) != set(LAYOUT_KEYS) or hidden % 16 or inter % 16:
+            raise ValueError("expert layout の key・寸法が不正")
+        sizes = {}
+        for proj, out_dim, in_dim in (("gate", inter, hidden), ("up", inter, hidden), ("down", hidden, inter)):
+            sizes[proj], sizes[proj + ".scale"], sizes[proj + ".global"] = out_dim * in_dim // 2, out_dim * in_dim // 16, 4
+        spans = sorted((int(offsets[k]), int(offsets[k]) + sizes[k]) for k in LAYOUT_KEYS)
+        if spans[0][0] < 0 or any(a[1] > b[0] for a, b in itertools.pairwise(spans)):
+            raise ValueError("expert layout の tensor が重なる")
+        return cls(np.array([offsets[k] for k in LAYOUT_KEYS], np.int64), hidden, inter, spans[-1][1])
 
 
 class _Expert(ctypes.Structure):
@@ -65,6 +89,8 @@ class NativeMoE:
             raise BlockError("BLOCK CPU kernel の ABI 版が不一致（build し直す）")
         self.lib.vt_moe.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 7
         self.lib.vt_moe.restype = ctypes.c_int
+        self.lib.vt_moe_raw.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 8
+        self.lib.vt_moe_raw.restype = ctypes.c_int
         self.lib.vt_scratch_bytes.argtypes = [ctypes.c_int] * 5
         self.lib.vt_scratch_bytes.restype = ctypes.c_long
         self.lib.vt_dot_rows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float,
@@ -97,6 +123,40 @@ class NativeMoE:
                                 scratch.ctypes.data) != 0:
             raise BlockError("BLOCK vt_dot_rows が失敗")
         return out
+
+    def routed_moe_raw(self, x: Any, ids: np.ndarray, weights: np.ndarray, bases: np.ndarray, layout: ExpertLayout) -> Any:
+        """常駐 pool の置き場から直接計算する（本番の経路）。bases[logical ID] は expert の連続 byte 列の先頭（無ければ 0）。
+
+        routing の整理は numpy でまとめて行い、expert ごとの tensor を作らない（1 呼出しの固定費を小さくする）。
+        結果は `routed_moe`（tensor の dict で渡す経路）とビット一致する。
+        """
+        import torch
+
+        n, hidden = x.shape
+        if x.dtype != torch.bfloat16 or hidden != layout.hidden or ids.shape != (n, 10) or weights.shape != (n, 10):
+            raise ValueError("routed 入力・route の形が不正")
+        if weights.dtype != np.float32 or bases.dtype != np.uint64 or bases.ndim != 1:
+            raise ValueError("route の重みは FP32、bases は uint64 の 1 次元")
+        flat = ids.reshape(-1)
+        if flat.size and (int(flat.min()) < 0 or int(flat.max()) >= bases.size):
+            raise ValueError("route の expert ID が範囲外")
+        order = np.argsort(flat, kind="stable")
+        uniq, first = np.unique(flat[order], return_index=True)
+        base = np.ascontiguousarray(bases[uniq])
+        if not base.all():
+            raise ValueError("route の expert が置き場に無い（pool 外）")
+        start = np.append(first, flat.size).astype(np.int32)
+        tok = (order // 10).astype(np.int32)
+        wgt = np.ascontiguousarray(weights.reshape(-1)[order])
+        xb = x.contiguous().view(torch.int16).numpy()
+        out = np.zeros((n, hidden), np.float32)
+        scratch = np.empty(self.lib.vt_scratch_bytes(n, hidden, layout.inter, uniq.size, flat.size), np.uint8)
+        rc = self.lib.vt_moe_raw(n, hidden, layout.inter, uniq.size, base.ctypes.data, layout.offsets.ctypes.data,
+                                 start.ctypes.data, tok.ctypes.data, wgt.ctypes.data, xb.ctypes.data, out.ctypes.data,
+                                 scratch.ctypes.data)
+        if rc != 0:
+            raise BlockError(f"BLOCK CPU kernel が失敗（{rc}）")
+        return torch.from_numpy(out).to(torch.bfloat16)
 
     def routed_moe(self, x: Any, route: Any, experts: Mapping[int, Mapping[str, Any]], expert_map: Mapping[int, int]) -> Any:
         """参照 `routed_moe` と同じ入出力（torch）。expert は logical ID 昇順に加算する。"""

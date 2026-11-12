@@ -139,3 +139,42 @@ def test_avx2_path_matches_scalar_under_rosetta(tmp_path: Path) -> None:
     run = subprocess.run(["arch", "-x86_64", str(exe)], capture_output=True, text=True, check=False)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "PASS avx2" in run.stdout
+
+
+def _pack(bank: dict[int, dict[str, object]]) -> tuple[np.ndarray, dict[str, int], int]:
+    """bank を常駐 pool と同じ「1 expert = 連続 byte 列」の置き場へ詰める（tensor の並びは全 expert で共通）。"""
+    keys = ("gate", "gate.scale", "gate.global", "up", "up.scale", "up.global", "down", "down.scale", "down.global")
+    offsets, pos = {}, 0
+    for k in keys:
+        offsets[k] = pos
+        pos += bank[0][k].numpy().nbytes  # type: ignore[union-attr]
+    buf = np.zeros((len(bank), pos), np.uint8)
+    for e, item in bank.items():
+        for k in keys:
+            raw = np.ascontiguousarray(item[k].numpy()).view(np.uint8).reshape(-1)  # type: ignore[union-attr]
+            buf[e, offsets[k]:offsets[k] + raw.size] = raw
+    return buf, offsets, pos
+
+
+@pytest.mark.parametrize(("n", "hidden", "inter", "experts"), [(1, 64, 32, 12), (7, 64, 32, 16), (2, 2560, 640, 12)])
+def test_raw_slot_path_equals_tensor_path(moe: native.NativeMoE, n: int, hidden: int, inter: int, experts: int) -> None:
+    """置き場の先頭アドレスと共通の位置表で渡す経路は、tensor の dict で渡す経路とビット一致する。"""
+    x, route, bank = _case(n * 11 + hidden, n, hidden, inter, experts)
+    buf, offsets, _ = _pack(bank)
+    layout = native.ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
+    bases = np.array([buf[e].ctypes.data for e in range(experts)], np.uint64)
+    for name in _paths(moe):
+        moe.set_path(name)
+        want = moe.routed_moe(x, route, bank, {e: e for e in bank})
+        got = moe.routed_moe_raw(x, route.ids.numpy(), route.weights.numpy(), bases, layout)
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16)), name
+
+
+def test_raw_slot_path_blocks_missing_slot(moe: native.NativeMoE) -> None:
+    x, route, bank = _case(4, 1, 64, 32, 12)
+    buf, offsets, _ = _pack(bank)
+    layout = native.ExpertLayout.from_offsets(offsets, hidden=64, inter=32)
+    bases = np.array([buf[e].ctypes.data for e in range(12)], np.uint64)
+    bases[int(route.ids[0, 3])] = 0  # pool 外（置き場に無い）
+    with pytest.raises(ValueError, match="置き場に無い"):
+        moe.routed_moe_raw(x, route.ids.numpy(), route.weights.numpy(), bases, layout)

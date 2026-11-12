@@ -37,7 +37,7 @@
 #endif
 
 #define VT_API __attribute__((visibility("default")))
-#define VT_ABI_VERSION 2
+#define VT_ABI_VERSION 3
 #define MAXG 512 /* 1 行の group 数の上限（K ≤ 8192） */
 #define TAB_BYTES 32
 #define MAT_TAB (256 * TAB_BYTES)
@@ -475,4 +475,25 @@ VT_API int vt_dot_rows(const uint8_t *codes, const uint8_t *scales, int O, int K
         }
     }
     return 0;
+}
+
+/*
+ * 常駐 pool の置き場から直接計算する口。base[e] は expert（logical ID 昇順）の連続 byte 列の先頭、off は全 expert で
+ * 共通の位置（gate・gate.scale・gate.global・up・…・down.global の 9 個）。global（FP32）は置き場から読む。
+ */
+VT_API int vt_moe_raw(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
+                      const int32_t *tok, const float *wgt, const uint16_t *xb, float *out, uint8_t *scratch) {
+    if (n_exp < 0 || n_exp > 1 << 16) return -1;
+    vt_expert *ex = malloc(sizeof(vt_expert) * (size_t)(n_exp > 0 ? n_exp : 1));
+    if (!ex) return -4;
+    for (int e = 0; e < n_exp; e++) {
+        const uint8_t *b = (const uint8_t *)(uintptr_t)base[e];
+        if (!b) { free(ex); return -5; }
+        ex[e].gate = b + off[0]; ex[e].gate_s = b + off[1]; memcpy(&ex[e].g_gate, b + off[2], 4);
+        ex[e].up = b + off[3]; ex[e].up_s = b + off[4]; memcpy(&ex[e].g_up, b + off[5], 4);
+        ex[e].down = b + off[6]; ex[e].down_s = b + off[7]; memcpy(&ex[e].g_down, b + off[8], 4);
+    }
+    int rc = vt_moe(R, H, I, n_exp, ex, start, tok, wgt, xb, out, scratch);
+    free(ex);
+    return rc;
 }
