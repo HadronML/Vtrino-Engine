@@ -18,14 +18,18 @@ import json
 import platform
 import time
 from dataclasses import replace
+from typing import Any
 
 import mlx.core as mx
+import numpy as np
 
 from vtrino_engine.backends.base import Geometry
 from vtrino_engine.backends.mlx.backend import MLXBackend
+from vtrino_engine.backends.mlx.resident import MLXResidentPool
 from vtrino_engine.backends.reference.synthetic import synthetic_model
 from vtrino_engine.model.executor import Executor
 from vtrino_engine.model.pool import TwoPhasePool, full_diff_loader
+from vtrino_engine.routed.shared_slot import SharedStore
 
 GIB = 2**30
 
@@ -40,8 +44,14 @@ def probe_geometry(layers: int, experts: int, vocab: int) -> Geometry:
     return replace(real, layers=layers, experts=experts, vocab=vocab, ngram_base=13, vocab_divisor=8, eos=vocab - 1)
 
 
-def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab: int, seed: int) -> dict[str, object]:
-    """合成重みで prefill（chunk ごと）と decode を流し、作業領域の peak を測る。"""
+def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab: int, seed: int,
+        routed: str = "resident") -> dict[str, object]:
+    """合成重みで prefill（chunk ごと）と decode を流し、作業領域の peak を測る。
+
+    routed="resident": routed expert を MLX 常駐の置き場へ写す（第3段の経路）。routed="dict": 従来の torch dict から毎回複写。
+    """
+    if routed not in ("resident", "dict"):
+        raise ValueError("routed must be resident or dict")
     cfg = probe_geometry(layers, experts, vocab)
     # 測定中の Mac を swap させない: MLX の buffer cache を小さく保ち、MLX へ写した後の torch の重みを解放する。
     mx.set_cache_limit(64 * 2**20)
@@ -52,8 +62,18 @@ def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab:
         del model.weights[name]
     gc.collect()
     allowed = tuple(tuple(range(cfg.experts)) for _ in range(cfg.layers))
-    pool = TwoPhasePool(allowed, lambda _m: allowed, cfg.layers, full_diff_loader, cfg.experts)
-    ex = Executor(backend, cfg, weights, model.experts, pool, model.kv_scale, "probe")
+    if routed == "resident":
+        store = SharedStore(slots=cfg.layers * cfg.experts, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k)
+        resident = MLXResidentPool(store, lambda layer, expert: model.experts[layer][expert])
+        resident.switch(np.ones((cfg.layers, cfg.experts), dtype=bool))
+        experts_view: Any = {layer: resident.layer(layer) for layer in range(cfg.layers)}
+        model.experts.clear()  # 常駐の後は torch 側の expert を持たない（二重持ちを作らない）
+        gc.collect()
+        pool = TwoPhasePool(allowed, lambda _m: allowed, cfg.layers, resident.pool_loader, cfg.experts)
+    else:
+        experts_view = model.experts
+        pool = TwoPhasePool(allowed, lambda _m: allowed, cfg.layers, full_diff_loader, cfg.experts)
+    ex = Executor(backend, cfg, weights, experts_view, pool, model.kv_scale, "probe")
     mx.eval(*[v for v in weights.values() if isinstance(v, mx.array)])
     resident0 = mx.get_active_memory()
     tokens = [(i * 7919 + 13) % (cfg.vocab - 1) for i in range(context + decode)]
@@ -81,7 +101,7 @@ def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab:
         "device": mx.device_info().get("device_name", platform.machine()),
         "mlx": getattr(mx, "__version__", "unknown"),
         "geometry": {"layers": cfg.layers, "hidden": cfg.hidden, "experts": cfg.experts, "vocab": cfg.vocab},
-        "context": context, "chunk": chunk, "decode": decode,
+        "context": context, "chunk": chunk, "decode": decode, "routed": routed,
         "resident_before_gib": round(resident0 / GIB, 3),
         "resident_after_gib": round(mx.get_active_memory() / GIB, 3),
         "prefill_chunk_workspace_peak_gib": round(max(chunk_peaks) / GIB, 3),
@@ -103,8 +123,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--experts", type=int, default=32, help="routed experts per layer (only top-10 are computed)")
     p.add_argument("--vocab", type=int, default=32768, help="vocabulary size (logits are computed for the last row only)")
     p.add_argument("--seed", type=int, default=20261112)
+    p.add_argument("--routed", choices=("resident", "dict"), default="resident",
+                   help="resident: routed expert kept in MLX (gather_qmm); dict: copy the torch expert per call (previous path)")
     a = p.parse_args(argv)
-    print(json.dumps(run(a.layers, a.context, a.chunk, a.decode, a.experts, a.vocab, a.seed)))
+    print(json.dumps(run(a.layers, a.context, a.chunk, a.decode, a.experts, a.vocab, a.seed, a.routed)))
     return 0
 
 
