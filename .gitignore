@@ -13,3 +13,6 @@ AGENTS.md
 docs/
 technical_note.md
 technical_note/
+
+# CPU kernel の build 産物
+src/vtrino_engine/backends/cpu/_vt_nvfp4_moe.*

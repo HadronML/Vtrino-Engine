@@ -1,0 +1,478 @@
+/*
+ * Vtrino routed MoE の CPU kernel（NVFP4 W4A16）。Python から ctypes で読む素の共有ライブラリ（Python C API 非依存）。
+ *
+ * 数値の定義は参照 backend（backends/reference/ops.py の routed_moe・packed_linear・nvfp4_decode）と同じ:
+ *   - 重み: BF16(E2M1 × (E4M3 block scale × FP32 global))。group16 ごとに m = E4M3×global（FP32）を作り、
+ *     b1 = bf16(m)、b15 = bf16(1.5m) だけを丸める。E2M1 の大きさ {0,.5,1,1.5,2,3,4,6} は b1 か b15 の 2 冪倍
+ *     （2 冪倍は丸めを変えない）なので、表 [0,.5b1,b1,b15,2b1,2b15,4b1,4b15] の値は参照の BF16 重みと全一致する。
+ *   - gate・up の内積（FP32 積和）→ BF16、silu → BF16、×up → BF16（mixed）、down の内積 → BF16。
+ *   - 出力は expert の logical ID 昇順に out = out + down×weight（FP32、fma にしない）。最後の BF16 化は呼出側。
+ *   - 参照との差は内積の積和順（と BFDOT の中間丸め）だけ。
+ * 経路: AVX2+FMA（x86-64）、NEON+BF16（aarch64 FEAT_BF16）、scalar（両方とも無い時・照合用）。
+ * 高速化:
+ *   - 重みの表は scale code（256 通り）ごとに行列単位で 1 回だけ作る（group ごとに作らない）。1 表 32 byte、行列 8 KiB。
+ *   - SIMD 経路は x を group 内で「偶数要素 8 個→奇数要素 8 個」に並べ替えて持ち、nibble の並べ替えを省く。
+ *     （byte j の下位 nibble が要素 2j、上位 nibble が要素 2j+1。）
+ * 並列: 固定数の pthread worker（spin の後に condvar で待つ）。work item は動的に配る。
+ */
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define VT_X86 1
+#endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#define VT_ARM 1
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
+#endif
+
+#define VT_API __attribute__((visibility("default")))
+#define VT_ABI_VERSION 2
+#define MAXG 512 /* 1 行の group 数の上限（K ≤ 8192） */
+#define TAB_BYTES 32
+#define MAT_TAB (256 * TAB_BYTES)
+#define TOK_CHUNK 8
+
+enum { PATH_SCALAR = 0, PATH_AVX2 = 1, PATH_NEON_BF16 = 2 };
+
+typedef struct {
+    const uint8_t *gate, *gate_s, *up, *up_s, *down, *down_s; /* codes [O, K/2]、block scale [O, K/16]（E4M3） */
+    float g_gate, g_up, g_down;                               /* 行列ごとの FP32 global */
+} vt_expert;
+
+static float E4M3[256];
+
+static void init_e4m3(void) {
+    for (int c = 0; c < 256; c++) {
+        float sign = (c & 0x80) ? -1.0f : 1.0f;
+        int e = (c >> 3) & 15, m = c & 7;
+        if (e == 15 && m == 7) E4M3[c] = NAN;
+        else if (e == 0) E4M3[c] = sign * ((float)m / 8.0f) * ldexpf(1.0f, -6);
+        else E4M3[c] = sign * (1.0f + (float)m / 8.0f) * ldexpf(1.0f, e - 7);
+    }
+}
+
+static inline uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static inline float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+/* FP32 → BF16（RNE）を FP32 で返す（参照の torch .to(bfloat16) と同じ。NaN は入らない前提）。 */
+static inline float bf16r(float f) { uint32_t u = f2u(f); return u2f((u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u); }
+static inline float bf16_to_f32(uint16_t h) { return u2f((uint32_t)h << 16); }
+static inline uint16_t f32_to_bf16_exact(float f) { return (uint16_t)(f2u(f) >> 16); } /* 既に BF16 値のもの */
+
+/* 要素 k（行内）の、SIMD 経路の並べ替え後の位置。 */
+static inline long perm_pos(long k) { return (k & ~15L) + (k & 1) * 8 + ((k & 15) >> 1); }
+
+static int PATH = -1;
+
+/*
+ * 行列 1 個ぶんの表（scale code 256 通り × 32 byte）。値は参照と同じ BF16 重み:
+ *   大きさ [0, .5b1, b1, b15, 2b1, 2b15, 4b1, 4b15]（b1 = bf16(m)、b15 = bf16(1.5m)、m = E4M3×global）。
+ *   scalar・AVX2: FP32 の大きさ 8 個（符号は nibble の bit3 で反転）。
+ *   NEON: 符号付きの nibble 16 通りの BF16 を、下位 byte 16 個・上位 byte 16 個に分けて持つ（vqtbl1q で引く）。
+ */
+static void build_table(float glob, int path, uint8_t *T) {
+    for (int s = 0; s < 256; s++) {
+        float m = E4M3[s] * glob;
+        float b1 = bf16r(m), b15 = bf16r(1.5f * m);
+        float mag[8] = {0.0f, 0.5f * b1, b1, b15, 2.0f * b1, 2.0f * b15, 4.0f * b1, 4.0f * b15};
+        uint8_t *t = T + (long)s * TAB_BYTES;
+        if (path == PATH_NEON_BF16) {
+            for (int n = 0; n < 16; n++) {
+                uint16_t h = f32_to_bf16_exact((n & 8) ? -mag[n & 7] : mag[n & 7]);
+                t[n] = (uint8_t)(h & 0xFF);
+                t[16 + n] = (uint8_t)(h >> 8);
+            }
+        } else {
+            memcpy(t, mag, sizeof(mag));
+        }
+    }
+}
+
+/* ---- 1 行 × 最大 TOK_CHUNK token の内積 --------------------------------------------------------------
+ * x[t]: scalar は FP32（自然順）、AVX2 は FP32（並べ替え後）、NEON は BF16（並べ替え後）。acc[t] に FP32 内積。 */
+
+static void dot_scalar(const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T,
+                       const void *const *xs, int nt, float *acc) {
+    float w[16];
+    for (int t = 0; t < nt; t++) acc[t] = 0.0f;
+    for (int g = 0; g < K / 16; g++) {
+        const float *tab = (const float *)(const void *)(T + (long)scales[g] * TAB_BYTES);
+        for (int j = 0; j < 8; j++) {
+            uint8_t b = codes[g * 8 + j];
+            uint8_t lo = b & 15, hi = b >> 4;
+            w[2 * j] = (lo & 8) ? -tab[lo & 7] : tab[lo & 7];
+            w[2 * j + 1] = (hi & 8) ? -tab[hi & 7] : tab[hi & 7];
+        }
+        for (int t = 0; t < nt; t++) {
+            const float *x = (const float *)xs[t] + g * 16;
+            float s = acc[t];
+            for (int k = 0; k < 16; k++) s += x[k] * w[k];
+            acc[t] = s;
+        }
+    }
+}
+
+#ifdef VT_X86
+/* 8 nibble（int32 lane）→ 符号付き FP32 重み。permutevar は下位 3 bit で引き、bit3 を bit31 へ移して符号にする。 */
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 avx2_w(__m256 tab, __m256i e) {
+    return _mm256_xor_ps(_mm256_permutevar8x32_ps(tab, e),
+                         _mm256_castsi256_ps(_mm256_and_si256(_mm256_slli_epi32(e, 28), _mm256_set1_epi32((int)0x80000000u))));
+}
+
+__attribute__((target("avx2,fma")))
+static void dot_avx2(const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T,
+                     const void *const *xs, int nt, float *acc) {
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    int G = K / 16;
+    __m256 a0[TOK_CHUNK], a1[TOK_CHUNK];
+    for (int t = 0; t < nt; t++) a0[t] = a1[t] = _mm256_setzero_ps();
+    for (int g = 0; g < G; g++) {
+        __m256 tab = _mm256_loadu_ps((const float *)(const void *)(T + (long)scales[g] * TAB_BYTES));
+        __m128i v = _mm_loadl_epi64((const __m128i *)(const void *)(codes + g * 8));
+        __m256i lo = _mm256_cvtepu8_epi32(_mm_and_si128(v, m4));                       /* 偶数要素 8 個 */
+        __m256i hi = _mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(v, 4), m4));    /* 奇数要素 8 個 */
+        __m256 w0 = avx2_w(tab, lo), w1 = avx2_w(tab, hi);
+        for (int t = 0; t < nt; t++) {
+            const float *x = (const float *)xs[t] + g * 16;
+            a0[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), a0[t]);
+            a1[t] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), a1[t]);
+        }
+    }
+    for (int t = 0; t < nt; t++) {
+        __m256 v = _mm256_add_ps(a0[t], a1[t]);
+        __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        acc[t] = _mm_cvtss_f32(s);
+    }
+}
+#endif
+
+#ifdef VT_ARM
+/* 8 byte（16 nibble）→ BF16 の重み 2 本（偶数要素 8 個・奇数要素 8 個）。表引き 2 回と zip 2 回。 */
+__attribute__((target("bf16"), always_inline))
+static inline void neon_decode(const uint8_t *c8, const uint8_t *t, bfloat16x8_t *w0, bfloat16x8_t *w1) {
+    uint8x8_t v = vld1_u8(c8);
+    uint8x16_t z = vcombine_u8(vand_u8(v, vdup_n_u8(0x0F)), vshr_n_u8(v, 4));
+    uint8x16_t lo = vqtbl1q_u8(vld1q_u8(t), z), hi = vqtbl1q_u8(vld1q_u8(t + 16), z);
+    *w0 = vreinterpretq_bf16_u8(vzip1q_u8(lo, hi));
+    *w1 = vreinterpretq_bf16_u8(vzip2q_u8(lo, hi));
+}
+
+__attribute__((target("bf16")))
+static void dot_neon_bf16(const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T,
+                          const void *const *xs, int nt, float *acc) {
+    int G = K / 16;
+    if (nt == 1) { /* decode の主経路: 独立な 4 本の累積で BFDOT の待ちを隠す */
+        const uint16_t *x = xs[0];
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = a0, a2 = a0, a3 = a0;
+        int g = 0;
+        for (; g + 1 < G; g += 2) {
+            bfloat16x8_t w0, w1, w2, w3;
+            neon_decode(codes + g * 8, T + (long)scales[g] * TAB_BYTES, &w0, &w1);
+            neon_decode(codes + g * 8 + 8, T + (long)scales[g + 1] * TAB_BYTES, &w2, &w3);
+            a0 = vbfdotq_f32(a0, w0, vreinterpretq_bf16_u16(vld1q_u16(x + g * 16)));
+            a1 = vbfdotq_f32(a1, w1, vreinterpretq_bf16_u16(vld1q_u16(x + g * 16 + 8)));
+            a2 = vbfdotq_f32(a2, w2, vreinterpretq_bf16_u16(vld1q_u16(x + g * 16 + 16)));
+            a3 = vbfdotq_f32(a3, w3, vreinterpretq_bf16_u16(vld1q_u16(x + g * 16 + 24)));
+        }
+        if (g < G) {
+            bfloat16x8_t w0, w1;
+            neon_decode(codes + g * 8, T + (long)scales[g] * TAB_BYTES, &w0, &w1);
+            a0 = vbfdotq_f32(a0, w0, vreinterpretq_bf16_u16(vld1q_u16(x + g * 16)));
+            a1 = vbfdotq_f32(a1, w1, vreinterpretq_bf16_u16(vld1q_u16(x + g * 16 + 8)));
+        }
+        acc[0] = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
+        return;
+    }
+    float32x4_t a0[TOK_CHUNK], a1[TOK_CHUNK];
+    for (int t = 0; t < nt; t++) a0[t] = a1[t] = vdupq_n_f32(0.0f);
+    for (int g = 0; g < G; g++) {
+        bfloat16x8_t w0, w1;
+        neon_decode(codes + g * 8, T + (long)scales[g] * TAB_BYTES, &w0, &w1);
+        for (int t = 0; t < nt; t++) {
+            const uint16_t *x = (const uint16_t *)xs[t] + g * 16;
+            a0[t] = vbfdotq_f32(a0[t], w0, vreinterpretq_bf16_u16(vld1q_u16(x)));
+            a1[t] = vbfdotq_f32(a1[t], w1, vreinterpretq_bf16_u16(vld1q_u16(x + 8)));
+        }
+    }
+    for (int t = 0; t < nt; t++) acc[t] = vaddvq_f32(vaddq_f32(a0[t], a1[t]));
+}
+#endif
+
+/* ---- thread pool ------------------------------------------------------------------------------------ */
+
+typedef void (*vt_task)(void *ctx, int item);
+
+typedef struct {
+    pthread_t th[256];
+    int n;                       /* worker 数（呼出 thread を除く） */
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    atomic_uint gen;             /* job 世代（増えたら新しい job） */
+    atomic_int next, done;       /* 次に配る item、終えた worker 数 */
+    vt_task fn;
+    void *ctx;
+    int items, chunk;
+    atomic_int stop;
+} vt_pool;
+
+static vt_pool POOL;
+static int POOL_READY = 0;
+
+static void run_items(void) {
+    for (;;) {
+        int i = atomic_fetch_add(&POOL.next, POOL.chunk);
+        if (i >= POOL.items) break;
+        int end = i + POOL.chunk < POOL.items ? i + POOL.chunk : POOL.items;
+        for (int k = i; k < end; k++) POOL.fn(POOL.ctx, k);
+    }
+}
+
+static void *worker(void *arg) {
+    (void)arg;
+    unsigned seen = 0;
+    for (;;) {
+        unsigned g;
+        int spins = 0;
+        while ((g = atomic_load(&POOL.gen)) == seen && !atomic_load(&POOL.stop)) {
+            if (++spins > 200000) { /* 長く空けば眠る */
+                pthread_mutex_lock(&POOL.mu);
+                while (atomic_load(&POOL.gen) == seen && !atomic_load(&POOL.stop)) pthread_cond_wait(&POOL.cv, &POOL.mu);
+                pthread_mutex_unlock(&POOL.mu);
+                spins = 0;
+            }
+        }
+        if (atomic_load(&POOL.stop)) return NULL;
+        seen = g;
+        run_items();
+        atomic_fetch_add(&POOL.done, 1);
+    }
+}
+
+static void parallel_for(vt_task fn, void *ctx, int items, int chunk) {
+    if (POOL.n == 0 || items <= chunk) {
+        for (int i = 0; i < items; i++) fn(ctx, i);
+        return;
+    }
+    POOL.fn = fn; POOL.ctx = ctx; POOL.items = items; POOL.chunk = chunk;
+    atomic_store(&POOL.next, 0);
+    atomic_store(&POOL.done, 0);
+    pthread_mutex_lock(&POOL.mu);
+    atomic_fetch_add(&POOL.gen, 1);
+    pthread_cond_broadcast(&POOL.cv);
+    pthread_mutex_unlock(&POOL.mu);
+    run_items();
+    while (atomic_load(&POOL.done) < POOL.n) { /* 全 worker の終了を待つ（item は配り終えている） */ }
+}
+
+/* ---- MoE 1 層 --------------------------------------------------------------------------------------- */
+
+typedef struct {
+    int path, H, I, n_exp;
+    const vt_expert *ex;
+    const int32_t *start;     /* [n_exp+1] expert ごとの割当て範囲（assignment 番号） */
+    const int32_t *tok;       /* [A] 割当ての token 行 */
+    const float *wgt;         /* [A] 割当ての routing weight */
+    const void *x;            /* [R,H] 経路の形式の入力（scalar: FP32 自然順、AVX2: FP32 並べ替え、NEON: BF16 並べ替え） */
+    void *mixed;              /* [A,I] 経路の形式の mixed */
+    const uint8_t *tabs;      /* [n_exp,3] 行列ごとの表（gate・up・down） */
+    float *out;               /* [R,H] */
+} moe_ctx;
+
+static inline size_t elem_bytes(int path) { return path == PATH_NEON_BF16 ? 2 : 4; }
+
+static void dot_rows(int path, const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T, const void *xbase,
+                     const int32_t *rows, int a0, int nt, float *acc) {
+    const void *xs[TOK_CHUNK];
+    size_t eb = elem_bytes(path);
+    for (int t = 0; t < nt; t++) {
+        long r = rows ? (long)rows[a0 + t] : (long)(a0 + t);
+        xs[t] = (const uint8_t *)xbase + (size_t)r * K * eb;
+    }
+    switch (path) {
+#ifdef VT_X86
+    case PATH_AVX2: dot_avx2(codes, scales, K, T, xs, nt, acc); return;
+#endif
+#ifdef VT_ARM
+    case PATH_NEON_BF16: dot_neon_bf16(codes, scales, K, T, xs, nt, acc); return;
+#endif
+    default: dot_scalar(codes, scales, K, T, xs, nt, acc); return;
+    }
+}
+
+/* 経路の形式で 1 要素を書く（mixed は BF16 値なので NEON の BF16 は厳密）。 */
+static inline void put_elem(int path, void *base, long row, int K, long k, float v) {
+    long pos = row * K + (path == PATH_SCALAR ? k : perm_pos(k));
+    if (path == PATH_NEON_BF16) ((uint16_t *)base)[pos] = f32_to_bf16_exact(v);
+    else ((float *)base)[pos] = v;
+}
+
+static void stage_tables(void *p, int item) {
+    const moe_ctx *c = p;
+    const vt_expert *x = &c->ex[item / 3];
+    float glob = (item % 3 == 0) ? x->g_gate : (item % 3 == 1) ? x->g_up : x->g_down;
+    build_table(glob, c->path, (uint8_t *)c->tabs + (size_t)item * MAT_TAB);
+}
+
+/* 段 1: item = (expert, 中間行 i)。gate・up → silu → mixed（BF16 値）。 */
+static void stage_gate_up(void *p, int item) {
+    const moe_ctx *c = p;
+    int e = item / c->I, i = item % c->I, H = c->H, I = c->I;
+    const vt_expert *x = &c->ex[e];
+    const uint8_t *tg = c->tabs + (size_t)(e * 3) * MAT_TAB, *tu = tg + MAT_TAB;
+    const uint8_t *gc = x->gate + (long)i * (H / 2), *gs = x->gate_s + (long)i * (H / 16);
+    const uint8_t *uc = x->up + (long)i * (H / 2), *us = x->up_s + (long)i * (H / 16);
+    float ga[TOK_CHUNK], ua[TOK_CHUNK];
+    for (int a = c->start[e]; a < c->start[e + 1]; a += TOK_CHUNK) {
+        int nt = c->start[e + 1] - a < TOK_CHUNK ? c->start[e + 1] - a : TOK_CHUNK;
+        dot_rows(c->path, gc, gs, H, tg, c->x, c->tok, a, nt, ga);
+        dot_rows(c->path, uc, us, H, tu, c->x, c->tok, a, nt, ua);
+        for (int t = 0; t < nt; t++) {
+            float g = bf16r(ga[t]), u = bf16r(ua[t]);
+            float act = bf16r(g / (1.0f + expf(-g)));
+            put_elem(c->path, c->mixed, a + t, I, i, bf16r(act * u));
+        }
+    }
+}
+
+/* 段 2: item = 出力列 h。expert を logical ID 昇順に回し、out = out + bf16(down)×weight。 */
+static void stage_down(void *p, int h) {
+    const moe_ctx *c = p;
+    int H = c->H, I = c->I;
+    float da[TOK_CHUNK];
+    for (int e = 0; e < c->n_exp; e++) {
+        const vt_expert *x = &c->ex[e];
+        const uint8_t *td = c->tabs + (size_t)(e * 3 + 2) * MAT_TAB;
+        const uint8_t *dc = x->down + (long)h * (I / 2), *ds = x->down_s + (long)h * (I / 16);
+        for (int a = c->start[e]; a < c->start[e + 1]; a += TOK_CHUNK) {
+            int nt = c->start[e + 1] - a < TOK_CHUNK ? c->start[e + 1] - a : TOK_CHUNK;
+            dot_rows(c->path, dc, ds, I, td, c->mixed, NULL, a, nt, da);
+            for (int t = 0; t < nt; t++) {
+                float *o = &c->out[(long)c->tok[a + t] * H + h];
+                volatile float prod = bf16r(da[t]) * c->wgt[a + t]; /* fma にしない（参照は乗算→加算） */
+                *o = *o + prod;
+            }
+        }
+    }
+}
+
+/* BF16 の入力 [R,K] を経路の形式へ。 */
+static void prepare_x(int path, const uint16_t *xb, long R, int K, void *dst) {
+    for (long r = 0; r < R; r++)
+        for (long k = 0; k < K; k++) put_elem(path, dst, r, K, k, bf16_to_f32(xb[r * K + k]));
+}
+
+static int detect_path(void) {
+#ifdef VT_X86
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return PATH_AVX2;
+#endif
+#ifdef VT_ARM
+#if defined(__APPLE__)
+    int v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("hw.optional.arm.FEAT_BF16", &v, &sz, NULL, 0) == 0 && v) return PATH_NEON_BF16;
+#elif defined(__linux__) && defined(HWCAP2_BF16)
+    if (getauxval(AT_HWCAP2) & HWCAP2_BF16) return PATH_NEON_BF16;
+#endif
+#endif
+    return PATH_SCALAR;
+}
+
+/* ---- 公開 API --------------------------------------------------------------------------------------- */
+
+VT_API int vt_abi_version(void) { return VT_ABI_VERSION; }
+
+/* threads: 呼出 thread を含む総数（1 なら worker を作らない）。process で 1 回だけ。戻り値は自動選択の経路。 */
+VT_API int vt_init(int threads) {
+    if (POOL_READY) return -2;
+    init_e4m3();
+    PATH = detect_path();
+    memset(&POOL, 0, sizeof(POOL));
+    pthread_mutex_init(&POOL.mu, NULL);
+    pthread_cond_init(&POOL.cv, NULL);
+    int workers = threads - 1;
+    if (workers < 0) workers = 0;
+    if (workers > 256) workers = 256;
+    for (int i = 0; i < workers; i++) {
+        if (pthread_create(&POOL.th[i], NULL, worker, NULL) != 0) return -3;
+        POOL.n = i + 1;
+    }
+    POOL_READY = 1;
+    return PATH;
+}
+
+/* 経路を固定する（照合用）。使えない経路は -1。AVX2 は cpuid が無いと言う環境（Rosetta）でも検査のため許す。 */
+VT_API int vt_set_path(int path) {
+    int auto_path = detect_path();
+    int ok = path == PATH_SCALAR;
+#ifdef VT_X86
+    ok |= path == PATH_AVX2;
+#endif
+#ifdef VT_ARM
+    ok |= path == PATH_NEON_BF16 && auto_path == PATH_NEON_BF16;
+#endif
+    (void)auto_path;
+    if (!ok) return -1;
+    PATH = path;
+    return PATH;
+}
+
+VT_API int vt_path(void) { return PATH; }
+
+/* 呼出側が渡す作業領域の byte 数（x と mixed の経路形式、行列ごとの表）。 */
+VT_API long vt_scratch_bytes(int R, int H, int I, int n_exp, int assignments) {
+    return (long)R * H * 4 + (long)assignments * I * 4 + (long)n_exp * 3 * MAT_TAB + 64;
+}
+
+/*
+ * routed MoE 1 層。expert は logical ID 昇順に並べ、割当て（assignment）は expert ごとに連続（start[e]..start[e+1]）。
+ * xb: [R,H] BF16、out: [R,H] FP32（0 で初期化して渡す）、scratch: vt_scratch_bytes 以上（16 byte 境界）。
+ * 戻り値 0 が成功。寸法の前提（H・I が 16 の倍数、group 数 ≤ MAXG）が崩れたら負。
+ */
+VT_API int vt_moe(int R, int H, int I, int n_exp, const vt_expert *ex, const int32_t *start, const int32_t *tok,
+                  const float *wgt, const uint16_t *xb, float *out, uint8_t *scratch) {
+    if (!POOL_READY || H % 16 || I % 16 || n_exp < 0 || H / 16 > MAXG || I / 16 > MAXG) return -1;
+    int A = start[n_exp];
+    uint8_t *xbuf = scratch, *mbuf = xbuf + (size_t)R * H * 4, *tabs = mbuf + (size_t)A * I * 4;
+    moe_ctx c = {PATH, H, I, n_exp, ex, start, tok, wgt, xbuf, mbuf, tabs, out};
+    prepare_x(PATH, xb, R, H, xbuf);
+    parallel_for(stage_tables, &c, n_exp * 3, 1);
+    parallel_for(stage_gate_up, &c, n_exp * I, 8);
+    parallel_for(stage_down, &c, H, 16);
+    return 0;
+}
+
+/*
+ * 照合用: 現在の経路で NVFP4 行列 [O,K] と x[nt,K]（BF16）の内積 out[O,nt]（FP32）を返す。
+ * x に単位行列を入れると重みそのもの（参照の nvfp4_decode）と全要素一致することを検査できる。
+ * scratch: nt×K×4 + MAT_TAB byte 以上。
+ */
+VT_API int vt_dot_rows(const uint8_t *codes, const uint8_t *scales, int O, int K, float glob, const uint16_t *xb, int nt,
+                       float *out, uint8_t *scratch) {
+    if (!POOL_READY || K % 16 || K / 16 > MAXG) return -1;
+    uint8_t *xbuf = scratch, *tab = scratch + (size_t)nt * K * 4;
+    prepare_x(PATH, xb, nt, K, xbuf);
+    build_table(glob, PATH, tab);
+    float acc[TOK_CHUNK];
+    for (int o = 0; o < O; o++) {
+        for (int a = 0; a < nt; a += TOK_CHUNK) {
+            int n = nt - a < TOK_CHUNK ? nt - a : TOK_CHUNK;
+            dot_rows(PATH, codes + (long)o * (K / 2), scales + (long)o * (K / 16), K, tab, xbuf, NULL, a, n, acc);
+            for (int t = 0; t < n; t++) out[(long)o * nt + a + t] = acc[t];
+        }
+    }
+    return 0;
+}

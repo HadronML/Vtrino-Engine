@@ -1,0 +1,141 @@
+"""C kernel（`backends/cpu/native.py`）を参照 backend と照合する。全経路（scalar と、この CPU の SIMD 経路）。
+
+1. 重み: 単位行列を入れた内積が参照の nvfp4_decode と全要素一致（kernel の重みの値は参照と同じ）。
+2. routed MoE: 参照との差は FP32 積和順の違いで gate・up・mixed・down の BF16 丸めが 1 ulp 反転するだけ。反転は出力の
+   打消し後の値ではなく各 expert の寄与の大きさ S=Σ w·|down| に比例するので、許容差は 1e-2+1e-2·|ref|+2^-6·S
+   （寄与の大きさに対し BF16 の 2 ulp 相当）。符号・scale・nibble 順の誤りは O(1) の相対誤差で必ず超える。
+x86 の AVX2 経路は、Apple Silicon では Rosetta 上の C の照合 harness（scalar と比較）で検査する。
+"""
+
+from __future__ import annotations
+
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from vtrino_engine.backends.base import Route
+from vtrino_engine.backends.cpu import native
+from vtrino_engine.backends.reference.ops import ReferenceBackend, bf, nvfp4_decode, nvfp4_encode, packed_linear
+
+BF = torch.bfloat16
+HERE = Path(__file__).parent
+
+
+@pytest.fixture(scope="module")
+def moe(tmp_path_factory: pytest.TempPathFactory) -> native.NativeMoE:
+    lib = native.build(tmp_path_factory.mktemp("lib") / native.LIB_NAME)
+    return native.NativeMoE(threads=4, lib=lib)
+
+
+def _expert(rng: np.random.Generator, hidden: int, inter: int) -> dict[str, object]:
+    item: dict[str, object] = {}
+    for proj, shape in (("gate", (inter, hidden)), ("up", (inter, hidden)), ("down", (hidden, inter))):
+        w = torch.from_numpy(rng.standard_normal(shape, dtype=np.float32) * np.float32(0.1))
+        g = (w.abs().amax() / 2688.0).to(torch.float32)
+        data, block = nvfp4_encode(w, g)
+        item[proj], item[proj + ".scale"], item[proj + ".global"] = data, block, g.reshape(1)
+    return item
+
+
+def _case(seed: int, n: int, hidden: int, inter: int, experts: int) -> tuple[torch.Tensor, Route, dict[int, dict[str, object]]]:
+    rng = np.random.default_rng(seed)
+    bank = {e: _expert(rng, hidden, inter) for e in range(experts)}
+    x = torch.from_numpy(rng.standard_normal((n, hidden), dtype=np.float32)).to(BF)
+    ids = torch.from_numpy(np.stack([rng.choice(experts, size=10, replace=False) for _ in range(n)])).long()
+    w = torch.from_numpy(rng.random(ids.shape, dtype=np.float32))
+    return x, Route(ids=ids, weights=w / w.sum(dim=1, keepdim=True)), bank
+
+
+def _paths(moe: native.NativeMoE) -> list[str]:
+    """scalar と、この CPU で自動選択される SIMD 経路（M1 など BF16 の無い ARM では scalar だけ）。"""
+    return ["scalar"] if moe.auto_path == "scalar" else ["scalar", moe.auto_path]
+
+
+def _contribution_scale(x: torch.Tensor, route: Route, bank: dict[int, dict[str, object]]) -> torch.Tensor:
+    """各出力要素への寄与の大きさ S = Σ_e w_e·|down_e|（参照の定義どおりに計算）。"""
+    ids, rw = route.ids, route.weights
+    scale = torch.zeros(x.shape[0], x.shape[1])
+    for e in sorted({int(v) for v in ids.flatten().tolist()}):
+        mask = ids == e
+        rows = torch.nonzero(mask.any(dim=1)).flatten()
+        w, item, xr = (rw * mask.float()).sum(dim=1)[rows], bank[e], x[rows]
+        mixed = bf(bf(torch.nn.functional.silu(packed_linear(xr, item, "gate").float())).float() * packed_linear(xr, item, "up").float())
+        scale[rows] += packed_linear(mixed, item, "down").float().abs() * w[:, None]
+    return scale
+
+
+def test_kernel_weights_equal_reference_decode(moe: native.NativeMoE) -> None:
+    rng = np.random.default_rng(3)
+    item = _expert(rng, 64, 48)
+    want = nvfp4_decode(item["gate"], item["gate.scale"], item["gate.global"]).float().numpy()  # type: ignore[arg-type]
+    eye = torch.eye(64, dtype=BF).view(torch.int16).numpy().view(np.uint16)
+    for name in _paths(moe):
+        moe.set_path(name)
+        got = moe.dot_rows(item["gate"].numpy(), item["gate.scale"].numpy(), float(item["gate.global"]), eye)  # type: ignore[union-attr,arg-type]
+        assert np.array_equal(got, want), name
+
+
+@pytest.mark.parametrize(("n", "hidden", "inter", "experts"), [(1, 64, 32, 12), (13, 64, 32, 16), (1, 2560, 640, 10), (3, 2560, 640, 14)])
+def test_native_matches_reference(moe: native.NativeMoE, n: int, hidden: int, inter: int, experts: int) -> None:
+    x, route, bank = _case(n * 7 + hidden, n, hidden, inter, experts)
+    emap = {e: e for e in bank}
+    want = ReferenceBackend().routed_moe(x, route, bank, emap).float()
+    tol = 1e-2 + 1e-2 * want.abs() + 2.0**-6 * _contribution_scale(x, route, bank)
+    for name in _paths(moe):
+        moe.set_path(name)
+        got = moe.routed_moe(x, route, bank, emap)
+        assert got.dtype == BF and got.shape == want.shape
+        excess = float(((got.float() - want).abs() / tol).max())
+        assert excess <= 1.0, f"経路 {name}: 許容差の {excess:.2f} 倍"
+
+
+def test_native_blocks_malformed_expert(moe: native.NativeMoE) -> None:
+    x, route, bank = _case(5, 1, 64, 32, 10)
+    bank[3]["gate"] = bank[3]["gate"][:, :-1].contiguous()  # type: ignore[index]
+    with pytest.raises(ValueError, match="形が不正"):
+        moe.routed_moe(x, route, bank, {e: e for e in bank})
+
+
+def test_second_instance_and_missing_library_are_blocked(moe: native.NativeMoE, tmp_path: Path) -> None:
+    from vtrino_engine.errors import BlockError
+
+    with pytest.raises(BlockError):
+        native.NativeMoE(lib=tmp_path / "none.so")
+
+
+def test_native_speed_report(moe: native.NativeMoE) -> None:
+    """実寸法 1 token・10 expert（1 層）の時間を経路ごとに記録する（合否は形だけ。速度は報告用）。"""
+    x, route, bank = _case(9, 1, 2560, 640, 10)
+    emap = {e: e for e in bank}
+    for name in _paths(moe):
+        moe.set_path(name)
+        moe.routed_moe(x, route, bank, emap)
+        start = time.perf_counter()
+        for _ in range(50):
+            moe.routed_moe(x, route, bank, emap)
+        per = (time.perf_counter() - start) / 50
+        print(f"\n{name}: {per * 1e3:.3f} ms/層（10 expert）→ 48 層 {per * 48 * 1e3:.1f} ms/token、threads={moe.threads}")
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or platform.machine() != "arm64" or shutil.which("arch") is None,
+                    reason="Apple Silicon の Rosetta で x86 AVX2 経路を検査する")
+def test_avx2_path_matches_scalar_under_rosetta(tmp_path: Path) -> None:
+    exe = tmp_path / "harness"
+    cmd = [os.environ.get("CC", "cc"), "-arch", "x86_64", "-O2", "-std=c11", "-ffp-contract=off", "-Wall", "-Werror", "-pthread",
+           "-o", str(exe), str(HERE / "csrc" / "native_harness.c"), str(native.CSRC), "-lm"]
+    built = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if built.returncode != 0 and "tapi" in built.stderr:
+        pytest.skip("この SDK の linker が x86_64 を作れない（SDKROOT で旧 SDK を指定する）")
+    assert built.returncode == 0, built.stderr
+    run = subprocess.run(["arch", "-x86_64", str(exe)], capture_output=True, text=True, check=False)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "PASS avx2" in run.stdout

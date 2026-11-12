@@ -1,0 +1,163 @@
+"""CPU の NVFP4 W4A16 routed MoE（C kernel `csrc/vt_nvfp4_moe.c` を ctypes で読む）。
+
+- 共有ライブラリは `python -m vtrino_engine.backends.cpu.native build` で作る（cc が必要。macOS で既定 SDK の
+  linker が壊れている時は環境変数 SDKROOT で SDK を指定する）。無ければ BLOCK（numba や参照へ黙って落とさない）。
+- 数値は参照 backend の `routed_moe` と同じ定義（C の冒頭の注記）。照合は `tests/test_cpu_native.py`。
+- 入出力は参照と同じ torch BF16。重み（packed code・block scale・global）は常駐 pool の置き場を copy なしで渡す。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import platform
+import subprocess
+import sys
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from vtrino_engine.errors import BlockError
+
+ABI_VERSION = 2
+PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2}
+CSRC = Path(__file__).with_name("csrc") / "vt_nvfp4_moe.c"
+LIB_NAME = "_vt_nvfp4_moe" + (".dylib" if sys.platform == "darwin" else ".so")
+
+
+class _Expert(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_void_p) for name in ("gate", "gate_s", "up", "up_s", "down", "down_s")] + [
+        (name, ctypes.c_float) for name in ("g_gate", "g_up", "g_down")]
+
+
+def build(out: Path | None = None, *, cc: str | None = None, arch: str | None = None) -> Path:
+    """C kernel を共有ライブラリにする。失敗は compiler の出力つきで BLOCK。"""
+    target = out or Path(__file__).with_name(LIB_NAME)
+    compiler = cc or os.environ.get("CC", "cc")
+    flags = ["-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-ffp-contract=off", "-fPIC", "-shared", "-pthread"]
+    machine = arch or platform.machine()
+    if machine in ("arm64", "aarch64"):
+        flags.append("-march=armv8.2-a")  # BF16 は関数単位の target 属性と実行時検出で使う
+    if sys.platform == "darwin" and arch:
+        flags += ["-arch", arch]
+    cmd = [compiler, *flags, "-o", str(target), str(CSRC), "-lm"]
+    done = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if done.returncode != 0:
+        raise BlockError(f"BLOCK CPU kernel の build に失敗: {' '.join(cmd)}\n{done.stdout}{done.stderr}")
+    return target
+
+
+class NativeMoE:
+    """C kernel の routed MoE。thread pool は process で 1 つ（2 個目の生成は BLOCK）。"""
+
+    _created = False
+
+    def __init__(self, *, threads: int | None = None, lib: Path | None = None) -> None:
+        if NativeMoE._created:
+            raise BlockError("BLOCK NativeMoE は process で 1 つだけ（thread pool を共有する）")
+        path = lib or Path(__file__).with_name(LIB_NAME)
+        if not path.is_file():
+            raise BlockError(f"BLOCK CPU kernel が無い: {path}（python -m vtrino_engine.backends.cpu.native build）")
+        self.lib = ctypes.CDLL(str(path))
+        if self.lib.vt_abi_version() != ABI_VERSION:
+            raise BlockError("BLOCK CPU kernel の ABI 版が不一致（build し直す）")
+        self.lib.vt_moe.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 7
+        self.lib.vt_moe.restype = ctypes.c_int
+        self.lib.vt_scratch_bytes.argtypes = [ctypes.c_int] * 5
+        self.lib.vt_scratch_bytes.restype = ctypes.c_long
+        self.lib.vt_dot_rows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float,
+                                         ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+        count = threads or os.cpu_count() or 1
+        chosen = self.lib.vt_init(int(count))
+        if chosen < 0:
+            raise BlockError(f"BLOCK CPU kernel の初期化に失敗（{chosen}）")
+        NativeMoE._created = True
+        self.threads = count
+        self.path = {v: k for k, v in PATHS.items()}[chosen]
+        self.auto_path = self.path
+
+    def set_path(self, name: str) -> None:
+        """経路を固定する（照合用）。この CPU で使えない経路は BLOCK。"""
+        if self.lib.vt_set_path(PATHS[name]) < 0:
+            raise BlockError(f"BLOCK この CPU では {name} 経路を使えない")
+        self.path = name
+
+    def dot_rows(self, codes: np.ndarray, scales: np.ndarray, glob: float, xb: np.ndarray) -> np.ndarray:
+        """照合用: 現在の経路で NVFP4 行列 [O,K] と x[nt,K]（BF16 の uint16）の内積 [O,nt] を返す。"""
+        o, half = codes.shape
+        nt, k = xb.shape
+        if codes.dtype != np.uint8 or scales.dtype != np.uint8 or xb.dtype != np.uint16 or k != half * 2 or scales.shape != (o, k // 16):
+            raise ValueError("dot_rows の dtype/shape が不正")
+        codes, scales, xb = (np.ascontiguousarray(a) for a in (codes, scales, xb))
+        out = np.empty((o, nt), np.float32)
+        scratch = np.empty(nt * k * 4 + 256 * 32, np.uint8)
+        if self.lib.vt_dot_rows(codes.ctypes.data, scales.ctypes.data, o, k, glob, xb.ctypes.data, nt, out.ctypes.data,
+                                scratch.ctypes.data) != 0:
+            raise BlockError("BLOCK vt_dot_rows が失敗")
+        return out
+
+    def routed_moe(self, x: Any, route: Any, experts: Mapping[int, Mapping[str, Any]], expert_map: Mapping[int, int]) -> Any:
+        """参照 `routed_moe` と同じ入出力（torch）。expert は logical ID 昇順に加算する。"""
+        import torch
+
+        if x.dtype != torch.bfloat16 or x.dim() != 2:
+            raise ValueError("routed 入力は [N,H] の BF16")
+        ids = route.ids.numpy()
+        rw = route.weights.numpy()
+        n, hidden = x.shape
+        if ids.shape != (n, 10) or rw.shape != ids.shape or rw.dtype != np.float32:
+            raise ValueError("route の dtype/shape が不正")
+        chosen = sorted({int(v) for v in ids.reshape(-1)})
+        table = (_Expert * len(chosen))()
+        start = np.zeros(len(chosen) + 1, np.int32)
+        toks, wgts = [], []
+        keep: list[Any] = []  # ctypes に渡す間、連続化した tensor を生かしておく
+        inter: int | None = None
+        for k, e in enumerate(chosen):
+            if e not in expert_map or expert_map[e] not in experts:
+                raise ValueError("expert_map/slot が欠測")
+            w = experts[expert_map[e]]
+            inter = int(w["gate"].shape[0]) if inter is None else inter
+            ptrs = []
+            for name, out_dim, in_dim in (("gate", inter, hidden), ("up", inter, hidden), ("down", hidden, inter)):
+                code, scale = w[name], w[name + ".scale"]
+                if code.dtype != torch.uint8 or scale.dtype != torch.uint8 or not code.is_contiguous() or not scale.is_contiguous():
+                    raise ValueError(f"expert {e} {name} は連続した uint8（packed code・E4M3 scale）であること")
+                if tuple(code.shape) != (out_dim, in_dim // 2) or tuple(scale.shape) != (out_dim, in_dim // 16):
+                    raise ValueError(f"expert {e} {name} の形が不正: {tuple(code.shape)} {tuple(scale.shape)}")
+                keep += [code, scale]
+                ptrs += [code.data_ptr(), scale.data_ptr()]
+            table[k] = _Expert(*ptrs, *(float(w[name + ".global"].reshape(())) for name in ("gate", "up", "down")))
+            row, col = np.nonzero(ids == e)
+            toks.append(row.astype(np.int32))
+            wgts.append(rw[row, col])
+            start[k + 1] = start[k] + len(row)
+        assert inter is not None
+        tok = np.ascontiguousarray(np.concatenate(toks), np.int32)
+        wgt = np.ascontiguousarray(np.concatenate(wgts), np.float32)
+        xb = x.contiguous().view(torch.int16).numpy()
+        assignments = int(start[-1])
+        out = np.zeros((n, hidden), np.float32)
+        scratch = np.empty(self.lib.vt_scratch_bytes(n, hidden, inter, len(chosen), assignments), np.uint8)
+        rc = self.lib.vt_moe(n, hidden, inter, len(chosen), ctypes.addressof(table), start.ctypes.data, tok.ctypes.data,
+                             wgt.ctypes.data, xb.ctypes.data, out.ctypes.data, scratch.ctypes.data)
+        if rc != 0:
+            raise BlockError(f"BLOCK CPU kernel が失敗（{rc}）")
+        del keep
+        return torch.from_numpy(out).to(torch.bfloat16)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`build` だけを受け付ける。"""
+    args = sys.argv[1:] if argv is None else argv
+    if args != ["build"]:
+        print("usage: python -m vtrino_engine.backends.cpu.native build", file=sys.stderr)
+        return 2
+    print(build())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

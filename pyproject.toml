@@ -21,9 +21,7 @@ cuda = ["torch==2.13.0"]
 # MLX/Metalのruntime版・kernel依存は後段で確定する。
 mlx = []
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "types-PyYAML>=6", "torch==2.13.0"]
-cpu = [
-    "numba>=0.61",
-]
+cpu = []
 
 [project.scripts]
 vtrino = "vtrino_engine.cli:main"
