@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 from pathlib import Path
 from typing import Any
@@ -303,3 +304,43 @@ def test_mlx_serve_refuses_wrong_manifest_pin(tmp_path: Path) -> None:
 
     (tmp_path / "vtrino-manifest.json").write_text("{}")
     assert main(["serve", "--root", str(tmp_path), "--backend", "mlx", "--manifest-sha256", "0" * 64]) == 2
+
+
+# --- 第2段: chunk・tile 境界を跨ぐ prefill（参照と一致）-------------------------------------------
+
+
+def test_chunked_prefill_across_tile_boundaries_matches_reference(monkeypatch: pytest.MonkeyPatch) -> None:
+    """tile・chunk の境界を跨ぐ長い prefill（不均等な chunk）で、MLX の logits が参照と bf16 許容差で一致する。
+
+    tile 定数を極小にして、GDN の chunk 境界・QSA の query tile・score のブロック分割・圧縮 key の境界を全て跨がせる。
+    各 chunk の後と decode 1 step の logits を比べる。
+    """
+    from vtrino_engine.backends.mlx import backend as backend_mod
+    from vtrino_engine.backends.reference.ops import ReferenceBackend as RefBackend
+    from vtrino_engine.model.executor import Executor
+    from vtrino_engine.model.pool import TwoPhasePool, full_diff_loader
+
+    monkeypatch.setattr(backend_mod, "GDN_CHUNK", 4)
+    monkeypatch.setattr(backend_mod, "QSA_QUERY_TILE", 3)
+    monkeypatch.setattr(backend_mod, "QSA_GROUP_BLOCK", 5)
+    monkeypatch.setattr(backend_mod, "QSA_ATTN_TILE", 2)
+    model = synthetic_model(Geometry.toy())
+    cfg = model.cfg
+    allowed = tuple(tuple(range(cfg.experts)) for _ in range(cfg.layers))
+
+    def make(backend: Any, weights: dict[str, Any]) -> Executor:
+        pool = TwoPhasePool(allowed, lambda _m: allowed, cfg.layers, full_diff_loader, cfg.experts)
+        return Executor(backend, cfg, weights, model.experts, pool, model.kv_scale, "chunk-v1")
+
+    tokens = tuple((i * 37 + 11) % (cfg.vocab - 1) for i in range(90))
+    ref = make(RefBackend(), dict(model.weights))
+    mlx_ex = make(MLXBackend(), _placed(MLXBackend(), model.weights))
+    bounds = [0, 1, 6, 13, 14, 29, 47, 64, 90]
+    for a, b_ in itertools.pairwise(bounds):
+        want = ref.forward(tokens[a:b_], phase="prefill").logits.float().numpy()
+        got = _np(mlx_ex.forward(tokens[a:b_], phase="prefill").logits)
+        assert np.allclose(got.astype(np.float64), want.astype(np.float64), atol=0.01, rtol=0.01), (
+            a, b_, float(np.abs(got - want).max()))
+    want = ref.forward((tokens[-1],), phase="decode").logits.float().numpy()
+    got = _np(mlx_ex.forward((tokens[-1],), phase="decode").logits)
+    assert np.allclose(got.astype(np.float64), want.astype(np.float64), atol=0.01, rtol=0.01)

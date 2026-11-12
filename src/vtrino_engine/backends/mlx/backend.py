@@ -10,7 +10,9 @@
 - silent fallback はしない。MLX が Metal GPU で動かない時は生成時に BLOCK する（CPU で通った結果を合格にしない）。
 
 既知の制約（正しさの版）: routed の復元は expert ごとに呼出しのたびに行う（pool 全体を BF16 に展開しない）。
-速度は見ない。GDN の再帰と QSA の選択は参照と同じく行ごとの逐次計算。
+第2段（速度と作業領域の上限）: GDN の再帰は chunk 単位（参照と同じ式の再配列、FP32 の丸めのみ異なる）。
+QSA の indexer・attention は query tile 単位で、score・gather の作業領域は文脈長に比例しない（選択 ID の列だけ host へ送る）。
+行ごとの Python ループは無い（chunk・tile の逐次のみ）。
 """
 
 from __future__ import annotations
@@ -35,9 +37,17 @@ F32 = mx.float32
 U8 = mx.uint8
 I64 = mx.int64
 I32 = mx.int32
+U32 = mx.uint32
+U64 = mx.uint64
 # MLX backend の差し込み口の語彙（Metal kernel 用）。未登録は参照の式を使う。
 KNOWN_MLX_HOOKS: frozenset[str] = frozenset({"linear_fp8_metal"})
 # 配布の host 常駐（行だけ引いて MLX へ送る）。N-gram 表（memmap）と embedding。
+# 第2段の作業領域の上限（文脈長に依らない）: GDN は chunk 単位（2 の冪）、QSA の score は query tile × 圧縮 key ブロック、
+# 選択 KV の gather は attention の query tile ごと。
+GDN_CHUNK = 64
+QSA_QUERY_TILE = 64
+QSA_GROUP_BLOCK = 256
+QSA_ATTN_TILE = 8
 HOST_RESIDENT_SUFFIXES: tuple[str, ...] = ("embed.weight", ".ple.table")
 _DTYPE_NAMES = {"bfloat16": "BF16", "float32": "F32", "uint8": "U8", "int64": "I64", "int32": "I32"}
 _MATERIALIZE = {"BF16": (np.uint16, BF), "F32": (np.float32, F32), "U8": (np.uint8, U8), "I64": (np.int64, I64)}
@@ -150,6 +160,81 @@ def _desc_key(values: mx.array) -> mx.array:
     desc = mx.array(0xFFFFFFFF, dtype=mx.uint32) - asc
     idx = mx.arange(values.shape[-1], dtype=I64)
     return desc.astype(I64) * 1024 + idx
+
+
+def _asc_u32(values: mx.array) -> mx.array:
+    """FP32 の値を単調な uint32 に写す（昇順）。-0.0 は +0.0 と同じ扱い。`_desc_key` と同じ写像。"""
+    v = _f(values) + 0.0
+    bits = v.view(mx.uint32)
+    neg = (bits >> 31) != 0
+    return mx.where(neg, mx.array(0xFFFFFFFF, dtype=U32) - bits, bits | mx.array(0x80000000, dtype=U32))
+
+
+def _gdn_scan(qf: mx.array, kf: mx.array, vf: mx.array, g: mx.array, beta: mx.array, s0: mx.array,
+              chunk: int) -> tuple[mx.array, mx.array]:
+    """gated delta rule の再帰を chunk 単位で計算する（FP32）。
+
+    参照（1 トークンずつ）と同じ式の再配列:
+      S_t = e^{g_t} S_{t-1} + k_t ⊗ δ_t,  δ_t = β_t (v_t − e^{g_t} k_t^T S_{t-1} の展開)
+    chunk 内では δ = (I+L)^{-1} (β⊙V − β⊙γ⊙K S_0)（L は strictly lower の Gram 行列、γ は chunk 内の累積減衰）。
+    (I+L)^{-1} は冪零 L の有限和（chunk=2^p なら (I−L)(I+L²)(I+L⁴)…）で求め、chunk 間だけ逐次にする。
+    入力 qf/kf は [n, vh, kd]（scale 済み・head 展開済み）、vf は [n, vh, vd]、g/beta は [n, vh]、s0 は [vh, kd, vd]。
+    戻り値は (out [n, vh, vd], S_end [vh, kd, vd])。
+    """
+    if chunk < 1 or chunk & (chunk - 1):
+        raise ValueError("GDN chunk must be a power of two")
+    n, vh = qf.shape[0], qf.shape[1]
+    vd = vf.shape[-1]
+    nc = -(-n // chunk)
+    pad = nc * chunk - n
+
+    def _pad(x: mx.array) -> mx.array:
+        if pad == 0:
+            return x
+        return mx.concatenate([x, mx.zeros((pad,) + tuple(x.shape[1:]), dtype=x.dtype)], axis=0)
+
+    def _chunks(x: mx.array) -> mx.array:
+        """[n, vh, …] → [nc, vh, C, …]（padding は末尾。g=0・β=0・q/k/v=0 なので S には効かない）。"""
+        x = _pad(x).reshape(nc, chunk, vh, *x.shape[2:])
+        return mx.swapaxes(x, 1, 2)
+
+    qc, kc, vc = _chunks(qf), _chunks(kf), _chunks(vf)
+    gc = _chunks(g)
+    bc = _chunks(beta)
+    cum = mx.cumsum(gc, axis=-1)  # log γ（chunk 内の累積）
+    gam = mx.exp(cum)
+    diff = cum[..., :, None] - cum[..., None, :]  # [nc, vh, C(t), C(s)] = log(γ_t/γ_s)
+    incl = mx.array(np.tril(np.ones((chunk, chunk), dtype=np.float32)))
+    strict = mx.array(np.tril(np.ones((chunk, chunk), dtype=np.float32), k=-1))
+    dec = mx.exp(mx.where(incl > 0, diff, mx.array(-1e30, dtype=F32)))  # s ≤ t の γ_t/γ_s（上三角は 0）
+    kk = mx.matmul(kc, mx.swapaxes(kc, -1, -2))
+    qk = mx.matmul(qc, mx.swapaxes(kc, -1, -2))
+    lmat = (bc[..., :, None] * dec * kk) * strict  # L[t,s] = β_t γ_t/γ_s (k_t·k_s), s < t
+    eye = mx.array(np.eye(chunk, dtype=np.float32))
+    tinv = eye - lmat
+    power = lmat
+    for _ in range(int(np.log2(chunk)) - 1):
+        power = mx.matmul(power, power)
+        tinv = mx.matmul(tinv, eye + power)  # (I+L)^{-1} = (I−L)(I+L²)(I+L⁴)…
+    mmat = (dec * qk) * incl  # out 用: (γ_t/γ_s)(q_t·k_s), s ≤ t
+    a_term = mx.matmul(tinv, bc[..., None] * vc)  # 状態に依らない部分
+    b_term = mx.matmul(tinv, (bc * gam)[..., None] * kc)  # δ = a_term − b_term S_c
+    gam_last = gam[..., -1]
+    w = mx.exp(cum[..., -1:] - cum)  # γ_C/γ_s
+    kw_t = mx.swapaxes(kc * w[..., None], -1, -2)  # [nc, vh, kd, C]
+    s = s0
+    outs: list[mx.array] = []
+    for c in range(nc):
+        sc = s
+        delta = a_term[c] - mx.matmul(b_term[c], sc)
+        qs = mx.matmul(qc[c], sc)
+        outs.append(gam[c][..., None] * qs + mx.matmul(mmat[c], delta))
+        s = gam_last[c][:, None, None] * sc + mx.matmul(kw_t[c], delta)
+    out = mx.stack(outs)  # [nc, vh, C, vd]
+    out = mx.swapaxes(out, 1, 2).reshape(nc * chunk, vh, vd)[:n]
+    if out.shape != (n, vh, vd):
+        raise ValueError("GDN scan output shape mismatch")
+    return out, s
 
 
 class MLXBackend:
@@ -352,7 +437,10 @@ class MLXBackend:
 
     def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
             cfg: Geometry) -> mx.array:
-        """GDN 層の forward（conv4・L2・gate/beta・FP32 再帰 S・RMS・sigmoid(z)）。参照 gdn と同じ順序。"""
+        """GDN 層の forward（conv4・L2・gate/beta・FP32 再帰 S・RMS・sigmoid(z)）。参照 gdn と同じ数式。
+
+        再帰は GDN_CHUNK ごとに行う（`_gdn_scan`）。値は参照の1トークン再帰と同じ式の再配列で、FP32 の丸めだけが違う。
+        """
         st = check_state(state)
         a = as_mx(x)
         p = f"layers.{layer}.linear_attn."
@@ -382,16 +470,8 @@ class MLXBackend:
         dt_bias = _f(as_mx(weights[p + "dt_bias"]))
         g = -mx.exp(a_log) * _softplus(a_proj + dt_bias)
         beta = mx.sigmoid(b_proj)
-        vf = _f(v)
-        state_s = recur
-        outs = []
-        for t in range(n):
-            decayed = mx.exp(g[t])[:, None, None] * state_s
-            pred = mx.sum(kf[t][:, :, None] * decayed, axis=1)
-            delta = beta[t][:, None] * (vf[t] - pred)
-            state_s = decayed + kf[t][:, :, None] * delta[:, None, :]
-            outs.append(mx.sum(qf[t][:, :, None] * state_s, axis=1))
-        u = _bf(mx.stack(outs))
+        u_f, state_s = _gdn_scan(qf, kf, _f(v), g, beta, recur, GDN_CHUNK)
+        u = _bf(u_f)
         uf = _f(u)
         norm_w = _f(as_mx(weights[p + "norm.weight"]))
         y = _bf(uf * mx.rsqrt(mx.mean(uf * uf, axis=-1, keepdims=True) + cfg.eps) * norm_w * mx.sigmoid(z))
@@ -419,9 +499,16 @@ class MLXBackend:
 
     def qsa_index(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
                   positions: tuple[int, ...], cfg: Geometry) -> mx.array:
-        """決定的 indexer（参照 qsa_index と同じ状態遷移）。packed int32[N, 4·budget+4]、末尾 count。"""
+        """決定的 indexer（参照 qsa_index と同じ状態遷移）。packed int32[N, 4·budget+4]、末尾 count。
+
+        query は一括で射影し、圧縮 key は QSA_GROUP_BLOCK 個ずつ、query は QSA_QUERY_TILE 行ずつ top-k に畳む。
+        score の作業領域は tile × block で決まり、文脈長に比例しない（選ばれた ID の列だけを host へ送る）。
+        """
         st = check_state(state)
         a = as_mx(x)
+        n = a.shape[0]
+        if len(positions) != n or n < 1:
+            raise ValueError("qsa_index positions must match the number of rows (≥1)")
         p = f"layers.{layer}.self_attn.indexer."
         ih, idim, budget = cfg.index_heads, cfg.index_dim, cfg.block_budget
         proj_w = self._dense_f32(weights, p + "index_qk_proj.weight")
@@ -431,53 +518,93 @@ class MLXBackend:
         key = f"idx.{layer}"
         raw_state = st.data.get(key)
         if raw_state is None:
-            if positions and positions[0] != 0:
+            if positions[0] != 0:
                 raise ValueError("no indexer state except for the first chunk")
-            groups_arr = mx.zeros((0, idim), dtype=BF)
-            tail_arr = mx.zeros((0, idim), dtype=BF)
-            tail_pos: list[int] = []
+            groups_prior = mx.zeros((0, idim), dtype=BF)
+            tail_prior = mx.zeros((0, idim), dtype=BF)
+            tail_pos_prior: tuple[int, ...] = ()
         else:
-            groups_arr = _state_dict(raw_state)["groups"]
-            tail_arr = _state_dict(raw_state)["tail"]
-            tail_pos = list(_state_dict(raw_state)["tail_pos"])
-        groups: list[mx.array] = [groups_arr[i] for i in range(groups_arr.shape[0])]
-        tail: list[mx.array] = [tail_arr[i] for i in range(tail_arr.shape[0])]
-        packed = np.full((a.shape[0], width), -1, dtype=np.int32)
-        packed[:, -1] = 0
-        for row, pos in enumerate(positions):
-            proj = _bf(mx.matmul(_f(a[row:row + 1]), proj_w.T)[0])
-            raw_q = proj[: ih * idim].reshape(1, ih, idim)
-            q = _neox_rope(_gemma_norm(raw_q, q_norm, cfg.eps), (pos,), cfg.rotary_dim, cfg.theta)[0]
-            tail.append(proj[-idim:])
-            tail_pos.append(pos)
-            if len(tail) == 4:
-                pooled = _bf(mx.mean(_f(mx.stack(tail)), axis=0))
-                normed = _gemma_norm(pooled[None, None, :], k_norm, cfg.eps)[0, 0]
-                groups.append(_neox_rope(normed[None, None, :], (tail_pos[0],), cfg.rotary_dim, cfg.theta)[0, 0])
-                tail, tail_pos = [], []
-            if groups:
-                keys = _f(mx.stack(groups))
-                score = mx.sum(mx.maximum(keys @ _f(q).T, 0.0), axis=1)
-                score_np = np.array(score)
-                order = np.lexsort((np.arange(len(score_np)), -score_np))[:budget].tolist()
-            else:
-                order = []
-            tokens = [4 * g + j for g in order for j in range(4)]
-            tokens.extend(range(4 * len(groups), pos + 1))
-            if len(tokens) > width - 1:
-                raise ValueError("selected token count exceeds packed width")
-            packed[row, : len(tokens)] = np.array(tokens, dtype=np.int32)
-            packed[row, -1] = len(tokens)
+            sd = _state_dict(raw_state)
+            groups_prior, tail_prior = sd["groups"], sd["tail"]
+            tail_pos_prior = tuple(sd["tail_pos"])
+        proj = _bf(mx.matmul(_f(a), proj_w.T))
+        raw_q = proj[:, : ih * idim].reshape(n, ih, idim)
+        q = _neox_rope(_gemma_norm(raw_q, q_norm, cfg.eps), positions, cfg.rotary_dim, cfg.theta)
+        # 未完の tail と今回の行を合わせ、4 行ごとに圧縮 key を作る（参照と同じ pool・norm・RoPE 位置）。
+        tail_len0 = int(tail_prior.shape[0])
+        comb_proj = mx.concatenate([tail_prior, proj[:, -idim:]], axis=0)
+        comb_pos = list(tail_pos_prior) + list(positions)
+        total = tail_len0 + n
+        new_groups = total // 4
+        if new_groups:
+            pooled = _bf(mx.mean(_f(comb_proj[: 4 * new_groups]).reshape(new_groups, 4, idim), axis=1))
+            normed = _gemma_norm(pooled, k_norm, cfg.eps)
+            gpos = tuple(comb_pos[4 * g] for g in range(new_groups))
+            new_keys = _neox_rope(normed[:, None, :], gpos, cfg.rotary_dim, cfg.theta)[:, 0, :]
+            groups_all = mx.concatenate([groups_prior, new_keys], axis=0)
+        else:
+            groups_all = groups_prior
+        g_prior = int(groups_prior.shape[0])
+        g_total = g_prior + new_groups
+        # 行 i が見てよい圧縮 key 数（その行で完成した group を含む）。参照の len(groups) と同じ。
+        avail = g_prior + (tail_len0 + np.arange(1, n + 1)) // 4
+        sel_mx = self._qsa_topk(q, groups_all, avail, g_total, budget, idim)
+        sel = np.array(sel_mx.astype(I64))
+        cnt = np.minimum(budget, avail).astype(np.int64)
+        pos_np = np.array(positions, dtype=np.int64)
+        tail_n = np.maximum(0, pos_np + 1 - 4 * avail)
+        width_tok = width - 1
+        tok = (sel[:, :, None] * 4 + np.arange(4, dtype=np.int64)).reshape(n, budget * 4)
+        tok = np.concatenate([tok, np.zeros((n, width_tok - budget * 4), dtype=np.int64)], axis=1)
+        k = np.arange(width_tok, dtype=np.int64)[None, :]
+        c4 = 4 * cnt[:, None]
+        val = np.where(k < c4, tok, 4 * avail[:, None] + (k - c4))
+        total_cnt = 4 * cnt + tail_n
+        if int(total_cnt.max()) > width_tok:
+            raise ValueError("selected token count exceeds packed width")
+        packed = np.full((n, width), -1, dtype=np.int32)
+        packed[:, :width_tok] = np.where(k < total_cnt[:, None], val, -1)
+        packed[:, -1] = total_cnt
         st.data[key] = {
-            "groups": mx.stack(groups) if groups else mx.zeros((0, idim), dtype=BF),
-            "tail": mx.stack(tail) if tail else mx.zeros((0, idim), dtype=BF),
-            "tail_pos": tuple(tail_pos),
+            "groups": groups_all,
+            "tail": comb_proj[4 * new_groups:],
+            "tail_pos": tuple(comb_pos[4 * new_groups:]),
         }
         return mx.array(packed)
 
+    def _qsa_topk(self, q: mx.array, keys_bf: mx.array, avail: np.ndarray, g_total: int, budget: int,
+                  idim: int) -> mx.array:
+        """query tile × 圧縮 key ブロックの score を top-budget へ畳む。戻り値 int 列 [N, budget]（score 降順・同点は ID 昇順）。"""
+        n = q.shape[0]
+        if g_total == 0:
+            return mx.zeros((n, budget), dtype=U64)
+        keys = _f(keys_bf)
+        qf = _f(q)
+        tiles: list[mx.array] = []
+        for t0 in range(0, n, QSA_QUERY_TILE):
+            t1 = min(n, t0 + QSA_QUERY_TILE)
+            qT = mx.transpose(qf[t0:t1], (0, 2, 1))
+            tile_avail = mx.array(avail[t0:t1].astype(np.int64))
+            best = mx.array(np.full((t1 - t0, budget), np.iinfo(np.uint64).max, dtype=np.uint64))
+            for g0 in range(0, g_total, QSA_GROUP_BLOCK):
+                g1 = min(g_total, g0 + QSA_GROUP_BLOCK)
+                score = mx.sum(mx.maximum(mx.matmul(keys[None, g0:g1], qT), 0.0), axis=-1)
+                gidx = mx.arange(g0, g1, dtype=I64)
+                valid = gidx[None, :] < tile_avail[:, None]
+                asc = mx.where(valid, _asc_u32(score), mx.array(0, dtype=U32))
+                desc_hi = mx.array(0xFFFFFFFF, dtype=U64) - asc.astype(U64)
+                block_keys = (desc_hi << 32) | gidx.astype(U64)[None, :]
+                best = mx.sort(mx.concatenate([best, block_keys], axis=1), axis=1)[:, :budget]
+            tiles.append(best & mx.array(0xFFFFFFFF, dtype=U64))
+        return mx.concatenate(tiles, axis=0)
+
     def qsa_attention(self, q: TensorHandle, gate: TensorHandle, selection: TensorHandle, state: StateHandle,
                       layer: int, positions: tuple[int, ...], cfg: Geometry) -> mx.array:
-        """選択 ID の KV だけを復元して attention（参照 qsa_attention と同じ丸め）。BF16[N, QH*D]。"""
+        """選択 ID の KV だけを復元して attention（参照 qsa_attention と同じ丸め）。BF16[N, QH*D]。
+
+        query を QSA_ATTN_TILE 行ずつ、そのタイルの最大選択数だけ gather する。K/V は gather した行だけ復元し、
+        head の展開はせず KV head 単位の行列積にする。
+        """
         st = check_state(state)
         qt, gt, sel = as_mx(q), as_mx(gate), as_np(selection)
         n = qt.shape[0]
@@ -486,24 +613,40 @@ class MLXBackend:
         width = cfg.block_budget * 4 + 4
         if sel.dtype != np.int32 or sel.shape != (n, width):
             raise ValueError("selection must be int32[N, width]")
+        counts = sel[:, -1].astype(np.int64)
+        if bool((counts < 1).any()) or bool((counts > width - 1).any()):
+            raise ValueError("invalid selection: empty, duplicate, or future reference")
+        body = sel[:, : width - 1].astype(np.int64)
+        col = np.arange(width - 1, dtype=np.int64)[None, :]
+        valid = col < counts[:, None]
+        pos_np = np.array(positions, dtype=np.int64)
+        future = valid & (body > pos_np[:, None])
+        srt = np.sort(np.where(valid, body, -(col + 1)), axis=1)
+        dup = (srt[:, 1:] == srt[:, :-1]) & (srt[:, 1:] >= 0)
+        if bool(future.any()) or bool(dup.any()) or bool((valid & (body < 0)).any()):
+            raise ValueError("invalid selection: empty, duplicate, or future reference")
         group = cfg.query_heads // cfg.kv_heads
-        kv_map = mx.arange(cfg.query_heads, dtype=I32) // group
-        rows: list[mx.array] = []
-        for row in range(n):
-            count = int(sel[row, -1])
-            ids = tuple(int(i) for i in sel[row, :count].tolist())
-            if count < 1 or len(set(ids)) != len(ids) or any(i > positions[row] for i in ids):
-                raise ValueError("invalid selection: empty, duplicate, or future reference")
-            keys, values = self.kv_gather(st, layer, ids)
-            kexp = _f(mx.take(_f(keys), kv_map, axis=1))
-            vexp = _f(mx.take(_f(values), kv_map, axis=1))
-            logits = mx.sum(kexp * _f(qt[row])[None, :, :], axis=-1) * (cfg.head_dim ** -0.5)
-            prob = _bf(mx.softmax(logits.T, axis=-1, precise=True))
-            u = _bf(mx.sum(_f(prob.T)[:, :, None] * vexp, axis=0))
-            rows.append(_f(u))
-        out = mx.stack(rows)
+        d = cfg.head_dim
+        outs: list[mx.array] = []
+        for t0 in range(0, n, QSA_ATTN_TILE):
+            t1 = min(n, t0 + QSA_ATTN_TILE)
+            w = int(counts[t0:t1].max())
+            ids = np.where(valid[t0:t1, :w], body[t0:t1, :w], 0)
+            keys, values = self._kv_gather_rows(st, layer, ids)  # [T, w, kvh, d] FP32（BF16 値）
+            qtile = _f(qt[t0:t1]).reshape(t1 - t0, cfg.kv_heads, group, d)
+            kT = mx.transpose(keys, (0, 2, 3, 1))
+            logits = mx.matmul(qtile, kT) * (d ** -0.5)
+            mask = mx.array(valid[t0:t1, :w])[:, None, None, :]
+            logits = mx.where(mask, logits, mx.array(-np.inf, dtype=F32))
+            prob = _f(_bf(mx.softmax(logits, axis=-1, precise=True)))
+            u = mx.matmul(prob, mx.transpose(values, (0, 2, 1, 3)))
+            tile_out = _bf(u).reshape(t1 - t0, cfg.query_heads, d).astype(F32)
+            # tile ごとに評価して gather した KV の中間配列を解放する（遅延グラフに全 tile を積まない）。
+            mx.eval(tile_out)
+            outs.append(tile_out)
+        out = mx.concatenate(outs, axis=0)
         gated = _bf(out * mx.sigmoid(_f(gt)))
-        return gated.reshape(n, cfg.query_heads * cfg.head_dim)
+        return gated.reshape(n, cfg.query_heads * d)
 
     # --- PLE ----------------------------------------------------------------------------
 
@@ -668,18 +811,29 @@ class MLXBackend:
     def kv_gather(self, state: StateHandle, layer: int, ids: tuple[int, ...]) -> tuple[mx.array, mx.array]:
         """選択 token だけを BF16 に戻す（K は code×scale、V は E2M1×block×global）。存在しない位置は拒否する。"""
         st = check_state(state)
+        if not ids or any(type(i) is not int for i in ids):
+            raise ValueError("KV gather ID out of range")
+        k, v = self._kv_gather_rows(st, layer, np.array(ids, dtype=np.int64)[None, :])
+        return _bf(k[0]), _bf(v[0])  # 復元値は BF16 の値そのもの（広げて戻すだけで丸めは起きない）
+
+    def _kv_gather_rows(self, st: MLXState, layer: int, ids: np.ndarray) -> tuple[mx.array, mx.array]:
+        """ID 行列 [T, W] の KV を BF16 値（FP32 で保持）として復元する。範囲外は拒否する。
+
+        格納は kv_append だけが作る code（E4M3・E2M1 とも NaN を含まない）なので、復元は NaN 検査を省く（host 同期なし）。
+        """
         key = f"kv.{layer}"
         length = _kv_length(st, key)
-        if not ids or any(type(i) is not int or not 0 <= i < length for i in ids):
+        if ids.ndim != 2 or ids.size == 0 or int(ids.min()) < 0 or int(ids.max()) >= length:
             raise ValueError("KV gather ID out of range")
-        index = mx.array(np.array(ids, dtype=np.int64))
         scale = st.data[key + ".scale"]
         if not isinstance(scale, float):
             raise TypeError(f"{key}.scale must be a float")
-        k = _bf(q.e4m3_decode(mx.take(_get(st, key + ".k"), index, axis=0)) * scale)
-        v = q.nvfp4_decode(mx.take(_get(st, key + ".v"), index, axis=0), mx.take(_get(st, key + ".vs"), index, axis=0),
-                           mx.take(_get(st, key + ".vg"), index, axis=0))
-        return k, v
+        index = mx.array(ids.astype(np.int64))
+        k = _bf(q.e4m3_decode_trusted(mx.take(_get(st, key + ".k"), index, axis=0)) * scale)
+        v = q.nvfp4_decode_trusted(mx.take(_get(st, key + ".v"), index, axis=0),
+                                   mx.take(_get(st, key + ".vs"), index, axis=0),
+                                   mx.take(_get(st, key + ".vg"), index, axis=0))
+        return _f(k), _f(v)
 
     def kv_truncate(self, state: StateHandle, layer: int, length: int) -> None:
         """有効長を縮める。伸長・負数・frozen は拒否する。"""

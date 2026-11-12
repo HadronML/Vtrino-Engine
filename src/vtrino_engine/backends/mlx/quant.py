@@ -106,6 +106,23 @@ def nvfp4_decode(data: mx.array, block: mx.array, global_: mx.array) -> mx.array
     return bf((values * mult[..., None]).reshape(*data.shape[:-1], -1))
 
 
+def nvfp4_decode_trusted(data: mx.array, block: mx.array, global_: mx.array) -> mx.array:
+    """`nvfp4_decode` と同じ式を、NaN 検査（host 同期）なしで行う。
+
+    呼出し側が「code は nvfp4_encode が作ったものだけ」と保証する場合に限る（KV の V 行の gather）。
+    NaN code は格納境界（kv_append の入力検査）で既に拒否されている。値は `nvfp4_decode` と bit 一致する。
+    """
+    values = e2m1_decode(unpack_nibbles(data))
+    values = values.reshape(*data.shape[:-1], -1, GROUP_FP4)
+    mult = mx.from_fp8(block, dtype=F32) * global_
+    return bf((values * mult[..., None]).reshape(*data.shape[:-1], -1))
+
+
+def e4m3_decode_trusted(code: mx.array) -> mx.array:
+    """`e4m3_decode` と同じ値を、NaN 検査なしで返す（格納時に encode が作った code だけに使う）。"""
+    return mx.from_fp8(code, dtype=F32)
+
+
 def block_dequant(codes: mx.array, scale: mx.array) -> mx.array:
     """E4M3 block128 を FP32 へ復元する（scale は BF16 の [ceil(R/128), ceil(C/128)]、参照 block_dequant と同じ格子）。"""
     rows, cols = codes.shape
@@ -143,8 +160,10 @@ __all__ = [
     "e2m1_decode",
     "e2m1_encode",
     "e4m3_decode",
+    "e4m3_decode_trusted",
     "e4m3_encode",
     "nvfp4_decode",
+    "nvfp4_decode_trusted",
     "nvfp4_encode",
     "pack_nibbles",
     "routed_projection",
