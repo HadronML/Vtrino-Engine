@@ -217,11 +217,14 @@ class Engine:
         check_chat_template(root / "chat_template.jinja")
         tokenizer = ChatTokenizer(root / "tokenizer.json")
         template = ChatTemplate((root / "chat_template.jinja").read_text(encoding="utf-8"))
+        chosen: Backend = ReferenceBackend() if backend is None else backend
+        # backend が常駐の置き場を持つ（MLX）なら、RAM の numpy 置き場（ResidentPool）を作らず backend の置き場だけを持つ。
+        factory = getattr(chosen, "make_resident_pool", None)
         loaded = load_distribution(root, manifest_sha256=manifest_sha256, expert_cache_bytes=expert_cache_bytes,
-                                   resident_slots=config.p2t_budget_slots)
+                                   resident_slots=config.p2t_budget_slots,
+                                   resident_factory=factory if callable(factory) else None)
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T requires {LAYERS} layers ×{EXPERTS} experts fixed (distribution uses {loaded.cfg.layers}×{loaded.cfg.experts})")
-        chosen: Backend = ReferenceBackend() if backend is None else backend
         attach = getattr(chosen, "attach_residency", None)
         if callable(attach):
             if loaded.resident is None:

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -45,15 +45,22 @@ _PLE_CHECKED = ("ple_embedding.layer_multipliers", "ple_embedding.ngram_heads_of
 
 @dataclass(frozen=True)
 class LoadedModel:
-    """実行器へ渡す一式（`Engine` の引数と同じ形）。"""
+    """実行器へ渡す一式（`Engine` の引数と同じ形）。
+
+    resident は pool の置き場（RAM の `ResidentPool`、または factory が作った MLX の置き場）。切替えは `pool_loader` を使う。
+    """
 
     cfg: Geometry
     weights: dict[str, Tensor]
-    experts: dict[int, RoutedExperts]
+    experts: dict[int, Any]
     kv_scale: dict[int, float]
     params: P2TParams
     manifest_sha256: str
-    resident: ResidentPool | None = None
+    resident: Any = None
+
+
+# 常駐の置き場を作る factory（`(置き場の寸法, expert 読み) → 置き場`）。expert 読みは (層, expert) → 9 tensor の dict。
+ResidentFactory = Callable[[SharedStore, Callable[[int, int], dict[str, Tensor]]], Any]
 
 
 def executor_name(name: str) -> str | None:
@@ -209,12 +216,19 @@ def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tens
 
 
 def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30,
-                      resident_slots: int | None = None) -> LoadedModel:
+                      resident_slots: int | None = None,
+                      resident_factory: ResidentFactory | None = None) -> LoadedModel:
     """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
 
-    resident_slots を与えると pool を RAM に常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
+    resident_slots を与えると pool を常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
     pool の切替えは呼出側が `resident.switch`／`resident.pool_loader` で行う。None は検証用の LRU 読み。
+
+    resident_factory を与えると常駐の置き場は RAM の numpy（`ResidentPool`）ではなく factory が作る（MLX は
+    置き場の MLX 配列だけを持つ）。その時 `ResidentPool` は作らず、expert の値は RAM に複製しない（LRU も無効）。
+    factory の expert 読みは `(層, expert) → dict` の関数で、置き場の差分読込からだけ呼ばれる。
     """
+    if resident_factory is not None and resident_slots is None:
+        raise BlockError("BLOCK a resident factory requires resident_slots (the pool budget)")
     root = Path(root)
     if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
         raise BlockError("BLOCK distribution manifest SHA does not match external pin")
@@ -254,10 +268,22 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     table = parse_offsets(read_json(safe_path(root, "routed/expert-offsets.json")), layers=cfg.layers,
                           experts=cfg.experts, tensors_per_expert=9)
     source = ExpertSource(root, table)
-    resident = None if resident_slots is None else ResidentPool(
-        source, SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k))
-    cache = _ExpertCache(expert_cache_bytes)
-    experts = {layer: RoutedExperts(layer, cfg.experts, source, resident, cache) for layer in range(cfg.layers)}
+    if resident_factory is not None:
+        # 常駐の置き場は factory（MLX）が持つ。numpy の ResidentPool・expert の LRU は作らない（二重持ちを作らない）。
+        def get_expert(layer: int, expert: int) -> dict[str, Tensor]:
+            record = source.record(layer, expert)
+            return _split_expert(layer, expert, record, np.frombuffer(bytearray(source.read(layer, expert)), dtype=np.uint8))
+
+        if resident_slots is None:  # 上で検査済み（factory には寸法が要る）
+            raise BlockError("BLOCK a resident factory requires resident_slots (the pool budget)")
+        store = SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k)
+        resident = resident_factory(store, get_expert)
+        experts: dict[int, Any] = {layer: resident.layer(layer) for layer in range(cfg.layers)}
+    else:
+        resident = None if resident_slots is None else ResidentPool(
+            source, SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k))
+        cache = _ExpertCache(expert_cache_bytes)
+        experts = {layer: RoutedExperts(layer, cfg.experts, source, resident, cache) for layer in range(cfg.layers)}
     kv = {name: _torch(t) for name, t in read_tensors(safe_path(root, "kv/k-scales.safetensors")).items()}
     kv_scale: dict[int, float] = {}
     for layer in range(cfg.layers):

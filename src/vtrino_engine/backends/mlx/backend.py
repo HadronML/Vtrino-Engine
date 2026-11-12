@@ -18,7 +18,7 @@ QSA の indexer・attention は query tile 単位で、score・gather の作業�
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import mlx.core as mx
@@ -27,11 +27,12 @@ import numpy as np
 from vtrino_engine.backends.base import Capabilities, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.mlx import quant as q
-from vtrino_engine.backends.mlx.resident import ResidentLayer
+from vtrino_engine.backends.mlx.resident import MLXResidentPool, ResidentLayer
 from vtrino_engine.backends.mlx.state import MLXState, check_state, clone_data, state_nbytes
 from vtrino_engine.backends.ngram_math import ngram_row_ids
 from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.shared_slot import SharedStore
 
 BF = mx.bfloat16
 F32 = mx.float32
@@ -273,6 +274,10 @@ class MLXBackend:
             else:
                 placed[name] = as_mx(value)
         return placed, kept
+
+    def make_resident_pool(self, store: SharedStore, get_expert: Callable[[int, int], Mapping[str, Any]]) -> MLXResidentPool:
+        """routed pool の常駐置き場を MLX 上に作る（loader の factory）。RAM の numpy 置き場は作らない（二重持ちを作らない）。"""
+        return MLXResidentPool(store, get_expert)
 
     def materialize(self, data: bytes, dtype: str, shape: tuple[int, ...]) -> mx.array:
         """検査済み範囲の生 bytes を元 dtype/shape の MLX 配列にする（byte 数の不一致は拒否）。"""
@@ -854,11 +859,12 @@ class MLXBackend:
     def _gather_proj(self, x: mx.array, blk: Any, proj: str, rhs: mx.array) -> mx.array:
         """常駐 block の1射影（nvfp4・per-slot global）を gather_qmm で計算する。出力は BF16（参照 packed_linear と同じ丸め）。
 
-        rhs は昇順に並べてあること（sorted_indices=True）。
+        sorted_indices=False: True は rhs が長い（約 128 対以上）と結果を誤る（MLX 0.32.4 で、対を 1 つずつ計算した
+        正解との差が、昇順の rhs で 0.0156、乱順で約 4.5）。False は正解と bit 一致（検査: 合成 block で P=40〜1000）。
         """
         out: mx.array = mx.gather_qmm(x, blk.w[proj], blk.s[proj], None, rhs_indices=rhs, transpose=True,
                                       group_size=q.GROUP_FP4, bits=4, mode="nvfp4", global_scale=blk.g[proj],
-                                      sorted_indices=True)
+                                      sorted_indices=False)
         return out
 
 
