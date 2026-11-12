@@ -97,7 +97,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         elif backend == "mlx":
             chosen = _mlx_backend()
             plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256)
-            print(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident,{plan.hardware.device_name})",
+            print(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})",
                   file=sys.stderr)
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
                                           config=EngineConfig(history_pool=history_pool),
