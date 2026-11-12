@@ -27,6 +27,7 @@ import numpy as np
 from vtrino_engine.backends.base import Capabilities, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.mlx import quant as q
+from vtrino_engine.backends.mlx.resident import ResidentLayer
 from vtrino_engine.backends.mlx.state import MLXState, check_state, clone_data, state_nbytes
 from vtrino_engine.backends.ngram_math import ngram_row_ids
 from vtrino_engine.backends.torch_device.hooks import KernelHooks
@@ -48,6 +49,9 @@ GDN_CHUNK = 64
 QSA_QUERY_TILE = 64
 QSA_GROUP_BLOCK = 256
 QSA_ATTN_TILE = 8
+# 第3段: FP8 block128 の dense 重みは行 tile ごとに BF16 へ復元して matmul する（全体の復元を作らない）。
+# 行数は block128 の倍数（scale の格子に揃える）。既定 256 行（2 格子）。
+DENSE_TILE_ROWS = 256
 HOST_RESIDENT_SUFFIXES: tuple[str, ...] = ("embed.weight", ".ple.table")
 _DTYPE_NAMES = {"bfloat16": "BF16", "float32": "F32", "uint8": "U8", "int64": "I64", "int32": "I32"}
 _MATERIALIZE = {"BF16": (np.uint16, BF), "F32": (np.float32, F32), "U8": (np.uint8, U8), "I64": (np.int64, I64)}
@@ -245,6 +249,8 @@ class MLXBackend:
         _metal_or_block()
         self.route_counts: dict[str, int] = {"mlx": 0}
         self.hooks = KernelHooks(known=KNOWN_MLX_HOOKS)
+        # 名前 → (codes, scale) の同一 object で「厳密 BF16 に復元できる」と確かめた記録（同じ配列では再検査しない）。
+        self._exact_fp8: dict[str, tuple[mx.array, mx.array]] = {}
 
     # --- 能力・配置 ---------------------------------------------------------------------
 
@@ -345,6 +351,8 @@ class MLXBackend:
     def linear(self, x: TensorHandle, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
         """BF16[N,I] × weights[name] → BF16[N,O]。FP8 は厳密 BF16 に復元してから bf16 matmul（FP32 累積）。
 
+        復元は出力行の tile（DENSE_TILE_ROWS、block128 の倍数）ごとに行い、全体の BF16 重みを作らない。
+        tile の結果は連結するだけなので、全体を一度に復元した値と同じ（行ごとの積は独立）。
         登録済みの `linear_fp8_metal` があればそれを使う（未登録は参照の式）。
         """
         a = as_mx(x)
@@ -353,10 +361,31 @@ class MLXBackend:
         if self.hooks.resolve("linear_fp8_metal") == "registered":
             out: mx.array = self.hooks.call("linear_fp8_metal", a, weights, name)
             return out
-        wb = self._dense_bf16(weights, name)
-        if a.shape[1] != wb.shape[1]:
+        w = as_mx(weights[name])
+        if w.dtype != U8 or name + ".scale" not in weights:
+            wb = self._dense_bf16(weights, name)
+            if a.shape[1] != wb.shape[1]:
+                raise ValueError("linear inner dimensions do not match")
+            return mx.matmul(a, wb.T)
+        if a.shape[1] != w.shape[1]:
             raise ValueError("linear inner dimensions do not match")
-        return mx.matmul(a, wb.T)
+        scale = as_mx(weights[name + ".scale"])
+        if scale.dtype != BF:
+            raise ValueError(f"{name}: FP8 block scale must be BF16")
+        check_dense_tile(DENSE_TILE_ROWS)
+        exact = self._exact_fp8.get(name)
+        verified = exact is not None and exact[0] is w and exact[1] is scale
+        parts: list[mx.array] = []
+        for r0 in range(0, w.shape[0], DENSE_TILE_ROWS):
+            r1 = min(w.shape[0], r0 + DENSE_TILE_ROWS)
+            wf = q.block_dequant(w[r0:r1], scale[r0 // q.BLOCK_FP8:-(-r1 // q.BLOCK_FP8)])
+            tile = _bf(wf)
+            if not verified and not bool(mx.array_equal(_f(tile), wf).item()):
+                raise ValueError(f"{name}: FP8 restored value cannot be represented exactly in BF16 (rounding would be involved; BLOCK)")
+            parts.append(mx.matmul(a, tile.T))
+        if not verified:
+            self._exact_fp8[name] = (w, scale)  # 同じ配列（同一 object）の検査は1回だけ（毎回の host 同期を省く）
+        return mx.concatenate(parts, axis=1)
 
     def rows(self, x: TensorHandle, indices: tuple[int, ...]) -> mx.array:
         """指定行の取り出し。範囲外は拒否する。"""
@@ -737,9 +766,13 @@ class MLXBackend:
         wb = self._dequant_proj(data, block, float(gl[0]))
         return _bf(mx.matmul(x, wb.T))
 
-    def routed_moe(self, x: TensorHandle, route: Route, experts: Mapping[int, Mapping[str, TensorHandle]],
+    def routed_moe(self, x: TensorHandle, route: Route, experts: Mapping[int, Mapping[str, TensorHandle]] | ResidentLayer,
                    expert_map: Mapping[int, int]) -> mx.array:
-        """logical ID を slot へ写して選ばれた expert だけを NVFP4 W4A16 で計算し、logical ID 昇順の FP32 で加算する。"""
+        """logical ID を slot へ写して選ばれた expert だけを NVFP4 W4A16 で計算し、logical ID 昇順の FP32 で加算する。
+
+        `experts` が常駐の層（`ResidentLayer`）なら MLX 常駐の置き場から `gather_qmm(mode="nvfp4")` で計算する
+        （置き場の block ごとに 1 回ずつ。expert_map は恒等でなければ BLOCK）。それ以外は従来の経路（配布 dict）。
+        """
         a = as_mx(x)
         ids = as_np(route.ids)
         rw = as_np(route.weights)
@@ -748,6 +781,8 @@ class MLXBackend:
             raise ValueError("invalid route dtype/shape")
         if bool((rw < 0).any()) or not np.allclose(rw.sum(-1), 1.0, atol=1e-6, rtol=0):
             raise ValueError("route weights are not normalized")
+        if isinstance(experts, ResidentLayer):
+            return self._routed_moe_resident(a, ids, rw, experts, expert_map)
         chosen = sorted({int(v) for v in ids.reshape(-1).tolist()})
         for e in chosen:
             if e not in expert_map or expert_map[e] not in experts or expert_map[e] < 0:
@@ -768,6 +803,65 @@ class MLXBackend:
             contrib = _f(down) * mx.array(weight)[:, None]
             out = out.at[mx.array(rows.astype(np.int64))].add(contrib)
         return _bf(out)
+
+    def _routed_moe_resident(self, a: mx.array, ids: np.ndarray, rw: np.ndarray, layer: ResidentLayer,
+                             expert_map: Mapping[int, int]) -> mx.array:
+        """常駐の置き場から選ばれた (token, expert) の対だけを gather_qmm で計算し、token ごとに logical ID 昇順で加算する。
+
+        対は置き場の block ごとにまとめ、1 block 1 回の gather_qmm。結果は (token, 昇順の rank) の順へ戻してから
+        rank 順に FP32 で加算する（参照の `out[rows] += down*weight` を logical ID 昇順で行うのと同じ加算順）。
+        """
+        pool = layer.pool
+        n = a.shape[0]
+        srt = np.argsort(ids, axis=1, kind="stable")
+        ids_s = np.take_along_axis(ids, srt, axis=1)
+        rw_s = np.take_along_axis(rw, srt, axis=1)
+        if bool((np.diff(ids_s, axis=1) == 0).any()):
+            raise ValueError("routed top-10 has a repeated expert")
+        for e in np.unique(ids_s).tolist():
+            if expert_map.get(int(e)) != int(e):
+                raise BlockError("BLOCK expert_map must be the identity for the resident pool (the slot is the pool's map)")
+        slots = pool.slots_of(layer.layer, ids_s.reshape(-1))
+        blocks = slots // pool.block
+        local = (slots % pool.block).astype(np.uint32)
+        weights_flat = rw_s.reshape(-1)
+        contribs: list[mx.array] = []
+        pair_index: list[np.ndarray] = []
+        for b in np.unique(blocks).tolist():
+            sel0 = np.nonzero(blocks == b)[0]
+            # 同じ expert の対を続けて並べる（gather_qmm の sorted_indices で重みを再利用する）。安定ソートで順序を決定的にする。
+            sel = sel0[np.argsort(local[sel0], kind="stable")]
+            blk = pool.blocks[int(b)]
+            if blk is None:
+                raise BlockError("BLOCK resident block is empty (pool miss)")
+            xr = mx.take(a, mx.array((sel // 10).astype(np.int64)), axis=0)[:, None, :]
+            rhs = mx.array(local[sel])
+            gate = self._gather_proj(xr, blk, "gate", rhs)
+            up = self._gather_proj(xr, blk, "up", rhs)
+            mixed = _bf(_f(_bf(_silu(_f(gate)))) * _f(up))
+            down = self._gather_proj(mixed, blk, "down", rhs)
+            wgt = mx.array(weights_flat[sel].astype(np.float32))
+            contribs.append(_f(down.reshape(len(sel), -1)) * wgt[:, None])
+            pair_index.append(sel)
+        order = np.concatenate(pair_index)
+        cat = mx.concatenate(contribs, axis=0)
+        flat = mx.take(cat, mx.array(np.argsort(order).astype(np.int64)), axis=0).reshape(n, 10, -1)
+        acc = flat[:, 0]
+        for k in range(1, 10):
+            acc = acc + flat[:, k]
+        return _bf(acc)
+
+    def _gather_proj(self, x: mx.array, blk: Any, proj: str, rhs: mx.array) -> mx.array:
+        """常駐 block の1射影（nvfp4・per-slot global）を gather_qmm で計算する。出力は BF16（参照 packed_linear と同じ丸め）。
+
+        rhs は昇順に並べてあること（sorted_indices=True）。
+        """
+        out: mx.array = mx.gather_qmm(x, blk.w[proj], blk.s[proj], None, rhs_indices=rhs, transpose=True,
+                                      group_size=q.GROUP_FP4, bits=4, mode="nvfp4", global_scale=blk.g[proj],
+                                      sorted_indices=True)
+        return out
+
+
 
     def shared_expert(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> mx.array:
         """shared SwiGLU と scalar sigmoid gate（参照と同じ）。"""
@@ -926,6 +1020,12 @@ def _softmax_np(x: np.ndarray) -> np.ndarray:
     e: np.ndarray = np.exp(x - x.max())
     out: np.ndarray = e / e.sum()
     return out
+
+
+def check_dense_tile(rows: int) -> None:
+    """dense tile の行数は block128 の倍数で正でなければ BLOCK（scale の格子を跨いで黙って復元しない）。"""
+    if type(rows) is not int or rows <= 0 or rows % q.BLOCK_FP8 != 0:
+        raise BlockError(f"BLOCK dense tile rows must be a positive multiple of {q.BLOCK_FP8} (got {rows})")
 
 
 def _kv_length(st: MLXState, key: str) -> int:
