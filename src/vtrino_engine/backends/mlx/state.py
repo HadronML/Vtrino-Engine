@@ -29,7 +29,7 @@ class MLXState:
 def check_state(value: StateHandle) -> MLXState:
     """他 backend の状態を拒否する。"""
     if not isinstance(value, MLXState):
-        raise TypeError("MLX の state handle が必要")
+        raise TypeError("MLX state handle is required")
     return value
 
 

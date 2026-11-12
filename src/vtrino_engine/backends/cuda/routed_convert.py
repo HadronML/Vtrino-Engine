@@ -53,7 +53,7 @@ def _combined_factor(scales: torch.Tensor) -> float:
 def layer_factors(experts: Sequence[Mapping[str, torch.Tensor]]) -> LayerFactors:
     """層全体の factor を scale tensor だけから作る（重み tensor は読まない）。空の層は BLOCK。"""
     if not experts:
-        raise BlockError("BLOCK 空の層は変換できない（factor を作れない）")
+        raise BlockError("BLOCK an empty layer cannot be converted (cannot build factor)")
     w13 = torch.cat(
         [torch.stack([e["gate_scale"] for e in experts]).reshape(-1), torch.stack([e["up_scale"] for e in experts]).reshape(-1)]
     )
@@ -64,7 +64,7 @@ def layer_factors(experts: Sequence[Mapping[str, torch.Tensor]]) -> LayerFactors
 def _check_factor(factor: float) -> None:
     """factor は正の 2 冪でなければ BLOCK する（global scale の割算を壊さないため）。"""
     if not (factor > 0.0 and math.log2(factor).is_integer()):
-        raise BlockError(f"BLOCK factor は正の 2 冪が必要: {factor}")
+        raise BlockError(f"BLOCK factor must be a positive power of 2: {factor}")
 
 
 _KEYS = frozenset(
@@ -75,15 +75,15 @@ _KEYS = frozenset(
 def _check_expert(expert: Mapping[str, torch.Tensor]) -> tuple[int, int]:
     """1 expert の入力 tensor の集合と形を検査する。(mid, hidden) を返す（黙って切り詰めない）。"""
     if set(expert) != _KEYS:
-        raise BlockError("BLOCK expert の入力 tensor 集合が期待と不一致")
+        raise BlockError("BLOCK expert input tensor set mismatch")
     mid, half = expert["gate_weight"].shape
     hidden = 2 * half
     if expert["up_weight"].shape != (mid, half) or expert["down_weight"].shape != (hidden, mid // 2):
-        raise BlockError("BLOCK expert の weight 形が（mid×hidden/2・hidden×mid/2）と不一致")
+        raise BlockError("BLOCK expert weight shape does not match (mid×hidden/2, hidden×mid/2)")
     if expert["gate_scale"].shape != (mid, hidden // GROUP_SIZE) or expert["up_scale"].shape != (mid, hidden // GROUP_SIZE):
-        raise BlockError("BLOCK expert の gate/up scale 形が不一致")
+        raise BlockError("BLOCK expert gate/up scale shape mismatch")
     if expert["down_scale"].shape != (hidden, mid // GROUP_SIZE):
-        raise BlockError("BLOCK expert の down scale 形が不一致")
+        raise BlockError("BLOCK expert down scale shape mismatch")
     return int(mid), int(hidden)
 
 
@@ -92,7 +92,7 @@ def padded_mid(mid: int, hidden: int) -> int:
     if hidden % 128 == 0:
         return -(-mid // 64) * 64
     if hidden % 64 != 0:
-        raise BlockError("BLOCK hidden は 64 の倍数が必要（Marlin tile）")
+        raise BlockError("BLOCK hidden must be a multiple of 64 (Marlin tile)")
     return -(-mid // 128) * 128
 
 
@@ -146,7 +146,7 @@ class ConvertedExpert:
     def check_bytes(self, expected: int) -> None:
         """byte 数が期待と一致することを検査する（寸法の取り違えを止める）。"""
         if self.nbytes != expected:
-            raise BlockError(f"BLOCK kernel 形式 1 expert の byte 数が期待と不一致: {self.nbytes} != {expected}")
+            raise BlockError(f"BLOCK kernel-format byte count per expert mismatch: {self.nbytes} != {expected}")
 
 
 def convert_expert(
@@ -188,10 +188,10 @@ class LayerKernel:
 def stack_layer(units: Sequence[ConvertedExpert]) -> LayerKernel:
     """expert 単位の変換結果を expert 番号の順に積む。番号が 0.. の連続でなければ BLOCK する。"""
     if not units:
-        raise BlockError("BLOCK 空の層は並べ直せない")
+        raise BlockError("BLOCK an empty layer cannot be reordered")
     ordered = sorted(units, key=lambda unit: unit.expert)
     if [unit.expert for unit in ordered] != list(range(len(ordered))):
-        raise BlockError("BLOCK expert 番号が 0.. の連続でない（欠落・重複）")
+        raise BlockError("BLOCK expert numbers are not contiguous from 0 (missing or duplicate)")
     keys = list(ordered[0].tensors)
     stacked = {key: torch.stack([unit.tensors[key] for unit in ordered], dim=0) for key in keys}
     return LayerKernel(experts=tuple(unit.expert for unit in ordered), tensors=stacked)

@@ -68,23 +68,23 @@ class Geometry:
                 self.heads_per_ngram, self.ngram_base, self.vocab_divisor, self.max_tokens, self.conv_width,
                 self.ple_conv)
         if any(type(x) is not int or x < 1 for x in ints):
-            raise ValueError("寸法は正整数が必要")
+            raise ValueError("dimensions must be positive integers")
         if (self.layers % 4 or self.top_k != 10 or self.experts < self.top_k or self.hidden % 16
                 or self.intermediate % 16 or self.head_dim % 16 or self.value_heads % self.key_heads
                 or self.query_heads % self.kv_heads or self.streams != 4 or self.conv_width != 4
                 or self.ple_conv != 4 or self.ngram_size < 2 or self.rotary_dim % 2
                 or self.rotary_dim > min(self.index_dim, self.head_dim) or self.block_budget > 512
                 or not 0 <= self.eos < self.vocab or self.ple_dim % ((self.ngram_size - 1) * self.heads_per_ngram)):
-            raise ValueError("Vtrino geometry 契約不一致")
+            raise ValueError("Vtrino geometry contract mismatch")
         if any(not 0 <= i < self.layers for i in self.ple_layers) or len(set(self.ple_layers)) != len(self.ple_layers):
-            raise ValueError("PLE 層の指定が不正")
+            raise ValueError("invalid PLE layer specification")
         if self.eps <= 0 or self.theta <= 0:
-            raise ValueError("epsilon/theta は正の有限値が必要")
+            raise ValueError("epsilon/theta must be positive finite values")
 
     def is_qsa(self, layer: int) -> bool:
         """0 始まり層が全体注意（QSA）なら真。それ以外は GDN。"""
         if not 0 <= layer < self.layers:
-            raise ValueError("層番号が範囲外")
+            raise ValueError("layer number out of range")
         return layer % 4 == 3
 
     @classmethod
@@ -109,18 +109,18 @@ def geometry_from_hf(config: Mapping[str, Any]) -> Geometry:
     layers = int(t["num_hidden_layers"])
     full = [i for i, kind in enumerate(t["layer_types"]) if kind == "full_attention"]
     if full != [i for i in range(layers) if i % 4 == 3] or t.get("full_attention_interval", 4) != 4:
-        raise BlockError("BLOCK 全体注意（QSA）は 4 層ごと（layer % 4 == 3）だけ対応")
+        raise BlockError("BLOCK full attention (QSA) is supported only every 4 layers (layer % 4 == 3)")
     if t.get("hc_count") != 4 or t.get("indexer_compress_ratio", 4) != 4:
-        raise BlockError("BLOCK HC 4 stream・indexer 圧縮 4 だけ対応")
+        raise BlockError("BLOCK only HC 4 streams and indexer compression 4 are supported")
     budget, ratio = int(t.get("indexer_budget", 2048)), int(t.get("indexer_compress_ratio", 4))
     if budget % ratio:
-        raise BlockError("BLOCK indexer_budget が圧縮比で割り切れない")
+        raise BlockError("BLOCK indexer_budget is not divisible by the compression ratio")
     rope = t.get("rope_parameters") or {}
     factor = float(rope.get("partial_rotary_factor", t.get("partial_rotary_factor", 0.25)))
     head_dim = int(t["head_dim"])
     rotary = head_dim * factor
     if rotary != int(rotary):
-        raise BlockError("BLOCK partial_rotary_factor が head_dim と整数で合わない")
+        raise BlockError("BLOCK partial_rotary_factor does not give an integer with head_dim")
     return Geometry(
         layers=layers, hidden=int(t["hidden_size"]), lowrank=int(t["hc_lowrank"]), experts=int(t["num_experts"]),
         top_k=int(t["num_experts_per_tok"]), intermediate=int(t["moe_intermediate_size"]),

@@ -29,22 +29,22 @@ class KernelHooks:
     def register(self, name: str, fn: Callable[..., Any]) -> None:
         """既知の名前だけ登録できる（語彙外は BLOCK）。同名の二重登録も BLOCK する（黙って上書きしない）。"""
         if name not in self._known:
-            raise BlockError(f"BLOCK 未知の hook 名: {name}（既知: {sorted(self._known)}）")
+            raise BlockError(f"BLOCK unknown hook name: {name} (known: {sorted(self._known)})")
         if name in self._table:
-            raise BlockError(f"BLOCK hook {name} は登録済み（二重登録は拒否）")
+            raise BlockError(f"BLOCK hook {name} is already registered (duplicate registration rejected)")
         self._table[name] = fn
 
     def resolve(self, name: str) -> Resolution:
         """登録が無ければ参照（reference）、あれば registered を返す。語彙外は BLOCK。"""
         if name not in self._known:
-            raise BlockError(f"BLOCK 未知の hook 名: {name}")
+            raise BlockError(f"BLOCK unknown hook name: {name}")
         return "registered" if name in self._table else "reference"
 
     def call(self, name: str, *args: Any, **kwargs: Any) -> Any:
         """登録済みの hook を呼ぶ。失敗は参照へ戻さず、hook 名を付けて BLOCK する。"""
         if self.resolve(name) != "registered":
-            raise BlockError(f"BLOCK hook {name} は未登録（呼出し側は参照を使う）")
+            raise BlockError(f"BLOCK hook {name} is not registered (callers should use the reference)")
         try:
             return self._table[name](*args, **kwargs)
         except Exception as exc:  # 理由を付けて明示的に止める（黙って参照へ戻さない）
-            raise BlockError(f"BLOCK hook {name} が失敗: {exc}") from exc
+            raise BlockError(f"BLOCK hook {name} failed: {exc}") from exc

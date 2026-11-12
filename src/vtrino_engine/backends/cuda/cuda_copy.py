@@ -21,9 +21,9 @@ class CudaCopyBackend:
     def __init__(self, *, slots: int, payload_bytes: int, device: int = 0) -> None:
         """置き場（slots 個 × payload_bytes）を device に確保する。CUDA 必須。"""
         if not torch.cuda.is_available():
-            raise BlockError("BLOCK CUDA が無い環境で CudaCopyBackend を作った（CPU では FakeCopyBackend を使う）")
+            raise BlockError("BLOCK CudaCopyBackend created without CUDA (use FakeCopyBackend on CPU)")
         if slots <= 0 or payload_bytes <= 0:
-            raise BlockError("BLOCK slots と payload_bytes は正が必要")
+            raise BlockError("BLOCK slots and payload_bytes must be positive")
         self._device = torch.device("cuda", device)
         self._payload_bytes = payload_bytes
         self._slots = slots
@@ -38,9 +38,9 @@ class CudaCopyBackend:
     def copy(self, slot: int, payload: bytes) -> None:
         """slot へ payload を専用 stream で非同期に copy する（pinned staging を経由し、完了まで保持）。"""
         if not 0 <= slot < self._slots:
-            raise BlockError("BLOCK 置き場の slot 番号が範囲外")
+            raise BlockError("BLOCK slot number out of range")
         if len(payload) != self._payload_bytes:
-            raise BlockError("BLOCK payload の byte 数が slot と不一致")
+            raise BlockError("BLOCK payload byte count does not match the slot")
         staging = torch.frombuffer(bytearray(payload), dtype=torch.uint8).pin_memory()
         self._inflight.append(staging)
         with torch.cuda.stream(self._stream):
@@ -65,6 +65,6 @@ class CudaCopyBackend:
     def synchronize(self) -> None:
         """直近の event の完了を待つ。graph の外・pool 切替えの境界でだけ呼ぶ（forward の途中では呼ばない）。"""
         if self._event is None:
-            raise BlockError("BLOCK event が無いまま synchronize した（record の前）")
+            raise BlockError("BLOCK synchronized without an event (before record)")
         self._event.synchronize()  # torch の CUDA API は型が無い（GPU でのみ呼ぶ）
         self._inflight = []

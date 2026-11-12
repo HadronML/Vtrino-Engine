@@ -66,7 +66,7 @@ class FakeCopyBackend:
     def copy(self, slot: int, payload: bytes) -> None:
         """slot へ payload を書き、copy の記録を積む（event 完了前に読まれてはならない）。"""
         if len(payload) != self._buffer.shape[1]:
-            raise BlockError("BLOCK payload の byte 数が slot と不一致")
+            raise BlockError("BLOCK payload byte count does not match the slot")
         self._buffer[slot] = np.frombuffer(payload, dtype=np.uint8)
         self.copies += 1
         self._pending_copies += 1
@@ -123,14 +123,14 @@ class SharedTransferRunner:
     def assert_idle(self) -> None:
         """forward の前に呼ぶ。転送中・未配置なら BLOCK する。"""
         if self._busy:
-            raise BlockError("BLOCK 転送中の forward（event 完了前に旧対応表で読まない）")
+            raise BlockError("BLOCK forward during transfer (do not read with the old mapping before the event completes)")
         if self._plan is None:
-            raise BlockError("BLOCK 初回配置の前の forward")
+            raise BlockError("BLOCK forward before the initial placement")
 
     def initial_load(self, pool: np.ndarray) -> None:
         """pool を初回配置する（全量転送）。publish は1回。"""
         if self._plan is not None or self._busy:
-            raise BlockError("BLOCK 初回配置は1回だけ")
+            raise BlockError("BLOCK initial placement happens only once")
         plan = SharedSlotPlan.initial(pool, self._store)
         for slot, key in enumerate(plan.slot_key):
             if key >= 0:
@@ -143,9 +143,9 @@ class SharedTransferRunner:
     def apply(self, new_pool: np.ndarray) -> ApplyResult:
         """差分だけを転送して発行する。publish は ensure_ready の後。前の転送が未完了なら BLOCK する。"""
         if self._plan is None:
-            raise BlockError("BLOCK 初回配置の前の差分転送")
+            raise BlockError("BLOCK delta transfer before the initial placement")
         if self._busy:
-            raise BlockError("BLOCK 前の転送が未完了（apply の順序逆転）")
+            raise BlockError("BLOCK previous transfer not complete (apply order reversed)")
         diff = diff_pool(self._plan, new_pool, self._store)
         for move in diff.moves:
             self._backend.copy(move.slot, self._source.read(move.layer, move.expert))

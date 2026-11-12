@@ -28,7 +28,7 @@ def unified_routed_mask(pool: np.ndarray) -> torch.Tensor:
     """
     p = np.asarray(pool)
     if p.dtype != np.bool_ or p.ndim != 2:
-        raise BlockError("BLOCK pool は（層数×expert）の bool が必要")
+        raise BlockError("BLOCK pool must be a bool of shape (layers×experts)")
     if bool((p.sum(axis=1) < MIN_K).any()):
-        raise BlockError("BLOCK 層の K（最低10本）を満たさない pool")
+        raise BlockError("BLOCK pool does not satisfy the per-layer K (at least 10)")
     return torch.from_numpy(p.copy())

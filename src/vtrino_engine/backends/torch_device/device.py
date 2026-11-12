@@ -33,10 +33,10 @@ def parse_device(text: str) -> DeviceSpec:
         return DeviceSpec(kind="cpu", index=None)
     match = _CUDA.fullmatch(text)
     if match is None:
-        raise BlockError(f"BLOCK device は cpu か cuda:N が必要: {text!r}")
+        raise BlockError(f"BLOCK device must be cpu or cuda:N: {text!r}")
     if not torch.cuda.is_available():
-        raise BlockError(f"BLOCK CUDA が使えない環境で {text} を指定した（CPU へ黙って落とさない）")
+        raise BlockError(f"BLOCK CUDA is unavailable, but {text} was specified (no silent fallback to CPU)")
     index = int(match.group(1))
     if index >= torch.cuda.device_count():
-        raise BlockError(f"BLOCK {text} は存在しない（CUDA デバイス数 {torch.cuda.device_count()}）")
+        raise BlockError(f"BLOCK {text} does not exist (CUDA device count {torch.cuda.device_count()})")
     return DeviceSpec(kind="cuda", index=index)

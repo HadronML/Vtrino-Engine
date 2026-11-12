@@ -47,7 +47,7 @@ def _metal_or_block() -> None:
     """既定の device が Metal GPU であることを検査する。CPU へ黙って落ちない。"""
     device = mx.default_device()
     if device.type != mx.DeviceType.gpu:
-        raise BlockError(f"BLOCK MLX の既定 device が GPU でない（{device}）。CPU の結果を MLX の合格にしない")
+        raise BlockError(f"BLOCK MLX default device is not the GPU ({device}). CPU results do not count as MLX passes")
 
 
 def as_mx(value: Any) -> mx.array:
@@ -63,7 +63,7 @@ def as_mx(value: Any) -> mx.array:
         if t.dtype == torch.bfloat16:
             return mx.array(t.view(torch.int16).numpy()).view(BF)
         return mx.array(t.numpy())
-    raise TypeError(f"MLX へ写せない値: {type(value).__name__}")
+    raise TypeError(f"value cannot be mapped to MLX: {type(value).__name__}")
 
 
 def as_np(value: Any) -> np.ndarray:
@@ -80,7 +80,7 @@ def as_np(value: Any) -> np.ndarray:
             t = t.float()
         out: np.ndarray = t.numpy()
         return out
-    raise TypeError(f"numpy へ写せない値: {type(value).__name__}")
+    raise TypeError(f"value cannot be mapped to numpy: {type(value).__name__}")
 
 
 def _bf(x: mx.array) -> mx.array:
@@ -186,11 +186,11 @@ class MLXBackend:
     def materialize(self, data: bytes, dtype: str, shape: tuple[int, ...]) -> mx.array:
         """検査済み範囲の生 bytes を元 dtype/shape の MLX 配列にする（byte 数の不一致は拒否）。"""
         if dtype not in _MATERIALIZE or any(type(d) is not int or d < 1 for d in shape):
-            raise ValueError("未対応 materialize dtype/shape")
+            raise ValueError("unsupported materialize dtype/shape")
         np_dtype, _ = _MATERIALIZE[dtype]
         count = math.prod(shape)
         if len(data) != count * np.dtype(np_dtype).itemsize:
-            raise ValueError("materialize byte 数が shape と一致しない")
+            raise ValueError("materialize byte count does not match shape")
         arr = np.frombuffer(bytes(data), dtype=np_dtype).reshape(shape).copy()
         return mx.array(arr).view(BF) if dtype == "BF16" else mx.array(arr)
 
@@ -199,16 +199,16 @@ class MLXBackend:
         arr = as_mx(value)
         name = str(arr.dtype).removeprefix("mlx.core.")
         if name not in _DTYPE_NAMES:
-            raise ValueError("未対応 dtype")
+            raise ValueError("unsupported dtype")
         return _DTYPE_NAMES[name], tuple(arr.shape)
 
     def host_rows(self, table: TensorHandle, ids: np.ndarray, name: str) -> mx.array:
         """表から必要な行だけ引き、MLX へ送る。mx 配列は take、host（numpy・torch の memmap）は行だけ読む。"""
         if ids.ndim != 1 or ids.size == 0:
-            raise ValueError(f"{name}: 行 ID は 1 次元の非空が必要")
+            raise ValueError(f"{name}: row ID must be a non-empty 1-D array")
         if isinstance(table, mx.array):
             if table.ndim != 2 or (ids.min() < 0) or (ids.max() >= table.shape[0]):
-                raise ValueError(f"{name}: 行 ID が範囲外")
+                raise ValueError(f"{name}: row ID out of range")
             return mx.take(table, mx.array(ids.astype(np.int64)), axis=0)
         view = as_np(table) if not _is_torch_bf16(table) else None
         if view is None:
@@ -216,10 +216,10 @@ class MLXBackend:
 
             raw: np.ndarray = table.detach().cpu().view(torch.int16).numpy()  # type: ignore[attr-defined]  # bf16 の bit をそのまま読む（memmap は行だけ page-in）
             if raw.ndim != 2 or ids.min() < 0 or ids.max() >= raw.shape[0]:
-                raise ValueError(f"{name}: 行 ID が範囲外")
+                raise ValueError(f"{name}: row ID out of range")
             return mx.array(np.ascontiguousarray(raw[ids])).view(BF)
         if view.ndim != 2 or ids.min() < 0 or ids.max() >= view.shape[0]:
-            raise ValueError(f"{name}: 行 ID が範囲外")
+            raise ValueError(f"{name}: row ID out of range")
         return mx.array(np.ascontiguousarray(view[ids]))
 
     # --- 線形・埋込み ------------------------------------------------------------------
@@ -227,10 +227,10 @@ class MLXBackend:
     def embedding(self, tokens: tuple[int, ...], weight: TensorHandle) -> mx.array:
         """token ID[N] と BF16[V,H] → BF16[N,H]。範囲外 ID は拒否（host の表から行だけ引く）。"""
         if not tokens or any(type(t) is not int for t in tokens):
-            raise ValueError("embedding の token が不正")
+            raise ValueError("invalid embedding token")
         shape: tuple[int, ...] = tuple(weight.shape)  # type: ignore[attr-defined]  # torch と MLX の双方が shape を持つ（コピーしない）
         if len(shape) != 2 or any(not 0 <= t < shape[0] for t in tokens):
-            raise ValueError("embedding の token が範囲外")
+            raise ValueError("embedding token out of range")
         return self.host_rows(weight, np.array(tokens, dtype=np.int64), "embedding")
 
     def _dense_bf16(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
@@ -238,20 +238,20 @@ class MLXBackend:
         w = as_mx(weights[name])
         if w.dtype == BF:
             if name + ".scale" in weights:
-                raise ValueError(f"{name}: BF16 重みに scale が混入")
+                raise ValueError(f"{name}: scale mixed into BF16 weight")
             return w
         if w.dtype == U8:
             if name + ".scale" not in weights:
-                raise ValueError(f"{name}: FP8 code に block scale が無い")
+                raise ValueError(f"{name}: FP8 code has no block scale")
             scale = as_mx(weights[name + ".scale"])
             if scale.dtype != BF:
-                raise ValueError(f"{name}: FP8 block scale は BF16 が必要")
+                raise ValueError(f"{name}: FP8 block scale must be BF16")
             wf = q.block_dequant(w, scale)
             out = _bf(wf)
             if not bool(mx.array_equal(_f(out), wf).item()):
-                raise ValueError(f"{name}: FP8 復元値が BF16 で厳密に表せない（丸めが入るため BLOCK）")
+                raise ValueError(f"{name}: FP8 restored value cannot be represented exactly in BF16 (rounding would be involved; BLOCK)")
             return out
-        raise ValueError(f"{name}: 未対応の重み dtype {w.dtype}")
+        raise ValueError(f"{name}: unsupported weight dtype {w.dtype}")
 
     def _dense_f32(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
         """FP32 の行列（BF16 厳密値の広げ）。hc・indexer・PLE の射影が使う。"""
@@ -264,20 +264,20 @@ class MLXBackend:
         """
         a = as_mx(x)
         if a.dtype != BF or a.ndim != 2:
-            raise ValueError("linear 入力は BF16[N,I] が必要")
+            raise ValueError("linear input must be BF16[N,I]")
         if self.hooks.resolve("linear_fp8_metal") == "registered":
             out: mx.array = self.hooks.call("linear_fp8_metal", a, weights, name)
             return out
         wb = self._dense_bf16(weights, name)
         if a.shape[1] != wb.shape[1]:
-            raise ValueError("linear の内側次元が一致しない")
+            raise ValueError("linear inner dimensions do not match")
         return mx.matmul(a, wb.T)
 
     def rows(self, x: TensorHandle, indices: tuple[int, ...]) -> mx.array:
         """指定行の取り出し。範囲外は拒否する。"""
         a = as_mx(x)
         if not indices or any(type(i) is not int or not 0 <= i < a.shape[0] for i in indices):
-            raise ValueError("rows の index が範囲外")
+            raise ValueError("rows index out of range")
         return mx.take(a, mx.array(np.array(indices, dtype=np.int64)), axis=0)
 
     # --- HC -----------------------------------------------------------------------------
@@ -286,7 +286,7 @@ class MLXBackend:
         """embedding を C 本の stream に同値複製する（stream 主順）。"""
         a = as_mx(x)
         if a.ndim != 2 or a.shape[1] != cfg.hidden:
-            raise ValueError("hc_expand の幅が hidden と一致しない")
+            raise ValueError("hc_expand width does not match hidden")
         return mx.tile(a, (1, cfg.streams))
 
     def hc_mix(self, x: TensorHandle, weights: Mapping[str, TensorHandle], cfg: Geometry, prefix: str,
@@ -295,7 +295,7 @@ class MLXBackend:
         s = as_mx(x)
         width = cfg.streams * cfg.hidden
         if s.dtype != BF or s.ndim != 2 or s.shape[1] != width:
-            raise ValueError("hc_mix 入力は BF16[N,C*H] が必要")
+            raise ValueError("hc_mix input must be BF16[N,C*H]")
         n = s.shape[0]
         normed = _group_rms(s, as_mx(weights[prefix + "norm"]), cfg.hidden, cfg.eps)
         down = self._dense_f32(weights, prefix + "down")
@@ -318,10 +318,10 @@ class MLXBackend:
         s, y = as_mx(stream), as_mx(sub)
         n = s.shape[0]
         if s.shape != (n, cfg.streams * cfg.hidden) or y.shape != (n, cfg.hidden):
-            raise ValueError("hc_combine の shape が不正")
+            raise ValueError("invalid hc_combine shape")
         coef = mx.ones((n, cfg.streams), dtype=F32) if injection is None else _f(as_mx(injection))
         if coef.shape != (n, cfg.streams):
-            raise ValueError("injection の shape が不正")
+            raise ValueError("invalid injection shape")
         out = _f(s).reshape(n, cfg.streams, cfg.hidden) + _f(y)[:, None, :] * coef[:, :, None]
         return _bf(out.reshape(n, -1))
 
@@ -334,7 +334,7 @@ class MLXBackend:
         """同 shape BF16 の和（FP32 で計算し BF16）。"""
         a, b = as_mx(x), as_mx(y)
         if a.shape != b.shape or a.dtype != BF or b.dtype != BF:
-            raise ValueError("add の shape/dtype が不一致")
+            raise ValueError("add shape/dtype mismatch")
         return _bf(_f(a) + _f(b))
 
     # --- GDN ----------------------------------------------------------------------------
@@ -345,9 +345,9 @@ class MLXBackend:
         if value is None:
             return mx.zeros(shape, dtype=dtype)
         if not isinstance(value, mx.array):
-            raise TypeError(f"{key}: 状態は配列が必要")
+            raise TypeError(f"{key}: state must be an array")
         if tuple(value.shape) != shape or value.dtype != dtype:
-            raise ValueError(f"{key}: 状態 shape/dtype が不一致")
+            raise ValueError(f"{key}: state shape/dtype mismatch")
         return value
 
     def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
@@ -432,7 +432,7 @@ class MLXBackend:
         raw_state = st.data.get(key)
         if raw_state is None:
             if positions and positions[0] != 0:
-                raise ValueError("先頭 chunk 以外に indexer state が無い")
+                raise ValueError("no indexer state except for the first chunk")
             groups_arr = mx.zeros((0, idim), dtype=BF)
             tail_arr = mx.zeros((0, idim), dtype=BF)
             tail_pos: list[int] = []
@@ -465,7 +465,7 @@ class MLXBackend:
             tokens = [4 * g + j for g in order for j in range(4)]
             tokens.extend(range(4 * len(groups), pos + 1))
             if len(tokens) > width - 1:
-                raise ValueError("選択 token 数が packed 幅を超える")
+                raise ValueError("selected token count exceeds packed width")
             packed[row, : len(tokens)] = np.array(tokens, dtype=np.int32)
             packed[row, -1] = len(tokens)
         st.data[key] = {
@@ -482,10 +482,10 @@ class MLXBackend:
         qt, gt, sel = as_mx(q), as_mx(gate), as_np(selection)
         n = qt.shape[0]
         if len(positions) != n:
-            raise ValueError("positions は query 数と一致が必要")
+            raise ValueError("positions must match the number of queries")
         width = cfg.block_budget * 4 + 4
         if sel.dtype != np.int32 or sel.shape != (n, width):
-            raise ValueError("selection は int32[N, width] が必要")
+            raise ValueError("selection must be int32[N, width]")
         group = cfg.query_heads // cfg.kv_heads
         kv_map = mx.arange(cfg.query_heads, dtype=I32) // group
         rows: list[mx.array] = []
@@ -493,7 +493,7 @@ class MLXBackend:
             count = int(sel[row, -1])
             ids = tuple(int(i) for i in sel[row, :count].tolist())
             if count < 1 or len(set(ids)) != len(ids) or any(i > positions[row] for i in ids):
-                raise ValueError("selection の空・重複・未来参照が不正")
+                raise ValueError("invalid selection: empty, duplicate, or future reference")
             keys, values = self.kv_gather(st, layer, ids)
             kexp = _f(mx.take(_f(keys), kv_map, axis=1))
             vexp = _f(mx.take(_f(values), kv_map, axis=1))
@@ -515,7 +515,7 @@ class MLXBackend:
         p = f"layers.{layer}.ple."
         n = h.shape[0]
         if len(tokens) != n or any(type(t) is not int or not 0 <= t < cfg.vocab for t in tokens):
-            raise ValueError("PLE token が不正")
+            raise ValueError("invalid PLE token")
         heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
         hkey = f"ngram.{layer}.history"
         history = list(_as_list(st.data.get(hkey, [cfg.eos] * (cfg.ngram_size - 1))))
@@ -526,7 +526,7 @@ class MLXBackend:
         table_global = float(as_np(weights[p + "table.global"]).reshape(-1)[0])
         emb = (q.e4m3_decode(table_rows) * table_global).reshape(n, -1)
         if emb.shape[1] != cfg.ple_dim:
-            raise ValueError("PLE 埋込幅が ple_dim と一致しない")
+            raise ValueError("PLE embedding width does not match ple_dim")
         emb_b = _bf(emb)
         key = _group_rms(_bf(mx.matmul(_f(emb_b), self._dense_f32(weights, p + "key_proj").T)),
                          as_mx(weights[p + "norm_key"]), cfg.hidden, cfg.eps)
@@ -557,7 +557,7 @@ class MLXBackend:
         """mask 前 logits の上位 10（同点は ID 昇順）だけを FP64 softmax して token ごとの質量にする（host の FP64）。"""
         a = as_np(logits).astype(np.float64)
         if a.ndim != 2 or a.shape[1] < 10:
-            raise ValueError("observe は [N,E] の E>=10 が必要")
+            raise ValueError("observe requires [N,E] with E>=10")
         top = np.argsort(-a, axis=-1, kind="stable")[:, :10]
         vals = np.take_along_axis(a, top, axis=1)
         e = np.exp(vals - vals.max(axis=1, keepdims=True))
@@ -569,9 +569,9 @@ class MLXBackend:
         """許可集合の中から上位 10（同点は ID 昇順）を選び、その 10 個だけで softmax する（FP32）。"""
         a = _f(as_mx(logits))
         if a.ndim != 2 or len(set(allowed)) != len(allowed) or len(allowed) < 10:
-            raise ValueError("許可集合は10以上の重複なし")
+            raise ValueError("allowed set must have 10 or more unique entries")
         if any(type(i) is not int or not 0 <= i < a.shape[1] for i in allowed):
-            raise ValueError("許可集合の ID が範囲外")
+            raise ValueError("allowed set ID out of range")
         order = mx.array(np.array(sorted(allowed), dtype=np.int64))
         sub = mx.take(a, order, axis=1)
         pick = mx.argsort(_desc_key(sub), axis=-1)[:, :10]
@@ -590,7 +590,7 @@ class MLXBackend:
         block = as_np(w[proj + ".scale"])
         gl = as_np(w[proj + ".global"]).reshape(-1)
         if gl.size != 1 or not float(gl[0]) > 0:
-            raise ValueError("NVFP4 global は正の FP32 スカラーが必要")
+            raise ValueError("NVFP4 global must be a positive FP32 scalar")
         wb = self._dequant_proj(data, block, float(gl[0]))
         return _bf(mx.matmul(x, wb.T))
 
@@ -602,15 +602,15 @@ class MLXBackend:
         rw = as_np(route.weights)
         n = a.shape[0]
         if ids.dtype != np.int64 or ids.shape != (n, 10) or rw.shape != ids.shape or rw.dtype != np.float32:
-            raise ValueError("route の dtype/shape が不正")
+            raise ValueError("invalid route dtype/shape")
         if bool((rw < 0).any()) or not np.allclose(rw.sum(-1), 1.0, atol=1e-6, rtol=0):
-            raise ValueError("route の重みが正規化されていない")
+            raise ValueError("route weights are not normalized")
         chosen = sorted({int(v) for v in ids.reshape(-1).tolist()})
         for e in chosen:
             if e not in expert_map or expert_map[e] not in experts or expert_map[e] < 0:
-                raise ValueError("expert_map/slot が欠測")
+                raise ValueError("expert_map/slot missing")
         if len({expert_map[e] for e in chosen}) != len(chosen):
-            raise ValueError("slot の alias")
+            raise ValueError("slot alias")
         out = mx.zeros((n, a.shape[1]), dtype=F32)
         for e in chosen:
             mask = ids == e
@@ -644,16 +644,16 @@ class MLXBackend:
         kt, vt = as_mx(k), as_mx(v)
         c = st.cfg
         if kt.shape != vt.shape or kt.ndim != 3 or tuple(kt.shape[1:]) != (c.kv_heads, c.head_dim) or kt.dtype != BF or vt.dtype != BF:
-            raise ValueError("KV append の shape/dtype が不正")
+            raise ValueError("invalid KV append shape/dtype")
         if not math.isfinite(k_scale) or k_scale <= 0 or float(np.float32(k_scale)) != k_scale:
-            raise ValueError("K scale は正の有限 FP32 値が必要")
+            raise ValueError("K scale must be a positive finite FP32 value")
         key = f"kv.{layer}"
         old_scale = st.data.get(key + ".scale", k_scale)
         if old_scale != k_scale:
-            raise ValueError("層の K scale が変わった")
+            raise ValueError("K scale of the layer changed")
         length = _kv_length(st, key)
         if length + kt.shape[0] > c.max_tokens:
-            raise ValueError("KV の最大長を超える")
+            raise ValueError("exceeds the maximum KV length")
         k_code = q.e4m3_encode(_f(kt) / k_scale)
         vf = _f(vt)
         amax = mx.max(mx.abs(vf), axis=-1, keepdims=True)
@@ -671,11 +671,11 @@ class MLXBackend:
         key = f"kv.{layer}"
         length = _kv_length(st, key)
         if not ids or any(type(i) is not int or not 0 <= i < length for i in ids):
-            raise ValueError("KV gather の ID が範囲外")
+            raise ValueError("KV gather ID out of range")
         index = mx.array(np.array(ids, dtype=np.int64))
         scale = st.data[key + ".scale"]
         if not isinstance(scale, float):
-            raise TypeError(f"{key}.scale は float が必要")
+            raise TypeError(f"{key}.scale must be a float")
         k = _bf(q.e4m3_decode(mx.take(_get(st, key + ".k"), index, axis=0)) * scale)
         v = q.nvfp4_decode(mx.take(_get(st, key + ".v"), index, axis=0), mx.take(_get(st, key + ".vs"), index, axis=0),
                            mx.take(_get(st, key + ".vg"), index, axis=0))
@@ -685,7 +685,7 @@ class MLXBackend:
         """有効長を縮める。伸長・負数・frozen は拒否する。"""
         st = check_state(state)
         if st.frozen or type(length) is not int or not 0 <= length <= _kv_length(st, f"kv.{layer}"):
-            raise ValueError("KV truncate の長さが不正")
+            raise ValueError("invalid KV truncate length")
         for suffix in ("k", "v", "vs", "vg"):
             key = f"kv.{layer}.{suffix}"
             if key in st.data:
@@ -697,13 +697,13 @@ class MLXBackend:
         """参照 sample と同じ順序（繰返し→presence/frequency→temperature→top-k→min-p→top-p→抽選）を host の FP64 で行う。"""
         a = as_np(logits).astype(np.float64).reshape(-1).copy()
         if a.ndim != 1 or a.size < 1 or not 0.0 <= uniform < 1.0:
-            raise ValueError("sample の logits/uniform が不正")
+            raise ValueError("invalid sample logits/uniform")
         if policy.temperature < 0 or not 0 < policy.top_p <= 1 or not 0 <= policy.min_p <= 1 or policy.repetition <= 0:
-            raise ValueError("sampling policy が不正")
+            raise ValueError("invalid sampling policy")
         if type(policy.top_k) is not int or policy.top_k < 0:
-            raise ValueError("top_k は0以上の整数")
+            raise ValueError("top_k must be an integer ≥ 0")
         if any(type(t) is not int or not 0 <= t < a.size for t in history):
-            raise ValueError("history の token ID が範囲外")
+            raise ValueError("history token ID out of range")
         counts = np.bincount(np.array(history, dtype=np.int64), minlength=a.size).astype(np.float64) if history else np.zeros(a.size)
         seen = counts > 0
         penal = np.where(a > 0, a / policy.repetition, a * policy.repetition)
@@ -731,7 +731,7 @@ class MLXBackend:
     def new_state(self, cfg: Geometry, identity: str) -> MLXState:
         """空の単一 sequence 状態。identity は空でない必要がある。"""
         if not identity:
-            raise ValueError("state identity が空")
+            raise ValueError("state identity is empty")
         return MLXState(cfg, identity)
 
     def snapshot(self, state: StateHandle) -> MLXState:
@@ -743,7 +743,7 @@ class MLXBackend:
         """同じ owner・identity・geometry の checkpoint だけを戻す。"""
         st, ck = check_state(state), check_state(checkpoint)
         if st.frozen or not ck.frozen or st.owner is not ck.owner or st.identity != ck.identity or st.cfg != ck.cfg:
-            raise ValueError("checkpoint の束縛が一致しない")
+            raise ValueError("checkpoint binding mismatch")
         st.data = clone_data(ck.data)
 
     def state_bytes(self, state: StateHandle) -> int:
@@ -784,9 +784,9 @@ def _get(st: MLXState, key: str) -> mx.array:
     """KV の内部配列。"""
     value = st.data.get(key)
     if value is None:
-        raise ValueError(f"{key} が無い")
+        raise ValueError(f"{key} is missing")
     if not isinstance(value, mx.array):
-        raise TypeError(f"{key} は配列が必要")
+        raise TypeError(f"{key} must be an array")
     return value
 
 
@@ -799,7 +799,7 @@ def _append(st: MLXState, key: str, value: mx.array) -> None:
 def _state_dict(value: object) -> dict[str, Any]:
     """indexer 状態の辞書（型を絞る）。"""
     if not isinstance(value, dict):
-        raise TypeError("indexer 状態は辞書が必要")
+        raise TypeError("indexer state must be a dict")
     return value
 
 

@@ -33,13 +33,13 @@ class HybridPolicy:
         if self.device_min_tokens is None:
             return
         if type(self.device_min_tokens) is not int or self.device_min_tokens < 1:
-            raise BlockError("BLOCK hybrid の device_min_tokens は正の整数が必要")
+            raise BlockError("BLOCK hybrid device_min_tokens must be a positive integer")
 
 
 def select_route(tokens: int, policy: HybridPolicy) -> Route:
     """token 数から経路を決める。0 token の呼出しは BLOCK（空の routed は呼ばない）。"""
     if type(tokens) is not int or tokens < 1:
-        raise BlockError("BLOCK routed の token 数は1以上の整数が必要")
+        raise BlockError("BLOCK routed token count must be an integer ≥ 1")
     if policy.device_min_tokens is None:
         return "cpu"
     return "device" if tokens >= policy.device_min_tokens else "cpu"

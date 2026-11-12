@@ -45,9 +45,9 @@ def e4m3_encode(x: mx.array) -> mx.array:
 def e4m3_decode(code: mx.array) -> mx.array:
     """E4M3FN の code を FP32 へ復元する。NaN code は拒否する（参照と同じ）。"""
     if code.dtype != U8:
-        raise ValueError("E4M3 code は uint8 が必要")
+        raise ValueError("E4M3 code must be uint8")
     if bool(mx.any((code & 127) == 127).item()):
-        raise ValueError("E4M3 NaN code を拒否")
+        raise ValueError("E4M3 NaN code rejected")
     return mx.from_fp8(code, dtype=F32)
 
 
@@ -123,10 +123,10 @@ def routed_projection(data: np.ndarray, block: np.ndarray, global_: float) -> tu
     戻り値は (W U32 [O, I/8], S U8 [O, I/16], G FP32 [1])。I/2 が 4 の倍数でない形は拒否する（黙って詰めない）。
     """
     if data.dtype != np.uint8 or block.dtype != np.uint8 or data.ndim != 2 or block.ndim != 2:
-        raise ValueError("routed の data/block は uint8 の 2 次元が必要")
+        raise ValueError("routed data/block must be 2-D uint8")
     out, half = data.shape
     if half % 4 != 0 or block.shape != (out, half * 2 // GROUP_FP4):
-        raise ValueError("routed の形が U32 packing（I/2 が 4 の倍数）・group16 と一致しない")
+        raise ValueError("routed shape does not match U32 packing (I/2 a multiple of 4) and group16")
     words = np.ascontiguousarray(data).view(np.uint32)
     scale = np.float32(global_) * np.float32(NVFP4_GLOBAL_DIVISOR)
     return mx.array(words), mx.array(np.ascontiguousarray(block)), mx.array(np.array([scale], dtype=np.float32))

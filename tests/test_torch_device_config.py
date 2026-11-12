@@ -26,14 +26,14 @@ def test_torch_backend_drops_only_the_backend_reason_from_the_gate() -> None:
     with pytest.raises(BlockError) as info:
         require_supported(s)
     message = str(info.value)
-    assert "backend=torch は未実装" not in message
-    assert "kv_mode=k_fp8_v_nvfp4 は部品DのCPU参照のみ" in message
+    assert "backend=torch is not implemented" not in message
+    assert "kv_mode=k_fp8_v_nvfp4 is a CPU reference only (component D)" in message
 
 
 @pytest.mark.parametrize("backend", ["cuda"])
 def test_cuda_stays_unimplemented(backend: str) -> None:
     """既存の cuda の未実装拒否は変えない（torch・mlx の追加で既存挙動を変えない）。"""
-    with pytest.raises(BlockError, match=f"backend={backend}.*未実装"):
+    with pytest.raises(BlockError, match=f"backend={backend}.*not implemented"):
         require_supported(load_settings(None, {"backend": backend, "nvme_dir": "/not-read"}))
 
 
@@ -75,5 +75,5 @@ def test_over_the_vram_budget_blocks_with_the_itemized_reason() -> None:
                       unified=False, device_name="設計対象 8GB", nvme_capacity_known=False)
     plan = compute_plan(s, target_geometry(), hw)
     assert not plan.fits
-    with pytest.raises(BlockError, match="超過"):
+    with pytest.raises(BlockError, match="exceeds"):
         require_fits(plan)

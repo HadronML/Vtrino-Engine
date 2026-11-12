@@ -308,5 +308,5 @@ def test_fp8_linear_blocks_when_bf16_cannot_hold_the_product() -> None:
     name = "layers.0.mlp.shared_expert.gate_proj.weight"
     w[name + ".scale"] = torch.full_like(w[name + ".scale"], 0.3)
     x = (torch.randn(2, cfg.hidden, generator=torch.Generator().manual_seed(8)) * 0.5).to(torch.bfloat16)
-    with pytest.raises(ValueError, match="BF16 で厳密"):
+    with pytest.raises(ValueError, match="cannot be represented exactly in BF16"):
         ReferenceBackend().linear(x, w, name)

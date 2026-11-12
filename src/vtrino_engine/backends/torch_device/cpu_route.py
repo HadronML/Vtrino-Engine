@@ -28,14 +28,14 @@ def layout_from_record(record: ExpertRecord, *, hidden: int, inter: int) -> Expe
         proj_suffix = entry.name.rsplit(".", 1)[-1]
         proj = entry.name.split(".")[-2].removesuffix("_proj")
         if proj not in ("gate", "up", "down") or proj_suffix not in _SUFFIX_TO_KEY:
-            raise BlockError(f"BLOCK routed tensor 名が想定外（CPU 経路の layout）: {entry.name}")
+            raise BlockError(f"BLOCK unexpected routed tensor name (CPU path layout): {entry.name}")
         offsets[proj + _SUFFIX_TO_KEY[proj_suffix]] = entry.offset - record.offset
     if set(offsets) != set(LAYOUT_KEYS):
-        raise BlockError("BLOCK routed expert の 9 tensor が揃っていない（CPU 経路の layout）")
+        raise BlockError("BLOCK routed expert does not have all 9 tensors (CPU path layout)")
     try:
         return ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
     except ValueError as exc:
-        raise BlockError(f"BLOCK expert layout が寸法と合わない: {exc}") from exc
+        raise BlockError(f"BLOCK expert layout does not match the dimensions: {exc}") from exc
 
 
 def bases_from_resident(resident: ResidentPool, *, layer: int, route: Route) -> np.ndarray:
@@ -49,7 +49,7 @@ def bases_from_resident(resident: ResidentPool, *, layer: int, route: Route) -> 
         expert_id = int(expert)
         raw = resident.raw(layer, expert_id)
         if raw is None:
-            raise BlockError(f"BLOCK expert が常駐 pool の外（layer={layer} expert={expert_id}）。CPU 経路は file から読まない")
+            raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert_id}). The CPU path does not read from a file")
         bases[expert_id] = raw.ctypes.data
     return bases
 

@@ -70,7 +70,7 @@ def _element_size(dtype: torch.dtype) -> int:
 def kernel_regions(hidden: int, mid: int) -> tuple[Region, ...]:
     """kernel 形式 1 expert の6領域を、vLLM の一括変換の expert 単位の形から作る。寸法は正・16 と 64 の倍数が必要。"""
     if min(hidden, mid) <= 0 or hidden % 64 != 0 or mid % 16 != 0:
-        raise BlockError("BLOCK routed の寸法（hidden は 64 の倍数、mid は 16 の倍数）が不正")
+        raise BlockError("BLOCK invalid routed dimensions (hidden must be a multiple of 64, mid a multiple of 16)")
     padded = padded_mid(mid, hidden)
     specs: tuple[tuple[str, torch.dtype, tuple[int, ...]], ...] = (
         ("w13_weight", torch.int32, (hidden // 16, 2 * padded * 2)),
@@ -106,11 +106,11 @@ def marlin_repack_adapter(op: Callable[..., torch.Tensor], *, device: torch.devi
     def repack(name: str, weight: torch.Tensor) -> torch.Tensor:
         """1 expert の weight を Marlin 形式へ repack する（name は検査メッセージ用）。"""
         if weight.dtype != torch.uint8 or weight.dim() != 2 or not weight.is_contiguous():
-            raise BlockError(f"BLOCK repack 入力は連続の uint8 2次元が必要: {name}")
+            raise BlockError(f"BLOCK repack input must be a contiguous 2-D uint8 array: {name}")
         size_n, half_k = int(weight.shape[0]), int(weight.shape[1])
         size_k = half_k * 2
         if half_k % 4 != 0:
-            raise BlockError(f"BLOCK repack 入力の列が int32 境界に合わない: {name}")
+            raise BlockError(f"BLOCK repack input columns are not aligned to int32 boundaries: {name}")
         qweight = weight.to(device).view(torch.int32).T.contiguous()
         out = op(b_q_weight=qweight, size_k=size_k, size_n=size_n, num_bits=4, is_a_8bit=False)
         return out.cpu()
@@ -128,15 +128,15 @@ def expert_kernel_bytes(converted: ConvertedExpert, regions: Sequence[Region]) -
     for region in regions:
         tensor = converted.tensors.get(region.name)
         if tensor is None:
-            raise BlockError(f"BLOCK 変換結果に領域が無い: {region.name}")
+            raise BlockError(f"BLOCK conversion result has no region: {region.name}")
         raw = tensor.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
         if len(raw) != region.nbytes:
-            raise BlockError(f"BLOCK 領域の byte 数が期待と不一致: {region.name} {len(raw)} != {region.nbytes}")
+            raise BlockError(f"BLOCK region byte count mismatch: {region.name} {len(raw)} != {region.nbytes}")
         parts.append(raw)
     payload = b"".join(parts)
     expected = kernel_expert_nbytes(regions)
     if len(payload) != expected:
-        raise BlockError(f"BLOCK kernel 形式 1 expert の byte 数が期待と不一致: {len(payload)} != {expected}")
+        raise BlockError(f"BLOCK kernel-format byte count per expert mismatch: {len(payload)} != {expected}")
     return payload
 
 
@@ -146,15 +146,15 @@ def parse_expert_tensors(raw: bytes, record: ExpertRecord) -> dict[str, torch.Te
     out: dict[str, torch.Tensor] = {}
     for entry in record.tensors:
         if prefix not in entry.name:
-            raise BlockError(f"BLOCK expert の tensor 名が expert 番号と不一致: {entry.name}")
+            raise BlockError(f"BLOCK expert tensor name does not match expert number: {entry.name}")
         key = _SUFFIX_KEYS.get(entry.name.split(prefix, 1)[1])
         dtype = _FILE_DTYPES.get(entry.dtype)
         if key is None or dtype is None:
-            raise BlockError(f"BLOCK 未知の tensor 名または dtype: {entry.name} {entry.dtype}")
+            raise BlockError(f"BLOCK unknown tensor name or dtype: {entry.name} {entry.dtype}")
         start = entry.offset - record.offset
         chunk = raw[start : start + entry.size]
         if len(chunk) != entry.size:
-            raise BlockError(f"BLOCK expert の読込範囲が短い: {entry.name}")
+            raise BlockError(f"BLOCK expert read range is too short: {entry.name}")
         flat = torch.frombuffer(bytearray(chunk), dtype=torch.uint8)
         out[key] = flat.view(dtype).reshape(entry.shape)
     return out
@@ -168,10 +168,10 @@ def convert_layer_to_bytes(
     expert 番号は 0.. の連続が必要。寸法が期待と違えば領域の検査で BLOCK する。
     """
     if not experts:
-        raise BlockError("BLOCK 空の層は変換できない")
+        raise BlockError("BLOCK an empty layer cannot be converted")
     order = sorted(experts)
     if order != list(range(len(order))):
-        raise BlockError("BLOCK expert 番号が 0.. の連続でない（欠落・重複）")
+        raise BlockError("BLOCK expert numbers are not contiguous from 0 (missing or duplicate)")
     factors = layer_factors([experts[index] for index in order])
     regions = kernel_regions(hidden, mid)
     return {
@@ -189,14 +189,14 @@ class RoutedKernelTable:
     def put(self, layer: int, expert: int, payload: bytes) -> None:
         """(層, expert) の byte 列を登録する。二重登録は BLOCK。"""
         if (layer, expert) in self._data:
-            raise BlockError(f"BLOCK kernel 形式の二重登録: layer={layer} expert={expert}")
+            raise BlockError(f"BLOCK duplicate kernel-format registration: layer={layer} expert={expert}")
         self._data[(layer, expert)] = payload
 
     def read(self, layer: int, expert: int) -> bytes:
         """(層, expert) の byte 列を返す。未登録は BLOCK（黙って0埋めしない）。"""
         payload = self._data.get((layer, expert))
         if payload is None:
-            raise BlockError(f"BLOCK kernel 形式が未登録: layer={layer} expert={expert}")
+            raise BlockError(f"BLOCK kernel format not registered: layer={layer} expert={expert}")
         return payload
 
     def __len__(self) -> int:
@@ -210,7 +210,7 @@ def load_offset_document(root: Path) -> dict[str, Any]:
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise BlockError(f"BLOCK expert offset 表を読めない: {exc}") from exc
+        raise BlockError(f"BLOCK cannot read expert offset table: {exc}") from exc
     if not isinstance(doc, dict):
-        raise BlockError("BLOCK expert offset 表は object が必要")
+        raise BlockError("BLOCK expert offset table must be an object")
     return doc

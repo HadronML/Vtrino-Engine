@@ -66,7 +66,7 @@ def executor_name(name: str) -> str | None:
         return "final_hc." + _HC[name.removeprefix(PREFIX + "hyper_connection_mixer.")]
     m = re.fullmatch(re.escape(PREFIX) + r"layers\.(\d+)\.(.+)", name)
     if m is None:
-        raise BlockError(f"BLOCK 配布 tensor 名が想定外: {name}")
+        raise BlockError(f"BLOCK unexpected distribution tensor name: {name}")
     layer, rest = int(m[1]), m[2]
     p = f"layers.{layer}."
     for kind, short in (("attn_hyper_connection.", "attn_hc."), ("mlp_hyper_connection.", "mlp_hc.")):
@@ -79,14 +79,14 @@ def executor_name(name: str) -> str | None:
         return None
     if rest.startswith(("self_attn.", "linear_attn.", "mlp.gate.", "mlp.shared_expert")):
         return p + rest
-    raise BlockError(f"BLOCK 配布 tensor 名が想定外: {name}")
+    raise BlockError(f"BLOCK unexpected distribution tensor name: {name}")
 
 
 def _torch(tensor: DistTensor) -> Tensor:
     """検証済み reader から torch tensor を作る（全体を1回読む）。"""
     dtype = TORCH_DTYPES.get(tensor.spec.dtype)
     if dtype is None:
-        raise BlockError(f"BLOCK 未対応の dtype: {tensor.spec.dtype}")
+        raise BlockError(f"BLOCK unsupported dtype: {tensor.spec.dtype}")
     raw = bytearray(tensor.read(0, tensor.spec.size))
     return torch.frombuffer(raw, dtype=dtype).reshape(tensor.spec.shape)
 
@@ -94,11 +94,11 @@ def _torch(tensor: DistTensor) -> Tensor:
 def _bf16_scale(value: Tensor, name: str) -> Tensor:
     """ModelOpt 形 F32 [a,1,b,1] の block scale を BF16 [a,b] へ戻す。BF16 で厳密に表せなければ BLOCK。"""
     if value.dtype != torch.float32 or value.ndim != 4 or value.shape[1] != 1 or value.shape[3] != 1:
-        raise BlockError(f"BLOCK FP8 scale の形が ModelOpt 形 [a,1,b,1] でない: {name} {tuple(value.shape)}")
+        raise BlockError(f"BLOCK FP8 scale shape is not the ModelOpt form [a,1,b,1]: {name} {tuple(value.shape)}")
     grid = value.reshape(value.shape[0], value.shape[2])
     out = grid.to(torch.bfloat16)
     if not torch.equal(out.float(), grid):
-        raise BlockError(f"BLOCK FP8 scale が BF16 で厳密に表せない: {name}")
+        raise BlockError(f"BLOCK FP8 scale cannot be represented exactly in BF16: {name}")
     return out
 
 
@@ -107,7 +107,7 @@ class _ExpertCache:
 
     def __init__(self, max_bytes: int) -> None:
         if type(max_bytes) is not int or max_bytes < 0:
-            raise BlockError("BLOCK expert cache の上限は 0 以上の整数が必要")
+            raise BlockError("BLOCK expert cache limit must be an integer ≥ 0")
         self.max_bytes = max_bytes
         self.bytes = 0
         self.reads = 0
@@ -182,7 +182,7 @@ def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray
     for t in record.tensors:
         m = re.fullmatch(pattern, t.name)
         if m is None:
-            raise BlockError(f"BLOCK routed tensor 名が想定外: {t.name}")
+            raise BlockError(f"BLOCK unexpected routed tensor name: {t.name}")
         key = m[1] + {"weight": "", "weight_scale": ".scale", "weight_scale_2": ".global"}[m[2]]
         begin = t.offset - record.offset
         chunk = raw[begin:begin + t.size]
@@ -191,9 +191,9 @@ def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray
         elif t.dtype == "F32":
             out[key] = torch.from_numpy(np.frombuffer(chunk.tobytes(), dtype="<f4").copy()).reshape(t.shape)
         else:
-            raise BlockError(f"BLOCK routed tensor の dtype が想定外: {t.name} {t.dtype}")
+            raise BlockError(f"BLOCK unexpected routed tensor dtype: {t.name} {t.dtype}")
     if len(out) != 9:
-        raise BlockError(f"BLOCK routed expert の tensor が9個でない: 層 {layer} expert {expert}")
+        raise BlockError(f"BLOCK routed expert does not have 9 tensors: layer {layer} expert {expert}")
     return out
 
 
@@ -203,7 +203,7 @@ def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tens
     tensors = read_tensors(path)
     tensor = tensors[name]
     if tensor.spec.dtype != "F8_E4M3" or tensor.spec.shape != (spec_rows, spec_width):
-        raise BlockError("BLOCK N-gram 表の dtype・形が config と不一致")
+        raise BlockError("BLOCK N-gram table dtype/shape does not match config")
     table = np.memmap(path, dtype=np.uint8, mode="c", offset=tensor.file_offset, shape=(spec_rows, spec_width))
     return torch.from_numpy(table)
 
@@ -217,7 +217,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     """
     root = Path(root)
     if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
-        raise BlockError("BLOCK 配布 manifest の SHA が外部 pin と不一致")
+        raise BlockError("BLOCK distribution manifest SHA does not match external pin")
     manifest = read_json(safe_path(root, "vtrino-manifest.json"))
     config = read_json(safe_path(root, "config.json"))
     cfg = geometry_from_hf(config)
@@ -234,21 +234,21 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
             target = executor_name(tname)
             if target is None:
                 if not tname.endswith(_PLE_CHECKED):
-                    raise BlockError(f"BLOCK 配布 tensor の扱いが未定義: {tname}")
+                    raise BlockError(f"BLOCK undefined handling for distribution tensor: {tname}")
                 checked[tname] = _torch(tensor)
                 continue
             value = _torch(tensor)
             if target.endswith("conv1d.weight"):
                 if value.ndim != 3 or value.shape[1] != 1:
-                    raise BlockError(f"BLOCK conv1d の形が [C,1,K] でない: {tname}")
+                    raise BlockError(f"BLOCK conv1d shape is not [C,1,K]: {tname}")
                 value = value.reshape(value.shape[0], value.shape[2])
             if target in weights:
-                raise BlockError(f"BLOCK 実行器の重み名が重複: {target}")
+                raise BlockError(f"BLOCK duplicate executor weight name: {target}")
             weights[target] = value
     for base, scale in scales.items():
         target = executor_name(base)
         if target is None or target not in weights or weights[target].dtype != torch.uint8:
-            raise BlockError(f"BLOCK FP8 scale の対象が無い・FP8 でない: {base}")
+            raise BlockError(f"BLOCK FP8 scale has no target, or the target is not FP8: {base}")
         weights[target + ".scale"] = _bf16_scale(scale, base)
     _ple(root, cfg, weights, checked, table_name, rows, width)
     table = parse_offsets(read_json(safe_path(root, "routed/expert-offsets.json")), layers=cfg.layers,
@@ -264,7 +264,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
         if cfg.is_qsa(layer):
             k_scale = kv.get(f"layers.{layer}.k_scale")
             if k_scale is None or k_scale.numel() != 1:
-                raise BlockError(f"BLOCK QSA 層 {layer} の K scale が無い")
+                raise BlockError(f"BLOCK QSA layer {layer} has no K scale")
             kv_scale[layer] = float(k_scale.reshape(()))
     params = P2TParams(p1s=load_hf_p1s(safe_path(root, "prouter/P1s"), expected_layers=cfg.layers, expected_experts=cfg.experts),
                        d1h=load_hf_d1h(safe_path(root, "prouter/D1H"), expected_layers=cfg.layers, expected_experts=cfg.experts))
@@ -275,11 +275,11 @@ def _ple(root: Path, cfg: Geometry, weights: dict[str, Tensor], checked: dict[st
          rows: int, width: int) -> None:
     """PLE の表（memmap）と global を入れ、head の語彙・offset が式と一致することを検査する。"""
     if len(cfg.ple_layers) != 1:
-        raise BlockError("BLOCK PLE は1層だけ対応")
+        raise BlockError("BLOCK only one PLE layer is supported")
     layer = cfg.ple_layers[0]
     pre = f"{PREFIX}layers.{layer}.ple.ple_embedding."
     if table_name != pre + "ngram_embedding.weight":
-        raise BlockError("BLOCK N-gram 表の層が config の PLE 層と不一致")
+        raise BlockError("BLOCK N-gram table layer does not match config PLE layer")
     heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
     sizes = ngram_sizes(cfg.ngram_base, heads)
     offsets = [0]
@@ -287,10 +287,10 @@ def _ple(root: Path, cfg: Geometry, weights: dict[str, Tensor], checked: dict[st
         offsets.append(offsets[-1] + s)
     if (checked.get(pre + "ngram_heads_vocab_sizes") is None or checked[pre + "ngram_heads_vocab_sizes"].tolist() != list(sizes)
             or checked.get(pre + "ngram_heads_offsets") is None or checked[pre + "ngram_heads_offsets"].tolist() != offsets):
-        raise BlockError("BLOCK N-gram head の語彙・offset が config の式と不一致")
+        raise BlockError("BLOCK N-gram head vocabulary/offset does not match the config formula")
     mults = checked.get(pre + "layer_multipliers")
     if mults is None or mults.tolist() != list(ngram_multipliers(cfg.ngram_seed, cfg.vocab, cfg.ngram_size)):
-        raise BlockError("BLOCK N-gram の layer_multipliers が実行器の式（seed 1234）と不一致")
+        raise BlockError("BLOCK N-gram layer_multipliers do not match the executor formula (seed 1234)")
     weights[f"layers.{layer}.ple.table"] = _ngram_table(root, table_name, rows, width)
     global_raw = read_tensors(safe_path(root, "ngram/ngram.safetensors"))[table_name.removesuffix("weight") + "weight_scale"]
     weights[f"layers.{layer}.ple.table.global"] = _torch(global_raw).reshape(())

@@ -33,7 +33,7 @@ def test_registered_hook_is_called_and_unknown_name_is_blocked() -> None:
     hooks.register("gdn_fla", lambda *args: calls.append(1) or args[0])
     assert hooks.resolve("gdn_fla") == "registered"
     assert hooks.call("gdn_fla", 7) == 7 and calls == [1]
-    with pytest.raises(BlockError, match="未知"):
+    with pytest.raises(BlockError, match="unknown hook name"):
         hooks.register("not_a_kernel", lambda *args: None)
 
 

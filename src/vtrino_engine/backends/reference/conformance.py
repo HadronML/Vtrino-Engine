@@ -158,12 +158,12 @@ def document(seed: int = SEED) -> dict[str, Any]:
 def check_document(doc: Mapping[str, Any]) -> None:
     """保存 fixture の形式を検査する（期待値の数値は呼出側が比較する）。"""
     if doc["schema"] != SCHEMA:
-        raise ValueError("fixture schema 不一致")
+        raise ValueError("fixture schema mismatch")
     for name, case in cast(Mapping[str, Mapping[str, Any]], doc["cases"]).items():
         if case["kind"] not in TOLERANCE:
-            raise ValueError(f"{name}: 未知の許容差区分")
+            raise ValueError(f"{name}: unknown tolerance category")
         if len(case["data"]) != _numel(case["shape"]):
-            raise ValueError(f"{name}: data 数と shape が一致しない")
+            raise ValueError(f"{name}: data count and shape do not match")
 
 
 def _numel(shape: list[int]) -> int:

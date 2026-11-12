@@ -293,7 +293,7 @@ def test_mlx_backend_factory_blocks_when_mlx_is_missing(monkeypatch: pytest.Monk
 
     real = importlib.util.find_spec
     monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a, **k: None if name == "mlx" else real(name, *a, **k))
-    with pytest.raises(BlockError, match="mlx が必要"):
+    with pytest.raises(BlockError, match="requires mlx"):
         _mlx_backend()
 
 

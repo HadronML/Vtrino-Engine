@@ -106,7 +106,7 @@ def test_native_matches_reference(moe: native.NativeMoE, n: int, hidden: int, in
 def test_native_blocks_malformed_expert(moe: native.NativeMoE) -> None:
     x, route, bank = _case(5, 1, 64, 32, 10)
     bank[3]["gate"] = bank[3]["gate"][:, :-1].contiguous()  # type: ignore[index]
-    with pytest.raises(ValueError, match="形が不正"):
+    with pytest.raises(ValueError, match="invalid shape"):
         moe.routed_moe(x, route, bank, {e: e for e in bank})
 
 
@@ -181,7 +181,7 @@ def test_raw_slot_path_blocks_missing_slot(moe: native.NativeMoE) -> None:
     layout = native.ExpertLayout.from_offsets(offsets, hidden=64, inter=32)
     bases = np.array([buf[e].ctypes.data for e in range(12)], np.uint64)
     bases[int(route.ids[0, 3])] = 0  # pool 外（置き場に無い）
-    with pytest.raises(ValueError, match="置き場に無い"):
+    with pytest.raises(ValueError, match="not in the store"):
         moe.routed_moe_raw(x, route.ids.numpy(), route.weights.numpy(), bases, layout)
 
 

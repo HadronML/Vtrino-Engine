@@ -19,7 +19,7 @@ ReadFn = Callable[[int, int], bytes]
 def pinned_bytes_for(layers: int, experts: int, expert_bytes: int) -> int:
     """routed 全部を CPU pinned に置くときの byte 数（層×expert×1 expert）。寸法は正が必要。"""
     if min(layers, experts, expert_bytes) <= 0:
-        raise BlockError("BLOCK 層・expert・expert の byte 数は正が必要")
+        raise BlockError("BLOCK layer, expert, and expert byte counts must be positive")
     return layers * experts * expert_bytes
 
 
@@ -42,13 +42,13 @@ def overlapped_plan(pairs: list[tuple[int, int]], *, inflight: int) -> list[list
     群の中の expert は同時に読める。群の転送は、次の群の読込が staging を使い終えてから発行する（規則）。
     """
     if inflight <= 0:
-        raise BlockError("BLOCK inflight は正が必要")
+        raise BlockError("BLOCK inflight must be positive")
     return [pairs[i : i + inflight] for i in range(0, len(pairs), inflight)]
 
 
 def check_routed_all(mode: str) -> None:
     """routed_all の配置を検査する。nvme は本件では BLOCK（設計は報告。配置の実装は無い）。"""
     if mode == "nvme":
-        raise BlockError("BLOCK routed_all=nvme は未実装（NVMe 配置は設計のみ。報告を参照）")
+        raise BlockError("BLOCK routed_all=nvme is not implemented (NVMe placement is design-only; see the report)")
     if mode != "cpu":
-        raise BlockError(f"BLOCK routed_all の値が不正: {mode}")
+        raise BlockError(f"BLOCK invalid routed_all value: {mode}")

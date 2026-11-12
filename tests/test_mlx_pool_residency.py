@@ -108,5 +108,5 @@ def test_serve_mlx_capacity_gate_blocks_before_loading_weights(tmp_path: Path, t
     assert plan.resident_pool_slots == 6300
     with pytest.raises(BlockError, match="iogpu.wired_limit_mb="):
         serve.mlx_capacity_gate(tmp_path, manifest_sha256=pin, detect=lambda **_: _apple(27_000_000_000))
-    with pytest.raises(BlockError, match="pin と不一致"):  # pin が違えば config を読む前に止まる
+    with pytest.raises(BlockError, match="does not match external pin"):  # pin が違えば config を読む前に止まる
         serve.mlx_capacity_gate(tmp_path, manifest_sha256="0" * 64, detect=lambda **_: _apple(int(26.6 * GiB)))

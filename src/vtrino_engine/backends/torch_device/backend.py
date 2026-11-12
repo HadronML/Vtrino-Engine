@@ -45,7 +45,7 @@ class RoutedResult:
 def expert_tiles(experts: list[int], *, tile: int) -> list[list[int]]:
     """expert ID を昇順に並べ、tile 個ずつに分ける（決定的）。空・tile<1 は BLOCK する。"""
     if type(tile) is not int or tile < 1:
-        raise BlockError("BLOCK tile は正の整数が必要")
+        raise BlockError("BLOCK tile must be a positive integer")
     ordered = sorted(set(experts))
     return [ordered[i:i + tile] for i in range(0, len(ordered), tile)]
 
@@ -136,9 +136,9 @@ class TorchDeviceBackend(ReferenceBackend):
         """
         layer = getattr(experts, "layer", None)
         if type(layer) is not int:
-            raise BlockError("BLOCK hybrid routed は RoutedExperts（層を持つ expert 群）が必要")
+            raise BlockError("BLOCK hybrid routed requires RoutedExperts (expert groups with layers)")
         if any(expert_map.get(e) != e for e in experts):
-            raise BlockError("BLOCK hybrid routed は恒等の expert_map だけ対応（黙って slot を読み替えない）")
+            raise BlockError("BLOCK hybrid routed supports only the identity expert_map (no silent slot remapping)")
         return self.routed_moe_hybrid(x, route, layer=layer).output
 
     def routed_moe_hybrid(self, x: TensorHandle, route: Route, *, layer: int) -> RoutedResult:
@@ -147,8 +147,8 @@ class TorchDeviceBackend(ReferenceBackend):
         CPU 経路は常駐 pool が必須（無ければ BLOCK）。device 経路は pool の bytes を CPU から読んで device へ送る。
         """
         if self._resident is None:
-            raise BlockError("BLOCK hybrid routed の前に attach_residency（常駐 pool）が必要")
-        xt = check_tensor(x, "routed 入力", self.device)
+            raise BlockError("BLOCK attach_residency (resident pool) is required before hybrid routed")
+        xt = check_tensor(x, "routed input", self.device)
         ids = check_tensor(route.ids, "route ids", self.device)
         rw = check_tensor(route.weights, "route weights", self.device)
         kind = select_route(int(xt.shape[0]), self.policy)
@@ -163,12 +163,12 @@ class TorchDeviceBackend(ReferenceBackend):
     def _inter(self) -> int:
         """中間幅（常駐 pool の layout から決める）。pool が無ければ BLOCK。"""
         if self._resident is None:
-            raise BlockError("BLOCK 中間幅を決める常駐 pool が無い")
+            raise BlockError("BLOCK no resident pool determines the intermediate width")
         record = self._resident.source.record(0, 0)
         for entry in record.tensors:
             if entry.name.endswith("gate_proj.weight"):
                 return int(entry.shape[0])
-        raise BlockError("BLOCK gate_proj が配布の位置表に無い")
+        raise BlockError("BLOCK gate_proj is not in the distribution position table")
 
     def _device_routed(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
         """device 経路: expert を tile に分け、tile ごとに復元して BF16 で積和する（logical ID 昇順の FP32 加算）。
@@ -203,7 +203,7 @@ class TorchDeviceBackend(ReferenceBackend):
 
         raw = self._resident.raw(layer, expert)
         if raw is None:
-            raise BlockError(f"BLOCK expert が常駐 pool の外（layer={layer} expert={expert}）。device 経路も file から読まない")
+            raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert}). The device path also does not read from a file")
         tensors = _split_expert(layer, expert, self._resident.source.record(layer, expert), raw)
         return {k: v.to(self.device) for k, v in tensors.items()}
 

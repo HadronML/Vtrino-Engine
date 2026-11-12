@@ -16,9 +16,9 @@ def check_tensor(value: TensorHandle, name: str, device: torch.device | None = N
     """指定 device（既定 CPU）の有限 tensor だけを受理する。別 backend・別 device の handle は拒否する。"""
     expected = torch.device("cpu") if device is None else device
     if not isinstance(value, Tensor) or value.device != expected:
-        raise TypeError(f"{name}: {'CPU' if expected.type == 'cpu' else str(expected)} tensor handle が必要")
+        raise TypeError(f"{name}: {'CPU' if expected.type == 'cpu' else str(expected)} tensor handle is required")
     if value.is_floating_point() and not bool(torch.isfinite(value).all()):
-        raise ValueError(f"{name}: 非有限値")
+        raise ValueError(f"{name}: non-finite value")
     return value
 
 
@@ -36,7 +36,7 @@ class RefState:
 def check_state(value: StateHandle) -> RefState:
     """他 backend の状態を拒否する。"""
     if not isinstance(value, RefState):
-        raise TypeError("CPU 参照の state handle が必要")
+        raise TypeError("CPU reference state handle is required")
     return value
 
 

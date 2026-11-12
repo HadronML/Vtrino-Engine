@@ -44,11 +44,11 @@ class RegionStore:
     def __init__(self, regions: Sequence[Region], slots: int, make_child: Callable[[int, int], CopyChild]) -> None:
         """領域の並びが連続であることと slot 数の正を検査し、領域ごとの子を作る。"""
         if slots <= 0 or not regions:
-            raise BlockError("BLOCK 共有置き場の slot 数と領域は正が必要")
+            raise BlockError("BLOCK shared store slot count and regions must be positive")
         cursor = 0
         for region in regions:
             if region.offset != cursor or region.nbytes <= 0:
-                raise BlockError(f"BLOCK 領域が連続でない: {region.name}")
+                raise BlockError(f"BLOCK regions are not contiguous: {region.name}")
             cursor += region.nbytes
         self.regions: tuple[Region, ...] = tuple(regions)
         self.slots = slots
@@ -61,14 +61,14 @@ class RegionStore:
         for region, child in zip(self.regions, self._children, strict=True):
             if region.name == name:
                 return child
-        raise BlockError(f"BLOCK 未知の領域: {name}")
+        raise BlockError(f"BLOCK unknown region: {name}")
 
     def copy(self, slot: int, payload: bytes) -> None:
         """expert 1つ分の payload を領域ごとに分けて各子へ発行する。長さが一致しなければ BLOCK。"""
         if not 0 <= slot < self.slots:
-            raise BlockError("BLOCK 置き場の slot 番号が範囲外")
+            raise BlockError("BLOCK slot number out of range")
         if len(payload) != self.payload_bytes:
-            raise BlockError(f"BLOCK payload の byte 数が領域の合計と不一致: {len(payload)} != {self.payload_bytes}")
+            raise BlockError(f"BLOCK payload byte count does not match the total of regions: {len(payload)} != {self.payload_bytes}")
         for region, child in zip(self.regions, self._children, strict=True):
             child.copy(slot, payload[region.offset : region.offset + region.nbytes])
 
@@ -90,10 +90,10 @@ class RegionStore:
         """領域の torch view（slots, *shape）。CUDA 子の buffer（uint8）から作る。CPU の代用子では BLOCK する。"""
         region = next((r for r in self.regions if r.name == name), None)
         if region is None:
-            raise BlockError(f"BLOCK 未知の領域: {name}")
+            raise BlockError(f"BLOCK unknown region: {name}")
         buffer: Any = getattr(self.child(name), "buffer", None)
         if not isinstance(buffer, torch.Tensor):
-            raise BlockError(f"BLOCK 領域 {name} は torch の buffer を持たない（CPU の代用子）")
+            raise BlockError(f"BLOCK region {name} has no torch buffer (CPU stand-in)")
         if region.shape == (1,):
             # global scale は expert ごとに1値（vLLM の g1_alphas 等は expert 軸だけを持つ）。
             return buffer.view(region.dtype).reshape((self.slots,))

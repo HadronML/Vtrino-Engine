@@ -39,9 +39,9 @@ def test_route_selection_is_by_token_count_and_is_explicit() -> None:
     assert select_route(1, policy) == "cpu"
     assert select_route(15, policy) == "cpu"
     assert select_route(16, policy) == "device"
-    with pytest.raises(BlockError, match="1以上"):
+    with pytest.raises(BlockError, match="integer ≥ 1"):
         select_route(0, policy)
-    with pytest.raises(BlockError, match="正の整数"):
+    with pytest.raises(BlockError, match="positive integer"):
         HybridPolicy(device_min_tokens=0)
 
 
@@ -52,7 +52,7 @@ def test_device_path_tiles_are_bounded_and_ordered() -> None:
     tiles = expert_tiles([7, 3, 9, 1, 5], tile=2)
     assert tiles == [[1, 3], [5, 7], [9]]
     assert all(len(t) <= 2 for t in tiles)
-    with pytest.raises(BlockError, match="正"):
+    with pytest.raises(BlockError, match="positive"):
         expert_tiles([1], tile=0)
 
 

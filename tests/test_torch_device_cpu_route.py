@@ -108,6 +108,6 @@ def test_expert_outside_the_resident_pool_is_blocked_not_read_from_file(tmp_path
     resident.switch(pool)
     ids = torch.tensor([[g.experts - 1] + list(range(g.top_k - 1))], dtype=torch.int64)
     route = Route(ids, torch.full((1, g.top_k), 1.0 / g.top_k, dtype=torch.float32))
-    with pytest.raises(BlockError, match="常駐 pool の外"):
+    with pytest.raises(BlockError, match="outside the resident pool"):
         bases_from_resident(resident, layer=0, route=route)
 

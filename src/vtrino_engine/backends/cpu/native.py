@@ -41,13 +41,13 @@ class ExpertLayout:
     def from_offsets(cls, offsets: Mapping[str, int], *, hidden: int, inter: int) -> ExpertLayout:
         """key → byte 位置から作る。各 tensor の大きさ（packed code・scale・global）が寸法と合い、重ならないこと。"""
         if set(offsets) != set(LAYOUT_KEYS) or hidden % 16 or inter % 16:
-            raise ValueError("expert layout の key・寸法が不正")
+            raise ValueError("invalid expert layout key or dimensions")
         sizes = {}
         for proj, out_dim, in_dim in (("gate", inter, hidden), ("up", inter, hidden), ("down", hidden, inter)):
             sizes[proj], sizes[proj + ".scale"], sizes[proj + ".global"] = out_dim * in_dim // 2, out_dim * in_dim // 16, 4
         spans = sorted((int(offsets[k]), int(offsets[k]) + sizes[k]) for k in LAYOUT_KEYS)
         if spans[0][0] < 0 or any(a[1] > b[0] for a, b in itertools.pairwise(spans)):
-            raise ValueError("expert layout の tensor が重なる")
+            raise ValueError("expert layout tensors overlap")
         return cls(np.array([offsets[k] for k in LAYOUT_KEYS], np.int64), hidden, inter, spans[-1][1])
 
 
@@ -89,7 +89,7 @@ def build(out: Path | None = None, *, cc: str | None = None, arch: str | None = 
     cmd = [compiler, *flags, "-o", str(target), str(CSRC), "-lm"]
     done = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if done.returncode != 0:
-        raise BlockError(f"BLOCK CPU kernel の build に失敗: {' '.join(cmd)}\n{done.stdout}{done.stderr}")
+        raise BlockError(f"BLOCK CPU kernel build failed: {' '.join(cmd)}\n{done.stdout}{done.stderr}")
     return target
 
 
@@ -109,18 +109,18 @@ class NativeMoE:
             cls._shared = cls(threads=threads)
             return cls._shared
         if threads is not None and threads != cls._shared.threads:
-            raise BlockError(f"BLOCK 共有 NativeMoE は threads={cls._shared.threads} で作成済み（要求 {threads}）")
+            raise BlockError(f"BLOCK shared NativeMoE already created with threads={cls._shared.threads} (requested {threads})")
         return cls._shared
 
     def __init__(self, *, threads: int | None = None, lib: Path | None = None) -> None:
         if NativeMoE._created:
-            raise BlockError("BLOCK NativeMoE は process で 1 つだけ（NativeMoE.shared() を使う）")
+            raise BlockError("BLOCK only one NativeMoE per process (use NativeMoE.shared())")
         path = lib or Path(__file__).with_name(LIB_NAME)
         if not path.is_file():
-            raise BlockError(f"BLOCK CPU kernel が無い: {path}（python -m vtrino_engine.backends.cpu.native build）")
+            raise BlockError(f"BLOCK CPU kernel is missing: {path} (python -m vtrino_engine.backends.cpu.native build)")
         self.lib = ctypes.CDLL(str(path))
         if self.lib.vt_abi_version() != ABI_VERSION:
-            raise BlockError("BLOCK CPU kernel の ABI 版が不一致（build し直す）")
+            raise BlockError("BLOCK CPU kernel ABI version mismatch (rebuild)")
         self.lib.vt_moe.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 7
         self.lib.vt_moe.restype = ctypes.c_int
         self.lib.vt_moe_raw.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 8
@@ -132,7 +132,7 @@ class NativeMoE:
         count = threads or physical_cores()
         chosen = self.lib.vt_init(int(count))
         if chosen < 0:
-            raise BlockError(f"BLOCK CPU kernel の初期化に失敗（{chosen}）")
+            raise BlockError(f"BLOCK CPU kernel initialization failed ({chosen})")
         NativeMoE._created = True
         self.threads = count
         self.path = {v: k for k, v in PATHS.items()}[chosen]
@@ -141,7 +141,7 @@ class NativeMoE:
     def set_path(self, name: str) -> None:
         """経路を固定する（照合用）。この CPU で使えない経路は BLOCK。"""
         if self.lib.vt_set_path(PATHS[name]) < 0:
-            raise BlockError(f"BLOCK この CPU では {name} 経路を使えない")
+            raise BlockError(f"BLOCK this CPU cannot use the {name} path")
         self.path = name
 
     def dot_rows(self, codes: np.ndarray, scales: np.ndarray, glob: float, xb: np.ndarray) -> np.ndarray:
@@ -149,13 +149,13 @@ class NativeMoE:
         o, half = codes.shape
         nt, k = xb.shape
         if codes.dtype != np.uint8 or scales.dtype != np.uint8 or xb.dtype != np.uint16 or k != half * 2 or scales.shape != (o, k // 16):
-            raise ValueError("dot_rows の dtype/shape が不正")
+            raise ValueError("invalid dot_rows dtype/shape")
         codes, scales, xb = (np.ascontiguousarray(a) for a in (codes, scales, xb))
         out = np.empty((o, nt), np.float32)
         scratch = np.empty(nt * k * 4 + 256 * 32, np.uint8)
         if self.lib.vt_dot_rows(codes.ctypes.data, scales.ctypes.data, o, k, glob, xb.ctypes.data, nt, out.ctypes.data,
                                 scratch.ctypes.data) != 0:
-            raise BlockError("BLOCK vt_dot_rows が失敗")
+            raise BlockError("BLOCK vt_dot_rows failed")
         return out
 
     def routed_moe_raw(self, x: Any, ids: np.ndarray, weights: np.ndarray, bases: np.ndarray, layout: ExpertLayout) -> Any:
@@ -168,17 +168,17 @@ class NativeMoE:
 
         n, hidden = x.shape
         if x.dtype != torch.bfloat16 or hidden != layout.hidden or ids.shape != (n, 10) or weights.shape != (n, 10):
-            raise ValueError("routed 入力・route の形が不正")
+            raise ValueError("invalid routed input or route shape")
         if weights.dtype != np.float32 or bases.dtype != np.uint64 or bases.ndim != 1:
-            raise ValueError("route の重みは FP32、bases は uint64 の 1 次元")
+            raise ValueError("route weights must be FP32 and bases must be 1-D uint64")
         flat = ids.reshape(-1)
         if flat.size and (int(flat.min()) < 0 or int(flat.max()) >= bases.size):
-            raise ValueError("route の expert ID が範囲外")
+            raise ValueError("route expert ID out of range")
         order = np.argsort(flat, kind="stable")
         uniq, first = np.unique(flat[order], return_index=True)
         base = np.ascontiguousarray(bases[uniq])
         if not base.all():
-            raise ValueError("route の expert が置き場に無い（pool 外）")
+            raise ValueError("route expert is not in the store (outside the pool)")
         start = np.append(first, flat.size).astype(np.int32)
         tok = (order // 10).astype(np.int32)
         wgt = np.ascontiguousarray(weights.reshape(-1)[order])
@@ -189,7 +189,7 @@ class NativeMoE:
                                  start.ctypes.data, tok.ctypes.data, wgt.ctypes.data, xb.ctypes.data, out.ctypes.data,
                                  scratch.ctypes.data)
         if rc != 0:
-            raise BlockError(f"BLOCK CPU kernel が失敗（{rc}）")
+            raise BlockError(f"BLOCK CPU kernel failed ({rc})")
         return torch.from_numpy(out).to(torch.bfloat16)
 
     def routed_moe(self, x: Any, route: Any, experts: Mapping[int, Mapping[str, Any]], expert_map: Mapping[int, int]) -> Any:
@@ -197,12 +197,12 @@ class NativeMoE:
         import torch
 
         if x.dtype != torch.bfloat16 or x.dim() != 2:
-            raise ValueError("routed 入力は [N,H] の BF16")
+            raise ValueError("routed input must be BF16 [N,H]")
         ids = route.ids.numpy()
         rw = route.weights.numpy()
         n, hidden = x.shape
         if ids.shape != (n, 10) or rw.shape != ids.shape or rw.dtype != np.float32:
-            raise ValueError("route の dtype/shape が不正")
+            raise ValueError("invalid route dtype/shape")
         chosen = sorted({int(v) for v in ids.reshape(-1)})
         table = (_Expert * len(chosen))()
         start = np.zeros(len(chosen) + 1, np.int32)
@@ -211,16 +211,16 @@ class NativeMoE:
         inter: int | None = None
         for k, e in enumerate(chosen):
             if e not in expert_map or expert_map[e] not in experts:
-                raise ValueError("expert_map/slot が欠測")
+                raise ValueError("expert_map/slot missing")
             w = experts[expert_map[e]]
             inter = int(w["gate"].shape[0]) if inter is None else inter
             ptrs = []
             for name, out_dim, in_dim in (("gate", inter, hidden), ("up", inter, hidden), ("down", hidden, inter)):
                 code, scale = w[name], w[name + ".scale"]
                 if code.dtype != torch.uint8 or scale.dtype != torch.uint8 or not code.is_contiguous() or not scale.is_contiguous():
-                    raise ValueError(f"expert {e} {name} は連続した uint8（packed code・E4M3 scale）であること")
+                    raise ValueError(f"expert {e} {name} must be contiguous uint8 (packed code, E4M3 scale)")
                 if tuple(code.shape) != (out_dim, in_dim // 2) or tuple(scale.shape) != (out_dim, in_dim // 16):
-                    raise ValueError(f"expert {e} {name} の形が不正: {tuple(code.shape)} {tuple(scale.shape)}")
+                    raise ValueError(f"expert {e} {name} has invalid shape: {tuple(code.shape)} {tuple(scale.shape)}")
                 keep += [code, scale]
                 ptrs += [code.data_ptr(), scale.data_ptr()]
             table[k] = _Expert(*ptrs, *(float(w[name + ".global"].reshape(())) for name in ("gate", "up", "down")))
@@ -238,7 +238,7 @@ class NativeMoE:
         rc = self.lib.vt_moe(n, hidden, inter, len(chosen), ctypes.addressof(table), start.ctypes.data, tok.ctypes.data,
                              wgt.ctypes.data, xb.ctypes.data, out.ctypes.data, scratch.ctypes.data)
         if rc != 0:
-            raise BlockError(f"BLOCK CPU kernel が失敗（{rc}）")
+            raise BlockError(f"BLOCK CPU kernel failed ({rc})")
         del keep
         return torch.from_numpy(out).to(torch.bfloat16)
 
