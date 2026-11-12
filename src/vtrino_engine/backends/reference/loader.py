@@ -4,14 +4,14 @@
   （重い。起動のたびには呼ばない）。config から Geometry を作り、実行器の前提と違えば BLOCK する。
 - non-routed: 配布名 → 実行器名へ写す。FP8 の scale（ModelOpt 形の F32 [a,1,b,1]）は BF16 [a,b] へ値を変えずに戻す
   （BF16 で厳密に表せなければ BLOCK）。conv1d は [C,1,K] → [C,K]。
-- routed: `routed/expert-offsets.json` の位置から、使う expert だけを読む（層ごとの遅延 Mapping、bytes 上限付き LRU）。
+- routed: `routed/expert-offsets.json` の位置（部品 B の `routed.source`）から読む。本番は P2T pool を RAM の共有 slot に
+  常駐させ（`routed.resident.ResidentPool`、切替えは差分読込）、検証用には bytes 上限付き LRU で読む。
 - N-gram 表（約 51GB）は memmap で開き、引く行だけが page-in される。
 - KV の K scale・P2T の P1s/D1H も配布物から読む。
 """
 
 from __future__ import annotations
 
-import os
 import re
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
@@ -30,6 +30,9 @@ from vtrino_engine.dist.io import Tensor as DistTensor
 from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
 from vtrino_engine.errors import BlockError
 from vtrino_engine.p2t import P2TParams, load_hf_d1h, load_hf_p1s
+from vtrino_engine.routed.resident import ResidentPool
+from vtrino_engine.routed.shared_slot import SharedStore
+from vtrino_engine.routed.source import ExpertRecord, ExpertSource, parse_offsets
 
 PREFIX = "model.language_model."
 TORCH_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "F8_E4M3": torch.uint8, "U8": torch.uint8, "I64": torch.int64}
@@ -46,10 +49,11 @@ class LoadedModel:
 
     cfg: Geometry
     weights: dict[str, Tensor]
-    experts: dict[int, LazyExperts]
+    experts: dict[int, RoutedExperts]
     kv_scale: dict[int, float]
     params: P2TParams
     manifest_sha256: str
+    resident: ResidentPool | None = None
 
 
 def executor_name(name: str) -> str | None:
@@ -126,51 +130,66 @@ class _ExpertCache:
             self.bytes -= old
 
 
-class LazyExperts(Mapping[int, dict[str, Tensor]]):
-    """1 層の routed expert。引いた expert だけを `expert-offsets.json` の位置から読む。
+class RoutedExperts(Mapping[int, dict[str, Tensor]]):
+    """1 層の routed expert（実行器の形: gate・gate.scale・gate.global・up・down の 9 tensor）。
 
-    実行器の形: {"gate"・"gate.scale"・"gate.global"・up・down}（NVFP4 の packed code・E4M3 group16・F32 global）。
+    常駐 pool（`ResidentPool`）があれば置き場の1行をコピーせずに使う。pool 外の expert（P2T の許可集合の外。
+    設計上は起きない）は file から読み、`misses` に数える。常駐 pool が無い時（検証用）は bytes 上限の LRU で読む。
+    位置表と読みは部品 B の `routed.source`（`parse_offsets`・`ExpertSource`）を使い回す。
     """
 
-    def __init__(self, root: Path, layer: int, records: dict[int, dict[str, Any]], cache: _ExpertCache) -> None:
-        self._root, self._layer, self._records, self._cache = root, layer, records, cache
+    def __init__(self, layer: int, experts: int, source: ExpertSource, resident: ResidentPool | None,
+                 cache: _ExpertCache) -> None:
+        self._layer, self._experts, self._source, self._resident, self._cache = layer, experts, source, resident, cache
 
     def __len__(self) -> int:
-        return len(self._records)
+        return self._experts
 
     def __iter__(self) -> Iterator[int]:
-        return iter(sorted(self._records))
+        return iter(range(self._experts))
 
     def __contains__(self, key: object) -> bool:
-        return key in self._records
+        return type(key) is int and 0 <= key < self._experts
 
     def __getitem__(self, expert: int) -> dict[str, Tensor]:
+        if not self.__contains__(expert):
+            raise KeyError(expert)
+        record = self._source.record(self._layer, expert)
+        if self._resident is not None:
+            raw = self._resident.raw(self._layer, expert)
+            if raw is None:
+                self._resident.misses += 1
+                raw = np.frombuffer(bytearray(self._source.read(self._layer, expert)), dtype=np.uint8)
+            return _split_expert(self._layer, expert, record, raw)
         hit = self._cache.get((self._layer, expert))
         if hit is not None:
             return hit
-        rec = self._records[expert]
-        path = safe_path(self._root, rec["file"])
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            raw = os.pread(fd, rec["size"], rec["offset"])
-        finally:
-            os.close(fd)
-        if len(raw) != rec["size"]:
-            raise BlockError(f"BLOCK routed expert の読込が短い: 層 {self._layer} expert {expert}")
-        out: dict[str, Tensor] = {}
-        for t in rec["tensors"]:
-            m = re.fullmatch(rf"{re.escape(PREFIX)}layers\.{self._layer}\.mlp\.experts\.{expert}\.(gate|up|down)_proj\.(weight|weight_scale|weight_scale_2)", t["name"])
-            if m is None:
-                raise BlockError(f"BLOCK routed tensor 名が想定外: {t['name']}")
-            key = m[1] + {"weight": "", "weight_scale": ".scale", "weight_scale_2": ".global"}[m[2]]
-            begin = t["offset"] - rec["offset"]
-            dtype = TORCH_DTYPES[t["dtype"]]
-            out[key] = torch.frombuffer(bytearray(raw[begin:begin + t["size"]]), dtype=dtype).reshape(t["shape"])
-        if len(out) != 9:
-            raise BlockError(f"BLOCK routed expert の tensor が9個でない: 層 {self._layer} expert {expert}")
+        value = _split_expert(self._layer, expert, record, np.frombuffer(bytearray(self._source.read(self._layer, expert)), dtype=np.uint8))
         self._cache.reads += 1
-        self._cache.put((self._layer, expert), rec["size"], out)
-        return out
+        self._cache.put((self._layer, expert), record.size, value)
+        return value
+
+
+def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray) -> dict[str, Tensor]:
+    """expert の連続 bytes を 9 tensor に分ける。packed code と block scale はコピーしない（置き場の view）。"""
+    out: dict[str, Tensor] = {}
+    pattern = rf"{re.escape(PREFIX)}layers\.{layer}\.mlp\.experts\.{expert}\.(gate|up|down)_proj\.(weight|weight_scale|weight_scale_2)"
+    for t in record.tensors:
+        m = re.fullmatch(pattern, t.name)
+        if m is None:
+            raise BlockError(f"BLOCK routed tensor 名が想定外: {t.name}")
+        key = m[1] + {"weight": "", "weight_scale": ".scale", "weight_scale_2": ".global"}[m[2]]
+        begin = t.offset - record.offset
+        chunk = raw[begin:begin + t.size]
+        if t.dtype in ("U8", "F8_E4M3"):
+            out[key] = torch.from_numpy(chunk).reshape(t.shape)
+        elif t.dtype == "F32":
+            out[key] = torch.from_numpy(np.frombuffer(chunk.tobytes(), dtype="<f4").copy()).reshape(t.shape)
+        else:
+            raise BlockError(f"BLOCK routed tensor の dtype が想定外: {t.name} {t.dtype}")
+    if len(out) != 9:
+        raise BlockError(f"BLOCK routed expert の tensor が9個でない: 層 {layer} expert {expert}")
+    return out
 
 
 def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tensor:
@@ -184,8 +203,13 @@ def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tens
     return torch.from_numpy(table)
 
 
-def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30) -> LoadedModel:
-    """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。"""
+def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30,
+                      resident_slots: int | None = None) -> LoadedModel:
+    """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
+
+    resident_slots を与えると pool を RAM に常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
+    pool の切替えは呼出側が `resident.switch`／`resident.pool_loader` で行う。None は検証用の LRU 読み。
+    """
     root = Path(root)
     if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
         raise BlockError("BLOCK 配布 manifest の SHA が外部 pin と不一致")
@@ -222,14 +246,13 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
             raise BlockError(f"BLOCK FP8 scale の対象が無い・FP8 でない: {base}")
         weights[target + ".scale"] = _bf16_scale(scale, base)
     _ple(root, cfg, weights, checked, table_name, rows, width)
-    offsets = read_json(safe_path(root, "routed/expert-offsets.json"))
+    table = parse_offsets(read_json(safe_path(root, "routed/expert-offsets.json")), layers=cfg.layers,
+                          experts=cfg.experts, tensors_per_expert=9)
+    source = ExpertSource(root, table)
+    resident = None if resident_slots is None else ResidentPool(
+        source, SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k))
     cache = _ExpertCache(expert_cache_bytes)
-    by_layer: dict[int, dict[int, dict[str, Any]]] = {}
-    for rec in offsets.get("experts", []):
-        by_layer.setdefault(int(rec["layer"]), {})[int(rec["expert"])] = rec
-    if set(by_layer) != set(range(cfg.layers)) or any(len(v) != cfg.experts for v in by_layer.values()):
-        raise BlockError("BLOCK routed expert の位置表が層・expert を覆わない")
-    experts = {layer: LazyExperts(root, layer, recs, cache) for layer, recs in by_layer.items()}
+    experts = {layer: RoutedExperts(layer, cfg.experts, source, resident, cache) for layer in range(cfg.layers)}
     kv = {name: _torch(t) for name, t in read_tensors(safe_path(root, "kv/k-scales.safetensors")).items()}
     kv_scale: dict[int, float] = {}
     for layer in range(cfg.layers):
@@ -240,7 +263,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
             kv_scale[layer] = float(k_scale.reshape(()))
     params = P2TParams(p1s=load_hf_p1s(safe_path(root, "prouter/P1s"), expected_layers=cfg.layers, expected_experts=cfg.experts),
                        d1h=load_hf_d1h(safe_path(root, "prouter/D1H"), expected_layers=cfg.layers, expected_experts=cfg.experts))
-    return LoadedModel(cfg, weights, experts, kv_scale, params, manifest_sha256)
+    return LoadedModel(cfg, weights, experts, kv_scale, params, manifest_sha256, resident)
 
 
 def _ple(root: Path, cfg: Geometry, weights: dict[str, Tensor], checked: dict[str, Tensor], table_name: str,

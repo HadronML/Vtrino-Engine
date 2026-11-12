@@ -167,8 +167,13 @@ class Engine:
         template: ChatTemplate,
         config: EngineConfig,
         chooser: Callable[[int, tuple[int, ...]], int] | None = None,
+        residency: Any = None,
     ) -> None:
-        """依存を受け取る。chooser は検査用の注入点（None なら backend の sample を使う）。"""
+        """依存を受け取る。chooser は検査用の注入点（None なら backend の sample を使う）。
+
+        residency は pool を RAM に常駐させる置き場（`routed.resident.ResidentPool`）。与えると pool の切替えの
+        たびに差分の expert を読み込む（None は toy・検証用で、pool の切替えは件数だけ数える）。
+        """
         self.backend = backend
         self.cfg = cfg
         self.weights = weights
@@ -179,6 +184,8 @@ class Engine:
         self.template = template
         self.config = config
         self.chooser = chooser
+        self.residency = residency
+        self._initial_loaded = 0
         self.store = TurnStore(max_records=config.turn_store_max_records)
         self._conversation: _Conversation | None = None
 
@@ -209,11 +216,13 @@ class Engine:
         check_chat_template(root / "chat_template.jinja")
         tokenizer = ChatTokenizer(root / "tokenizer.json")
         template = ChatTemplate((root / "chat_template.jinja").read_text(encoding="utf-8"))
-        loaded = load_distribution(root, manifest_sha256=manifest_sha256, expert_cache_bytes=expert_cache_bytes)
+        loaded = load_distribution(root, manifest_sha256=manifest_sha256, expert_cache_bytes=expert_cache_bytes,
+                                   resident_slots=config.p2t_budget_slots)
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T は {LAYERS} 層×{EXPERTS} expert 固定（配布は {loaded.cfg.layers}×{loaded.cfg.experts}）")
         return cls(backend=ReferenceBackend(), cfg=loaded.cfg, weights=loaded.weights, experts=loaded.experts,
-                   kv_scale=loaded.kv_scale, params=loaded.params, tokenizer=tokenizer, template=template, config=config)
+                   kv_scale=loaded.kv_scale, params=loaded.params, tokenizer=tokenizer, template=template, config=config,
+                   residency=loaded.resident)
 
     def cache_conversations(self) -> int:
         """保持している会話数（同時実行 1 のため 0 か 1）。"""
@@ -272,8 +281,9 @@ class Engine:
             return _allowed(flow.decode_pool)
 
         loaded_before = executor.pool.loaded
-        loaded = executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
-        loaded_before += loaded
+        initial, self._initial_loaded = self._initial_loaded, 0  # 新しい会話の最初の pool（_new_pool で読んだ分）
+        loaded = initial + executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
+        loaded_before += loaded - initial
         forward_flow = _Observed(self, p2t.flow)
         executor.observer = forward_flow.observe
         sampling = sampling or Sampling()
@@ -414,7 +424,11 @@ class Engine:
             pool = decode_pool(mass, effort, history, False, self.params, budget=budget)
             return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in pool)
 
-        return TwoPhasePool(prefill=allowed, decide_decode=decide, layers=LAYERS, experts=EXPERTS)
+        if self.residency is None:
+            return TwoPhasePool(prefill=allowed, decide_decode=decide, layers=LAYERS, experts=EXPERTS)
+        self._initial_loaded = self.residency.pool_loader((), allowed)  # 新しい会話の最初の pool を常駐させる（差分読込）
+        return TwoPhasePool(prefill=allowed, decide_decode=decide, layers=LAYERS, experts=EXPERTS,
+                            loader=self.residency.pool_loader)
 
     def _splice(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, kwargs: dict[str, Any],
                 rendered: tuple[int, ...]) -> tuple[int, ...] | None:
