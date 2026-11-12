@@ -46,7 +46,7 @@ KNOWN_MLX_HOOKS: frozenset[str] = frozenset({"linear_fp8_metal"})
 # 配布の host 常駐（行だけ引いて MLX へ送る）。N-gram 表（memmap）と embedding。
 # 第2段の作業領域の上限（文脈長に依らない）: GDN は chunk 単位（2 の冪）、QSA の score は query tile × 圧縮 key ブロック、
 # 選択 KV の gather は attention の query tile ごと。
-GDN_CHUNK = 64
+GDN_CHUNK = 32
 QSA_QUERY_TILE = 64
 QSA_GROUP_BLOCK = 256
 QSA_ATTN_TILE = 8
