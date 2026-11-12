@@ -12,10 +12,11 @@ from vtrino_engine.backends.base import Geometry
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 
 
-def check_tensor(value: TensorHandle, name: str) -> Tensor:
-    """CPU の有限 tensor だけを受理する。別 backend の handle は拒否する。"""
-    if not isinstance(value, Tensor) or value.device.type != "cpu":
-        raise TypeError(f"{name}: CPU tensor handle が必要")
+def check_tensor(value: TensorHandle, name: str, device: torch.device | None = None) -> Tensor:
+    """指定 device（既定 CPU）の有限 tensor だけを受理する。別 backend・別 device の handle は拒否する。"""
+    expected = torch.device("cpu") if device is None else device
+    if not isinstance(value, Tensor) or value.device != expected:
+        raise TypeError(f"{name}: {'CPU' if expected.type == 'cpu' else str(expected)} tensor handle が必要")
     if value.is_floating_point() and not bool(torch.isfinite(value).all()):
         raise ValueError(f"{name}: 非有限値")
     return value

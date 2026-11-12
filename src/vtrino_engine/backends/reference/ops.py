@@ -108,7 +108,7 @@ def nvfp4_decode(data: Tensor, block: Tensor, global_: Tensor) -> Tensor:
 
 def matmul_rows(x: Tensor, w: Tensor) -> Tensor:
     """各 token の内積を独立に FP32 で計算する（行の数に依らず同じ加算順）。"""
-    return torch.stack([torch.mv(w, row) for row in x]) if len(x) else torch.empty(0, w.shape[0])
+    return torch.stack([torch.mv(w, row) for row in x]) if len(x) else torch.empty(0, w.shape[0], device=w.device)
 
 
 def gemma_norm(x: Tensor, weight: Tensor, eps: float) -> Tensor:
@@ -172,6 +172,10 @@ def ngram_sizes(base: int, count: int) -> tuple[int, ...]:
 class ReferenceBackend:
     """CPU 参照 backend。全操作を同じ数値 policy で実装する。性能・実機資格は主張しない。"""
 
+    def __init__(self, device: torch.device | str = "cpu") -> None:
+        """計算 device（既定 CPU）。全生成・検査はこの device 上で行う。"""
+        self.device = torch.device(device)
+
     def capabilities(self) -> Capabilities:
         """CPU の A16 参照であることを申告する。"""
         return Capabilities("cpu-reference", ("bf16", "fp8-block128", "nvfp4-group16", "kv-k-fp8-v-nvfp4"),
@@ -187,18 +191,18 @@ class ReferenceBackend:
         if len(data) != count * size:
             raise ValueError("materialize byte 数が shape と一致しない")
         buf = bytearray(data)
-        return torch.frombuffer(buf, dtype=table[dtype]).reshape(shape).clone()
+        return torch.frombuffer(buf, dtype=table[dtype]).reshape(shape).clone().to(self.device)
 
     def embedding(self, tokens: tuple[int, ...], weight: TensorHandle) -> Tensor:
         """BF16 の行 lookup。範囲外 token は拒否する。"""
-        w = check_tensor(weight, "embedding")
+        w = check_tensor(weight, "embedding", self.device)
         if w.dtype != BF or w.ndim != 2 or not tokens or any(type(t) is not int or not 0 <= t < w.shape[0] for t in tokens):
             raise ValueError("embedding の token/dtype/shape が不正")
-        return w[torch.tensor(tokens, dtype=torch.int64)].clone()
+        return w[torch.tensor(tokens, dtype=torch.int64, device=self.device)].clone()
 
     def linear(self, x: TensorHandle, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
         """BF16 重み、または E4M3 block128（scale は BF16）。FP8 は厳密 BF16 に復元できる時だけ受理する。"""
-        a = check_tensor(x, "linear 入力")
+        a = check_tensor(x, "linear 入力", self.device)
         if a.dtype != BF or a.ndim != 2:
             raise ValueError("linear 入力は BF16[N,I] が必要")
         wf = dense_matrix(weights, name)
@@ -208,14 +212,14 @@ class ReferenceBackend:
 
     def rows(self, x: TensorHandle, indices: tuple[int, ...]) -> Tensor:
         """指定行の取り出し。"""
-        a = check_tensor(x, "rows")
+        a = check_tensor(x, "rows", self.device)
         if not indices or any(type(i) is not int or not 0 <= i < len(a) for i in indices):
             raise ValueError("rows の index が範囲外")
-        return a[torch.tensor(indices, dtype=torch.int64)].clone()
+        return a[torch.tensor(indices, dtype=torch.int64, device=self.device)].clone()
 
     def hc_expand(self, x: TensorHandle, cfg: Geometry) -> Tensor:
         """embedding を C 本の stream に同値複製する（stream 主順）。"""
-        a = check_tensor(x, "hc_expand")
+        a = check_tensor(x, "hc_expand", self.device)
         if a.shape[1] != cfg.hidden:
             raise ValueError("hc_expand の幅が hidden と一致しない")
         return a.repeat(1, cfg.streams)
@@ -223,11 +227,11 @@ class ReferenceBackend:
     def hc_mix(self, x: TensorHandle, weights: Mapping[str, TensorHandle], cfg: Geometry, prefix: str,
                *, final: bool = False) -> tuple[Tensor, Tensor | None]:
         """HC の mix。norm → down/C → SiLU → up → sigmoid → stream 平均。final は注入 logit を返さない。"""
-        s = check_tensor(x, "hc_mix")
+        s = check_tensor(x, "hc_mix", self.device)
         width = cfg.streams * cfg.hidden
         if s.dtype != BF or s.shape[1] != width:
             raise ValueError("hc_mix 入力は BF16[N,C*H] が必要")
-        normed = group_rms(s, check_tensor(weights[prefix + "norm"], "norm"), cfg.hidden, cfg.eps)
+        normed = group_rms(s, check_tensor(weights[prefix + "norm"], "norm", self.device), cfg.hidden, cfg.eps)
         down = dense_matrix(weights, prefix + "down")
         up = dense_matrix(weights, prefix + "up")
         z = bf(matmul_rows(normed.float(), down) / cfg.streams)
@@ -244,11 +248,11 @@ class ReferenceBackend:
 
     def hc_combine(self, stream: TensorHandle, sub: TensorHandle, injection: TensorHandle | None, cfg: Geometry) -> Tensor:
         """stream + sub ⊗ injection（injection が無い時は係数 1）。FP32 加算後 BF16。"""
-        s, y = check_tensor(stream, "stream"), check_tensor(sub, "sub")
+        s, y = check_tensor(stream, "stream", self.device), check_tensor(sub, "sub", self.device)
         n = len(s)
         if s.shape != (n, cfg.streams * cfg.hidden) or y.shape != (n, cfg.hidden):
             raise ValueError("hc_combine の shape が不正")
-        coef = torch.ones(n, cfg.streams, dtype=F32) if injection is None else check_tensor(injection, "injection").float()
+        coef = torch.ones(n, cfg.streams, dtype=F32, device=self.device) if injection is None else check_tensor(injection, "injection", self.device).float()
         if coef.shape != (n, cfg.streams):
             raise ValueError("injection の shape が不正")
         out = s.float().reshape(n, cfg.streams, cfg.hidden) + y.float()[:, None, :] * coef[:, :, None]
@@ -256,12 +260,12 @@ class ReferenceBackend:
 
     def hc_mean(self, stream: TensorHandle, cfg: Geometry) -> Tensor:
         """stream の平均（FP32）→ BF16。読取りのみで状態を変えない。"""
-        s = check_tensor(stream, "hc_mean")
+        s = check_tensor(stream, "hc_mean", self.device)
         return bf(s.float().reshape(len(s), cfg.streams, cfg.hidden).mean(dim=1))
 
     def add(self, x: TensorHandle, y: TensorHandle) -> Tensor:
         """同 shape BF16 の和。"""
-        a, b = check_tensor(x, "add"), check_tensor(y, "add")
+        a, b = check_tensor(x, "add", self.device), check_tensor(y, "add", self.device)
         if a.shape != b.shape or a.dtype != BF or b.dtype != BF:
             raise ValueError("add の shape/dtype が不一致")
         return bf(a.float() + b.float())
@@ -269,16 +273,16 @@ class ReferenceBackend:
     def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int, cfg: Geometry) -> Tensor:
         """GDN 層の1 forward（chunk 可）。conv context・再帰 S を state に保持する。"""
         st = check_state(state)
-        a = check_tensor(x, "gdn 入力")
+        a = check_tensor(x, "gdn 入力", self.device)
         p = f"layers.{layer}.linear_attn."
         n, kh, kd, vh, vd = len(a), cfg.key_heads, cfg.key_dim, cfg.value_heads, cfg.value_dim
         channels = 2 * kh * kd + vh * vd
-        conv_ctx = _state_tensor(st, f"gdn.{layer}.ctx", (channels, cfg.conv_width - 1), BF)
-        recur = _state_tensor(st, f"gdn.{layer}.S", (vh, kd, vd), F32)
+        conv_ctx = _state_tensor(st, f"gdn.{layer}.ctx", (channels, cfg.conv_width - 1), BF, self.device)
+        recur = _state_tensor(st, f"gdn.{layer}.S", (vh, kd, vd), F32, self.device)
         proj = self.linear(a, weights, p + "in_proj_qkv.weight")
         hist = torch.cat((conv_ctx.float().T, proj.float()), dim=0)
-        conv_w = check_tensor(weights[p + "conv1d.weight"], "conv1d").float()
-        raw = torch.zeros(n, channels, dtype=F32)
+        conv_w = check_tensor(weights[p + "conv1d.weight"], "conv1d", self.device).float()
+        raw = torch.zeros(n, channels, dtype=F32, device=self.device)
         for j in range(cfg.conv_width):
             raw = raw + hist[j:j + n] * conv_w[:, j]
         conv = bf(torch.nn.functional.silu(raw))
@@ -287,13 +291,13 @@ class ReferenceBackend:
         q = l2_rows(conv[:, :split].reshape(n, kh, kd), cfg.eps)
         k = l2_rows(conv[:, split:2 * split].reshape(n, kh, kd), cfg.eps)
         v = conv[:, 2 * split:].reshape(n, vh, vd)
-        head_map = torch.arange(vh) // (vh // kh)
+        head_map = torch.arange(vh, device=self.device) // (vh // kh)
         q, k = q[:, head_map].float() * kd ** -0.5, k[:, head_map].float()
         a_proj = self.linear(a, weights, p + "in_proj_a.weight").float()
         b_proj = self.linear(a, weights, p + "in_proj_b.weight").float()
         z = self.linear(a, weights, p + "in_proj_z.weight").float().reshape(n, vh, vd)
-        a_log = check_tensor(weights[p + "A_log"], "A_log").float()
-        dt_bias = check_tensor(weights[p + "dt_bias"], "dt_bias").float()
+        a_log = check_tensor(weights[p + "A_log"], "A_log", self.device).float()
+        dt_bias = check_tensor(weights[p + "dt_bias"], "dt_bias", self.device).float()
         g = -torch.exp(a_log) * torch.nn.functional.softplus(a_proj + dt_bias)
         beta = torch.sigmoid(b_proj)
         state_s = recur.clone()
@@ -306,7 +310,7 @@ class ReferenceBackend:
             outs.append(torch.einsum("hk,hkv->hv", q[t], state_s))
         u = bf(torch.stack(outs))
         uf = u.float()
-        norm_w = check_tensor(weights[p + "norm.weight"], "gdn norm").float()
+        norm_w = check_tensor(weights[p + "norm.weight"], "gdn norm", self.device).float()
         y = bf(uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + cfg.eps) * norm_w * torch.sigmoid(z))
         st.data[f"gdn.{layer}.ctx"] = new_ctx
         st.data[f"gdn.{layer}.S"] = state_s.clone()
@@ -315,15 +319,15 @@ class ReferenceBackend:
     def qsa_project(self, x: TensorHandle, weights: Mapping[str, TensorHandle], layer: int,
                     positions: tuple[int, ...], cfg: Geometry) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Q/gate・K・V の射影と、Q/K の Gemma norm・RoPE。"""
-        a = check_tensor(x, "qsa 入力")
+        a = check_tensor(x, "qsa 入力", self.device)
         p = f"layers.{layer}.self_attn."
         n, qh, kvh, d = len(a), cfg.query_heads, cfg.kv_heads, cfg.head_dim
         pairs = self.linear(a, weights, p + "q_proj.weight").reshape(n, qh, 2, d)
         raw_q, gate = pairs[:, :, 0], pairs[:, :, 1]
         raw_k = self.linear(a, weights, p + "k_proj.weight").reshape(n, kvh, d)
         v = self.linear(a, weights, p + "v_proj.weight").reshape(n, kvh, d)
-        q_norm = check_tensor(weights[p + "q_norm.weight"], "q_norm")
-        k_norm = check_tensor(weights[p + "k_norm.weight"], "k_norm")
+        q_norm = check_tensor(weights[p + "q_norm.weight"], "q_norm", self.device)
+        k_norm = check_tensor(weights[p + "k_norm.weight"], "k_norm", self.device)
         q = neox_rope(gemma_norm(raw_q, q_norm, cfg.eps), positions, cfg.rotary_dim, cfg.theta)
         k = neox_rope(gemma_norm(raw_k, k_norm, cfg.eps), positions, cfg.rotary_dim, cfg.theta)
         return q, k, v, bf(gate)
@@ -332,25 +336,25 @@ class ReferenceBackend:
                   positions: tuple[int, ...], cfg: Geometry) -> Tensor:
         """決定的 indexer。圧縮 key と未完 tail だけを state に保持し、packed の選択 ID を返す。"""
         st = check_state(state)
-        a = check_tensor(x, "indexer 入力")
+        a = check_tensor(x, "indexer 入力", self.device)
         p = f"layers.{layer}.self_attn.indexer."
         ih, idim, budget = cfg.index_heads, cfg.index_dim, cfg.block_budget
         proj_w = dense_matrix(weights, p + "index_qk_proj.weight")
-        q_norm = check_tensor(weights[p + "q_layernorm.weight"], "index q norm")
-        k_norm = check_tensor(weights[p + "k_layernorm.weight"], "index k norm")
+        q_norm = check_tensor(weights[p + "q_layernorm.weight"], "index q norm", self.device)
+        k_norm = check_tensor(weights[p + "k_layernorm.weight"], "index k norm", self.device)
         width = budget * 4 + 4
         key = f"idx.{layer}"
         raw_state = st.data.get(key)
         if raw_state is None:
             if positions and positions[0] != 0:
                 raise ValueError("先頭 chunk 以外に indexer state が無い")
-            raw_state = {"groups": torch.empty(0, idim, dtype=BF), "tail": torch.empty(0, idim, dtype=BF), "tail_pos": ()}
+            raw_state = {"groups": torch.empty(0, idim, dtype=BF, device=self.device), "tail": torch.empty(0, idim, dtype=BF, device=self.device), "tail_pos": ()}
         groups_t = cast(Tensor, cast(dict[str, object], raw_state)["groups"])
         tail_t = cast(Tensor, cast(dict[str, object], raw_state)["tail"])
         tail_pos = list(cast(tuple[int, ...], cast(dict[str, object], raw_state)["tail_pos"]))
         groups: list[Tensor] = list(groups_t)
         tail: list[Tensor] = list(tail_t)
-        packed = torch.full((len(a), width), -1, dtype=torch.int32)
+        packed = torch.full((len(a), width), -1, dtype=torch.int32, device=self.device)
         packed[:, -1] = 0
         for row, pos in enumerate(positions):
             proj = bf(matmul_rows(a[row:row + 1].float(), proj_w)[0])
@@ -363,7 +367,7 @@ class ReferenceBackend:
                 normed = gemma_norm(pooled[None, None, :], k_norm, cfg.eps)[0, 0]
                 groups.append(neox_rope(normed[None, None, :], (tail_pos[0],), cfg.rotary_dim, cfg.theta)[0, 0])
                 tail, tail_pos = [], []
-            keys = torch.stack(groups).float() if groups else torch.empty(0, idim)
+            keys = torch.stack(groups).float() if groups else torch.empty(0, idim, device=self.device)
             if len(keys):
                 score = torch.relu(keys @ q.float().T).sum(dim=1)
                 order = torch.argsort(-score, stable=True)[:budget].tolist()
@@ -373,11 +377,11 @@ class ReferenceBackend:
             tokens.extend(range(4 * len(groups), pos + 1))
             if len(tokens) > width - 1:
                 raise ValueError("選択 token 数が packed 幅を超える")
-            packed[row, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
+            packed[row, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32, device=self.device)
             packed[row, -1] = len(tokens)
         st.data[key] = {
-            "groups": torch.stack(groups) if groups else torch.empty(0, idim, dtype=BF),
-            "tail": torch.stack(tail) if tail else torch.empty(0, idim, dtype=BF),
+            "groups": torch.stack(groups) if groups else torch.empty(0, idim, dtype=BF, device=self.device),
+            "tail": torch.stack(tail) if tail else torch.empty(0, idim, dtype=BF, device=self.device),
             "tail_pos": tuple(tail_pos),
         }
         return packed
@@ -385,7 +389,7 @@ class ReferenceBackend:
     def kv_append(self, state: StateHandle, layer: int, k: TensorHandle, v: TensorHandle, *, k_scale: float) -> None:
         """K は層別 scale の E4M3、V は token/head ごとの global と group16 の E2M1 で末尾へ追加する。"""
         st = check_state(state)
-        kt, vt = check_tensor(k, "K"), check_tensor(v, "V")
+        kt, vt = check_tensor(k, "K", self.device), check_tensor(v, "V", self.device)
         c = st.cfg
         if kt.shape != vt.shape or kt.ndim != 3 or kt.shape[1:] != (c.kv_heads, c.head_dim) or kt.dtype != BF or vt.dtype != BF:
             raise ValueError("KV append の shape/dtype が不正")
@@ -417,7 +421,7 @@ class ReferenceBackend:
         length = _kv_length(st, key)
         if not ids or any(type(i) is not int or not 0 <= i < length for i in ids):
             raise ValueError("KV gather の ID が範囲外")
-        index = torch.tensor(ids, dtype=torch.int64)
+        index = torch.tensor(ids, dtype=torch.int64, device=self.device)
         scale = cast(float, st.data[key + ".scale"])
         k = bf(e4m3_decode(_get(st, key + ".k")[index]) * scale)
         v = nvfp4_decode(_get(st, key + ".v")[index], _get(st, key + ".vs")[index], _get(st, key + ".vg")[index])
@@ -435,7 +439,7 @@ class ReferenceBackend:
 
     def describe(self, value: TensorHandle) -> tuple[str, tuple[int, ...]]:
         """CPU tensor の dtype 名と shape。"""
-        t = check_tensor(value, "describe")
+        t = check_tensor(value, "describe", self.device)
         names = {torch.bfloat16: "BF16", torch.float32: "F32", torch.uint8: "U8", torch.int64: "I64", torch.int32: "I32"}
         if t.dtype not in names:
             raise ValueError("未対応 dtype")
@@ -445,11 +449,11 @@ class ReferenceBackend:
                       layer: int, positions: tuple[int, ...], cfg: Geometry) -> Tensor:
         """選択 ID の KV だけ復元して attention。確率は BF16 に丸めてから PV を FP32 で行う。"""
         st = check_state(state)
-        qt, gt, sel = check_tensor(q, "q"), check_tensor(gate, "gate"), check_tensor(selection, "selection")
+        qt, gt, sel = check_tensor(q, "q", self.device), check_tensor(gate, "gate", self.device), check_tensor(selection, "selection", self.device)
         n = len(qt)
         if len(positions) != n:
             raise ValueError("positions は query 数と一致が必要")
-        out = torch.zeros(n, cfg.query_heads, cfg.head_dim, dtype=F32)
+        out = torch.zeros(n, cfg.query_heads, cfg.head_dim, dtype=F32, device=self.device)
         width = cfg.block_budget * 4 + 4
         if sel.dtype != torch.int32 or sel.shape != (n, width):
             raise ValueError("selection は int32[N, width] が必要")
@@ -473,34 +477,34 @@ class ReferenceBackend:
             layer: int, cfg: Geometry) -> Tensor:
         """PLE の残差加算。N-gram 行は FP8 から必要行だけ復元し、token 履歴と conv context を state に保持する。"""
         st = check_state(state)
-        h = check_tensor(x, "ple 入力")
+        h = check_tensor(x, "ple 入力", self.device)
         p = f"layers.{layer}.ple."
         n = len(h)
         if len(tokens) != n or any(type(t) is not int or not 0 <= t < cfg.vocab for t in tokens):
             raise ValueError("PLE token が不正")
-        ids: Tensor = ngram_rows(cfg, tokens, st, layer)
-        table_codes = check_tensor(weights[p + "table"], "ple table")
-        table_global = float(check_tensor(weights[p + "table.global"], "ple global").float())
+        ids: Tensor = ngram_rows(cfg, tokens, st, layer, self.device)
+        table_codes = check_tensor(weights[p + "table"], "ple table", self.device)
+        table_global = float(check_tensor(weights[p + "table.global"], "ple global", self.device).float())
         emb = (e4m3_decode(table_codes[ids.reshape(-1)]) * table_global).reshape(n, -1)
         if emb.shape[1] != cfg.ple_dim:
             raise ValueError("PLE 埋込幅が ple_dim と一致しない")
         emb_b = bf(emb)
         key = group_rms(bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "key_proj"))),
-                        check_tensor(weights[p + "norm_key"], "norm_key"), cfg.hidden, cfg.eps)
+                        check_tensor(weights[p + "norm_key"], "norm_key", self.device), cfg.hidden, cfg.eps)
         value = bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "value_proj")))
-        query = group_rms(h, check_tensor(weights[p + "norm_query"], "norm_query"), cfg.hidden, cfg.eps)
+        query = group_rms(h, check_tensor(weights[p + "norm_query"], "norm_query", self.device), cfg.hidden, cfg.eps)
         key3 = key.float().reshape(n, cfg.streams, cfg.hidden)
         query3 = query.float().reshape(n, cfg.streams, cfg.hidden)
         gate_raw = bf((key3 * query3).sum(dim=-1) / math.sqrt(cfg.hidden))
         gate = bf(torch.sqrt(gate_raw.float().abs().clamp(min=1e-6)) * torch.sign(gate_raw.float()))
         sg = bf(torch.sigmoid(gate.float()))
         gated = bf(sg.float()[:, :, None] * value.float()[:, None, :]).reshape(n, cfg.streams * cfg.hidden)
-        normed = group_rms(gated, check_tensor(weights[p + "norm_conv"], "norm_conv"), cfg.hidden, cfg.eps)
+        normed = group_rms(gated, check_tensor(weights[p + "norm_conv"], "norm_conv", self.device), cfg.hidden, cfg.eps)
         span = (cfg.ple_conv - 1) * cfg.ngram_size
-        ctx = _state_tensor(st, f"ple.{layer}.conv", (span, cfg.streams * cfg.hidden), BF)
+        ctx = _state_tensor(st, f"ple.{layer}.conv", (span, cfg.streams * cfg.hidden), BF, self.device)
         padded = torch.cat((ctx.float(), normed.float()), dim=0)
-        conv_w = check_tensor(weights[p + "conv1d.weight"], "conv1d").float()
-        raw = torch.zeros(n, cfg.streams * cfg.hidden, dtype=F32)
+        conv_w = check_tensor(weights[p + "conv1d.weight"], "conv1d", self.device).float()
+        raw = torch.zeros(n, cfg.streams * cfg.hidden, dtype=F32, device=self.device)
         for j in range(cfg.ple_conv):
             raw = raw + padded[j * cfg.ngram_size:j * cfg.ngram_size + n] * conv_w[:, j]
         conv = bf(raw)
@@ -510,7 +514,7 @@ class ReferenceBackend:
 
     def observe(self, logits: TensorHandle) -> tuple[tuple[float, ...], ...]:
         """mask 前の logit の上位 10（同点は ID 昇順）だけを FP64 softmax して token ごとの質量にする。"""
-        a = check_tensor(logits, "observe").double()
+        a = check_tensor(logits, "observe", self.device).double()
         if a.ndim != 2 or a.shape[1] < 10:
             raise ValueError("observe は [N,E] の E>=10 が必要")
         top = torch.argsort(-a, dim=-1, stable=True)[:, :10]
@@ -519,12 +523,12 @@ class ReferenceBackend:
 
     def route(self, logits: TensorHandle, allowed: tuple[int, ...]) -> Route:
         """許可集合の中から上位 10（同点は ID 昇順）を選び、その 10 個だけで softmax する。"""
-        a = check_tensor(logits, "route").float()
+        a = check_tensor(logits, "route", self.device).float()
         if a.ndim != 2 or len(set(allowed)) != len(allowed) or len(allowed) < 10:
             raise ValueError("許可集合は10以上の重複なし")
         if any(type(i) is not int or not 0 <= i < a.shape[1] for i in allowed):
             raise ValueError("許可集合の ID が範囲外")
-        order = torch.tensor(sorted(allowed), dtype=torch.int64)
+        order = torch.tensor(sorted(allowed), dtype=torch.int64, device=self.device)
         sub = a[:, order]
         pick = torch.argsort(-sub, dim=-1, stable=True)[:, :10]
         ids = order[pick]
@@ -534,12 +538,12 @@ class ReferenceBackend:
     def routed_moe(self, x: TensorHandle, route: Route, experts: Mapping[int, Mapping[str, TensorHandle]],
                    expert_map: Mapping[int, int]) -> Tensor:
         """logical ID を slot へ写して、選ばれた expert だけを NVFP4 W4A16 で計算し、logical ID 昇順に加算する。"""
-        a = check_tensor(x, "routed 入力")
-        ids, rw = check_tensor(route.ids, "route ids"), check_tensor(route.weights, "route weights")
+        a = check_tensor(x, "routed 入力", self.device)
+        ids, rw = check_tensor(route.ids, "route ids", self.device), check_tensor(route.weights, "route weights", self.device)
         n = len(a)
         if ids.dtype != torch.int64 or ids.shape != (n, 10) or rw.shape != ids.shape or rw.dtype != F32:
             raise ValueError("route の dtype/shape が不正")
-        if bool((rw < 0).any()) or not torch.allclose(rw.sum(-1), torch.ones(n), atol=1e-6, rtol=0):
+        if bool((rw < 0).any()) or not torch.allclose(rw.sum(-1), torch.ones(n, device=self.device), atol=1e-6, rtol=0):
             raise ValueError("route の重みが正規化されていない")
         chosen = sorted({int(v) for v in ids.flatten().tolist()})
         for e in chosen:
@@ -547,7 +551,7 @@ class ReferenceBackend:
                 raise ValueError("expert_map/slot が欠測")
         if len({expert_map[e] for e in chosen}) != len(chosen):
             raise ValueError("slot の alias")
-        out = torch.zeros(n, a.shape[1], dtype=F32)
+        out = torch.zeros(n, a.shape[1], dtype=F32, device=self.device)
         for e in chosen:
             mask = ids == e
             rows = torch.nonzero(mask.any(dim=1)).flatten()
@@ -563,7 +567,7 @@ class ReferenceBackend:
 
     def shared_expert(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> Tensor:
         """shared SwiGLU と scalar sigmoid gate（shared_expert_gate は BF16 の [1,H]）。"""
-        a = check_tensor(x, "shared 入力")
+        a = check_tensor(x, "shared 入力", self.device)
         gate = self.linear(a, weights, prefix + "shared_expert.gate_proj.weight")
         up = self.linear(a, weights, prefix + "shared_expert.up_proj.weight")
         mixed = bf(bf(torch.nn.functional.silu(gate.float())).float() * up.float())
@@ -598,7 +602,7 @@ class ReferenceBackend:
 
     def sample(self, logits: TensorHandle, policy: Sampling, history: tuple[int, ...], *, uniform: float) -> int:
         """繰返し・presence/frequency・temperature・top-k・min-p・top-p を順に掛け、注入 uniform で抽選する。"""
-        a = check_tensor(logits, "sample").double().clone()
+        a = check_tensor(logits, "sample", self.device).double().clone()
         if a.ndim != 1 or a.numel() < 1 or not 0.0 <= uniform < 1.0:
             raise ValueError("sample の logits/uniform が不正")
         if policy.temperature < 0 or not 0 < policy.top_p <= 1 or not 0 <= policy.min_p <= 1 or policy.repetition <= 0:
@@ -607,7 +611,7 @@ class ReferenceBackend:
             raise ValueError("top_k は0以上の整数")
         if any(type(t) is not int or not 0 <= t < a.numel() for t in history):
             raise ValueError("history の token ID が範囲外")
-        counts = torch.bincount(torch.tensor(history, dtype=torch.int64), minlength=a.numel()) if history else torch.zeros(a.numel(), dtype=torch.int64)
+        counts = torch.bincount(torch.tensor(history, dtype=torch.int64, device=self.device), minlength=a.numel()) if history else torch.zeros(a.numel(), dtype=torch.int64, device=self.device)
         seen = counts > 0
         penal = torch.where(a > 0, a / policy.repetition, a * policy.repetition)
         a = torch.where(seen, penal, a)
@@ -626,17 +630,17 @@ class ReferenceBackend:
         keep_top_p = (cum - probs) < policy.top_p
         order, probs = order[keep_top_p], probs[keep_top_p]
         probs = probs / probs.sum()
-        index = int(torch.searchsorted(probs.cumsum(0), torch.tensor(uniform, dtype=torch.float64), right=True))
+        index = int(torch.searchsorted(probs.cumsum(0), torch.tensor(uniform, dtype=torch.float64, device=self.device), right=True))
         return int(order[min(index, len(order) - 1)])
 
 
-def dense_matrix(weights: Mapping[str, TensorHandle], name: str) -> Tensor:
+def dense_matrix(weights: Mapping[str, TensorHandle], name: str, device: torch.device | None = None) -> Tensor:
     """行列として読む重みを FP32 で返す。BF16 はそのまま、E4M3 code は name+'.scale'（BF16 block128）で復元する。
 
     FP8 の復元値が BF16 で厳密に表せない時・scale が無い時・BF16 に scale が混入した時は拒否する
     （code の値をそのまま掛ける誤りを黙って通さない）。linear・HC・indexer・PLE の射影が共通に使う。
     """
-    w = check_tensor(weights[name], name)
+    w = check_tensor(weights[name], name, device)
     if w.dtype == BF:
         if name + ".scale" in weights:
             raise ValueError(f"{name}: BF16 重みに scale が混入")
@@ -644,7 +648,7 @@ def dense_matrix(weights: Mapping[str, TensorHandle], name: str) -> Tensor:
     if w.dtype == torch.uint8:
         if name + ".scale" not in weights:
             raise ValueError(f"{name}: FP8 code に block scale が無い")
-        scale = check_tensor(weights[name + ".scale"], name + ".scale")
+        scale = check_tensor(weights[name + ".scale"], name + ".scale", w.device)
         if scale.dtype != BF:
             raise ValueError(f"{name}: FP8 block scale は BF16 が必要")
         wf = block_dequant(w, scale)
@@ -663,16 +667,16 @@ def block_dequant(codes: Tensor, scale: Tensor) -> Tensor:
 
 def packed_linear(x: Tensor, w: Mapping[str, TensorHandle], proj: str) -> Tensor:
     """canonical NVFP4 の1射影を復元して BF16 で積和する（復元は計算直前だけ）。"""
-    data = check_tensor(w[proj], proj)
-    block = check_tensor(w[proj + ".scale"], proj + ".scale")
-    global_ = check_tensor(w[proj + ".global"], proj + ".global")
+    data = check_tensor(w[proj], proj, x.device)
+    block = check_tensor(w[proj + ".scale"], proj + ".scale", x.device)
+    global_ = check_tensor(w[proj + ".global"], proj + ".global", x.device)
     if global_.dtype != F32 or global_.numel() != 1 or float(global_) <= 0:
         raise ValueError("NVFP4 global は正の FP32 スカラーが必要")
     weight = nvfp4_decode(data, block, global_)
     return bf(matmul_rows(x.float(), weight.float()))
 
 
-def ngram_rows(cfg: Geometry, tokens: tuple[int, ...], st: RefState, layer: int) -> Tensor:
+def ngram_rows(cfg: Geometry, tokens: tuple[int, ...], st: RefState, layer: int, device: torch.device) -> Tensor:
     """N-gram の全体行 ID を、token 履歴の状態付きで求める（上流 ngram_row_ids と同じ式）。"""
     heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
     sizes = ngram_sizes(cfg.ngram_base, heads)
@@ -682,7 +686,7 @@ def ngram_rows(cfg: Geometry, tokens: tuple[int, ...], st: RefState, layer: int)
     mults = ngram_multipliers(cfg.ngram_seed, cfg.vocab, cfg.ngram_size)
     key = f"ngram.{layer}.history"
     history: list[int] = list(cast(list[int], st.data.get(key, [cfg.eos] * (cfg.ngram_size - 1))))
-    rows = torch.zeros(len(tokens), heads, dtype=torch.int64)
+    rows = torch.zeros(len(tokens), heads, dtype=torch.int64, device=device)
     for t, token in enumerate(tokens):
         previous = [token]
         for old in reversed(history):
@@ -702,16 +706,16 @@ def ngram_rows(cfg: Geometry, tokens: tuple[int, ...], st: RefState, layer: int)
     return rows
 
 
-def _state_tensor(st: RefState, key: str, shape: tuple[int, ...], dtype: torch.dtype) -> Tensor:
+def _state_tensor(st: RefState, key: str, shape: tuple[int, ...], dtype: torch.dtype, device: torch.device) -> Tensor:
     """未作成の recurrent/context だけを明示的にゼロ初期化する（上流の数学的ゼロ初期状態）。"""
     value = st.data.get(key)
     if value is None:
-        return torch.zeros(shape, dtype=dtype)
+        return torch.zeros(shape, dtype=dtype, device=device)
     if not isinstance(value, Tensor):
         raise TypeError(f"{key}: 状態は tensor が必要")
     if tuple(value.shape) != shape or value.dtype != dtype:
         raise ValueError(f"{key}: 状態 shape/dtype が不一致")
-    return check_tensor(value, key)
+    return check_tensor(value, key, device)
 
 
 def _get(st: RefState, key: str) -> Tensor:

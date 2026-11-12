@@ -142,6 +142,11 @@ class RoutedExperts(Mapping[int, dict[str, Tensor]]):
                  cache: _ExpertCache) -> None:
         self._layer, self._experts, self._source, self._resident, self._cache = layer, experts, source, resident, cache
 
+    @property
+    def layer(self) -> int:
+        """この expert 群が属する層（0 始まり）。hybrid の経路が常駐 pool の層を引くために使う（読取りのみ）。"""
+        return self._layer
+
     def __len__(self) -> int:
         return self._experts
 
