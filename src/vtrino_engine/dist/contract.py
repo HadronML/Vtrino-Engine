@@ -44,7 +44,7 @@ def positive(t: dict[str, Any], key: str) -> int:
     """欠測とboolを含む不正寸法を拒否する。"""
     v = t.get(key)
     if type(v) is not int or not 0 < v <= 2**40:
-        raise BlockError(f"configの正整数寸法が不正: {key}")
+        raise BlockError(f"invalid positive-integer dimension in config: {key}")
     return v
 
 
@@ -52,22 +52,22 @@ def text(config: dict[str, Any]) -> dict[str, Any]:
     """実装が扱えるtext-only構造だけを受け付ける。"""
     t = config.get("text_config")
     if config.get("model_type") != "qwen4_exp" or not isinstance(t, dict):
-        raise BlockError("Qwen4Exp text_configが必要")
+        raise BlockError("Qwen4Exp text_config is required")
     n = positive(t, "num_hidden_layers")
     if (n > 1024 or not isinstance(t.get("layer_types"), list) or len(t["layer_types"]) != n
             or any(v not in ("full_attention", "linear_attention") for v in t["layer_types"])):
-        raise BlockError("layer_typesの欠け・余り・未知構造")
+        raise BlockError("layer_types missing, extra, or unknown structure")
     if (t.get("attention_bias") is not False or t.get("output_gate_type") != "sigmoid"
             or t.get("decoder_sparse_step", 1) != 1 or t.get("mlp_only_layers", []) != []
             or t.get("tie_word_embeddings", False) is not False or config.get("tie_word_embeddings", False) is not False
             or t.get("indexer_kv_heads") != 1):
-        raise BlockError("未対応のbias/gate/sparse/tied/indexer構造")
+        raise BlockError("unsupported bias/gate/sparse/tied/indexer structure")
     ids = t.get("ple_layer_ids")
     if not isinstance(ids, list) or len(ids) != 1 or type(ids[0]) is not int or not 1 <= ids[0] <= n:
-        raise BlockError("PLEは1-basedで1層だけ指定する")
+        raise BlockError("PLE is specified with 1-based indexing for exactly one layer")
     if (positive(t, "num_experts") > 65536 or positive(t, "num_experts_per_tok") > t["num_experts"]
             or n * t["num_experts"] > 32768):
-        raise BlockError("expert数/top-k/metadata上限が不正")
+        raise BlockError("invalid expert count, top-k, or metadata limit")
     return t
 
 
@@ -100,7 +100,7 @@ def ngram_heads(config: dict[str, Any]) -> tuple[list[int], list[int]]:
     t = text(config)
     count = (positive(t, "ngram_size") - 1) * positive(t, "heads_per_ngram")
     if not 0 < count <= 1024:
-        raise BlockError("N-gram head数が範囲外")
+        raise BlockError("N-gram head count out of range")
     candidate = positive(t, "ngram_vocab_size_base")
     sizes: list[int] = []
     offsets: list[int] = []
@@ -122,7 +122,7 @@ def ngram_geometry(config: dict[str, Any]) -> tuple[str, int, int, int]:
     dim = positive(t, "ple_embed_dim")
     parts = positive(t, "split_ngram_parts")
     if dim % len(sizes) or parts > rows:
-        raise BlockError("N-gram幅/分割数が不正")
+        raise BlockError("invalid N-gram width or split count")
     key = f"{PREFIX}layers.{t['ple_layer_ids'][0] - 1}.ple.ple_embedding.ngram_embedding.weight"
     return key, rows, dim // len(sizes), parts
 
@@ -198,7 +198,7 @@ def source_specs(config: dict[str, Any]) -> dict[str, TensorSpec]:
         # toyでも量子化の既定を捏造せず、routedだけの明示的source契約を使う。
         exclusions = [n.removesuffix(".weight") for n in out if ".mlp.experts." not in n]
     if not isinstance(exclusions, list) or any(not isinstance(n, str) for n in exclusions):
-        raise BlockError("source量子化除外表が不正")
+        raise BlockError("invalid source quantization exclusion table")
     for name, spec in list(out.items()):
         if (spec.dtype == "BF16" and len(spec.shape) == 2 and name.endswith(".weight")
                 and name.removesuffix(".weight") not in exclusions):
@@ -219,7 +219,7 @@ def normalize_components(values: Iterable[str]) -> tuple[str, ...]:
     """dense FP8 成分を既知・重複なし・昇順の tuple にする。空（変種なし）は許す。未知・重複・非文字列は BLOCK。"""
     items = list(values)
     if not all(isinstance(v, str) for v in items) or len(set(items)) != len(items) or set(items) - set(DENSE_FP8_COMPONENTS):
-        raise BlockError("dense FP8 成分は既知の重複なし集合が必要")
+        raise BlockError("dense FP8 components must be a known set without duplicates")
     return tuple(sorted(items))
 
 
@@ -263,7 +263,7 @@ def routed_specs(config: dict[str, Any]) -> dict[str, TensorSpec]:
             continue
         r, c = spec.shape
         if c % 16:
-            raise BlockError("NVFP4の入力幅はgroup16整列が必要")
+            raise BlockError("NVFP4 input width must be aligned to group16")
         out[name] = TensorSpec("U8", (r, c//2))
         out[name.removesuffix("weight") + "weight_scale"] = TensorSpec("F8_E4M3", (r, c//16))
         out[name.removesuffix("weight") + "weight_scale_2"] = TensorSpec("F32", (1,))
@@ -337,10 +337,10 @@ def check_fused_groups(out: dict[str, TensorSpec], config: dict[str, Any]) -> No
     for group in _fused_groups(config):
         present = [out.get(name) for name in group]
         if any(s is None for s in present):
-            raise BlockError(f"融合グループの欠け: {group[0]}")
+            raise BlockError(f"missing member of fused group: {group[0]}")
         dtypes = sorted({s.dtype for s in present if s is not None})
         if len(dtypes) != 1:
-            raise BlockError(f"融合グループの dtype 混在（標準vLLMは単一 parameter）: {group[0]} {dtypes}")
+            raise BlockError(f"mixed dtypes in fused group (standard vLLM uses a single parameter): {group[0]} {dtypes}")
 
 
 def require_runtime(config: dict[str, Any], components: tuple[str, ...] = ()) -> None:
@@ -352,7 +352,7 @@ def require_runtime(config: dict[str, Any], components: tuple[str, ...] = ()) ->
     check_fused_groups(output_specs(config, components), config)
     for name, spec in recovery_specs(config, components).items():
         if spec.dtype == "F8_E4M3" and spec.shape[1] % 128 and dense_component(name) not in ENGINE_ONLY_COMPONENTS:
-            raise BlockError(f"ModelOpt block-FP8入力幅が128非整列: {name}")
+            raise BlockError(f"ModelOpt block-FP8 input width not aligned to 128: {name}")
 
 
 def runtime_config(config: dict[str, Any], components: tuple[str, ...] = ()) -> dict[str, Any]:

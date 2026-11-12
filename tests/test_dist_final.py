@@ -112,7 +112,7 @@ def test_hc_low_rank_is_exempt_from_block128_but_others_are_not() -> None:
     require_runtime(config, ("hc_low_rank", "in_proj_z"))  # HC mixer は免除（通る）
     bad = full_gdn_config()
     bad["text_config"]["hidden_size"] = 208  # 16 の倍数（NVFP4 は通す）・128 非整列（shared expert 等の FP8 が BLOCK）
-    with pytest.raises(BlockError, match="128非整列"):
+    with pytest.raises(BlockError, match="not aligned to 128"):
         require_runtime(bad, ("hc_low_rank", "in_proj_z"))
 
 
@@ -182,7 +182,7 @@ def test_production_plan_requires_full_components(tmp_path: Path) -> None:
     value["origin"] = "production"
     plan.write_bytes(json_bytes(value))
     from vtrino_engine.dist import _plan
-    with pytest.raises(BlockError, match="全3成分"):
+    with pytest.raises(BlockError, match="all three components"):
         _plan(plan, expected_sha256=file_pin(plan)["sha256"])
 
 
@@ -190,9 +190,9 @@ def test_production_recovery_revision_is_fail_closed(tmp_path: Path) -> None:
     """最終 Recovery の revision が固定されるまで production の recovery 材料は BLOCK（旧 identity revision を使わない）。"""
     from vtrino_engine.dist import FINAL_RECOVERY_REVISION, pinned_identity
     assert FINAL_RECOVERY_REVISION is None
-    with pytest.raises(BlockError, match="未固定"):
+    with pytest.raises(BlockError, match="not fixed"):
         pinned_identity("recovery")
-    with pytest.raises(BlockError, match="未固定"):
+    with pytest.raises(BlockError, match="not fixed"):
         pinned_identity("router")
     assert pinned_identity("source")[0] == "Qwen/Qwen3.8-Flash-Next-FP8"
 
@@ -259,7 +259,7 @@ def test_parity_blocks_one_bit_difference(tmp_path: Path) -> None:
     config = full_gdn_config()
     out, _plan, sha = build_final(tmp_path, config, DENSE_FP8_COMPONENTS)
     eval_sha = write_eval(out, tmp_path / "eval", flip=LM_HEAD)
-    with pytest.raises(BlockError, match="bit 差"):
+    with pytest.raises(BlockError, match="bit difference"):
         parity_mod.compare(out, dist_manifest_sha256=sha, evaluation=tmp_path / "eval", eval_manifest_sha256=eval_sha)
 
 
@@ -268,10 +268,10 @@ def test_parity_blocks_missing_and_extra_tensors(tmp_path: Path) -> None:
     config = full_gdn_config()
     out, _plan, sha = build_final(tmp_path, config, DENSE_FP8_COMPONENTS)
     eval_sha = write_eval(out, tmp_path / "missing", drop=Z)
-    with pytest.raises(BlockError, match="集合"):
+    with pytest.raises(BlockError, match="tensor sets do not match"):
         parity_mod.compare(out, dist_manifest_sha256=sha, evaluation=tmp_path / "missing", eval_manifest_sha256=eval_sha)
     eval_sha = write_eval(out, tmp_path / "extra", extra=True)
-    with pytest.raises(BlockError, match="集合"):
+    with pytest.raises(BlockError, match="tensor sets do not match"):
         parity_mod.compare(out, dist_manifest_sha256=sha, evaluation=tmp_path / "extra", eval_manifest_sha256=eval_sha)
 
 

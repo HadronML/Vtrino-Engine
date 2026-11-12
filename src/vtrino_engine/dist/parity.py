@@ -53,7 +53,7 @@ def _tensor_map(root: Path, manifest_name: str) -> dict[str, Tensor]:
     for shard in sorted(set(index.values())):
         for name, tensor in read_tensors(safe_path(root, shard)).items():
             if index.get(name) != shard:
-                raise BlockError(f"index と header の不一致: {name}")
+                raise BlockError(f"index and header mismatch: {name}")
             out[name] = tensor
     return out
 
@@ -72,15 +72,15 @@ def compare(dist: Path, *, dist_manifest_sha256: str, evaluation: Path, eval_man
 
     戻り値は照合結果（PASS/BLOCK 相当の status は例外で表す）。ピーク RSS を含む。
     """
-    _pin(dist / manifest_name, dist_manifest_sha256, "配布manifest")
-    _pin(evaluation / "eval-manifest.json", eval_manifest_sha256, "評価manifest")
+    _pin(dist / manifest_name, dist_manifest_sha256, "distribution manifest")
+    _pin(evaluation / "eval-manifest.json", eval_manifest_sha256, "evaluation manifest")
     dist_map = {n: t for n, t in _tensor_map(dist, manifest_name).items() if not outside_evaluation(n)}
     eval_map = {n: t for n, t in _tensor_map(evaluation, "eval-manifest.json").items() if not outside_evaluation(n)}
     # 配布の FP8 scale は復元の入力であり、評価 snapshot の対象 tensor ではない（評価は BF16 の weight だけを持つ）。
     dist_names = {n for n in dist_map if not _is_scale(n, dist_map)}
     eval_names = {n for n in eval_map if not _is_scale(n, eval_map)}
     if dist_names != eval_names:
-        raise BlockError("評価と配布の non-routed tensor 集合が一致しない（欠け・余り）")
+        raise BlockError("evaluation and distribution non-routed tensor sets do not match (missing or extra)")
     fp8_restored = 0
     raw_compared = 0
     for name in sorted(dist_names):
@@ -89,16 +89,16 @@ def compare(dist: Path, *, dist_manifest_sha256: str, evaluation: Path, eval_man
         if tensor.spec.dtype == "F8_E4M3":
             scale = dist_map[name.removesuffix(".weight") + ".weight_scale"]
             if expected.spec != TensorSpec("BF16", tensor.spec.shape):
-                raise BlockError(f"評価 tensor の dtype/shape が FP8 の復元と一致しない: {name}")
+                raise BlockError(f"evaluation tensor dtype/shape does not match the FP8 restoration: {name}")
             actual = _restored_bf16(tensor, scale)
             fp8_restored += 1
         else:
             if expected.spec != tensor.spec:
-                raise BlockError(f"評価と配布の dtype/shape が一致しない: {name}")
+                raise BlockError(f"evaluation and distribution dtype/shape mismatch: {name}")
             actual = tensor.read(0, tensor.spec.size)
             raw_compared += 1
         if actual != expected.read(0, expected.spec.size):
-            raise BlockError(f"評価値と配布の復元値が一致しない（bit 差）: {name}")
+            raise BlockError(f"evaluation value and distribution restored value differ (bit difference): {name}")
     return {"status": "PASS", "tensors_compared": len(dist_names), "fp8_restored": fp8_restored,
             "raw_compared": raw_compared, "peak_rss_bytes": _peak_rss_bytes(),
             "dist_manifest_sha256": dist_manifest_sha256, "eval_manifest_sha256": eval_manifest_sha256,
@@ -108,6 +108,6 @@ def compare(dist: Path, *, dist_manifest_sha256: str, evaluation: Path, eval_man
 def _pin(path: Path, expected: str, label: str) -> None:
     """外部に保持した SHA と一致する file だけを受理する。"""
     if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected):
-        raise BlockError(f"{label} の外部 SHA が不正")
+        raise BlockError(f"{label} external SHA is invalid")
     if file_pin(path)["sha256"] != expected:
-        raise BlockError(f"{label} の外部 SHA 不一致")
+        raise BlockError(f"{label} external SHA mismatch")

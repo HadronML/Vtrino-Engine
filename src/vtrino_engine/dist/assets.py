@@ -25,16 +25,16 @@ def derive_generation_config(source: dict[str, Any]) -> dict[str, Any]:
     """
     presence = Sampling().presence
     if "presence_penalty" in source and source["presence_penalty"] != presence:
-        raise BlockError("元 generation_config の presence_penalty が engine 既定と異なる")
+        raise BlockError("original generation_config presence_penalty differs from the engine default")
     return {**source, "presence_penalty": presence}
 
 
 def check_chat_template(path: Path, *, bundled: Path = BUNDLED_CHAT_TEMPLATE) -> None:
     """配布 chat template が engine 同梱版と byte 一致することを検査する（ずれは BLOCK）。"""
     if not path.is_file() or not bundled.is_file():
-        raise BlockError("chat template の比較元が無い")
+        raise BlockError("no chat template to compare against")
     if hashlib.sha256(path.read_bytes()).hexdigest() != hashlib.sha256(bundled.read_bytes()).hexdigest():
-        raise BlockError("配布 chat_template が engine 同梱版と一致しない")
+        raise BlockError("distribution chat_template does not match the engine-bundled version")
 
 
 def verify_default_system(template: str) -> None:
@@ -44,7 +44,7 @@ def verify_default_system(template: str) -> None:
     chat = ChatTemplate(template)
     unset = chat.render([{"role": "user", "content": "hi"}], None, {})
     if DEFAULT_SYSTEM not in unset:
-        raise BlockError("system 未指定時に既定 system prompt が入らない")
+        raise BlockError("default system prompt is not applied when system is unspecified")
     given = chat.render([{"role": "system", "content": "custom sys"}, {"role": "user", "content": "hi"}], None, {})
     if DEFAULT_SYSTEM in given or "custom sys" not in given:
-        raise BlockError("system 指定時に既定 system prompt が入る、または指定値が入らない")
+        raise BlockError("default system prompt is applied when system is specified, or the specified value is not applied")

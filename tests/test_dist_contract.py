@@ -73,7 +73,7 @@ def test_gdn_qkv_fp8_with_dense_variant_resolves_fusion() -> None:
 def test_gdn_qkv_fp8_without_variant_blocks_fusion_mix() -> None:
     """変種を外して in_proj_z だけ BF16 に残すと、融合 group の dtype 混在として BLOCK する。"""
     config = gdn_config()
-    with pytest.raises(BlockError, match="dtype 混在"):
+    with pytest.raises(BlockError, match="mixed dtypes"):
         require_runtime(config, ())
 
 
@@ -84,7 +84,7 @@ def test_fused_dtype_mix_blocks() -> None:
     good = {n: TensorSpec("BF16", (4, 4)) for g in _fused_groups(config) for n in g}
     check_fused_groups(good, config)
     broken = {**good, qkv: TensorSpec("F8_E4M3", (4, 4))}
-    with pytest.raises(BlockError, match="dtype 混在"):
+    with pytest.raises(BlockError, match="mixed dtypes"):
         check_fused_groups(broken, config)
 
 

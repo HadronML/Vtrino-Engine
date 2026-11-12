@@ -35,10 +35,10 @@ class QdqSlot:
 def decode_e4m3(codes: np.ndarray) -> np.ndarray:
     """E4M3FN の byte を FP32 へ復号する（NaN encoding は BLOCK）。正本 `phase0.e4m3_decode` と同式。"""
     if codes.dtype != np.uint8:
-        raise BlockError("E4M3 storage は uint8 が必要")
+        raise BlockError("E4M3 storage must be uint8")
     mag = codes & np.uint8(127)
     if np.any(mag == 127):
-        raise BlockError("E4M3 NaN encoding を拒否")
+        raise BlockError("E4M3 NaN encoding rejected")
     exp = (mag >> np.uint8(3)).astype(np.int32)
     frac = (mag & np.uint8(7)).astype(np.float32)
     normal = (np.float32(1) + frac / np.float32(8)) * np.exp2(exp - 7).astype(np.float32)
@@ -50,7 +50,7 @@ def scale_to_f32(scale_bits: np.ndarray) -> np.ndarray:
     """BF16 bit（uint16）を FP32 へ厳密に拡張し、有限の正数だけを受理する。"""
     value = (scale_bits.astype(np.uint32) << np.uint32(16)).view(np.float32)
     if not np.isfinite(value).all() or np.any(value <= 0):
-        raise BlockError("FP8 block scale は有限の正数が必要")
+        raise BlockError("FP8 block scale must be a finite positive number")
     return value
 
 
@@ -60,11 +60,11 @@ def exact_bf16_bits(value: np.ndarray) -> np.ndarray:
     正本 `exact_bf16` と同じく、RNE で丸めた値とのビット一致を要求する。丸めが入れば BLOCK。
     """
     if not np.isfinite(value).all():
-        raise BlockError("FP8 QDQ 値が非有限")
+        raise BlockError("FP8 QDQ value is non-finite")
     bits = np.ascontiguousarray(value, dtype=np.float32).view(np.uint32)
     rounded = (bits + (np.uint32(0x7FFF) + ((bits >> np.uint32(16)) & np.uint32(1)))) & np.uint32(0xFFFF0000)
     if not np.array_equal(bits, rounded):
-        raise BlockError("FP8 QDQ が BF16 で厳密に表現できない（丸めが必要）")
+        raise BlockError("FP8 QDQ cannot be represented exactly in BF16 (rounding required)")
     return (bits >> np.uint32(16)).astype(np.uint16)
 
 
@@ -74,10 +74,10 @@ def scale_bits_exact(scale: Tensor) -> np.ndarray:
     低位16bit が1つでも立つ（BF16 で丸めが入る）scale は BLOCK する。配布・照合の両方で同じ検査を使う。
     """
     if scale.spec.dtype != "F32" or len(scale.spec.shape) != 4 or scale.spec.shape[1] != 1 or scale.spec.shape[3] != 1:
-        raise BlockError("FP8 scale は F32 の [a,1,b,1] が必要")
+        raise BlockError("FP8 scale must be F32 with shape [a,1,b,1]")
     raw = np.frombuffer(scale.read(0, scale.spec.size), "<u4").astype(np.uint32)
     if np.any(raw & np.uint32(0xFFFF)):
-        raise BlockError("FP8 scale が BF16 で厳密に表せない（丸めが必要）")
+        raise BlockError("FP8 scale cannot be represented exactly in BF16 (rounding required)")
     a, _, b, _ = scale.spec.shape
     return (raw >> np.uint32(16)).astype("<u2").reshape(a, b)
 
@@ -88,11 +88,11 @@ def qdq_bf16_bits(codes: np.ndarray, scale_bits: np.ndarray) -> np.ndarray:
     128行の帯ごとに計算し、FP32 の一時配列を帯の大きさに抑える（全行列を FP32 展開しない）。
     """
     if codes.ndim != 2 or codes.dtype != np.uint8 or scale_bits.dtype != np.uint16:
-        raise BlockError("FP8 code/BF16 scale の shape/dtype が不正")
+        raise BlockError("invalid shape/dtype for FP8 code/BF16 scale")
     rows, cols = codes.shape
     scales = scale_to_f32(scale_bits)
     if scales.shape != ((rows + BLOCK - 1) // BLOCK, (cols + BLOCK - 1) // BLOCK):
-        raise BlockError("FP8 block scale の shape が重みと一致しない")
+        raise BlockError("FP8 block scale shape does not match the weight")
     out = np.empty((rows, cols), np.uint16)
     for r0 in range(0, rows, BLOCK):
         r1 = min(r0 + BLOCK, rows)
@@ -110,9 +110,9 @@ def qdq_bf16_tensor(codes: Tensor, scales: Tensor, *, shape: tuple[int, int], sl
     """
     rows, cols = shape
     if codes.spec != TensorSpec("F8_E4M3", (rows, cols)) or scales.spec.dtype != "BF16":
-        raise BlockError("QDQ 入力の dtype/shape が不正")
+        raise BlockError("invalid QDQ input dtype/shape")
     if scales.spec.shape != ((rows + BLOCK - 1) // BLOCK, (cols + BLOCK - 1) // BLOCK):
-        raise BlockError("QDQ scale の shape が重みと一致しない")
+        raise BlockError("QDQ scale shape does not match the weight")
     spec = TensorSpec("BF16", (rows, cols))
 
     def produce() -> bytes:

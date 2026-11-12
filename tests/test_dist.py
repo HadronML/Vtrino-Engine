@@ -162,7 +162,7 @@ def test_partial_resume_and_tamper(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert all(p.stat().st_mtime_ns == time for p, time in completed.items())
     first = next(iter(completed))
     first.write_bytes(first.read_bytes()[:-1])
-    with pytest.raises(BlockError, match="完了"):
+    with pytest.raises(BlockError, match="completed file SHA mismatch"):
         build(plan, expected_sha256=digest, output=out)
 
 

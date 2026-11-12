@@ -102,5 +102,5 @@ def test_tampered_gdn_qkv_is_blocked(tmp_path: Path) -> None:
     manifest = read_json(out / "vtrino-manifest.json")
     manifest["files"]["non-routed/layer-000.safetensors"] = file_pin(target)
     (out / "vtrino-manifest.json").write_bytes(json_bytes(manifest))
-    with pytest.raises(BlockError, match="外部manifest SHA"):
+    with pytest.raises(BlockError, match="external manifest SHA"):
         verify(out, manifest_sha256=pinned)

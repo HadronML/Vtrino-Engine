@@ -18,11 +18,11 @@ from vtrino_engine.errors import BlockError
 
 def main() -> int:
     """照合結果を JSON で出す。不一致・外部 SHA 不一致は非0で返す。"""
-    parser = argparse.ArgumentParser(description="配布物と評価 snapshot の non-routed を CPU で bit 比較する")
-    parser.add_argument("dist", type=Path, help="配布ディレクトリ")
-    parser.add_argument("--dist-manifest-sha256", required=True, help="独立に保持した配布 manifest の SHA256")
-    parser.add_argument("--evaluation", type=Path, required=True, help="評価 snapshot ディレクトリ")
-    parser.add_argument("--eval-manifest-sha256", required=True, help="独立に保持した評価 manifest の SHA256")
+    parser = argparse.ArgumentParser(description="Bit-compare the non-routed tensors of the distribution and the evaluation snapshot on CPU")
+    parser.add_argument("dist", type=Path, help="distribution directory")
+    parser.add_argument("--dist-manifest-sha256", required=True, help="SHA256 of the independently held distribution manifest")
+    parser.add_argument("--evaluation", type=Path, required=True, help="evaluation snapshot directory")
+    parser.add_argument("--eval-manifest-sha256", required=True, help="SHA256 of the independently held evaluation manifest")
     args = parser.parse_args()
     try:
         from vtrino_engine.dist.parity import compare
@@ -31,7 +31,7 @@ def main() -> int:
         sys.stdout.buffer.write(json_bytes(result))
         return 0
     except (BlockError, ValueError, OSError, KeyError, TypeError) as exc:
-        print(f"BLOCK 配布照合: {exc}", file=sys.stderr)
+        print(f"BLOCK distribution comparison: {exc}", file=sys.stderr)
         return 2
 
 

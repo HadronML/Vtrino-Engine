@@ -67,7 +67,7 @@ def pinned_identity(role: str) -> tuple[str, str]:
     """production の固定来歴を返す。revision が未確定の role は BLOCK（黙って古い値を使わない）。"""
     repo, revision = PINS[role]
     if revision is None:
-        raise BlockError(f"固定材料revisionが未固定（BLOCK）: {role}")
+        raise BlockError(f"BLOCK pinned material revision not fixed: {role}")
     return repo, revision
 
 
@@ -114,22 +114,22 @@ class BuildPlan(StrictModel):
 def _plan(path: Path, expected_sha256: str) -> BuildPlan:
     """plan自身を外部SHAへ束縛し、productionの固定来歴と全成分の要求も検査する。"""
     if re.fullmatch("[0-9a-f]{64}", expected_sha256) is None or file_pin(path)["sha256"] != expected_sha256:
-        raise BlockError("外部plan SHA不一致")
+        raise BlockError("external plan SHA mismatch")
     plan = BuildPlan.model_validate(read_json(path))
     plan.components()
     if set(plan.materials) != ROLES:
-        raise BlockError("材料roleの欠け・余り")
+        raise BlockError("missing or extra material roles")
     if plan.origin == "production":
         if set(plan.dense_fp8_components) != set(DENSE_FP8_COMPONENTS):
-            raise BlockError("production の dense FP8 は全3成分（lm_head・in_proj_z・hc_low_rank）が必要")
+            raise BlockError("production dense FP8 requires all three components (lm_head, in_proj_z, hc_low_rank)")
         for role in PINS:
             repo, revision = pinned_identity(role)
             m = plan.materials[role]
             if (m.repo_id, m.revision) != (repo, revision):
-                raise BlockError(f"固定材料revision不一致: {role}")
+                raise BlockError(f"pinned material revision mismatch: {role}")
     for m in plan.materials.values():
         if not m.files or len(m.files) > 4096:
-            raise BlockError("材料file allowlist上限/欠測")
+            raise BlockError("material file allowlist limit exceeded or file missing")
         for name in m.files:
             safe_path(Path(m.root), name)
     return plan
@@ -148,10 +148,10 @@ def _verify_inputs(plan: BuildPlan) -> None:
             path = safe_path(Path(material.root), name)
             before = path.stat()
             if file_pin(path) != pin.model_dump():
-                raise BlockError(f"材料SHA/size不一致: {role}/{name}")
+                raise BlockError(f"material SHA/size mismatch: {role}/{name}")
             after = path.stat()
             if _stamp(before) != _stamp(after):
-                raise BlockError("材料SHA検査中にfileが変更された")
+                raise BlockError("material file changed during SHA check")
             material._identities[name] = _stamp(after)
 
 
@@ -159,10 +159,10 @@ def _path(plan: BuildPlan, role: str, name: str) -> Path:
     """allowlistに存在する公開fileだけを参照する。"""
     m = plan.materials[role]
     if name not in m.files:
-        raise BlockError(f"材料file欠測: {role}/{name}")
+        raise BlockError(f"material file missing: {role}/{name}")
     path = safe_path(Path(m.root), name)
     if name in m._identities and _stamp(path.stat()) != m._identities[name]:
-        raise BlockError("SHA検査後に材料fileが変更された")
+        raise BlockError("material file changed after SHA check")
     return path
 
 
@@ -171,42 +171,42 @@ def _read_set(plan: BuildPlan, role: str, expected: dict[str, TensorSpec], *, su
     m = plan.materials[role]
     index_names = [n for n in m.files if n.endswith("safetensors.index.json")]
     if len(index_names) != 1:
-        raise BlockError(f"材料indexは1つ必要: {role}")
+        raise BlockError(f"exactly one material index is required: {role}")
     index = read_json(_path(plan, role, index_names[0]))
     weight_map = index.get("weight_map")
     if not isinstance(weight_map, dict) or any(not isinstance(v, str) for v in weight_map.values()):
-        raise BlockError("材料index weight_map不正")
+        raise BlockError("invalid material index weight_map")
     out: dict[str, Tensor] = {}
     mapping: dict[str, str] = {}
     for name in sorted(n for n in m.files if n.endswith(".safetensors")):
         for key, tensor in read_tensors(_path(plan, role, name), expected_identity=m._identities[name]).items():
             if key in mapping or weight_map.get(key) != name:
-                raise BlockError("材料tensorの重複/index不一致")
+                raise BlockError("duplicate material tensor or index mismatch")
             mapping[key] = name
             if key not in expected:
                 # full source indexに明示されるscope外だけを許可。未知text tensorは不可。
                 if subset and key.startswith(("mtp.", "model.visual.")):
                     continue
-                raise BlockError(f"材料parameter余剰: {key}")
+                raise BlockError(f"extra material parameter: {key}")
             if tensor.spec != expected[key]:
-                raise BlockError(f"材料parameter shape/dtype不一致: {key}")
+                raise BlockError(f"material parameter shape/dtype mismatch: {key}")
             out[key] = tensor
     wanted_map = {n:f for n,f in weight_map.items() if f in m.files and f.endswith(".safetensors")}
     if mapping != wanted_map:
-        raise BlockError("材料indexと全headerのcoverage不一致")
+        raise BlockError("material index and full-header coverage mismatch")
     if not subset and set(out) != set(expected):
-        raise BlockError(f"材料parameter欠け・余り: {role}")
+        raise BlockError(f"missing or extra material parameters: {role}")
     if not subset and set(weight_map) != set(expected):
-        raise BlockError(f"材料index parameter欠け・余り: {role}")
+        raise BlockError(f"missing or extra material index parameters: {role}")
     if not subset and index.get("metadata", {}).get("total_size") != sum(s.size for s in expected.values()):
-        raise BlockError("材料index total_size不一致")
+        raise BlockError("material index total_size mismatch")
     return out
 
 
 def _check_specs(tensors: dict[str, Tensor], expected: dict[str, TensorSpec]) -> None:
     """入力/outputどちらも名前だけでなくshape/dtypeをexact照合する。"""
     if {n:t.spec for n,t in tensors.items()} != expected:
-        raise BlockError("parameter集合/shape/dtypeの欠け・余り・不一致")
+        raise BlockError("parameter set, shape, or dtype missing, extra, or mismatched")
 
 
 def _gate_up(tensors: dict[str, Tensor]) -> None:
@@ -216,11 +216,11 @@ def _gate_up(tensors: dict[str, Tensor]) -> None:
             other = tensors[name.removesuffix("gate_proj.weight_scale_2") + "up_proj.weight_scale_2"]
             value = t.read(0, 4)
             if value != other.read(0, 4) or not np.isfinite(struct.unpack("<f", value)[0]) or struct.unpack("<f", value)[0] <= 0:
-                raise BlockError("NVFP4 gate/up global scale不一致/非有限/非正")
+                raise BlockError("NVFP4 gate/up global scale mismatch, non-finite, or non-positive")
         elif ".mlp.experts." in name and name.endswith(".down_proj.weight_scale_2"):
             value = struct.unpack("<f", t.read(0, 4))[0]
             if not np.isfinite(value) or value <= 0:
-                raise BlockError("NVFP4 down global scale非有限/非正")
+                raise BlockError("NVFP4 down global scale non-finite or non-positive")
 
 
 def _hash_arrays(tensors: dict[str, Tensor], config: dict[str, Any]) -> None:
@@ -230,7 +230,7 @@ def _hash_arrays(tensors: dict[str, Tensor], config: dict[str, Any]) -> None:
     for suffix, values in (("ngram_heads_vocab_sizes", sizes), ("ngram_heads_offsets", offsets)):
         t = tensors[key+suffix]
         if t.read(0, t.spec.size) != struct.pack("<" + "q"*len(values), *values):
-            raise BlockError("PLE hash array値がconfig由来の行番地と不一致")
+            raise BlockError("PLE hash array values do not match the row addresses derived from config")
 
 
 def layout(config: dict[str, Any], components: tuple[str, ...] = ()) -> dict[str, dict[str, TensorSpec]]:
@@ -272,14 +272,14 @@ def expert_offsets(config: dict[str, Any], tensors: dict[str, dict[str, Tensor]]
             pre = f"model.language_model.layers.{layer}.mlp.experts.{expert}."
             selected = [(n,r) for n,r in rows.items() if n.startswith(pre)]
             if len(selected) != 9:
-                raise BlockError("expertごと9tensorのcoverage不一致")
+                raise BlockError("per-expert 9-tensor coverage mismatch")
             ordered = sorted(selected, key=lambda row: row[1].file_offset)
             begin = ordered[0][1].file_offset
             cursor = begin
             entries = []
             for name, tensor in ordered:
                 if tensor.file_offset != cursor:
-                    raise BlockError("expertのtensorが連続していない")
+                    raise BlockError("expert tensors are not contiguous")
                 entries.append({"name": name, "offset": cursor, "size": tensor.spec.size,
                                 "dtype": tensor.spec.dtype, "shape": list(tensor.spec.shape)})
                 cursor += tensor.spec.size
@@ -293,36 +293,36 @@ def _router_parts(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: 
     rc = read_json(_path(plan, "router", "router_config.json"))
     if (rc.get("schema_version") != "vtrino.train.gb2-combined-router.v1"
             or rc.get("family") != {"prefill": "P1s", "decode": "D1H"} or rc.get("budget") != plan.budget):
-        raise BlockError("最終combined routerのfamily/budget/schema不一致")
+        raise BlockError("final combined router family/budget/schema mismatch")
     data = read_tensors(_path(plan, "router", "model.safetensors"),
                         expected_identity=plan.materials["router"]._identities["model.safetensors"])
     if sum(t.spec.size for t in data.values()) > max_router_bytes:
-        raise BlockError("router読込payload上限超過")
+        raise BlockError("router load payload limit exceeded")
     out: dict[str, dict[str, Tensor]] = {}
     configs: dict[str, Any] = {}
     t = text(config)
     for phase, family, names in (("prefill", "P1s", {"trunk", "head", "bias", "base"}), ("decode", "D1H", {"prior", "weights"})):
         values = {n.removeprefix(phase+"."):v for n,v in data.items() if n.startswith(phase+".")}
         if set(values) != names:
-            raise BlockError("combined router tensor欠け/余り")
+            raise BlockError("combined router tensors missing or extra")
         cfg = rc.get("config", {}).get(phase+"_config")
         if (not isinstance(cfg, dict) or cfg.get("router") != "PromptRouter-"+family
                 or cfg.get("layers") != t["num_hidden_layers"] or cfg.get("experts") != t["num_experts"]):
-            raise BlockError("combined router configがmodelと不一致")
+            raise BlockError("combined router config does not match the model")
         configs[f"prouter/{family}/config.json"] = {**cfg, "budget": plan.budget}
         out[f"prouter/{family}/model.safetensors"] = values
     if len(data) != 6:
-        raise BlockError("combined router余剰tensor")
+        raise BlockError("extra combined router tensor")
     if plan.origin == "production":
         if not isinstance(rc.get("parameter_digest"), str):
-            raise BlockError("combined router parameter digest欠測")
+            raise BlockError("combined router parameter digest missing")
         digests = {}
         for phase, family in (("prefill", "P1s"), ("decode", "D1H")):
             digest = hashlib.sha256()
             for name, tensor in sorted(out[f"prouter/{family}/model.safetensors"].items()):
                 dtype = {"F32": "torch.float32", "F64": "torch.float64"}.get(tensor.spec.dtype)
                 if dtype is None:
-                    raise BlockError("router dtype不正")
+                    raise BlockError("invalid router dtype")
                 digest.update(repr((name, dtype, tensor.spec.shape)).encode())
                 for start in range(0, tensor.spec.size, CHUNK):
                     digest.update(tensor.read(start, min(CHUNK, tensor.spec.size-start)))
@@ -330,7 +330,7 @@ def _router_parts(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: 
         # 学習側combined-routerだけは空白付きJSONをdigestに使う。
         import json
         if hashlib.sha256(json.dumps(digests, sort_keys=True, allow_nan=False).encode()).hexdigest() != rc["parameter_digest"]:
-            raise BlockError("combined router parameter digest不一致")
+            raise BlockError("combined router parameter digest mismatch")
     return out, configs
 
 
@@ -346,7 +346,7 @@ def _prepare(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: int) 
     source = _read_set(plan, "source", source_specs(config), subset=True)
     needed = {n for n in source_specs(config) if ".ngram" in n}
     if not needed <= source.keys():
-        raise BlockError("source N-gram shard/hash array欠測")
+        raise BlockError("source N-gram shard/hash array missing")
     _hash_arrays(source, config)
     tensors: dict[str, Tensor] = dict(routed)
     for name, tensor in recovery.items():
@@ -392,12 +392,12 @@ class Writer:
             self.state = read_json(self.state_path)
             if (set(self.state) != {"schema_version", "plan_sha256", "files"} or self.state["schema_version"] != 1
                     or self.state["plan_sha256"] != plan_sha256 or not isinstance(self.state["files"], dict)):
-                raise BlockError("再開state/plan binding不一致")
+                raise BlockError("resume state/plan binding mismatch")
             for name, pin in self.state["files"].items():
                 if file_pin(safe_path(self.output, name)) != pin:
-                    raise BlockError("完了fileのSHA不一致。上書きしない")
+                    raise BlockError("completed file SHA mismatch; not overwritten")
         elif self.output.exists() and any(self.output.iterdir()):
-            raise BlockError("stateのない非空出力先へは書かない")
+            raise BlockError("do not write to a non-empty output without state")
         self.output.mkdir(parents=True, exist_ok=True)
         _atomic_json(self.state_path, self.state)
 
@@ -415,7 +415,7 @@ class Writer:
         if path.exists():
             # rename直後・完了印前のcrashでも、生成結果とexact一致なら採用可能。
             if file_pin(path) != pin:
-                raise BlockError("未記録の既存出力fileが生成値と不一致")
+                raise BlockError("existing unrecorded output file does not match the generated value")
             temp.unlink()
         else:
             os.replace(temp, path)
@@ -455,7 +455,7 @@ def check_generation_config(value: Any) -> None:
     s = Sampling()
     wanted = {"temperature": s.temperature, "top_p": s.top_p, "top_k": s.top_k, "presence_penalty": s.presence}
     if not isinstance(value, dict) or any(value.get(k) != v for k, v in wanted.items()):
-        raise BlockError("配布generation_configの既定samplingがengine既定と不一致")
+        raise BlockError("distribution generation_config default sampling does not match engine defaults")
 
 
 def _produce_asset(path: Path, *, source: Path, buffer_bytes: int) -> None:
@@ -475,11 +475,11 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
           max_router_bytes: int = 256 * 2**20) -> dict[str, Any]:
     """全材料を検査し、上限付きbufferで変換して最終manifestまで検証する。"""
     if not 1 <= buffer_bytes <= 64*CHUNK or not 1 <= max_router_bytes <= 512*CHUNK:
-        raise BlockError("buffer/router payload上限が不正")
+        raise BlockError("invalid buffer/router payload limit")
     plan = _plan(plan_path, expected_sha256)
     config_path = _path(plan, "source", "config.json")
     if file_pin(config_path) != plan.materials["source"].files["config.json"].model_dump():
-        raise BlockError("材料config SHA/size不一致")
+        raise BlockError("material config SHA/size mismatch")
     config = read_json(config_path)
     comps = plan.components()
     require_runtime(config, comps)  # 実RecoveryはここでBLOCK。巨大payloadをまだ読まない。
@@ -487,17 +487,17 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
         source_root = Path(material.root).absolute()
         destination = output.absolute()
         if destination == source_root or source_root in destination.parents or destination in source_root.parents:
-            raise BlockError("入力材料と出力先は別treeが必要")
+            raise BlockError("input materials and output must be in separate trees")
     _verify_inputs(plan)
     if set(plan.materials["assets"].files) != ASSETS:
-        raise BlockError("配布assetの欠け・余り")
+        raise BlockError("distribution assets missing or extra")
     if plan.origin == "production":
         check_generation_config(read_json(_path(plan, "assets", "generation_config.json")))
         check_chat_template(_path(plan, "assets", "chat_template.jinja"))
     t = text(config)
     minimum_k = max(10, t["num_experts_per_tok"]) if plan.origin == "production" else t["num_experts_per_tok"]
     if not t["num_hidden_layers"] * minimum_k <= plan.budget <= t["num_hidden_layers"] * t["num_experts"]:
-        raise BlockError("配布budgetが範囲外")
+        raise BlockError("distribution budget out of range")
     tensors, routers, router_configs = _prepare(plan, config, max_router_bytes=max_router_bytes)
     artifact = read_json(_path(plan, "calibration", "k-calibration.json"))
     kv_policy = validate_calibration(artifact, config, production=plan.origin == "production")
@@ -536,9 +536,9 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
                 "plan_sha256": expected_sha256, "budget": plan.budget, "dense_fp8_components": list(comps),
                 "materials": {role:{"repo_id":m.repo_id, "revision":m.revision,
                                     "files":{n:p.model_dump() for n,p in m.files.items()}} for role,m in plan.materials.items()},
-                "transformations": ["NVFP4の再量子化なし", "N-gramの数値shard順連結", "BF16 scaleのF32厳密拡張（値不変）",
-                                    "dense scaleのModelOpt名/4D化", "最終combined routerのfamily分割",
-                                    "FP8 code（publication と同じ）をそのまま保存（評価 snapshot の BF16 QDQ 値と bit 一致）"],
+                "transformations": ["no NVFP4 requantization", "N-gram numeric shard-order concatenation", "exact F32 expansion of BF16 scale (value unchanged)",
+                                    "dense scale ModelOpt naming / 4D reshape", "final combined router family split",
+                                    "FP8 codes stored as-is (same as publication; bit-identical to the BF16 QDQ values of the evaluation snapshot)"],
                 "precision_changes": precision_changes(config, comps),
                 "files": {n:p for n,p in writer.state["files"].items() if n != "vtrino-manifest.json"}}
     writer.document("vtrino-manifest.json", manifest)
@@ -556,56 +556,56 @@ def _file_names(root: Path) -> set[str]:
         if path.is_file():
             out.add(name)
         elif not path.is_dir():
-            raise BlockError("配布treeに特殊fileがある")
+            raise BlockError("distribution tree contains special files")
     return out
 
 
 def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**20) -> dict[str, Any]:
     """全SHA・独立期待集合・offset・A/C loader・K校正を検査する。"""
     if not 1 <= max_router_bytes <= 512*CHUNK:
-        raise BlockError("router読込payload上限は1B〜512MiBが必要")
+        raise BlockError("router load payload limit must be 1B to 512MiB")
     if re.fullmatch("[0-9a-f]{64}", manifest_sha256) is None:
-        raise BlockError("外部manifest SHAが必要")
+        raise BlockError("external manifest SHA is required")
     if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
-        raise BlockError("外部manifest SHA不一致")
+        raise BlockError("external manifest SHA mismatch")
     manifest = read_json(safe_path(root, "vtrino-manifest.json"))
     if (set(manifest) != {"schema_version", "format", "origin", "plan_sha256", "budget", "dense_fp8_components", "materials",
                           "transformations", "precision_changes", "files"}
             or manifest["schema_version"] != 1 or manifest["format"] != FORMAT or manifest["origin"] not in ("toy", "production")):
-        raise BlockError("配布manifest schema不一致")
+        raise BlockError("distribution manifest schema mismatch")
     comps = normalize_components(manifest["dense_fp8_components"])
     files = manifest["files"]
     if not isinstance(files, dict) or _file_names(root) != set(files) | {"vtrino-manifest.json"}:
-        raise BlockError("配布treeにfileの欠け/余り")
+        raise BlockError("distribution tree has missing or extra files")
     for name, pin in files.items():
         if file_pin(safe_path(root, name)) != Pin.model_validate(pin).model_dump():
-            raise BlockError(f"配布file SHA/size不一致: {name}")
+            raise BlockError(f"distribution file SHA/size mismatch: {name}")
     config = read_json(safe_path(root, "provenance/source-config.json"))
     require_runtime(config, comps)
     if manifest["precision_changes"] != precision_changes(config, comps):
-        raise BlockError("manifestの精度変更記録が期待値と不一致")
+        raise BlockError("manifest precision-change record does not match the expected value")
     if read_json(safe_path(root, "config.json")) != runtime_config(config, comps):
-        raise BlockError("標準vLLM configと独立生成値が不一致")
+        raise BlockError("standard vLLM config does not match the independently generated values")
     groups = layout(config, comps)
     wanted_files = (set(groups) | ASSETS | {"prouter/P1s/model.safetensors", "prouter/P1s/config.json",
         "prouter/D1H/model.safetensors", "prouter/D1H/config.json", "model.safetensors.index.json", "config.json",
         "vtrino_config.json", "provenance/source-config.json", "routed/expert-offsets.json", "ngram/ngram-manifest.json",
         "kv/k-calibration.json", "kv/kv-policy.json", "kv/k-scales.safetensors"})
     if set(files) != wanted_files:
-        raise BlockError("配布layoutにfileの欠け/余り")
+        raise BlockError("distribution layout has missing or extra files")
     materials = manifest["materials"]
     if not isinstance(materials, dict) or set(materials) != ROLES:
-        raise BlockError("manifest材料role不一致")
+        raise BlockError("manifest material role mismatch")
     for role, m in materials.items():
         Material.model_validate({**m, "root": "/not-used"})
         if manifest["origin"] == "production" and role in PINS and (m["repo_id"], m["revision"]) != pinned_identity(role):
-            raise BlockError("配布材料revision不一致")
+            raise BlockError("distribution material revision mismatch")
     # 保存configのhashはsourceそのものではなくcanonical化済み。canonical値をsource pinに偽装しない。
     index = read_json(safe_path(root, "model.safetensors.index.json"))
     expected_index = {"metadata": {"total_size": sum(s.size for specs in groups.values() for s in specs.values())},
                       "weight_map": {n:f for f,specs in groups.items() for n in specs}}
     if index != expected_index:
-        raise BlockError("indexがvLLM/config由来の全parameter集合と不一致")
+        raise BlockError("index does not match the full parameter set derived from vLLM/config")
     tensors = {}
     combined = {}
     for name, specs in groups.items():
@@ -622,18 +622,18 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
                 and len(tensor.spec.shape) == 4:
             scale_bits_exact(tensor)
     if read_json(safe_path(root, "routed/expert-offsets.json")) != expert_offsets(config, tensors):
-        raise BlockError("expert offset表が実headerと不一致")
+        raise BlockError("expert offset table does not match the actual header")
     key, ngram_rows, width, _ = ngram_geometry(config)
     ngram_manifest = read_json(safe_path(root, "ngram/ngram-manifest.json"))
     if (ngram_manifest.get("weight_key"), ngram_manifest.get("rows"), ngram_manifest.get("width")) != (key, ngram_rows, width):
-        raise BlockError("N-gram geometry/config不一致")
+        raise BlockError("N-gram geometry/config mismatch")
     with MmapTable(safe_path(root, "ngram/ngram-manifest.json"), cache_bytes=0, max_lookup_rows=1):
         pass
     for family, loader in (("P1s", load_hf_p1s), ("D1H", load_hf_d1h)):
         router = safe_path(root, f"prouter/{family}/model.safetensors")
         spec = read_tensors(router)
         if sum(t.spec.size for t in spec.values()) > max_router_bytes:
-            raise BlockError("router読込payload上限超過")
+            raise BlockError("router load payload limit exceeded")
         dims = {"expected_layers": text(config)["num_hidden_layers"], "expected_experts": text(config)["num_experts"]}
         if family == "P1s" and manifest["origin"] != "production":
             # toy は読込形の検査だけ（推論の hash 固定値 16384 は production で必ず要求する）。
@@ -645,21 +645,21 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
                 values = np.frombuffer(tensor.read(offset, min(CHUNK, tensor.spec.size-offset)),
                                        dtype="<f4" if tensor.spec.dtype == "F32" else "<f8")
                 if not np.isfinite(values).all():
-                    raise BlockError("routerに非有限値")
+                    raise BlockError("non-finite value in router")
     artifact = read_json(safe_path(root, "kv/k-calibration.json"))
     policy = validate_calibration(artifact, config, production=manifest["origin"] == "production")
     if read_json(safe_path(root, "kv/kv-policy.json")) != policy:
-        raise BlockError("KV policy不一致")
+        raise BlockError("KV policy mismatch")
     kv = read_tensors(safe_path(root, "kv/k-scales.safetensors"))
     if set(kv) != {f"layers.{layer}.k_scale" for layer, _ in policy["scales"]}:
-        raise BlockError("KV scaleの全層coverage不一致")
+        raise BlockError("KV scale coverage across all layers mismatch")
     for layer, value in policy["scales"]:
         scale = kv[f"layers.{layer}.k_scale"]
         if scale.spec != TensorSpec("F32", (1,)) or scale.read(0, 4) != struct.pack("<f", value):
-            raise BlockError("KV scale byte不一致")
+            raise BlockError("KV scale byte mismatch")
     vc = read_json(safe_path(root, "vtrino_config.json"))
     if vc.get("origin") != manifest["origin"] or vc.get("budget") != manifest["budget"]:
-        raise BlockError("Vtrino配布config不一致")
+        raise BlockError("Vtrino distribution config mismatch")
     return {"status": "toy-verified" if manifest["origin"] == "toy" else "verified-files-runtime-pending",
             "origin": manifest["origin"], "files": len(files)+1, "parameters": len(combined),
             "manifest_sha256": manifest_sha256, "gpu_verified": False}

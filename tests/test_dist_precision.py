@@ -82,7 +82,7 @@ def test_e4m3_decode_matches_canonical_table() -> None:
 
 def test_exact_bf16_rejects_rounding() -> None:
     """BF16 で丸めが必要な値は BLOCK（正本 exact_bf16 と同じ fail-closed）。"""
-    with pytest.raises(BlockError, match="丸め"):
+    with pytest.raises(BlockError, match="rounding"):
         exact_bf16_bits(np.array([1.0 + 2.0**-20], np.float32))
     assert exact_bf16_bits(np.array([1.5, -2.0], np.float32)).tolist() == [0x3FC0, 0xC000]
 
