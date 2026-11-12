@@ -32,6 +32,79 @@ from vtrino_engine.model.pool import TwoPhasePool, full_diff_loader
 from vtrino_engine.routed.shared_slot import SharedStore
 
 GIB = 2**30
+# 処理ごとの計測（`--profile`）の分類。Executor が呼ぶ backend の操作だけを数える（内部の入れ子は外側の操作に含める）。
+_PROFILED = frozenset({"embedding", "hc_expand", "hc_mix", "hc_combine", "hc_mean", "add", "rows", "gdn", "qsa_project",
+                       "kv_append", "qsa_index", "qsa_attention", "ple", "observe", "route", "routed_moe", "shared_expert",
+                       "linear"})
+
+
+def _category(name: str, args: tuple[Any, ...]) -> str:
+    """操作名 → 計測の分類。linear は重みの名前で分ける（lm_head・router・QSA の出力射影）。"""
+    if name == "linear":
+        weight = str(args[2]) if len(args) > 2 else ""
+        if weight.startswith("lm_head"):
+            return "lm_head"
+        if weight.endswith("mlp.gate.weight"):
+            return "routing_gate"
+        if "o_proj" in weight:
+            return "qsa_o_proj"
+        return "linear_other"
+    if name.startswith("hc_") or name == "add":
+        return "hc" if name != "add" else "residual_add"
+    return {"embedding": "embedding", "gdn": "gdn", "qsa_project": "qsa_project", "kv_append": "kv_append",
+            "qsa_index": "qsa_index", "qsa_attention": "qsa_attention", "ple": "ple", "observe": "routing",
+            "route": "routing", "routed_moe": "routed", "shared_expert": "shared", "rows": "rows"}[name]
+
+
+def _sync(value: Any) -> None:
+    """操作の結果を評価して、その操作の時間と作業領域を切り分ける（計測の時だけ使う）。"""
+    if isinstance(value, mx.array):
+        mx.eval(value)
+    elif isinstance(value, (tuple, list)):
+        for v in value:
+            _sync(v)
+    elif hasattr(value, "ids") and hasattr(value, "weights"):
+        _sync(value.ids)
+        _sync(value.weights)
+
+
+class _Profiler:
+    """backend の操作を 1 つずつ時間と作業領域の peak で数える（`--profile`）。
+
+    計測のために操作ごとに評価するので、総時間は計測なしより長い（内訳の比率を見るための道具）。
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.seconds: dict[str, float] = {}
+        self.calls: dict[str, int] = {}
+        self.peak_bytes: dict[str, int] = {}
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        if name not in _PROFILED:
+            return attr
+
+        def timed(*args: Any, **kwargs: Any) -> Any:
+            key = _category(name, args)
+            before = mx.get_active_memory()
+            mx.reset_peak_memory()
+            t0 = time.perf_counter()
+            out = attr(*args, **kwargs)
+            _sync(out)
+            dt = time.perf_counter() - t0
+            self.seconds[key] = self.seconds.get(key, 0.0) + dt
+            self.calls[key] = self.calls.get(key, 0) + 1
+            self.peak_bytes[key] = max(self.peak_bytes.get(key, 0), mx.get_peak_memory() - before)
+            return out
+
+        return timed
+
+    def report(self) -> dict[str, dict[str, float | int]]:
+        """分類ごとの合計秒（小数 3 桁）・呼出し回数・作業領域の最大 GiB（小数 3 桁）。秒の大きい順。"""
+        rows = sorted(self.seconds, key=lambda k: -self.seconds[k])
+        return {k: {"seconds": round(self.seconds[k], 3), "calls": self.calls[k],
+                    "peak_gib": round(self.peak_bytes[k] / GIB, 3)} for k in rows}
 
 
 def probe_geometry(layers: int, experts: int, vocab: int) -> Geometry:
@@ -45,10 +118,11 @@ def probe_geometry(layers: int, experts: int, vocab: int) -> Geometry:
 
 
 def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab: int, seed: int,
-        routed: str = "resident") -> dict[str, object]:
+        routed: str = "resident", profile: bool = False) -> dict[str, object]:
     """合成重みで prefill（chunk ごと）と decode を流し、作業領域の peak を測る。
 
     routed="resident": routed expert を MLX 常駐の置き場へ写す（第3段の経路）。routed="dict": 従来の torch dict から毎回複写。
+    profile=True: 操作ごとの時間と作業領域を `profile` に入れる（操作ごとに評価するので、総時間は計測なしより長い）。
     """
     if routed not in ("resident", "dict"):
         raise ValueError("routed must be resident or dict")
@@ -73,7 +147,9 @@ def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab:
     else:
         experts_view = model.experts
         pool = TwoPhasePool(allowed, lambda _m: allowed, cfg.layers, full_diff_loader, cfg.experts)
-    ex = Executor(backend, cfg, weights, experts_view, pool, model.kv_scale, "probe")
+    prof = _Profiler(backend) if profile else None
+    exec_backend: Any = prof if prof is not None else backend
+    ex = Executor(exec_backend, cfg, weights, experts_view, pool, model.kv_scale, "probe")
     mx.eval(*[v for v in weights.values() if isinstance(v, mx.array)])
     resident0 = mx.get_active_memory()
     tokens = [(i * 7919 + 13) % (cfg.vocab - 1) for i in range(context + decode)]
@@ -97,7 +173,7 @@ def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab:
         decode_peaks.append(mx.get_peak_memory() - before)
         mx.clear_cache()
     decode_s = time.perf_counter() - t1
-    return {
+    report: dict[str, object] = {
         "device": mx.device_info().get("device_name", platform.machine()),
         "mlx": getattr(mx, "__version__", "unknown"),
         "geometry": {"layers": cfg.layers, "hidden": cfg.hidden, "experts": cfg.experts, "vocab": cfg.vocab},
@@ -110,6 +186,9 @@ def run(layers: int, context: int, chunk: int, decode: int, experts: int, vocab:
         "prefill_seconds": round(prefill_s, 1), "decode_seconds": round(decode_s, 1),
         "note": "workspace = peak minus active memory before each forward; measured on the correctness MLX backend",
     }
+    if prof is not None:
+        report["profile"] = prof.report()
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,8 +204,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seed", type=int, default=20261112)
     p.add_argument("--routed", choices=("resident", "dict"), default="resident",
                    help="resident: routed expert kept in MLX (gather_qmm); dict: copy the torch expert per call (previous path)")
+    p.add_argument("--profile", action="store_true",
+                   help="per-operation time and workspace peak (evaluates each op, so total time is larger than without)")
     a = p.parse_args(argv)
-    print(json.dumps(run(a.layers, a.context, a.chunk, a.decode, a.experts, a.vocab, a.seed, a.routed)))
+    print(json.dumps(run(a.layers, a.context, a.chunk, a.decode, a.experts, a.vocab, a.seed, a.routed, a.profile)))
     return 0
 
 
