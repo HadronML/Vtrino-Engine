@@ -91,9 +91,11 @@ def target_hardware(target: str) -> HardwareInfo:
         return HardwareInfo(8_000_000_000, 8_000_000_000, 32_000_000_000, 0, False,
                             "design target NVIDIA RAM 32GB / VRAM 8GB (no hardware detected)", nvme_capacity_known=False)
     if target == "apple-32gb":
-        return HardwareInfo(32_000_000_000, 32_000_000_000, 32_000_000_000, 0, True,
-                            "design target Apple unified 32GB (no hardware detected)", metal_working_set_bytes=24_000_000_000,
-                            nvme_capacity_known=False)
+        # M6 32GiB の実機の値（2026-11-12 担当者の mx.device_info: memory_size 34,359,738,368・recommended 26,800,603,136、
+        # wired_limit_mb 0）。搭載量は GiB で数える（旧値 32e9 bytes は保守的すぎ、実機と合わない）。
+        return HardwareInfo(34_359_738_368, 34_359_738_368, 34_359_738_368, 0, True,
+                            "design target Apple unified 32GiB (values measured on M6; no hardware detected)",
+                            metal_working_set_bytes=26_800_603_136, nvme_capacity_known=False)
     if target == "apple-36gb":
         return HardwareInfo(36_000_000_000, 36_000_000_000, 36_000_000_000, 0, True,
                             "design target Apple unified 36GB (M6 36GB; no hardware detected)", metal_working_set_bytes=27_000_000_000,

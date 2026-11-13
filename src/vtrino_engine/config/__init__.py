@@ -98,6 +98,11 @@ class VtrinoSettings(BaseModel):
         }
         if value.get("pool_resident_all") is True:
             defaults.pop("pool_resident_bytes")  # 全部常駐の時は部分常駐の既定を入れない
+            # 方針 A（Metal の上限はユーザーが sysctl で上げる、2026-11-13 ユーザー決定）の予約:
+            # - workspace: M2 の probe 実測 0.640 GiB（実寸法 hidden・4 層、MLX 第5段 3cec2af）に余裕を足して 0.65 GiB。M6 で測り直す。
+            # - file cache: pool を全部常駐させれば routed を NVMe から読まない（N-gram は別枠で計上済み）ので 0.25 GiB。
+            # - extra: 0（OS の 6 GiB の予約を余裕とみなす）。
+            defaults.update({"workspace_reserve_gib": 0.65, "file_cache_reserve_bytes": 2**28, "extra_reserve_bytes": 0})
         return {**defaults, **value}
 
     @field_validator("tensor_parallel")

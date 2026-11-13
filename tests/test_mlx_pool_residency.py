@@ -110,3 +110,31 @@ def test_serve_mlx_capacity_gate_blocks_before_loading_weights(tmp_path: Path, t
         serve.mlx_capacity_gate(tmp_path, manifest_sha256=pin, detect=lambda **_: _apple(27_000_000_000))
     with pytest.raises(BlockError, match="does not match external pin"):  # pin が違えば config を読む前に止まる
         serve.mlx_capacity_gate(tmp_path, manifest_sha256="0" * 64, detect=lambda **_: _apple(int(26.6 * GiB)))
+
+
+def test_pool_resident_all_uses_measured_reserves_unless_explicit() -> None:
+    """全部常駐の MLX 既定: workspace 0.65 GiB（M2 実測）・file cache 0.25 GiB・extra 0。明示値は変えない。"""
+    s = _settings()
+    assert (s.workspace_reserve_gib, s.file_cache_reserve_bytes, s.extra_reserve_bytes) == (0.65, 2**28, 0)  # type: ignore[attr-defined]
+    s2 = _settings(workspace_reserve_gib=1.0)
+    assert s2.workspace_reserve_gib == 1.0  # type: ignore[attr-defined]
+    partial = load_settings(None, {"backend": "mlx"})
+    assert (partial.workspace_reserve_gib, partial.pool_resident_bytes) == (1.0, 9 * GiB)  # 部分常駐の既定は従来どおり
+
+
+def test_m6_32gib_needs_sysctl_and_fits_after_raising(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """M6 32GiB の実測値（apple-32gb target）: 既定の Metal 上限では BLOCK し sysctl の値を示す。その値へ上げれば容量 PASS。"""
+    from vtrino_engine.check import run
+
+    assert run(["--target", "apple-32gb", "--json"]) != 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["settings"]["pool_resident_all"] is True and out["plan"]["resident_pool_slots"] == 6300
+    reason = out["capacity_block_reason"]
+    assert "iogpu.wired_limit_mb=" in reason and "unified RAM (total)" in reason
+    need = int(reason.split("iogpu.wired_limit_mb=")[1].split()[0])
+    hw = tmp_path / "m6.json"
+    hw.write_text(json.dumps({"gpu_total_bytes": 34_359_738_368, "gpu_free_bytes": 34_359_738_368,
+                              "host_ram_bytes": 34_359_738_368, "nvme_free_bytes": 0, "unified": True,
+                              "device_name": "M6 after sysctl", "metal_working_set_bytes": need * MIB,
+                              "nvme_capacity_known": False}))
+    assert run(["--target", "apple-32gb", "--hardware-json", str(hw), "--json"]) == 0

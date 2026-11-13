@@ -16,7 +16,7 @@ from vtrino_engine.config.memory import compute_plan, require_fits, target_geome
 from vtrino_engine.errors import BlockError
 
 
-@pytest.mark.parametrize("target,backend", [("nvidia-32gb-8gb", "cuda"), ("apple-32gb", "mlx")])
+@pytest.mark.parametrize("target,backend", [("nvidia-32gb-8gb", "cuda")])
 def test_target_cli_needs_neither_device_nor_model(
     target: str, backend: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

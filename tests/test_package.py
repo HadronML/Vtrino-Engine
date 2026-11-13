@@ -42,10 +42,15 @@ def test_real_engine_cli_capacity(target: str) -> None:
     """実entryとmoduleの両方で262Kの理論検査が動き、runtimeはBLOCKする。"""
     for prefix in ([sys.executable, "-m", "vtrino_engine"], [str(Path(sys.executable).parent / "vtrino")]):
         result = subprocess.run([*prefix, "check", "--target", target, "--json"], capture_output=True, text=True, check=False)
-        assert result.returncode == 0, result.stdout + result.stderr
         out = json.loads(result.stdout)
-        assert out["settings"]["max_total_tokens"] == 262144
-        assert out["capacity_status"] == "PASS" and out["runtime_status"] == "BLOCK"
+        assert out["settings"]["max_total_tokens"] == 262144 and out["runtime_status"] == "BLOCK"
+        if target == "apple-32gb":
+            # M6 32GiB の実測値では pool 全部常駐に Metal の上限が足りず、sysctl の値を示して BLOCK する（設計どおり）。
+            assert result.returncode == 1 and out["capacity_status"] == "BLOCK", result.stdout + result.stderr
+            assert "iogpu.wired_limit_mb=" in out["capacity_block_reason"]
+        else:
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert out["capacity_status"] == "PASS"
 
 
 def test_serve_without_toy_is_refused_not_faked() -> None:

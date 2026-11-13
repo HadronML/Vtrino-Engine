@@ -14,7 +14,7 @@ from vtrino_engine.config.memory import MemoryPlan, compute_plan, geometry_from_
 from vtrino_engine.errors import BlockError
 
 APPLE_TARGETS = frozenset({"apple-32gb", "apple-36gb"})
-APPLE_METAL_WORKING_SET: dict[str, int] = {"apple-32gb": 24_000_000_000, "apple-36gb": 27_000_000_000}
+APPLE_METAL_WORKING_SET: dict[str, int] = {"apple-32gb": 26_800_603_136, "apple-36gb": 27_000_000_000}
 
 # 全schema項目へ同じ命名でCLIを提供する。型・値域の正本はPydantic schema。
 _CLI_OPTIONS: dict[str, str] = {name: "--vtrino-" + name.replace("_", "-") for name in VtrinoSettings.model_fields}
@@ -97,8 +97,9 @@ def run(argv: list[str] | None = None) -> int:
             base = load_settings(args.config, {})
             if "backend" not in base.model_fields_set:
                 overrides["backend"] = "mlx"
-        if args.target == "apple-36gb" and overrides["pool_resident_bytes"] is None and overrides["pool_resident_all"] is None:
-            # 36GB の既定は方針 A（pool を全部常駐、2026-11-12 ユーザー決定）。設定ファイルの明示値は変えない。
+        if args.target in APPLE_TARGETS and overrides["pool_resident_bytes"] is None and overrides["pool_resident_all"] is None:
+            # Apple の既定は方針 A（pool を全部常駐、Metal の上限が足りなければ sysctl の値を示す。2026-11-12・11-13 ユーザー決定）。
+            # 設定ファイルの明示値は変えない。
             explicit = load_settings(args.config, {}).model_fields_set
             if not {"pool_resident_bytes", "pool_resident_all"} & explicit:
                 overrides["pool_resident_all"] = True
@@ -118,7 +119,9 @@ def run(argv: list[str] | None = None) -> int:
             if settings.backend != expected_backend:
                 raise BlockError(f"target={args.target} is backend={expected_backend} . Design target; the explicit backend is not changed: BLOCK")
             if args.target in APPLE_TARGETS and not args.hardware_json:
-                result["warnings"].append(f"Design-target Metal working set is {APPLE_METAL_WORKING_SET[args.target]:,} bytes (assumed). Not measured; verify with mx.device_info on M6")
+                origin = "measured on M6 32GiB" if args.target == "apple-32gb" else "assumed, not measured"
+                result["warnings"].append(f"Design-target Metal working set is {APPLE_METAL_WORKING_SET[args.target]:,} bytes "
+                                          f"({origin}). The actual value is read with mx.device_info at serve time")
         else:
             model = json.loads(args.model_config.read_text(encoding="utf-8"))
             if not isinstance(model, dict):
