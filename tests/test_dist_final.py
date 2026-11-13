@@ -186,10 +186,17 @@ def test_production_plan_requires_full_components(tmp_path: Path) -> None:
         _plan(plan, expected_sha256=file_pin(plan)["sha256"])
 
 
-def test_production_recovery_revision_is_fail_closed(tmp_path: Path) -> None:
-    """最終 Recovery の revision が固定されるまで production の recovery 材料は BLOCK（旧 identity revision を使わない）。"""
+def test_production_recovery_revision_is_fixed_to_final_and_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """最終 Recovery（step155、2026-11-13 upload）の revision に固定。旧 identity revision（4f2c963e…）は使わない。
+    未固定（None）に戻した場合は recovery・router を BLOCK する。"""
+    from vtrino_engine import dist
     from vtrino_engine.dist import FINAL_RECOVERY_REVISION, pinned_identity
-    assert FINAL_RECOVERY_REVISION is None
+    assert FINAL_RECOVERY_REVISION == "9de7705bb3046b366944de2d3e327652302a9a5e"
+    assert pinned_identity("recovery") == ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION)
+    assert pinned_identity("router") == ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION)
+    assert not FINAL_RECOVERY_REVISION.startswith("4f2c963e")
+    monkeypatch.setitem(dist.PINS, "recovery", ("HadronML/Vtrino-V1-Flash-Recovery", None))
+    monkeypatch.setitem(dist.PINS, "router", ("HadronML/Vtrino-V1-Flash-Recovery", None))
     with pytest.raises(BlockError, match="not fixed"):
         pinned_identity("recovery")
     with pytest.raises(BlockError, match="not fixed"):
