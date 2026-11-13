@@ -2,7 +2,7 @@
 
 - chat template は engine 同梱の `chat/assets/chat_template.jinja` と byte 一致を要求する。配布の既定 system prompt
   （system 未指定時のみ入る）の有無は、描画で確かめる（`verify_default_system`）。
-- generation_config は Qwen 元の値に presence_penalty 1.5 を足すだけにする（`derive_generation_config`）。
+- generation_config は Qwen 元の値に presence_penalty（engine 既定 0）を明示で足すだけにする（`derive_generation_config`）。
   既に別の presence_penalty があれば BLOCK（黙って上書きしない）。
 """
 from __future__ import annotations

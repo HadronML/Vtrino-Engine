@@ -296,13 +296,14 @@ def test_parity_blocks_wrong_external_sha(tmp_path: Path) -> None:
 # --- assets（generation_config・chat template） ----------------------------------------
 
 def test_generation_config_adds_presence_only() -> None:
-    """Qwen 元の generation_config に presence 1.5 だけを足す。既存の値は変えない。既に別値なら BLOCK。"""
+    """Qwen 元の generation_config に presence 0（engine 既定）だけを明示で足す。既存の値は変えない。既に別値なら BLOCK。"""
     source = {"bos_token_id": 248044, "temperature": 1.0, "top_k": 20, "top_p": 0.95}
     derived = derive_generation_config(source)
     assert derived == {**source, "presence_penalty": Sampling().presence}
-    assert Sampling().presence == 1.5
+    assert Sampling().presence == 0.0
+    assert derive_generation_config({**source, "presence_penalty": 0.0})["presence_penalty"] == 0.0
     with pytest.raises(BlockError):
-        derive_generation_config({**source, "presence_penalty": 0.0})
+        derive_generation_config({**source, "presence_penalty": 1.5})
 
 
 def test_chat_template_default_system_prompt_is_checked(tmp_path: Path) -> None:

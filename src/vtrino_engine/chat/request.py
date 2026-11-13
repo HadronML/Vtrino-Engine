@@ -1,7 +1,7 @@
 """OpenAI 互換 request の正規化（検査・既定値の解決・template 入力の作成）。
 
 未対応 field の黙った無視・切詰め・effort の暗黙退避は禁止し、明示の RequestError にする。
-既定 sampling は backends/base.py の Sampling()（Qwen 推奨の思考あり＋presence 1.5）。思考なし用の既定値へは
+既定 sampling は backends/base.py の Sampling()（Qwen 推奨の思考あり、presence 0）。思考なし用の既定値へは
 自動で切り替えない（決定 2026-11-10）。
 入力の検査規則は既存の学生 API（Vtrino-V1-Flash `src/vtrino/train/gb2_agent_api.py` の normalize_request）に
 合わせる。ただし学習側の journal・評価 hook には依存しない（配布経路では持ち込まない）。

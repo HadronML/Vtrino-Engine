@@ -186,16 +186,17 @@ class Route:
 
 @dataclass(frozen=True)
 class Sampling:
-    """配布の既定: Qwen 推奨の思考あり（temp1.0/top_p0.95/top_k20/min_p0）＋presence 1.5。既定を自動変更しない。
+    """配布の既定: Qwen 推奨の思考あり（temp1.0/top_p0.95/top_k20/min_p0/presence 0）。既定を自動変更しない。
 
-    presence 1.5 は 2026-11-11 のユーザー決定（実機 S7: loop 8→6/98、16K 打切り 12→7、86問 68→69）。
+    presence 0 は 2026-11-13 のユーザー決定（最終重み step155 の S6/S7: loop は presence 0・1.5 とも 1/98）。
+    2026-11-11 の presence 1.5（identity step20 の S7 に基づく）を戻した。
     """
 
     temperature: float = 1.0
     top_p: float = 0.95
     top_k: int = 20
     min_p: float = 0.0
-    presence: float = 1.5
+    presence: float = 0.0
     frequency: float = 0.0
     repetition: float = 1.0
 

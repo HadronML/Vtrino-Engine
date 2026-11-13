@@ -132,5 +132,5 @@ class Executor:
         self.pool.restore(snap.pool)
 
     def sampling_default(self) -> Sampling:
-        """配布の既定（Qwen 推奨の思考あり＋presence 1.5、自動変更しない）。"""
+        """配布の既定（Qwen 推奨の思考あり・presence 0、自動変更しない）。"""
         return Sampling()
