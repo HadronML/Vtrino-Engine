@@ -51,9 +51,9 @@ from vtrino_engine.p2t import load_hf_d1h, load_hf_p1s
 ASSETS = {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json",
           "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "README.md"}
 ROLES = {"source", "recovery", "routed", "router", "calibration", "assets"}
-# 最終リリースの Recovery（step 155 のマージ）の revision は、アップロード後に確定する。未確定の間は production を BLOCK する。
+# 最終リリースの Recovery（step 155 のマージ・dense FP8・262144 serving 封印）。2026-11-13 upload・全 file readback 済み。
 # 旧 identity 世代（4f2c963e…）は最終ではないため使わない。
-FINAL_RECOVERY_REVISION: str | None = None
+FINAL_RECOVERY_REVISION: str | None = "9de7705bb3046b366944de2d3e327652302a9a5e"
 PINS: dict[str, tuple[str, str | None]] = {
     "source": ("Qwen/Qwen3.8-Flash-Next-FP8", "970c569adaca6b35532111fd6b27351b2baefe50"),
     "routed": ("brulee-1/Qwen3.8-Flash-Next-self-mse-nvfp4-cache-v1", "8eb273f44ed1e35d025e5a3e60649acb23cd7026"),
