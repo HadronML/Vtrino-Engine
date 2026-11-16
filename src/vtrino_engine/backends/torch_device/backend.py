@@ -26,6 +26,7 @@ from vtrino_engine.backends.reference.ops import ReferenceBackend, bf, packed_li
 from vtrino_engine.backends.reference.state import check_tensor
 from vtrino_engine.backends.torch_device.cpu_route import cpu_routed_moe
 from vtrino_engine.backends.torch_device.device import parse_device
+from vtrino_engine.backends.torch_device.device_slots import DeviceSlotMirror, open_device_slots, resolve_device_slots
 from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
 from vtrino_engine.backends.torch_device.hybrid import Route as RouteKind
@@ -60,8 +61,13 @@ HOST_RESIDENT_SUFFIXES: tuple[str, ...] = ("embed.weight", ".ple.table")
 class TorchDeviceBackend(ReferenceBackend):
     """指定 device 上で `ReferenceBackend` の全操作を実行する。routed MoE は hybrid（経路を記録する）。"""
 
-    def __init__(self, device: str = "cpu", *, policy: HybridPolicy | None = None) -> None:
-        """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。"""
+    def __init__(self, device: str = "cpu", *, policy: HybridPolicy | None = None, device_slots: bool | None = None,
+                 stage_factory: Any = None) -> None:
+        """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
+
+        device_slots は動的 cache の device slot（読込みを device へ発行する鏡）の on/off。None は既定（CUDA の時だけ on）。
+        stage_factory は検査用の注入口（偽 lane）。None なら `open_device_slots`（実 lane）を使う。
+        """
         spec = parse_device(device)
         super().__init__(spec.torch_device)
         self.spec = spec
@@ -70,6 +76,9 @@ class TorchDeviceBackend(ReferenceBackend):
         self._cpu_moe: NativeMoE | None = None
         self._stage: Stage | None = None  # device 経路の常駐 staging（初回の device 経路で確保）
         self._guards: list[Any] = []  # slot ごとに、直前の計算の完了 event（次の copy の guard）
+        self.device_slots = resolve_device_slots(cuda=spec.kind == "cuda", explicit=device_slots)
+        self._stage_factory = stage_factory
+        self._transfers: DeviceSlotMirror | None = None  # 動的 cache の device slot（attach_residency で作る）
         self.route_counts: dict[str, int] = {"cpu": 0, "device": 0}  # 経路の観測（検査用。どちらを何回使ったか）
         self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
         if spec.kind == "cuda":
@@ -131,11 +140,25 @@ class TorchDeviceBackend(ReferenceBackend):
         """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。
 
         staging は pool の expert bytes で作るので、結び直すと破棄して次の device 経路で作り直す。
+        device_slots が on の動的 cache（SourceDynamicResident）は、device の slot と発行の鏡（DeviceSlotMirror）を作る。
+        固定 pool（比較用）に device slot を付けるのは BLOCK する（黙って固定 pool を使わない）。
         """
         self._resident = resident
         self._cpu_moe = cpu_moe
         self._stage = None
         self._guards = []
+        self._transfers = None
+        if not self.device_slots:
+            return
+        if not isinstance(resident, SourceDynamicResident):
+            raise BlockError("BLOCK device slots are attached to the dynamic cache only (a fixed pool is comparison-only)")
+        stage = (self._stage_factory(resident) if self._stage_factory is not None
+                 else open_device_slots(self.device, resident))
+        self._transfers = DeviceSlotMirror(resident, stage)
+
+    def dynamic_transfers(self) -> DeviceSlotMirror | None:
+        """動的 cache の device slot（発行の鏡）。device slot が無い（CPU・既定）なら None。"""
+        return self._transfers
 
     def routed_moe(self, x: TensorHandle, route: Route, experts: Mapping[int, Mapping[str, TensorHandle]],
                    expert_map: Mapping[int, int]) -> Tensor:

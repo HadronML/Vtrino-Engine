@@ -111,6 +111,8 @@ class StagingRing:
 class CpuLane:
     """CPU の代用 lane。copy は同期に行い、event は常に完了している（pinned ではない）。"""
 
+    is_async = False  # 発行と計算は並行しない（重なりの実測にならない）
+
     def __init__(self, buffer: torch.Tensor, host: np.ndarray) -> None:
         """device の代用 buffer（slots × payload の uint8 tensor）と host 行列を受け取る。"""
         self.buffer = buffer
@@ -147,6 +149,8 @@ class CpuLane:
 
 class CudaLane:
     """CUDA の lane。copy は専用 stream で非同期に行い、event で完了を判定する。GPU でのみ呼ぶ。"""
+
+    is_async = True  # 専用 stream の copy は計算 stream と並行しうる
 
     def __init__(self, *, buffer: torch.Tensor, host: torch.Tensor, device: torch.device) -> None:
         """device の buffer（uint8）と pinned の host 行列を受け取り、専用 stream を作る。"""

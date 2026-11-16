@@ -222,8 +222,10 @@ class Engine:
                 self.experts = {layer: DynamicLayer(residency, layer) for layer in range(cfg.layers)}
             if residency.capacity != config.p2t_budget_slots:
                 raise BlockError("BLOCK dynamic cache capacity does not match p2t_budget_slots")
+            transfers = getattr(backend, "dynamic_transfers", None)
             self.dynamic = DynamicRouting(residency, config.dynamic_policy, expert_bytes=residency.expert_bytes,
-                                          overlap=config.dynamic_overlap)
+                                          overlap=config.dynamic_overlap,
+                                          transfers=transfers() if callable(transfers) else None)
         elif isinstance(residency, DynamicResident):
             raise BlockError("BLOCK fixed mode cannot use DynamicResident")
         self.kv_scale = kv_scale

@@ -49,6 +49,7 @@ class DynamicResident:
         self.capacity, self.layers, self.experts = capacity, layers, experts
         self.expert_bytes = expert_bytes
         self._loader, self._place, self._vacate = loader, place, vacate
+        self._settle: Callable[[], None] | None = None  # 入替えの終わりに呼ぶ（device slot の copy の完了待ち）
         self._lru: OrderedDict[Key, int] = OrderedDict()  # 先頭ほど古い（追い出し候補）
         self._values: list[Any] = [None] * capacity
         self._free: list[int] = list(range(capacity))
@@ -145,6 +146,7 @@ class DynamicResident:
         for key in items:
             self._check_key(key)
             self._load(key, self._take_required())
+        self._settled()
 
     def admit(self, key: Key) -> Key | None:
         """1 expert を読む。空きが無ければ LRU の先頭を追い出す。追い出した key を返す（無ければ None）。"""
@@ -236,7 +238,13 @@ class DynamicResident:
         if utility is not None:
             ordered = sorted(self._lru.keys(), key=lambda k: (utility[k[0], k[1]], k))
             self._reorder(ordered)
+        self._settled()
         return len(to_load)
+
+    def _settled(self) -> None:
+        """入替えの終わり（置き場の内容が確定した後）に settle を呼ぶ。device slot が無ければ何もしない。"""
+        if self._settle is not None:
+            self._settle()
 
     def _reorder(self, keys: list[Key]) -> None:
         """LRU の並びを keys の順に組み直す（同じ集合であること）。"""
@@ -263,6 +271,7 @@ class DynamicResident:
             if key not in self._lru:
                 self._load(key, self._take_required())
         self._reorder(target)
+        self._settled()
 
 
 class DynamicLayer(Mapping[int, Any]):

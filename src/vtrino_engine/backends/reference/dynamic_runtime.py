@@ -78,8 +78,12 @@ class DynamicRouting:
     """
 
     def __init__(self, resident: DynamicResident, policy: DynamicPolicy, *, expert_bytes: int = 0,
-                 overlap: str = "sync") -> None:
-        """置き場と方針を受ける。expert 1 個の bytes は観測の byte 計算に使う（0 は観測のみ）。overlap は sync か overlap。"""
+                 overlap: str = "sync", transfers: Any = None) -> None:
+        """置き場と方針を受ける。expert 1 個の bytes は観測の byte 計算に使う（0 は観測のみ）。
+
+        overlap は sync か overlap。transfers（`DeviceSlotMirror`）を与えると、読込みは device slot へ実際に発行される。
+        None は CPU の bytes 置き場だけ（発行は無く、観測の async_copies は 0）。
+        """
         if resident.layers != LAYERS or resident.experts != EXPERTS:
             raise BlockError("BLOCK dynamic routing requires 48 layers × 512 experts")
         if overlap not in ("sync", "overlap"):
@@ -88,8 +92,9 @@ class DynamicRouting:
         self.policy = policy
         self.expert_bytes = expert_bytes
         self.overlap_mode = overlap
+        self.transfers = transfers
         # 観測: overlap_window_layers＝読込みの完了を routed 計算の直前まで遅らせた層の数（重なりの余地）。
-        # async_copies＝実際に計算と並行して転送した件数（CPU の代用では 0。CUDA の lane が入った時だけ増える）。
+        # async_copies＝実際に計算と並行して転送した件数（非同期 lane の発行数。CPU の代用では 0）。
         self.overlap_window_layers = 0
         self.async_copies = 0
         self._pending: list[Key] = []  # 発行済みで未完了の読込み（await_loads が完了させる）
@@ -100,9 +105,14 @@ class DynamicRouting:
         self._forward_evictions = resident.evictions
 
     def start_request(self) -> None:
-        """request の開始。checkpoint の再読込み・初期 pool も含めるため、prepare より前に呼ぶ。"""
+        """request の開始。checkpoint の再読込み・初期 pool も含めるため、prepare より前に呼ぶ。
+
+        request 単位の観測（重なりの window・非同期発行の件数）もここで 0 に戻す。
+        """
         self.stats = DynamicStats()
         self._baseline = (self.resident.loads, self.resident.load_bytes, self.resident.evictions)
+        self.overlap_window_layers = 0
+        self.async_copies = 0
 
     def document(self) -> dict[str, Any]:
         """読込みは置き場の実 counter の request 差分、routing 値は本物の選択の集計を返す。
@@ -141,9 +151,13 @@ class DynamicRouting:
     def route_layer(self, layer: int, logits: torch.Tensor, phase: Phase) -> Route:
         """1 層の routing と読込み。戻りは既存の routed_moe に渡す Route（ids・weights）。
 
-        順序: 使う常駐を LRU の末尾へ（touch）→ 不足分を読む（使う常駐は追い出さない）。
+        順序: 前の層の読込みが残っていれば BLOCK（待たずに次の層へ進まない）→ 使う常駐を LRU の末尾へ（touch）
+        → 不足分を読む（使う常駐は追い出さない）。読込みは置き場の hook（transfers があれば device slot への発行）で行う。
+        sync は発行の直後に host が待つ。overlap は await_loads まで待たない（routed 計算の直前に待つ）。
         decode は token 上限を層を跨いで使う（_used を更新）。prefill は chunk 単位（token 上限は使わない）。
         """
+        if self._pending:
+            raise BlockError("BLOCK previous layer loads are not awaited (the next layer must not start before the wait)")
         resident = tuple(self.resident.resident_ids(layer))
         if phase == "decode":
             out = dynamic_route(logits, resident, self._used, self.policy, phase="decode")
@@ -154,7 +168,7 @@ class DynamicRouting:
         self.resident.touch(kept_resident)
         keys: list[Key] = [(layer, e) for e in out.loads]
         if keys:
-            self.resident.admit_many(keys, protect=kept_resident)
+            self.resident.admit_many(keys, protect=kept_resident)  # 発行は置き場の hook（device slot があれば copy を積む）
         self._pending = keys
         if self.overlap_mode == "sync":
             self.await_loads()
@@ -162,12 +176,23 @@ class DynamicRouting:
         self._forward.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
         return Route(ids=out.ids, weights=out.weights)
 
-    def await_loads(self) -> None:
+    def settle_placement(self) -> None:
+        """置き場の入替え（初期配置・pool 切替え・checkpoint 復元）の後に呼ぶ。device slot の copy を host で全て完了させる。"""
+        if self.transfers is not None:
+            self.transfers.settle()
+            self.async_copies = self.transfers.issued_async
+
+    def await_loads(self, *, host: bool | None = None) -> None:
         """発行済みの読込みの完了を待つ。overlap の層は routed 計算の直前まで遅らせた分を window として数える。
 
-        sync は route_layer の直後、overlap は routed 計算の直前に呼ぶ。未完了の読込みを残したまま次の層へ進ませない。
-        CPU の代用では転送が同期なので async_copies は増えない（重なりの実測ではないことを観測に残す）。
+        sync は route_layer の直後に host が待つ（host=True）。overlap は routed 計算の直前に計算 stream だけが待つ
+        （host=False）。host を省略すると overlap_mode から決める。待った後は未完了が残らない。
         """
+        wait_host = (self.overlap_mode == "sync") if host is None else host
         if self._pending and self.overlap_mode == "overlap":
             self.overlap_window_layers += 1
+            if self.transfers is not None and getattr(self.transfers.stage.lane, "is_async", False):
+                self.async_copies += len(self._pending)  # 非同期 lane で計算と並行させて発行した件数（CPU の代用は 0）
+        if self.transfers is not None:
+            self.transfers.await_all(host=wait_host)
         self._pending = []

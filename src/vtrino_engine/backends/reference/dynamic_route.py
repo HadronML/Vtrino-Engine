@@ -55,13 +55,14 @@ def decode_route(raw: torch.Tensor, resident: tuple[int, ...], used: tuple[int, 
     logits10 = x.gather(1, before)
     original = torch.softmax(logits10, dim=-1)
     probability = torch.softmax(x, dim=-1).gather(1, before)
-    res_mask = torch.zeros(EXPERTS, dtype=torch.bool)
+    dev = raw.device  # 生成する補助 tensor は入力と同じ device（CUDA の入力に CPU の補助を混ぜない）
+    res_mask = torch.zeros(EXPERTS, dtype=torch.bool, device=dev)
     if resident:
         res_mask[list(resident)] = True
     resident_lane = res_mask[before]
     candidate = ~resident_lane & (probability >= policy.threshold)
     rank = candidate.to(torch.int32).cumsum(1)
-    used_t = torch.tensor(used, dtype=torch.int32)
+    used_t = torch.tensor(used, dtype=torch.int32, device=dev)
     remaining = (policy.token_cap - used_t).clamp(min=0)
     extra = candidate & (rank <= policy.layer_cap) & (rank <= remaining[:, None])
     none_left = ~(resident_lane | extra).any(1)
@@ -102,9 +103,10 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
     n = x.shape[0]
     before = _top10(x)
     original = torch.softmax(x.gather(1, before), dim=-1)
-    demand = torch.zeros(EXPERTS, dtype=torch.float64)
+    dev = raw.device  # 生成する補助 tensor は入力と同じ device（CUDA の入力に CPU の補助を混ぜない）
+    demand = torch.zeros(EXPERTS, dtype=torch.float64, device=dev)
     demand.index_add_(0, before.reshape(-1), original.reshape(-1).double())
-    res_mask = torch.zeros(EXPERTS, dtype=torch.bool)
+    res_mask = torch.zeros(EXPERTS, dtype=torch.bool, device=dev)
     if resident:
         res_mask[list(resident)] = True
     outside = (~res_mask).nonzero().flatten()
@@ -115,7 +117,7 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
         pool[e] = True
     in_pool = pool[before]
     any_left = in_pool.any(1)
-    forced = torch.zeros(n, dtype=torch.bool)
+    forced = torch.zeros(n, dtype=torch.bool, device=dev)
     if not bool(any_left.all()):
         for row in torch.nonzero(~any_left).flatten().tolist():
             forced[row] = True

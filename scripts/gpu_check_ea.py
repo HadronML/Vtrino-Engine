@@ -87,7 +87,10 @@ def stage_parity(device: str) -> None:
 
 
 def stage_overlap(device: str) -> None:
-    """sync と overlap の出力が bit 一致か、重なりの余地（window）と実転送（async_copies）を出す。"""
+    """sync と overlap の出力が bit 一致か、重なりの余地（window）と実転送（async_copies）を出す。
+
+    async_copies>0 は非同期 lane（CUDA）で計算と並行に発行した件数。CPU の代用では 0 のまま（重なりの実測ではない）。
+    """
     from vtrino_engine.backends.base import Sampling
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
@@ -102,9 +105,67 @@ def stage_overlap(device: str) -> None:
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode), backend=backend)
         results[mode] = eng.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id=f"gpu-{mode}")
     s, o = results["sync"], results["overlap"]
+    assert s.p2t.dynamic is not None and o.p2t.dynamic is not None  # 動的 cache の既定（p2t_mode=dynamic）では常に有る
     out("overlap", device=device, tokens_equal=s.generated == o.generated,
         sync_window=s.p2t.dynamic["overlap_window_layers"], overlap_window=o.p2t.dynamic["overlap_window_layers"],
-        overlap_async_copies=o.p2t.dynamic["async_copies"])
+        overlap_async_copies=o.p2t.dynamic["async_copies"], sync_async_copies=s.p2t.dynamic["async_copies"])
+
+
+def stage_overlap_time(device: str) -> None:
+    """層時間の実測: sync と overlap の decode の 1 token の時間（中央値）と、重なりの有無（async_copies）。
+
+    toy 配布の値。実 routed の寸法（10 expert・2,764,812 B）の実測は実配布の GPU 実行で行う。
+    重なりの効果は、overlap の時間が sync より短いこと（同じ出力）で見る。CPU では効果を測らない。
+    """
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    medians: dict[str, float] = {}
+    counters: dict[str, dict[str, Any]] = {}
+    for mode in ("sync", "overlap"):
+        samples: list[float] = []
+        for rep in range(5):
+            backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+            eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode), backend=backend)
+            sync(device)
+            t0 = time.perf_counter()
+            r = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=4, stop=(),
+                             request_id=f"time-{mode}-{rep}")
+            sync(device)
+            samples.append((time.perf_counter() - t0) / max(1, len(r.generated)))
+            assert r.p2t.dynamic is not None
+            counters[mode] = {k: r.p2t.dynamic[k] for k in ("overlap_window_layers", "async_copies", "loaded_experts")}
+        medians[mode] = sorted(samples)[len(samples) // 2]
+    out("overlap_time", device=device, seconds_per_token=medians, counters=counters,
+        note="toy 配布の層時間。実寸法の routed の重なりは実配布の GPU 実行で測る（CPU の値は重なりの効果ではない）")
+
+
+def stage_pinned_bw(device: str) -> None:
+    """pinned の host→device 帯域（実寸法の 1 expert と、まとめた転送の 2 通り）。CUDA でだけ意味を持つ。
+
+    1 expert（2,764,812 B）を 48 件ずつ、同じ staging で繰り返して、中央値の GB/s を出す。
+    pinned かどうかを出力に残す（pinned でなければ帯域の検査にならない）。
+    """
+    from vtrino_engine.backends.cuda.staging import open_stage
+
+    expert_bytes = 2_764_812  # 1 expert の NVFP4 bytes（部品0 の式と一致。test_b3 の検査と同じ値）
+    stage = open_stage(torch.device(device), slots=48, payload_bytes=expert_bytes)
+    payload = bytes(expert_bytes)
+    rates: list[float] = []
+    for _ in range(8):
+        sync(device)
+        t0 = time.perf_counter()
+        for i in range(48):
+            stage.ring.submit(i, payload)
+        stage.ring.drain()
+        sync(device)
+        rates.append(48 * expert_bytes / (time.perf_counter() - t0) / 1e9)
+    out("pinned_bw", device=device, pinned=stage.pinned, gb_per_s_median=sorted(rates)[len(rates) // 2], samples=len(rates),
+        note="実 GPU の値。CPU の代用は pinned ではないので帯域の検査にならない（pinned=false なら値を採らない）")
 
 
 def stage_w4a16(device: str) -> None:
@@ -173,8 +234,8 @@ def stage_vram(device: str) -> None:
     out("vram", device=device, free_bytes=int(free), total_bytes=int(total))
 
 
-STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "w4a16": stage_w4a16,
-          "wait": stage_wait, "toks": stage_toks, "vram": stage_vram}
+STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "overlap_time": stage_overlap_time,
+          "pinned_bw": stage_pinned_bw, "w4a16": stage_w4a16, "wait": stage_wait, "toks": stage_toks, "vram": stage_vram}
 
 
 def main(argv: list[str]) -> int:
