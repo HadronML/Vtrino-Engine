@@ -2,7 +2,7 @@
 
 - `layout_from_record`: 配布の位置表（`ExpertRecord.tensors`）から `ExpertLayout` を作る。expert 内の 9 tensor の
   相対位置をそのまま使う（同じ expert の連続範囲の先頭からの offset）。key は `ExpertLayout` の LAYOUT_KEYS と一致させる。
-- `cpu_routed_moe`: 置き場（`ResidentPool`）の slot の先頭 address を bases にして raw 経路を呼ぶ。
+- `cpu_routed_moe`: 置き場（`ResidentPool | SourceDynamicResident`）の slot の先頭 address を bases にして raw 経路を呼ぶ。
   pool 外の expert は黙って file から読まず BLOCK する（miss の計数は呼出側の既存の規則を使う）。
 """
 
@@ -14,6 +14,7 @@ from torch import Tensor
 from vtrino_engine.backends.base import Route
 from vtrino_engine.backends.cpu.native import LAYOUT_KEYS, ExpertLayout, NativeMoE
 from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.dynamic import SourceDynamicResident
 from vtrino_engine.routed.resident import ResidentPool
 from vtrino_engine.routed.source import ExpertRecord
 
@@ -38,7 +39,7 @@ def layout_from_record(record: ExpertRecord, *, hidden: int, inter: int) -> Expe
         raise BlockError(f"BLOCK expert layout does not match the dimensions: {exc}") from exc
 
 
-def bases_from_resident(resident: ResidentPool, *, layer: int, route: Route) -> np.ndarray:
+def bases_from_resident(resident: ResidentPool | SourceDynamicResident, *, layer: int, route: Route) -> np.ndarray:
     """route に使う expert の常駐 slot の先頭 address（uint64、長さ = 論理 expert 数）。使わない expert は 0。
 
     route の expert が常駐 pool に無ければ BLOCK する（file から黙って読まない）。
@@ -54,7 +55,7 @@ def bases_from_resident(resident: ResidentPool, *, layer: int, route: Route) -> 
     return bases
 
 
-def cpu_routed_moe(moe: NativeMoE, x: Tensor, route: Route, resident: ResidentPool, *, layer: int, hidden: int,
+def cpu_routed_moe(moe: NativeMoE, x: Tensor, route: Route, resident: ResidentPool | SourceDynamicResident, *, layer: int, hidden: int,
                    inter: int) -> Tensor:
     """置き場の slot から直接 routed MoE を計算する（decode の CPU 経路）。pool 外の expert は BLOCK する。
 

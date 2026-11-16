@@ -39,6 +39,8 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--allow-remote", action="store_true", help="explicitly allow binding to non-loopback addresses")
     parser.add_argument("--max-queue", type=int, default=4, help="queue limit (429 when exceeded)")
     parser.add_argument("--request-timeout", type=float, default=600.0, help="time limit per request (seconds)")
+    parser.add_argument("--p2t-mode", choices=["dynamic", "fixed"], default="dynamic",
+                        help="P2T selection mode (default: dynamic; fixed: comparison mode)")
     parser.add_argument("--history-pool", choices=["a", "b", "c"], default="c",
                         help="prefill pool for conversations without KV (a: reproduce own conversation; b: one pool for all; c: P pool per turn; default c)")
     args = parser.parse_args(arguments)
@@ -75,8 +77,8 @@ def _serve(arguments: list[str]) -> int:
         return run_distribution_server(root=args.root, manifest_sha256=args.manifest_sha256, host=args.host, port=args.port,
                                        max_queue=args.max_queue, request_timeout=args.request_timeout,
                                        history_pool=args.history_pool, expert_cache_bytes=args.expert_cache_bytes,
-                                       backend=args.backend, device=args.device)
+                                       backend=args.backend, device=args.device, p2t_mode=args.p2t_mode)
     from vtrino_engine.serve import run_toy_server
 
     return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=args.request_timeout,
-                          history_pool=args.history_pool)
+                          history_pool=args.history_pool, p2t_mode=args.p2t_mode)

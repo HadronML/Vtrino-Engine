@@ -30,6 +30,7 @@ from vtrino_engine.dist.io import Tensor as DistTensor
 from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
 from vtrino_engine.errors import BlockError
 from vtrino_engine.p2t import P2TParams, load_hf_d1, load_hf_d1h, load_hf_p1s
+from vtrino_engine.routed.dynamic import SourceDynamicResident
 from vtrino_engine.routed.resident import ResidentPool
 from vtrino_engine.routed.shared_slot import SharedStore
 from vtrino_engine.routed.source import ExpertRecord, ExpertSource, parse_offsets
@@ -145,7 +146,7 @@ class RoutedExperts(Mapping[int, dict[str, Tensor]]):
     位置表と読みは部品 B の `routed.source`（`parse_offsets`・`ExpertSource`）を使い回す。
     """
 
-    def __init__(self, layer: int, experts: int, source: ExpertSource, resident: ResidentPool | None,
+    def __init__(self, layer: int, experts: int, source: ExpertSource, resident: ResidentPool | SourceDynamicResident | None,
                  cache: _ExpertCache) -> None:
         self._layer, self._experts, self._source, self._resident, self._cache = layer, experts, source, resident, cache
 
@@ -170,6 +171,8 @@ class RoutedExperts(Mapping[int, dict[str, Tensor]]):
         if self._resident is not None:
             raw = self._resident.raw(self._layer, expert)
             if raw is None:
+                if isinstance(self._resident, SourceDynamicResident):
+                    raise BlockError(f"BLOCK dynamic expert is not resident: layer={self._layer} expert={expert}")
                 self._resident.misses += 1
                 raw = np.frombuffer(bytearray(self._source.read(self._layer, expert)), dtype=np.uint8)
             return _split_expert(self._layer, expert, record, raw)
@@ -235,7 +238,7 @@ def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tens
 
 def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30,
                       resident_slots: int | None = None,
-                      resident_factory: ResidentFactory | None = None) -> LoadedModel:
+                      resident_factory: ResidentFactory | None = None, dynamic: bool = False) -> LoadedModel:
     """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
 
     resident_slots を与えると pool を常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
@@ -245,6 +248,8 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     置き場の MLX 配列だけを持つ）。その時 `ResidentPool` は作らず、expert の値は RAM に複製しない（LRU も無効）。
     factory の expert 読みは `(層, expert) → dict` の関数で、置き場の差分読込からだけ呼ばれる。
     """
+    if dynamic and (resident_slots is None or resident_factory is not None):
+        raise BlockError("BLOCK dynamic loading requires resident_slots and does not accept a fixed resident factory")
     if resident_factory is not None and resident_slots is None:
         raise BlockError("BLOCK a resident factory requires resident_slots (the pool budget)")
     root = Path(root)
@@ -298,9 +303,11 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
         resident = resident_factory(store, get_expert)
         experts: dict[int, Any] = {layer: resident.layer(layer) for layer in range(cfg.layers)}
     else:
-        resident = None if resident_slots is None else ResidentPool(
-            source, SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k))
-        cache = _ExpertCache(expert_cache_bytes)
+        resident = None
+        if resident_slots is not None:
+            store = SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k)
+            resident = SourceDynamicResident(source, store) if dynamic else ResidentPool(source, store)
+        cache = _ExpertCache(0 if dynamic else expert_cache_bytes)
         experts = {layer: RoutedExperts(layer, cfg.experts, source, resident, cache) for layer in range(cfg.layers)}
     kv = {name: _torch(t) for name, t in read_tensors(safe_path(root, "kv/k-scales.safetensors")).items()}
     kv_scale: dict[int, float] = {}
@@ -310,6 +317,9 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
             if k_scale is None or k_scale.numel() != 1:
                 raise BlockError(f"BLOCK QSA layer {layer} has no K scale")
             kv_scale[layer] = float(k_scale.reshape(()))
+    for family in ("P1s", "D1H", "D1"):
+        if not safe_path(root, f"prouter/{family}").is_dir():
+            raise BlockError(f"BLOCK distribution has no PromptRouter-{family} (prouter/{family}); no fallback router is used")
     params = P2TParams(p1s=load_hf_p1s(safe_path(root, "prouter/P1s"), expected_layers=cfg.layers, expected_experts=cfg.experts),
                        d1h=load_hf_d1h(safe_path(root, "prouter/D1H"), expected_layers=cfg.layers, expected_experts=cfg.experts),
                        d1=load_hf_d1(safe_path(root, "prouter/D1"), expected_layers=cfg.layers, expected_experts=cfg.experts))

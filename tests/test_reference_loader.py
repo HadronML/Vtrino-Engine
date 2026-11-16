@@ -237,3 +237,13 @@ def test_engine_from_distribution_checks_template_before_loading(tmp_path: Path)
     (tmp_path / "tokenizer.json").write_text("{}")
     with pytest.raises(BlockError, match="chat.template"):
         Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig())
+
+
+def test_distribution_without_d1_is_blocked(tmp_path: Path) -> None:
+    """配布に PromptRouter-D1 が無ければ読込みを BLOCK する（D1H 等へ黙って退避しない、E-C2 決定 4）。"""
+    import shutil
+
+    _, sha = _write_distribution(tmp_path, Geometry.toy())
+    shutil.rmtree(tmp_path / "prouter" / "D1")
+    with pytest.raises(BlockError, match="PromptRouter-D1 "):
+        load_distribution(tmp_path, manifest_sha256=sha)

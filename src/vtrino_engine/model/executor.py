@@ -21,7 +21,9 @@ from typing import Any
 
 from vtrino_engine.backends.base import Backend, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
+from vtrino_engine.errors import BlockError
 from vtrino_engine.model.pool import Phase, TwoPhasePool
+from vtrino_engine.routed.dynamic import Key
 
 SPEC_TAP_LAYERS: tuple[int, ...] = (5, 15, 25, 35, 45)
 
@@ -43,6 +45,7 @@ class ExecSnapshot:
     position: int
     observed: int
     pool: Any
+    dynamic: tuple[Key, ...] | None = None
 
 
 @dataclass
@@ -101,6 +104,8 @@ class Executor:
         logits = b.linear(final, self.weights, "lm_head.weight")
         self.position += len(tokens)
         self.observed_tokens += len(tokens)
+        if self.dynamic is not None:
+            self.dynamic.end_forward(phase)
         return StepResult(logits, taps, positions)
 
     def _layer(self, layer: int, h: TensorHandle, tokens: tuple[int, ...], positions: tuple[int, ...]) -> TensorHandle:
@@ -136,10 +141,17 @@ class Executor:
 
     def snapshot(self) -> ExecSnapshot:
         """forward 境界の checkpoint。block 検証の棄却後の復元に使う。"""
-        return ExecSnapshot(self.backend.snapshot(self.state), self.position, self.observed_tokens, self.pool.snapshot())
+        dynamic = None if self.dynamic is None else self.dynamic.resident.snapshot()
+        return ExecSnapshot(self.backend.snapshot(self.state), self.position, self.observed_tokens, self.pool.snapshot(), dynamic)
 
     def restore(self, snap: ExecSnapshot) -> None:
-        """同じ実行器の checkpoint だけを戻す。"""
+        """同じ実行器の checkpoint だけを戻し、常駐集合と LRU の並びを readback する。"""
+        if (self.dynamic is None) != (snap.dynamic is None):
+            raise BlockError("BLOCK dynamic cache snapshot mode mismatch")
+        if self.dynamic is not None:
+            self.dynamic.resident.restore(snap.dynamic)
+            if self.dynamic.resident.snapshot() != snap.dynamic:
+                raise BlockError("BLOCK dynamic cache snapshot restore mismatch (resident set or LRU order)")
         self.backend.restore(self.state, snap.state)
         self.position, self.observed_tokens = snap.position, snap.observed
         self.pool.restore(snap.pool)

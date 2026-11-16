@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -77,6 +78,63 @@ def test_toy_serve_answers_health_and_models() -> None:
     finally:
         proc.terminate()
         proc.wait(timeout=30)
+
+
+@pytest.mark.parametrize("mode", [None, "dynamic", "fixed"])
+@pytest.mark.parametrize("backend", ["toy", "reference", "torch", "mlx"])
+def test_serve_forwards_p2t_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str | None, backend: str,
+) -> None:
+    """既定の dynamic と明示した方式を、backend を問わず起動経路へそのまま渡す。"""
+    from vtrino_engine import serve
+
+    captured: dict[str, Any] = {}
+
+    def run_server(**kwargs: Any) -> int:
+        captured.update(kwargs)
+        return 17
+
+    monkeypatch.setattr(serve, "run_toy_server", run_server)
+    monkeypatch.setattr(serve, "run_distribution_server", run_server)
+    if backend == "toy":
+        arguments = ["serve", "--toy", "--backend", "reference"]
+    else:
+        arguments = ["serve", "--root", str(tmp_path), "--manifest-sha256", "0" * 64, "--backend", backend]
+        if backend == "torch":
+            arguments.extend(["--device", "cpu"])
+    if mode is not None:
+        arguments.extend(["--p2t-mode", mode])
+
+    assert main(arguments) == 17
+    assert captured["p2t_mode"] == ("dynamic" if mode is None else mode)
+
+
+@pytest.mark.parametrize("mode_arguments", [["--p2t-mode", "unknown"], ["--p2t-mode", "Dynamic"], ["--p2t-mode"]])
+def test_serve_rejects_invalid_p2t_mode_before_startup(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], mode_arguments: list[str],
+) -> None:
+    """未知の方式・大文字の方式・値の省略は、起動前に argparse で拒否する。"""
+    from vtrino_engine import serve
+
+    def unexpected_start(**kwargs: Any) -> int:
+        pytest.fail("Invalid P2T modes must not start a server.")
+
+    monkeypatch.setattr(serve, "run_toy_server", unexpected_start)
+    with pytest.raises(SystemExit) as error:
+        main(["serve", "--toy", "--backend", "reference", *mode_arguments])
+    assert error.value.code == 2
+    assert "--p2t-mode" in capsys.readouterr().err
+
+
+def test_serve_help_describes_p2t_modes_and_default(capsys: pytest.CaptureFixture[str]) -> None:
+    """ヘルプは両方式と dynamic の既定、および fixed の比較用途を明示する。"""
+    with pytest.raises(SystemExit) as error:
+        main(["serve", "--help"])
+    assert error.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--p2t-mode {dynamic,fixed}" in help_text
+    assert "default: dynamic" in help_text
+    assert "comparison" in help_text
 
 
 @pytest.mark.parametrize("command", ["check", "serve"])

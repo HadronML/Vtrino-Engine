@@ -18,7 +18,8 @@ from vtrino_engine.server.app import ServerConfig, make_server
 CHAT_TEMPLATE = Path(__file__).parent / "chat" / "assets" / "chat_template.jinja"
 
 
-def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float, history_pool: str = "c") -> int:
+def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float, history_pool: str = "c",
+                   p2t_mode: str = "dynamic") -> int:
     """合成モデルで engine を作り、serve_forever を回す。Ctrl-C で終了する。"""
     print(
         "vtrino serve --toy: starts with a synthetic tokenizer (byte-level, for checks only) and synthetic weights."
@@ -30,7 +31,7 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
         build_byte_tokenizer(tok_path)
         tokenizer = ChatTokenizer(tok_path)
         template = ChatTemplate(CHAT_TEMPLATE.read_text(encoding="utf-8"))
-        engine = Engine.toy(tokenizer=tokenizer, template=template, config=EngineConfig(max_output_tokens=512, history_pool=history_pool))
+        engine = Engine.toy(tokenizer=tokenizer, template=template, config=EngineConfig(max_output_tokens=512, history_pool=history_pool, p2t_mode=p2t_mode))
         server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
         print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
         try:
@@ -79,7 +80,7 @@ def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None) -
 
 def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port: int, max_queue: int,
                             request_timeout: float, history_pool: str = "c", expert_cache_bytes: int = 2**30,
-                            backend: str = "reference", device: str | None = None) -> int:
+                            backend: str = "reference", device: str | None = None, p2t_mode: str = "dynamic") -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     読込の失敗（pin・template・寸法・device の BLOCK）は起動しない。
@@ -95,12 +96,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 raise BlockError("BLOCK backend=torch requires device")
             chosen = TorchDeviceBackend(device)
         elif backend == "mlx":
+            if p2t_mode == "dynamic":
+                raise BlockError("BLOCK dynamic P2T routing is not supported by MLX; specify --p2t-mode fixed for comparison")
             chosen = _mlx_backend()
             plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256)
             print(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})",
                   file=sys.stderr)
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
-                                          config=EngineConfig(history_pool=history_pool),
+                                          config=EngineConfig(history_pool=history_pool, p2t_mode=p2t_mode),
                                           expert_cache_bytes=expert_cache_bytes, backend=chosen)
     except BlockError as exc:
         print(f"{exc}", file=sys.stderr)

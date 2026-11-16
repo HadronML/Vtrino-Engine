@@ -12,12 +12,14 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Any
 
 import numpy as np
 
 from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.shared_slot import SharedStore
+from vtrino_engine.routed.source import ExpertSource
 
 Key = tuple[int, int]
 Loader = Callable[[int, int], Any]
@@ -261,3 +263,36 @@ class DynamicResident:
             if key not in self._lru:
                 self._load(key, self._take_required())
         self._reorder(target)
+
+
+class DynamicLayer(Mapping[int, Any]):
+    """合成重み用の常駐値の view。元の全 expert 表へ黙って読み抜けない。"""
+
+    def __init__(self, resident: DynamicResident, layer: int) -> None:
+        """置き場と層だけを保持する（値を複製しない）。"""
+        self.resident, self.layer = resident, layer
+
+    def __len__(self) -> int:
+        return self.resident.experts
+
+    def __iter__(self) -> Iterator[int]:
+        return iter(range(self.resident.experts))
+
+    def __getitem__(self, expert: int) -> Any:
+        return self.resident.get(self.layer, expert)
+
+
+class SourceDynamicResident(DynamicResident):
+    """配布の ExpertSource と既存 staging/raw MoE が共有する動的 bytes 置き場。固定 pool は作らない。"""
+
+    def __init__(self, source: ExpertSource, store: SharedStore) -> None:
+        """全 expert の同一 byte 数を検査し、既存の source 読みを loader にする。"""
+        sizes = {source.record(layer, expert).size for layer in range(store.layers) for expert in range(store.experts)}
+        if len(sizes) != 1:
+            raise BlockError("BLOCK routed expert bytes differ per expert (do not fit the dynamic cache)")
+        self.source, self.store = source, store
+        super().__init__(store.slots, store.layers, store.experts, loader=self._read, expert_bytes=sizes.pop())
+
+    def _read(self, layer: int, expert: int) -> np.ndarray:
+        """expert の連続 bytes を1回だけ読み、raw 計算と tensor view の両方に使う。"""
+        return np.frombuffer(bytearray(self.source.read(layer, expert)), dtype=np.uint8)

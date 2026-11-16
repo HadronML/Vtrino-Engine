@@ -30,6 +30,7 @@ from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
 from vtrino_engine.backends.torch_device.hybrid import Route as RouteKind
 from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.dynamic import SourceDynamicResident
 from vtrino_engine.routed.resident import ResidentPool
 
 # device 経路の staging 上限（tile あたりの expert 数）。§2.2 の 48 expert 二重 buffer（約 253MiB）を目安にする。
@@ -65,7 +66,7 @@ class TorchDeviceBackend(ReferenceBackend):
         super().__init__(spec.torch_device)
         self.spec = spec
         self.policy = HybridPolicy() if policy is None else policy
-        self._resident: ResidentPool | None = None
+        self._resident: ResidentPool | SourceDynamicResident | None = None
         self._cpu_moe: NativeMoE | None = None
         self._stage: Stage | None = None  # device 経路の常駐 staging（初回の device 経路で確保）
         self._guards: list[Any] = []  # slot ごとに、直前の計算の完了 event（次の copy の guard）
@@ -126,7 +127,7 @@ class TorchDeviceBackend(ReferenceBackend):
             return check_tensor(table, name, torch.device("cpu"))[ids.to("cpu")].to(self.device)
         return super().host_rows(table, ids, name)
 
-    def attach_residency(self, resident: ResidentPool, cpu_moe: NativeMoE | None = None) -> None:
+    def attach_residency(self, resident: ResidentPool | SourceDynamicResident, cpu_moe: NativeMoE | None = None) -> None:
         """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。
 
         staging は pool の expert bytes で作るので、結び直すと破棄して次の device 経路で作り直す。

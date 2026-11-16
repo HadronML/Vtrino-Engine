@@ -36,6 +36,8 @@ class DynamicStats:
     tokens: int = 0
     per_token_loads: list[int] = field(default_factory=list)
     per_layer_loads: list[int] = field(default_factory=lambda: [0] * LAYERS)
+    evictions: int = 0
+    forwards: list[dict[str, Any]] = field(default_factory=list)
 
     def add(self, layer: int, out: Any, *, loaded_bytes: int) -> None:
         """1 層ぶんの結果を加える（token ごとの値は tuple で届く）。"""
@@ -46,6 +48,9 @@ class DynamicStats:
         self.misses += sum(out.misses)
         self.dropped_mass += sum(out.dropped)
         self.per_layer_loads[layer] += len(out.loads)
+        if not self.per_token_loads:
+            self.per_token_loads = [0] * len(out.added)
+        self.per_token_loads = [a + b for a, b in zip(self.per_token_loads, out.added, strict=True)]
 
     def document(self) -> dict[str, Any]:
         """request の結果（x_vtrino）と log に出す数値（英語 log の元）。"""
@@ -54,9 +59,13 @@ class DynamicStats:
             "loaded_experts": self.loads,
             "loaded_bytes": self.load_bytes,
             "forced_top1": self.forced,
-            "hit_rate": (self.hits / total) if total else None,
+            "hit_rate": (self.hits / total) if total else 0.0,
+            "hits": self.hits,
+            "misses": self.misses,
+            "evictions": self.evictions,
             "dropped_mass": self.dropped_mass,
             "tokens": self.tokens,
+            "forwards": list(self.forwards),
         }
 
 
@@ -72,6 +81,31 @@ class DynamicRouting:
         self.expert_bytes = expert_bytes
         self.stats = DynamicStats()
         self._used: tuple[int, ...] = ()
+        self._forward = DynamicStats()
+        self._baseline = (resident.loads, resident.load_bytes, resident.evictions)
+        self._forward_evictions = resident.evictions
+
+    def start_request(self) -> None:
+        """request の開始。checkpoint の再読込み・初期 pool も含めるため、prepare より前に呼ぶ。"""
+        self.stats = DynamicStats()
+        self._baseline = (self.resident.loads, self.resident.load_bytes, self.resident.evictions)
+
+    def document(self) -> dict[str, Any]:
+        """読込みは置き場の実 counter の request 差分、routing 値は本物の選択の集計を返す。"""
+        doc = self.stats.document()
+        loads, size, evictions = self._baseline
+        doc.update(loaded_experts=self.resident.loads - loads, loaded_bytes=self.resident.load_bytes - size,
+                   evictions=self.resident.evictions - evictions, routing_loaded_experts=self.stats.loads)
+        return doc
+
+    def end_forward(self, phase: Phase) -> None:
+        """token 列の routing 統計を確定する。prefill の読込み単位は chunk、decode は token。"""
+        self._forward.evictions = self.resident.evictions - self._forward_evictions
+        doc = self._forward.document()
+        doc.pop("forwards")
+        doc.update(phase=phase, per_token_loads=list(self._forward.per_token_loads),
+                   per_layer_loads=list(self._forward.per_layer_loads))
+        self.stats.forwards.append(doc)
 
     def resident_ids(self, layer: int) -> tuple[int, ...]:
         """層の常駐 expert（昇順）。"""
@@ -80,6 +114,9 @@ class DynamicRouting:
     def begin_token(self, n: int) -> None:
         """1 forward の token 数（decode は 1）。token 上限の既使用数は層を跨いで保つため、ここで 0 に戻す。"""
         self._used = (0,) * n
+        self.stats.per_token_loads = []
+        self._forward = DynamicStats(tokens=n)
+        self._forward_evictions = self.resident.evictions
         self.stats.tokens += n
 
     def route_layer(self, layer: int, logits: torch.Tensor, phase: Phase) -> Route:
@@ -100,4 +137,5 @@ class DynamicRouting:
         if keys:
             self.resident.admit_many(keys, protect=kept_resident)
         self.stats.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
+        self._forward.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
         return Route(ids=out.ids, weights=out.weights)

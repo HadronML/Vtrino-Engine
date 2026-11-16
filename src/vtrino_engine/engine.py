@@ -14,8 +14,9 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -28,9 +29,21 @@ from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, Incremental
 from vtrino_engine.errors import BlockError
 from vtrino_engine.model.executor import Executor
 from vtrino_engine.model.pool import TwoPhasePool
-from vtrino_engine.p2t import EFFORTS, EXPERTS, LAYERS, P2TParams, decode_pool_d1, prefill_pool, toy_params
+from vtrino_engine.p2t import (
+    EFFORTS,
+    EXPERTS,
+    LAYERS,
+    P2TParams,
+    d1_utility,
+    decode_pool_d1,
+    p1s_utility,
+    prefill_pool,
+    toy_params,
+)
 from vtrino_engine.p2t.request_flow import RequestFlow
 from vtrino_engine.p2t.turn_store import TurnStore
+from vtrino_engine.routed.dynamic import DynamicLayer, DynamicResident
+from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
 EOS_TOKENS: tuple[int, ...] = (248044, 248046)
 IM_END = 248046
@@ -41,8 +54,10 @@ DEFAULT_EFFORT = "xhigh"
 
 @dataclass(frozen=True)
 class EngineConfig:
-    """engine の設定。既定は配布の長さ（合計 262,144・出力 65,536）と P2T 予算 6,300。"""
+    """engine の設定。動的 cache が既定、fixed は比較用。読込みの既定は GPU token 記録で再調整する仮置き。"""
 
+    p2t_mode: str = "dynamic"
+    dynamic_policy: DynamicPolicy = field(default_factory=DynamicPolicy)  # 0.5%・16/2・prefill8。GPU token 記録で再検証する。
     p2t_budget_slots: int = 5500  # 合計 5,500 slot の全部動的 cache（決定 2026-11-16）
     turn_store_max_records: int = 64
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
@@ -52,6 +67,10 @@ class EngineConfig:
     def __post_init__(self) -> None:
         """上限と方式を検査する（正の整数・出力 ≤ 合計・方式の語彙）。黙って縮めない。"""
         _check_history_pool(self.history_pool)
+        if self.p2t_mode not in ("dynamic", "fixed"):
+            raise BlockError("BLOCK p2t_mode must be dynamic or fixed")
+        if not isinstance(self.dynamic_policy, DynamicPolicy):
+            raise BlockError("BLOCK dynamic_policy must be a DynamicPolicy")
         for name in ("p2t_budget_slots", "turn_store_max_records", "max_total_tokens", "max_output_tokens"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -141,6 +160,7 @@ class _Conversation:
     prefix: tuple[int, ...]
     executor: Executor
     boundary: Any = None
+    terminal: Any = None
     generated: tuple[int, ...] = ()
     stop_token: int | None = None
     messages: list[dict[str, Any]] | None = None
@@ -178,10 +198,30 @@ class Engine:
         residency は pool を RAM に常駐させる置き場（`routed.resident.ResidentPool`）。与えると pool の切替えの
         たびに差分の expert を読み込む（None は toy・検証用で、pool の切替えは件数だけ数える）。
         """
+        _require_p2t_backend(backend, config)
         self.backend = backend
         self.cfg = cfg
         self.weights = weights
+        self._source_experts = experts
         self.experts = experts
+        self.dynamic: Any = None
+        if config.p2t_mode == "dynamic":
+            from vtrino_engine.backends.reference.dynamic_runtime import DynamicRouting
+
+            if residency is not None and not isinstance(residency, DynamicResident):
+                raise BlockError("BLOCK dynamic mode requires DynamicResident, not a fixed resident pool")
+            if residency is None:
+                # toy の packed tensor を置き場からだけ読む。実配布は loader が bytes 置き場を作る。
+                item = experts[0][0]
+                expert_bytes = sum(int(v.numel()) * int(v.element_size()) for v in item.values())
+                residency = DynamicResident(config.p2t_budget_slots, cfg.layers, cfg.experts,
+                                            loader=lambda layer, expert: experts[layer][expert], expert_bytes=expert_bytes)
+                self.experts = {layer: DynamicLayer(residency, layer) for layer in range(cfg.layers)}
+            if residency.capacity != config.p2t_budget_slots:
+                raise BlockError("BLOCK dynamic cache capacity does not match p2t_budget_slots")
+            self.dynamic = DynamicRouting(residency, config.dynamic_policy, expert_bytes=residency.expert_bytes)
+        elif isinstance(residency, DynamicResident):
+            raise BlockError("BLOCK fixed mode cannot use DynamicResident")
         self.kv_scale = kv_scale
         self.params = params
         self.tokenizer = tokenizer
@@ -217,16 +257,17 @@ class Engine:
         from vtrino_engine.backends.reference.ops import ReferenceBackend
         from vtrino_engine.dist.assets import check_chat_template
 
+        chosen: Backend = ReferenceBackend() if backend is None else backend
+        _require_p2t_backend(chosen, config)
         root = Path(root)
         check_chat_template(root / "chat_template.jinja")
         tokenizer = ChatTokenizer(root / "tokenizer.json")
         template = ChatTemplate((root / "chat_template.jinja").read_text(encoding="utf-8"))
-        chosen: Backend = ReferenceBackend() if backend is None else backend
         # backend が常駐の置き場を持つ（MLX）なら、RAM の numpy 置き場（ResidentPool）を作らず backend の置き場だけを持つ。
         factory = getattr(chosen, "make_resident_pool", None)
         loaded = load_distribution(root, manifest_sha256=manifest_sha256, expert_cache_bytes=expert_cache_bytes,
                                    resident_slots=config.p2t_budget_slots,
-                                   resident_factory=factory if callable(factory) else None)
+                                   resident_factory=factory if callable(factory) else None, dynamic=config.p2t_mode == "dynamic")
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T requires {LAYERS} layers ×{EXPERTS} experts fixed (distribution uses {loaded.cfg.layers}×{loaded.cfg.experts})")
         attach = getattr(chosen, "attach_residency", None)
@@ -280,6 +321,8 @@ class Engine:
             limit = min(limit, max_tokens)
         if limit < 1:
             raise BlockError("BLOCK no remaining length for output")
+        if self.dynamic is not None:
+            self.dynamic.start_request()
         executor, cache = self._prepare(prompt, spliced=spliced is not None, effort=_p2t_effort(kwargs))
         bounds = self._history_bounds(messages, tools, kwargs, prompt, strict=method == "a") if cache.path == "new" else []
         flow_cached = cache.reused_tokens
@@ -297,8 +340,12 @@ class Engine:
             # RequestFlow が prefill の観測と過去 turn の鎖から D1H で決めた pool をそのまま使う。
             if flow.decode_pool is None:
                 raise BlockError("BLOCK RequestFlow's decode pool is not decided before decode")
+            if self.dynamic is not None:
+                self.residency.set_order(d1_utility(flow.prefill_mass, flow.effort, self.params))
             return _allowed(flow.decode_pool)
 
+        if self.dynamic is not None:
+            self.residency.set_order(p1s_utility(prompt[-flow.p1s_input_tokens:], flow.effort, self.params))
         loaded_before = executor.pool.loaded
         initial, self._initial_loaded = self._initial_loaded, 0  # 新しい会話の最初の pool（_new_pool で読んだ分）
         loaded = initial + executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
@@ -318,6 +365,9 @@ class Engine:
             # 再利用した分を除く新しい区間だけを prefill。最後の位置の logits で最初の token を決める。
             segments: list[Segment] = []
             for start, end, seg_pool in self._prefill_plan(prompt, cache, method, flow, _p2t_effort(kwargs), bounds, flow_cached):
+                if self.dynamic is not None:
+                    p1s_input = prompt[-flow.p1s_input_tokens:] if end == len(prompt) else prompt[:end]
+                    self.residency.set_order(p1s_utility(p1s_input, flow.effort, self.params))
                 executor.pool.swap_prefill(seg_pool)
                 chunk = prompt[start:end]
                 forward_flow.begin(chunk, phase_prefill=True)
@@ -367,6 +417,9 @@ class Engine:
             conv.kwargs = dict(kwargs)
             conv.reasoning, conv.content = acc.reasoning, acc.content
             conv.calls = tuple((c.name, json.loads(c.arguments)) for c in calls)
+        dynamic_doc = None if self.dynamic is None else self.dynamic.document()
+        if dynamic_doc is not None:
+            logging.getLogger(__name__).info("Dynamic cache request=%s stats=%s", request_id, json.dumps(dynamic_doc))
         return GenerationResult(
             request_id=request_id,
             prompt_ids=prompt,
@@ -379,7 +432,7 @@ class Engine:
             cache=cache,
             p2t=replace(p2t.report, prefill_pool=executor.pool.prefill, decode_pool=executor.pool.decode,
                         flow_decode_pool=None if flow.decode_pool is None else _allowed(flow.decode_pool),
-                        loaded_experts=loaded + (executor.pool.loaded - loaded_before), segments=tuple(segments)),
+                        loaded_experts=loaded + (executor.pool.loaded - loaded_before), segments=tuple(segments), dynamic=dynamic_doc),
             history_pool=method,
         )
 
@@ -421,6 +474,7 @@ class Engine:
         if spliced:
             assert conv is not None  # _splice が一致を確かめた時だけ真
             head = len(conv.prefix) + len(conv.generated)
+            conv.executor.restore(conv.terminal)
             return conv.executor, CacheReport(head, len(prompt) - head, False, "splice")
         if conv is not None and conv.prefix and len(prompt) > len(conv.prefix) and prompt[: len(conv.prefix)] == conv.prefix:
             # 再描画した生成ぶんは生成 token と一致しないので、prompt 境界の checkpoint へ戻す（位置も一致させる）。
@@ -429,7 +483,8 @@ class Engine:
         discarded = conv is not None
         self._conversation = None
         pool = self._new_pool(prompt, effort)
-        executor = Executor(self.backend, self.cfg, self.weights, self.experts, pool, self.kv_scale, identity="conversation")
+        executor = Executor(self.backend, self.cfg, self.weights, self.experts, pool, self.kv_scale,
+                            identity="conversation", dynamic=self.dynamic)
         return executor, CacheReport(0, len(prompt), discarded)
 
     def _new_pool(self, prompt: tuple[int, ...], effort: str) -> TwoPhasePool:
@@ -442,6 +497,8 @@ class Engine:
             pool = decode_pool_d1(mass, effort, self.params, budget=budget)
             return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in pool)
 
+        if self.dynamic is not None:
+            self.residency.set_order(p1s_utility(prompt, effort, self.params))
         if self.residency is None:
             return TwoPhasePool(prefill=allowed, decide_decode=decide, layers=LAYERS, experts=EXPERTS)
         self._initial_loaded = self.residency.pool_loader((), allowed)  # 新しい会話の最初の pool を常駐させる（差分読込）
@@ -553,8 +610,12 @@ class Engine:
             def decide(_mass: np.ndarray, flow: RequestFlow = flow) -> tuple[tuple[int, ...], ...]:
                 if flow.decode_pool is None:
                     raise BlockError("BLOCK history decode pool is not decided")
+                if self.dynamic is not None:
+                    self.residency.set_order(d1_utility(flow.prefill_mass, flow.effort, self.params))
                 return _allowed(flow.decode_pool)
 
+            if self.dynamic is not None:
+                self.residency.set_order(p1s_utility(prompt[:end][-flow.p1s_input_tokens:], effort, self.params))
             executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
             observed = _Observed(self, flow)
             executor.observer = observed.observe
@@ -600,7 +661,7 @@ class Engine:
         # 実行器は生成の終わりの状態のまま保持する（splice で再利用）。prompt 境界は boundary で戻せる。
         forwarded = tuple(generated) if stop_token is not None else ()
         self._conversation = _Conversation(prefix=tuple(prompt), executor=executor, boundary=boundary,
-                                           generated=forwarded, stop_token=stop_token)
+                                           terminal=executor.snapshot(), generated=forwarded, stop_token=stop_token)
         if not generated:
             p2t.flow.fail("empty generation")
             return
@@ -662,6 +723,12 @@ class _Accumulator:
         self.calls.extend(delta.calls)
         if self._on_delta is not None:
             self._on_delta(delta)
+
+
+def _require_p2t_backend(backend: Backend, config: EngineConfig) -> None:
+    """MLX の動的 routing は E-B の範囲なので、重みや置き場の構築前に拒否する。"""
+    if config.p2t_mode == "dynamic" and backend.capabilities().device.startswith("mlx"):
+        raise BlockError("BLOCK dynamic P2T routing is not supported by MLX; use p2t_mode=fixed explicitly for comparison")
 
 
 HISTORY_POOLS: tuple[str, ...] = ("a", "b", "c")
