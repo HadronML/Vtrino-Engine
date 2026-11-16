@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -78,11 +79,12 @@ class DynamicRouting:
     """
 
     def __init__(self, resident: DynamicResident, policy: DynamicPolicy, *, expert_bytes: int = 0,
-                 overlap: str = "sync", transfers: Any = None) -> None:
+                 overlap: str = "sync", transfers: Any = None, reads: Callable[[], dict[str, int]] | None = None) -> None:
         """置き場と方針を受ける。expert 1 個の bytes は観測の byte 計算に使う（0 は観測のみ）。
 
         overlap は sync か overlap。transfers（`DeviceSlotMirror`）を与えると、読込みは device slot へ実際に発行される。
         None は CPU の bytes 置き場だけ（発行は無く、観測の async_copies は 0）。
+        reads は backend の expert 単位の読みの累計（device_slot_reads・host_staged_reads・cpu_host_reads）。None なら観測に出さない。
         """
         if resident.layers != LAYERS or resident.experts != EXPERTS:
             raise BlockError("BLOCK dynamic routing requires 48 layers × 512 experts")
@@ -93,6 +95,8 @@ class DynamicRouting:
         self.expert_bytes = expert_bytes
         self.overlap_mode = overlap
         self.transfers = transfers
+        self._reads = reads
+        self._reads_base: dict[str, int] = {}
         # 観測: overlap_window_layers＝読込みの完了を routed 計算の直前まで遅らせた層の数（重なりの余地）。
         # async_copies＝実際に計算と並行して転送した件数（非同期 lane の発行数。CPU の代用では 0）。
         self.overlap_window_layers = 0
@@ -107,17 +111,20 @@ class DynamicRouting:
     def start_request(self) -> None:
         """request の開始。checkpoint の再読込み・初期 pool も含めるため、prepare より前に呼ぶ。
 
-        request 単位の観測（重なりの window・非同期発行の件数）もここで 0 に戻す。
+        request 単位の観測（重なりの window・非同期発行の件数・expert 単位の読みの差分）もここで 0 に戻す。
         """
         self.stats = DynamicStats()
         self._baseline = (self.resident.loads, self.resident.load_bytes, self.resident.evictions)
         self.overlap_window_layers = 0
         self.async_copies = 0
+        self._reads_base = self._reads() if self._reads is not None else {}
 
     def document(self) -> dict[str, Any]:
         """読込みは置き場の実 counter の request 差分、routing 値は本物の選択の集計を返す。
 
         overlap は読込みと計算の重なりの口の観測（mode は sync／overlap、overlapped は重ねた呼出し数）。
+        reads（backend を与えた時だけ）は expert 単位の読みの request 差分: device slot を直接読んだ件数
+        （device_slot_reads）と、host から staging し直した件数（host_staged_reads）、CPU 経路が host を読んだ件数（cpu_host_reads）。
         """
         doc = self.stats.document()
         loads, size, evictions = self._baseline
@@ -125,6 +132,9 @@ class DynamicRouting:
                    evictions=self.resident.evictions - evictions, routing_loaded_experts=self.stats.loads,
                    overlap=self.overlap_mode, overlap_window_layers=self.overlap_window_layers,
                    async_copies=self.async_copies)
+        if self._reads is not None:
+            now = self._reads()
+            doc.update({k: now.get(k, 0) - self._reads_base.get(k, 0) for k in ("device_slot_reads", "host_staged_reads", "cpu_host_reads")})
         return doc
 
     def end_forward(self, phase: Phase) -> None:

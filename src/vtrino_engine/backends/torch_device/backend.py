@@ -80,6 +80,9 @@ class TorchDeviceBackend(ReferenceBackend):
         self._stage_factory = stage_factory
         self._transfers: DeviceSlotMirror | None = None  # 動的 cache の device slot（attach_residency で作る）
         self.route_counts: dict[str, int] = {"cpu": 0, "device": 0}  # 経路の観測（検査用。どちらを何回使ったか）
+        # expert 単位の読みの観測（request の dynamic_cache に出す）。device_slot_reads は device slot を直接読んだ件数、
+        # host_staged_reads は host の bytes を staging し直して device へ送った件数、cpu_host_reads は CPU 経路が host を読んだ件数。
+        self.read_counts: dict[str, int] = {"device_slot_reads": 0, "host_staged_reads": 0, "cpu_host_reads": 0}
         self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
         if spec.kind == "cuda":
             # FP32 積和の定義を保つ（TF32 は仮数を削るため参照と違う数値になる）。
@@ -160,6 +163,10 @@ class TorchDeviceBackend(ReferenceBackend):
         """動的 cache の device slot（発行の鏡）。device slot が無い（CPU・既定）なら None。"""
         return self._transfers
 
+    def dynamic_read_counts(self) -> dict[str, int]:
+        """expert 単位の読みの累計（コピー）。request ごとの差分は呼出側（DynamicRouting）が取る。"""
+        return dict(self.read_counts)
+
     def routed_moe(self, x: TensorHandle, route: Route, experts: Mapping[int, Mapping[str, TensorHandle]],
                    expert_map: Mapping[int, int]) -> Tensor:
         """Protocol の routed_moe。layer は expert 群（RoutedExperts）が持つ値を使い、hybrid の経路で計算する。
@@ -187,6 +194,7 @@ class TorchDeviceBackend(ReferenceBackend):
         kind = select_route(int(xt.shape[0]), self.policy)
         self.route_counts[kind] += 1
         if kind == "cpu":
+            self.read_counts["cpu_host_reads"] += len({int(e) for e in ids.reshape(-1).tolist()})
             moe = self._cpu_moe if self._cpu_moe is not None else NativeMoE.shared(threads=None)
             out = cpu_routed_moe(moe, xt.to("cpu"), Route(ids.to("cpu"), rw.to("cpu")), self._resident, layer=layer,
                                  hidden=int(xt.shape[1]), inter=self._inter())
@@ -204,11 +212,49 @@ class TorchDeviceBackend(ReferenceBackend):
         raise BlockError("BLOCK gate_proj is not in the distribution position table")
 
     def _device_routed(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
+        """device 経路の入口。device slot を使う設定なら slot を直接読む。使わない設定だけ host の bytes を staging し直す（比較用）。"""
+        if self._transfers is not None:
+            return self._device_routed_slots(x, ids, rw, layer=layer)
+        return self._device_routed_staged(x, ids, rw, layer=layer)
+
+    def _device_routed_slots(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
+        """device slot 版の device 経路: route の expert を slot 番号に引き、device の slot の bytes を直接読んで計算する。
+
+        読むのは `DeviceSlotMirror.read`（完了を待った後だけ。未完了は BLOCK）。読んだ計算の完了を `mark_guard` で記録し、
+        その slot を追い出した後の copy がその後に走るようにする。host の bytes は staging し直さない（host_staged_reads は 0）。
+        加算順は logical ID 昇順（host staging 版と同じ）なので、出力は bit 一致する。
+        """
+        assert self._resident is not None and self._transfers is not None
+        mirror = self._transfers
+        n = int(x.shape[0])
+        ids = ids.to(self.device)
+        rw = rw.to(self.device)
+        xd = x.to(self.device)
+        out = torch.zeros(n, int(x.shape[1]), dtype=torch.float32, device=self.device)
+        for e in sorted({int(v) for v in ids.reshape(-1).tolist()}):
+            slot = mirror.resident.slot_of((layer, e))  # 対応表は動的 cache（DynamicResident）が正本
+            row = mirror.read(slot)  # 完了済みの slot だけ読む（未完了なら BLOCK）
+            self.read_counts["device_slot_reads"] += 1
+            w = self._device_pieces(layer, e, row)
+            mask = ids == e
+            rows = torch.nonzero(mask.any(dim=1)).flatten()
+            weight = (rw * mask.float()).sum(dim=1)[rows]
+            xr = xd[rows]
+            gate = packed_linear(xr, w, "gate")
+            up = packed_linear(xr, w, "up")
+            mixed = bf(bf(torch.nn.functional.silu(gate.float())).float() * up.float())
+            down = packed_linear(mixed, w, "down")
+            out[rows] = out[rows] + down.float() * weight[:, None]
+            mirror.mark_guard(slot)  # この slot を読み終えた印（追い出し後の copy はこの後に走る）
+        return bf(out)
+
+    def _device_routed_staged(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
         """device 経路: expert を tile に分け、tile ごとに復元して BF16 で積和する（logical ID 昇順の FP32 加算）。
 
         expert の packed bytes は常駐 staging（ring）の行を経由して device の slot へ送る。slot ごとに直前の計算の完了を
         guard にして copy を発行するので、次の expert を詰める copy と、前の expert の計算が重なる。
         数式は参照 routed_moe と同じ（packed_linear・nvfp4_decode の正本）。ここでは staging の単位と、加算順の固定だけを持つ。
+        device slot を使わない設定（比較用）だけがこの経路を通る。
         """
         assert self._resident is not None
         n = int(x.shape[0])
@@ -254,6 +300,7 @@ class TorchDeviceBackend(ReferenceBackend):
         raw = self._resident.raw(layer, expert)
         if raw is None:
             raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert}). The device path also does not read from a file")
+        self.read_counts["host_staged_reads"] += 1
         return stage.ring.submit(slot, raw, after=self._guards[slot])
 
     def _device_pieces(self, layer: int, expert: int, row: Tensor) -> dict[str, Tensor]:

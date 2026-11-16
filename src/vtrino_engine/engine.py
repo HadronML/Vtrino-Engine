@@ -223,9 +223,14 @@ class Engine:
             if residency.capacity != config.p2t_budget_slots:
                 raise BlockError("BLOCK dynamic cache capacity does not match p2t_budget_slots")
             transfers = getattr(backend, "dynamic_transfers", None)
+            reads = getattr(backend, "dynamic_read_counts", None)
+            read_counts: Callable[[], dict[str, int]] | None = None
+            if callable(reads):
+                read_counts = _read_counts_of(reads)
             self.dynamic = DynamicRouting(residency, config.dynamic_policy, expert_bytes=residency.expert_bytes,
                                           overlap=config.dynamic_overlap,
-                                          transfers=transfers() if callable(transfers) else None)
+                                          transfers=transfers() if callable(transfers) else None,
+                                          reads=read_counts)
         elif isinstance(residency, DynamicResident):
             raise BlockError("BLOCK fixed mode cannot use DynamicResident")
         self.kv_scale = kv_scale
@@ -738,6 +743,18 @@ def _require_p2t_backend(backend: Backend, config: EngineConfig) -> None:
 
 
 HISTORY_POOLS: tuple[str, ...] = ("a", "b", "c")
+
+
+def _read_counts_of(fn: Callable[..., object]) -> Callable[[], dict[str, int]]:
+    """backend の読み取り関数（dynamic_read_counts）を型付きで返す。戻りは expert 単位の読みの dict（int の値）。"""
+
+    def read() -> dict[str, int]:
+        value = fn()
+        if not isinstance(value, dict):
+            raise BlockError("BLOCK dynamic_read_counts must return a dict")
+        return {str(k): int(v) for k, v in value.items()}
+
+    return read
 
 
 def _check_history_pool(value: object) -> str:

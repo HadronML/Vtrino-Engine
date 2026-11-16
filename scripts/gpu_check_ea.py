@@ -11,6 +11,7 @@
   wait      : cache 外の読込みの待ち時間（device の slot へ送る copy の時間を expert 1 個ずつ測る）
   toks      : toy 配布で decode の tok/s（同期 sync と overlap の比較。実モデルの tok/s ではない）
   vram      : torch.cuda.mem_get_info と、本 backend が確保した slot・staging の実 byte
+  slot_compare: device slot 版と host bytes 版の routed の層時間（16 token の中央値）と toy の tok/s、読みの計数
 
 安全: CUDA が無い device は生成時に BLOCK する（黙って CPU にしない）。実モデル（実重み）は読まない。
 """
@@ -234,8 +235,59 @@ def stage_vram(device: str) -> None:
     out("vram", device=device, free_bytes=int(free), total_bytes=int(total))
 
 
+def stage_slot_compare(device: str) -> None:
+    """device slot 版（slot）と host bytes 版（host）の層時間・tok/s を比べる（用意のみ。GPU で実行する）。
+
+    - 層時間: routed 計算 1 回（prefill 相当 16 token・device 経路）の中央値。slot 版は device slot を直接読み、
+      host 版は host の bytes を staging し直す。どちらの計数（device_slot_reads・host_staged_reads）も出す。
+    - tok/s: toy 配布の decode（生成 8 token）の中央値。実モデルの値ではない。
+    出力の bit 一致は overlap・parity の段と CPU の test で確かめ、ここでは時間と計数だけを見る。
+    """
+    from vtrino_engine.backends.base import Route, Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+    from vtrino_engine.routed.dynamic import DynamicLayer
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    layer_s: dict[str, float] = {}
+    toks: dict[str, float] = {}
+    counts: dict[str, dict[str, Any]] = {}
+    for label, slots in (("slot", True), ("host", False)):
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), device_slots=slots)
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap="sync", p2t_budget_slots=480),
+                                       backend=backend)
+        gen = torch.Generator(device="cpu").manual_seed(3)
+        x = (torch.randn((16, 2560), generator=gen) * 0.5).to(torch.bfloat16).to(device)
+        samples: list[float] = []
+        for _ in range(7):
+            eng.dynamic.begin_token(16)
+            logits = torch.randn((16, 512), generator=gen).to(device)
+            route = eng.dynamic.route_layer(0, logits, "prefill")
+            eng.dynamic.await_loads()
+            sync(device)
+            t0 = time.perf_counter()
+            backend.routed_moe(x, Route(route.ids, route.weights), DynamicLayer(eng.residency, 0), {e: e for e in range(512)})
+            sync(device)
+            samples.append(time.perf_counter() - t0)
+        layer_s[label] = sorted(samples)[len(samples) // 2]
+        rates: list[float] = []
+        for rep in range(5):
+            t0 = time.perf_counter()
+            r = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=8, stop=(), request_id=f"cmp-{label}-{rep}")
+            sync(device)
+            rates.append(len(r.generated) / (time.perf_counter() - t0))
+            assert r.p2t.dynamic is not None
+            counts[label] = {k: r.p2t.dynamic[k] for k in ("device_slot_reads", "host_staged_reads", "cpu_host_reads")}
+        toks[label] = sorted(rates)[len(rates) // 2]
+    out("slot_compare", device=device, routed_seconds_median=layer_s, tok_per_s_median=toks, counters=counts,
+        note="toy 配布の値。実寸法（10 expert・2,764,812 B）の層時間と実モデルの tok/s は実配布の GPU 実行で測る。CPU の値は効果ではない")
+
+
 STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "overlap_time": stage_overlap_time,
-          "pinned_bw": stage_pinned_bw, "w4a16": stage_w4a16, "wait": stage_wait, "toks": stage_toks, "vram": stage_vram}
+          "pinned_bw": stage_pinned_bw, "w4a16": stage_w4a16, "wait": stage_wait, "toks": stage_toks, "vram": stage_vram,
+          "slot_compare": stage_slot_compare}
 
 
 def main(argv: list[str]) -> int:
