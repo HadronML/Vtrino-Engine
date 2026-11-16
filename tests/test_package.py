@@ -45,9 +45,10 @@ def test_real_engine_cli_capacity(target: str) -> None:
         out = json.loads(result.stdout)
         assert out["settings"]["max_total_tokens"] == 262144 and out["runtime_status"] == "BLOCK"
         if target == "apple-32gb":
-            # M6 32GiB の実測値では pool 全部常駐に Metal の上限が足りず、sysctl の値を示して BLOCK する（設計どおり）。
-            assert result.returncode == 1 and out["capacity_status"] == "BLOCK", result.stdout + result.stderr
-            assert "iogpu.wired_limit_mb=" in out["capacity_block_reason"]
+            # 5,500 slot の動的 cache（全部動的・LRU）は Metal の推奨上限（24.96GiB）に収まる（余裕 約 1.46GiB、2026-11-16 の決定）。
+            # 旧（6,300 の全部常駐）は超過して sysctl の値を示した。その BLOCK 経路は test_mlx_pool_residency で別途検査する。
+            assert result.returncode == 0, result.stdout + result.stderr
+            assert out["capacity_status"] == "PASS"
         else:
             assert result.returncode == 0, result.stdout + result.stderr
             assert out["capacity_status"] == "PASS"

@@ -424,6 +424,7 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo)
     add("kv_indexer", "gpu", s.max_num_seqs * g.indexer_bytes(s.max_total_tokens))
     add("gdn_state", "gpu", s.max_num_seqs * g.gdn_state_bytes_per_request())
     add("router", "cpu", s.router_reserve_bytes)
+    add("drafter", "gpu", s.drafter_reserve_bytes)
     # NVMe cacheのpayload/metadata/gatherを分離し、設計枠を超える指定は独立制約で拒否する。
     ngram_required = 0
     if g.ple_layer_ids and s.ngram != "gpu":

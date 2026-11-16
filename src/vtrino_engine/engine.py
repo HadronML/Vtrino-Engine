@@ -28,7 +28,7 @@ from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, Incremental
 from vtrino_engine.errors import BlockError
 from vtrino_engine.model.executor import Executor
 from vtrino_engine.model.pool import TwoPhasePool
-from vtrino_engine.p2t import EFFORTS, EXPERTS, LAYERS, P2TParams, decode_pool, prefill_pool, toy_params
+from vtrino_engine.p2t import EFFORTS, EXPERTS, LAYERS, P2TParams, decode_pool_d1, prefill_pool, toy_params
 from vtrino_engine.p2t.request_flow import RequestFlow
 from vtrino_engine.p2t.turn_store import TurnStore
 
@@ -43,7 +43,7 @@ DEFAULT_EFFORT = "xhigh"
 class EngineConfig:
     """engine の設定。既定は配布の長さ（合計 262,144・出力 65,536）と P2T 予算 6,300。"""
 
-    p2t_budget_slots: int = 6300
+    p2t_budget_slots: int = 5500  # 合計 5,500 slot の全部動的 cache（決定 2026-11-16）
     turn_store_max_records: int = 64
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
@@ -105,6 +105,10 @@ class P2TReport:
     flow_decode_pool: tuple[tuple[int, ...], ...] | None = None
     loaded_experts: int = 0
     segments: tuple[Segment, ...] = ()
+    p1s_source: str = "full"  # "full"（prompt 全体）または "segment"（一致した前 turn の後の区間の token だけ）
+    p1s_input_tokens: int = 0
+    # 動的 cache の観測（request 単位）。動的 cache を使わない経路では None。
+    dynamic: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -435,8 +439,7 @@ class Engine:
         allowed = tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in prefill)
 
         def decide(mass: np.ndarray) -> tuple[tuple[int, ...], ...]:
-            history = np.zeros((LAYERS, EXPERTS), np.float64)
-            pool = decode_pool(mass, effort, history, False, self.params, budget=budget)
+            pool = decode_pool_d1(mass, effort, self.params, budget=budget)
             return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in pool)
 
         if self.residency is None:
@@ -581,7 +584,8 @@ class Engine:
             expects_past=cached > 0,
             budget=self.config.p2t_budget_slots,
         )
-        report = P2TReport(flow.has, flow.lookup.matched_turn_id, len(prompt) - cached_for_flow, flow._prefill_observed_tokens)
+        report = P2TReport(flow.has, flow.lookup.matched_turn_id, len(prompt) - cached_for_flow, flow._prefill_observed_tokens,
+                           p1s_source=flow.p1s_source, p1s_input_tokens=flow.p1s_input_tokens)
         return _P2T(flow, report)
 
     def _commit(self, prompt: tuple[int, ...], generated: list[int], executor: Executor, p2t: _P2T, finish: str,

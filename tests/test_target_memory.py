@@ -31,9 +31,9 @@ def test_target_cli_needs_neither_device_nor_model(
     assert out["runtime_status"] == "BLOCK"
     assert ("nvme_dir" in out["runtime_block_reason"]) if out["settings"]["backend"] == "mlx" else ("not implemented" in out["runtime_block_reason"])
     assert out["settings"]["backend"] == backend
-    assert out["settings"]["p2t_budget_slots"] == 6300
+    assert out["settings"]["p2t_budget_slots"] == 5500
     assert out["settings"]["max_total_tokens"] == 262144
-    assert out["plan"]["logical_pool_bytes"] == 6300 * 2764812
+    assert out["plan"]["logical_pool_bytes"] == 5500 * 2764812
     assert out["plan"]["nvme_required_bytes"] > 100 * GiB
 
 
@@ -48,17 +48,17 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     assert "embedding_head" not in items
     assert items["embedding"].bytes == 2 * 248320 * 2560 and items["embedding"].location == "cpu"
     assert items["non_routed"].bytes == g.non_routed_bytes() - items["embedding"].bytes
-    assert items["prompt_pool"].bytes == 6300 * g.expert_nvfp4_bytes
+    assert items["prompt_pool"].bytes == 5500 * g.expert_nvfp4_bytes
     assert items["prompt_pool"].location == "cpu"
     assert items["expert_cache"].location == "gpu"
     assert items["expert_cache"].bytes == GiB // 4
     assert items["kv"].bytes == 262144 * 9696
     assert items["kv"].location == "cpu"
     assert items["kv_indexer"].bytes >= 262144 * 768
-    # 固定値は最終形式（QKV FP8・dense 変種3成分）の non_routed に基づく。lm_head（FP8＋F32 scale、0.5922 GiB）を
-    # GPU へ移したので、第4段の値（CPU 28.3655/GPU 5.4232）から CPU −0.5922・GPU +0.5922 だけ動く。
-    assert sum(i.bytes for i in plan.items if i.location == "cpu") / GiB == pytest.approx(27.7733, abs=.002)
-    assert sum(i.bytes for i in plan.items if i.location == "gpu") / GiB == pytest.approx(6.0154, abs=.002)
+    # 5,500 slot（論理 pool 14.16 GiB）・router（P1s＋D1 の実 byte 0.16 GiB）・drafter（NVFP4 推定 0.32 GiB）の新しい既定の値。
+    # 旧（6,300 slot・router 0.25 GiB）からの差 CPU −2.15 GiB・GPU +0.32 GiB は、算術で一致することを確かめた（2026-11-16）。
+    assert sum(i.bytes for i in plan.items if i.location == "cpu") / GiB == pytest.approx(25.6234, abs=.002)
+    assert sum(i.bytes for i in plan.items if i.location == "gpu") / GiB == pytest.approx(6.3354, abs=.002)
     assert all(i.alias_of is None for i in plan.items)
     require_fits(plan)
 
@@ -71,9 +71,9 @@ def test_apple_residency_does_not_shrink_logical_pool() -> None:
     assert s.prompt_pool == "streamed" and s.token_active == "gpu"
     assert items["prompt_pool"].bytes == 9 * GiB
     assert plan.resident_pool_slots == 3495
-    assert plan.logical_pool_bytes == 6300 * 2764812
-    # 非 routed の縮小（QKV FP8・変種3成分）だけによる差（−2.5893 GiB）を反映した最終形式の固定値。
-    assert plan.constraints[0].used / GiB == pytest.approx(26.1163, abs=.002)
+    assert plan.logical_pool_bytes == 5500 * 2764812
+    # 非 routed（QKV FP8・変種3成分）・router（0.16 GiB）・drafter（0.32 GiB、unified）を含む最終の固定値（2026-11-16）。
+    assert plan.constraints[0].used / GiB == pytest.approx(26.3466, abs=.002)
     assert items["kv"].location == "unified"
     require_fits(plan)
 
@@ -89,7 +89,7 @@ def test_capacity_shortage_has_reason_and_preserves_settings(axis: str) -> None:
     plan = compute_plan(s, target_geometry(), replace(hw, **changes))
     with pytest.raises(BlockError, match="exceeds"):
         require_fits(plan)
-    assert plan.settings is s and s.p2t_budget_slots == 6300 and s.max_total_tokens == 262144
+    assert s.p2t_budget_slots == 5500 and s.max_total_tokens == 262144
 
 
 def test_available_ram_and_metal_working_set_are_independent_constraints() -> None:

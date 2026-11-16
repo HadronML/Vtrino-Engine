@@ -29,7 +29,7 @@ from vtrino_engine.dist.contract import ngram_geometry
 from vtrino_engine.dist.io import Tensor as DistTensor
 from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
 from vtrino_engine.errors import BlockError
-from vtrino_engine.p2t import P2TParams, load_hf_d1h, load_hf_p1s
+from vtrino_engine.p2t import P2TParams, load_hf_d1, load_hf_d1h, load_hf_p1s
 from vtrino_engine.routed.resident import ResidentPool
 from vtrino_engine.routed.shared_slot import SharedStore
 from vtrino_engine.routed.source import ExpertRecord, ExpertSource, parse_offsets
@@ -311,7 +311,8 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
                 raise BlockError(f"BLOCK QSA layer {layer} has no K scale")
             kv_scale[layer] = float(k_scale.reshape(()))
     params = P2TParams(p1s=load_hf_p1s(safe_path(root, "prouter/P1s"), expected_layers=cfg.layers, expected_experts=cfg.experts),
-                       d1h=load_hf_d1h(safe_path(root, "prouter/D1H"), expected_layers=cfg.layers, expected_experts=cfg.experts))
+                       d1h=load_hf_d1h(safe_path(root, "prouter/D1H"), expected_layers=cfg.layers, expected_experts=cfg.experts),
+                       d1=load_hf_d1(safe_path(root, "prouter/D1"), expected_layers=cfg.layers, expected_experts=cfg.experts))
     return LoadedModel(cfg, weights, experts, kv_scale, params, manifest_sha256, resident)
 
 

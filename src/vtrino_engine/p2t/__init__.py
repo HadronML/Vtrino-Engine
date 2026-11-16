@@ -240,11 +240,20 @@ class D1HParams:
 
 
 @dataclass(frozen=True)
+class D1Params:
+    """PromptRouter-D1（decode の初期 pool）の重み。prior は 4×48×512（FP64）、weights は 48×516×512（FP32）。"""
+
+    prior: np.ndarray
+    weights: np.ndarray
+
+
+@dataclass(frozen=True)
 class P2TParams:
-    """fixture・配布物の重み一式。"""
+    """fixture・配布物の重み一式。d1 は decode の既定の router（省略時は None、D1 を使う経路だけ要求する）。"""
 
     p1s: P1sParams
     d1h: D1HParams
+    d1: D1Params | None = None
 
 
 def p1s_utility(prompt_tokens: tuple[int, ...], effort: str, params: P2TParams) -> np.ndarray:
@@ -301,8 +310,29 @@ def prefill_pool(prompt_tokens: tuple[int, ...], effort: str, params: P2TParams,
 
 
 def decode_pool(mass: np.ndarray, effort: str, history: np.ndarray, has: bool, params: P2TParams, *, budget: int) -> np.ndarray:
-    """decode の pool（bool 48×512）。D1H と EMA の混合を明示 budget で配分する。"""
+    """decode の pool（bool 48×512）。旧 D1H と EMA の混合（比較の記録用、既定の経路では使わない）。"""
     return allocate_pool(mixed_utility(mass, effort, history, has, params), budget, MIN_K)
+
+
+def d1_utility(mass: np.ndarray, effort: str, params: P2TParams) -> np.ndarray:
+    """D1 の raw utility（48×512）。入力は prompt 全体の router mass と effort だけ（過去 turn・EMA は使わない）。
+
+    出典: HF 配布 `PromptRouter-D1/inference.py` の `DecodeRouter.utility`（prior[effort] + 層ごとの einsum）。
+    z = [sqrt(層 L1 の mass)（512）, effort one-hot（4）, bias 1]。配布の D1 の重みは全層で FP32。
+    """
+    if params.d1 is None:
+        raise ValueError("BLOCK PromptRouter-D1 parameters are not loaded")
+    x = normalize_mass(mass)
+    meta = np.tile(effort_one_hot(effort), (LAYERS, 1))
+    z = np.concatenate([np.sqrt(x), meta], axis=1)
+    prior = params.d1.prior[EFFORTS.index(effort)]
+    out: np.ndarray = prior + np.einsum("li,lie->le", z, params.d1.weights.astype(np.float64), optimize=False)
+    return out
+
+
+def decode_pool_d1(mass: np.ndarray, effort: str, params: P2TParams, *, budget: int) -> np.ndarray:
+    """decode の初期 pool（bool 48×512）。PromptRouter-D1 の utility を明示 budget で配分する（既定の decode 経路）。"""
+    return allocate_pool(d1_utility(mass, effort, params), budget, MIN_K)
 
 
 # --- toy の重み（式で生成。fixture には重みを含めない） -----------------------------------------
@@ -336,10 +366,15 @@ def toy_params() -> P2TParams:
     width = 2 * EXPERTS + 1 + efforts + 1  # [√x(512), √EMA(512), has(1), effort one-hot(4), bias(1)]
     prior = hash_unit(TOY_SEED + 5, efforts * LAYERS * EXPERTS).reshape(efforts, LAYERS, EXPERTS) * 0.01
     weights = (hash_unit(TOY_SEED + 6, LAYERS * width * EXPERTS) * 0.001).reshape(LAYERS, width, EXPERTS)
+    # D1（入力幅 512＋effort 4＋bias 1）の toy 重み。式は別シードで決定的に作る。
+    d1_width = EXPERTS + efforts + 1
+    d1_prior = hash_unit(TOY_SEED + 7, efforts * LAYERS * EXPERTS).reshape(efforts, LAYERS, EXPERTS) * 0.01
+    d1_weights = (hash_unit(TOY_SEED + 8, LAYERS * d1_width * EXPERTS) * 0.001).reshape(LAYERS, d1_width, EXPERTS)
     return P2TParams(
         p1s=P1sParams(trunk=trunk.astype(np.float32), head=head.astype(np.float32),
                       bias=bias.astype(np.float32), base=base.astype(np.float32)),
         d1h=D1HParams(prior=prior.astype(np.float64), weights=weights.astype(np.float32)),
+        d1=D1Params(prior=d1_prior.astype(np.float64), weights=d1_weights.astype(np.float32)),
     )
 
 
@@ -392,6 +427,24 @@ def load_hf_d1h(root: Path, *, expected_layers: int = LAYERS, expected_experts: 
     if float(config["beta"]) != D1H_BETA:
         raise ValueError("BLOCK D1H beta does not match the distributed default 0.6")
     return D1HParams(prior=tensors["prior"], weights=tensors["weights"])
+
+
+def load_hf_d1(root: Path, *, expected_layers: int = LAYERS, expected_experts: int = EXPERTS) -> D1Params:
+    """HF 配布の D1（decode の初期 pool の router）を読み、router 名・tensor 形状を検査する。
+
+    配布の D1 は入力が sqrt(層 L1 の mass)（512）＋effort（4）＋bias（1）の 517 幅。全層 FP32。
+    """
+    from safetensors.numpy import load_file
+
+    config = _read_router_config(root, "D1", expected_layers=expected_layers, expected_experts=expected_experts)
+    tensors = load_file(str(root / "model.safetensors"))
+    efforts = len(config["effort_vocab"])
+    width = expected_experts + efforts + 1
+    expected = {"prior": ((efforts, expected_layers, expected_experts), np.float64),
+                "weights": ((expected_layers, width, expected_experts), np.float32)}
+    if set(tensors) != set(expected) or any(tensors[k].shape != s or tensors[k].dtype != d for k, (s, d) in expected.items()):
+        raise ValueError("BLOCK D1 tensor set, shape, or dtype does not match the expectation")
+    return D1Params(prior=tensors["prior"], weights=tensors["weights"])
 
 
 def _read_router_config(root: Path, family: str, *, expected_layers: int, expected_experts: int) -> dict[str, Any]:

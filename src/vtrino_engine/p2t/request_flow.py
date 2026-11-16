@@ -19,7 +19,7 @@ from __future__ import annotations
 import numpy as np
 
 from vtrino_engine.errors import BlockError
-from vtrino_engine.p2t import EFFORTS, EXPERTS, LAYERS, MIN_K, HistoryTurn, P2TParams, causal_history, decode_pool, prefill_pool
+from vtrino_engine.p2t import EFFORTS, EXPERTS, LAYERS, MIN_K, HistoryTurn, P2TParams, causal_history, decode_pool_d1, prefill_pool
 from vtrino_engine.p2t.routing_observe import accumulate_top10
 from vtrino_engine.p2t.turn_store import LookupResult, TurnRecord, TurnStore, token_array
 
@@ -64,7 +64,7 @@ class RequestFlow:
         self._new_tokens = len(tokens) - cached_tokens
         self._cached_tokens = cached_tokens
 
-        self.prefill_pool: np.ndarray = prefill_pool(tuple(int(t) for t in tokens), effort, params, budget=budget)
+        self.prefill_mass = np.zeros((LAYERS, EXPERTS), np.float64)
         self.lookup: LookupResult = store.lookup(tokens, expects_past=expects_past)
         self.has: bool = self.lookup.found
         if self.has:
@@ -72,10 +72,20 @@ class RequestFlow:
         else:
             self.history = np.zeros((LAYERS, EXPERTS), np.float64)
 
-        self.prefill_mass = np.zeros((LAYERS, EXPERTS), np.float64)
+        # P1s の入力: 一致する前 turn の記録（prefix）があれば、その末尾より後の区間の token だけ（2 turn 目以降）。
+        # 無ければ prompt 全体（1 turn 目・照合できない時）。どちらで作ったかを記録する（決定 2026-11-16）。
+        matched = self.lookup.matched_record
+        seg_start = 0
+        if matched is not None and self.lookup.found:
+            n = len(matched.prefix)
+            if 0 < n <= len(tokens) and np.array_equal(tokens[:n], matched.prefix):
+                seg_start = n
+        self.p1s_source: str = "segment" if seg_start > 0 else "full"
+        self.p1s_input_tokens: int = len(tokens) - seg_start
+        p1s_tokens = tuple(int(t) for t in tokens[seg_start:])
+        self.prefill_pool: np.ndarray = prefill_pool(p1s_tokens, effort, params, budget=budget)
         self._record_prefix_tokens = 0
         observed = 0
-        matched = self.lookup.matched_record
         # 履歴の鎖の完全性と、累積観測の完全性は独立に扱う。
         # 部分累積を再計算と混ぜると欠落位置が不明なため、prefix 再計算時は得られる分を取り直す。
         if matched is not None and (
@@ -175,7 +185,7 @@ class RequestFlow:
         if not self._forward_is_decode:
             self._prefill_seen += self._forward_n
             if self.prefill_done:
-                self.decode_pool = decode_pool(self.prefill_mass, self.effort, self.history, self.has, self.params, budget=self.budget)
+                self.decode_pool = decode_pool_d1(self.prefill_mass, self.effort, self.params, budget=self.budget)
 
     def complete(self, *, generated: object) -> TurnRecord:
         """COMPLETE 時に記録を作って登録する。生成列は非空で、decode の入力は生成列の先頭（末尾を除く）と一致が必要。

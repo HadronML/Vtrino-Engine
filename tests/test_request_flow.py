@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from vtrino_engine.errors import BlockError
-from vtrino_engine.p2t import EXPERTS, LAYERS, causal_history, decode_pool, prefill_pool, toy_params
+from vtrino_engine.p2t import EXPERTS, LAYERS, decode_pool_d1, prefill_pool, toy_params
 from vtrino_engine.p2t.request_flow import RequestFlow
 from vtrino_engine.p2t.turn_store import TurnStore
 
@@ -77,8 +77,8 @@ def test_prefill_mass_sums_to_forwarded_tokens_and_pool_is_p1s_of_whole_prompt(p
     assert flow.decode_pool is not None
 
 
-def test_next_turn_matches_prefix_and_feeds_history_to_d1h(params) -> None:  # type: ignore[no-untyped-def]
-    """次 turn の prompt が前の prefix で始まれば過去 turn を使い、D1H に history と has=True を渡す。"""
+def test_next_turn_matches_prefix_but_decode_pool_uses_d1_not_history(params) -> None:  # type: ignore[no-untyped-def]
+    """次 turn の prompt が前の prefix で始まれば過去 turn を引く。decode の pool は D1（prompt 全体の mass と effort）で決まり、過去 turn の履歴に依らない。"""
     store = TurnStore(max_records=4)
     rng = np.random.default_rng(4)
     _, record0 = _first_turn(store, params, rng)
@@ -88,14 +88,13 @@ def test_next_turn_matches_prefix_and_feeds_history_to_d1h(params) -> None:  # t
     )
     assert flow.has is True
     assert flow.lookup.matched_turn_id == "t0"
-    expected_history, expected_has = causal_history(1, (record0.turn,))
-    assert expected_has
     _forward(flow, 3, rng)
     np.testing.assert_array_equal(
         flow.decode_pool,
-        decode_pool(flow.prefill_mass, "xhigh", expected_history, True, params, budget=BUDGET),
+        decode_pool_d1(flow.prefill_mass, "xhigh", params, budget=BUDGET),
     )
     assert store.missing_lookups == 0
+
 
 
 def test_changed_prefix_is_a_missing_record_not_a_crash(params) -> None:  # type: ignore[no-untyped-def]

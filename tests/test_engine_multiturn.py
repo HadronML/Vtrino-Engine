@@ -173,7 +173,13 @@ def test_each_turn_uses_its_own_p2t_pools(tokenizer: ChatTokenizer, template: Ch
         turn2 = [{"role": "user", "content": "別の会話"}]
     second = eng.generate(turn2, sampling=None, max_tokens=None, stop=(), request_id="p2", template_kwargs=NO_THINK)
     assert second.cache.path == path
-    expected = _pool_of(prefill_pool(second.prompt_ids, "non-thinking", toy_params(), budget=eng.config.p2t_budget_slots))
+    # P1s の入力: 一致した前 turn の記録があれば新しい区間の token だけ、無ければ prompt 全体（決定 2026-11-16）。
+    if second.p2t.p1s_source == "segment":
+        assert second.p2t.p1s_input_tokens < len(second.prompt_ids)
+        p1s_input = second.prompt_ids[len(second.prompt_ids) - second.p2t.p1s_input_tokens :]
+    else:
+        p1s_input = second.prompt_ids
+    expected = _pool_of(prefill_pool(p1s_input, "non-thinking", toy_params(), budget=eng.config.p2t_budget_slots))
     assert second.p2t.prefill_pool == expected
     assert second.p2t.decode_pool is not None and second.p2t.decode_pool == second.p2t.flow_decode_pool
 

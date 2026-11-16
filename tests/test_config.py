@@ -26,7 +26,7 @@ def test_defaults_are_the_documented_values() -> None:
     assert s.max_output_tokens == DEFAULT_MAX_OUTPUT_TOKENS == 65_536
     assert (s.routed_all, s.prompt_pool, s.token_active, s.ngram) == ("nvme", "ram_gpu_cache", "hybrid", "nvme")
     assert s.kv_mode == "k_fp8_v_nvfp4"  # 格納式は既定どおり。専用backendはBF16を含め未実装
-    assert s.p2t_budget_slots == 6_300
+    assert s.p2t_budget_slots == 5_500
     assert s.tensor_parallel == 1
 
 
@@ -166,7 +166,7 @@ def test_mlx_defaults_and_explicit_legacy_values_are_not_rewritten() -> None:
     explicit = load_settings(None, {"backend": "mlx", "prompt_pool": "cpu", "token_active": "cpu",
                                     "pool_resident_bytes": 0, "decode_miss_compute": "cpu"})
     assert explicit.prompt_pool == explicit.token_active == explicit.decode_miss_compute == "cpu"
-    assert explicit.pool_resident_bytes == 0 and explicit.p2t_budget_slots == 6300
+    assert explicit.pool_resident_bytes == 0 and explicit.p2t_budget_slots == 5500
 
 
 @pytest.mark.parametrize("field,value", [("backend", "auto"), ("pool_resident_bytes", True),

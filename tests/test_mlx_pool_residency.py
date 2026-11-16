@@ -1,7 +1,9 @@
 """MLX（Apple unified）で pool の全部を常駐させる方針 A の検査（2026-11-12 ユーザー決定「まずAの方針で作ろ」）。
 
-- 設定 `pool_resident_all=True`: 論理 pool（P2T budget 6,300 expert）を全部メモリに置く。足りなければ BLOCK し、
-  必要な `sudo sysctl iogpu.wired_limit_mb=<値>` を示す（engine は wired limit を自動で変えない、design §2.3）。
+- 設定 `pool_resident_all=True`: 論理 pool を全部メモリに置く。足りなければ BLOCK し、必要な
+  `sudo sysctl iogpu.wired_limit_mb=<値>` を示す（engine は wired limit を自動で変えない、design §2.3）。
+- 2026-11-16 の決定: 既定の論理 pool は 5,500 slot の全部動的 cache（全部動的・LRU）。Metal の推奨上限（24.96GiB）に
+  余裕 約 1.46GiB で収まる（理論値）。旧の 6,300 全部常駐は超過するので、その BLOCK 経路は **6,300 を明示した構成**で検査する。
 - 実機の上限は起動時に `mx.device_info()['max_recommended_working_set_size']` と `sysctl iogpu.wired_limit_mb`
   から読む（wired limit が 0 より大きければそちらが Metal の上限）。
 """
@@ -21,6 +23,8 @@ from vtrino_engine.config.memory import compute_plan, require_fits, target_geome
 from vtrino_engine.errors import BlockError
 
 MIB = 2**20
+# 旧の論理 pool（全部常駐の BLOCK 経路を検査するための明示値）。既定は 5,500（DEFAULT_P2T_BUDGET_SLOTS）。
+LEGACY_SLOTS = 6300
 
 
 def _apple(metal: int, total: int = 36 * GiB) -> HardwareInfo:
@@ -32,15 +36,28 @@ def _settings(**kw: object) -> object:
 
 
 def test_pool_resident_all_keeps_the_whole_logical_pool() -> None:
+    """全部常駐の論理 pool は既定の 5,500 slot。Metal の上限 26.6GiB 以内で PASS する。"""
     s = _settings()
     plan = compute_plan(s, target_geometry(), _apple(int(26.6 * GiB)))  # type: ignore[arg-type]
-    assert plan.resident_pool_slots == 6300
+    assert plan.resident_pool_slots == 5500
     require_fits(plan)
+
+
+def test_legacy_6300_all_resident_blocks_with_the_needed_wired_limit() -> None:
+    """旧の 6,300 slot を全部常駐にすると、実機の推奨上限（M6 32GiB の 24.96GiB）を超え、sysctl の値を示して BLOCK する。
+
+    実測（2026-11-16、apple-32gb）: 5,500 は 23.499 GiB で PASS、6,300 は 25.559 GiB で BLOCK（sysctl 27197 MiB）。
+    """
+    s = _settings(p2t_budget_slots=LEGACY_SLOTS)
+    plan = compute_plan(s, target_geometry(), _apple(int(24.96 * GiB)))  # type: ignore[arg-type]
+    with pytest.raises(BlockError) as err:
+        require_fits(plan)
+    assert "sudo sysctl iogpu.wired_limit_mb=" in str(err.value)
 
 
 def test_short_metal_limit_blocks_with_the_needed_wired_limit() -> None:
     s = _settings()
-    plan = compute_plan(s, target_geometry(), _apple(27_000_000_000))  # type: ignore[arg-type]
+    plan = compute_plan(s, target_geometry(), _apple(20_000_000_000))  # type: ignore[arg-type]
     with pytest.raises(BlockError) as err:
         require_fits(plan)
     msg = str(err.value)
@@ -79,20 +96,27 @@ def test_detect_hardware_mlx_uses_wired_limit_when_set(monkeypatch: pytest.Monke
 
 
 def test_check_apple36_defaults_to_whole_pool_and_reports_sysctl(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """apple-36gb の既定は pool 全部の常駐（方針 A）。仮定の上限 27e9 では BLOCK し sysctl の値を示す。上限を注入すれば PASS。"""
+    """apple-36gb の既定は 5,500 slot の全部常駐（方針 A）。上限 28.6GB では PASS し、上限が足りなければ sysctl の値を示す（6,300 明示）。"""
     from vtrino_engine.check import run
 
     code = run(["--target", "apple-36gb", "--json"])
     out = json.loads(capsys.readouterr().out)
-    assert out["settings"]["pool_resident_all"] is True and out["plan"]["resident_pool_slots"] == 6300
-    assert code != 0 and "iogpu.wired_limit_mb=" in json.dumps(out, ensure_ascii=False)
+    assert out["settings"]["pool_resident_all"] is True and out["plan"]["resident_pool_slots"] == 5500
+    assert code == 0 and out["capacity_status"] == "PASS"
+    short = tmp_path / "short.json"
+    short.write_text(json.dumps({"gpu_total_bytes": 36 * GiB, "gpu_free_bytes": 36 * GiB, "host_ram_bytes": 36 * GiB,
+                                 "nvme_free_bytes": 0, "unified": True, "device_name": "M6 (short limit)",
+                                 "metal_working_set_bytes": 20_000_000_000, "nvme_capacity_known": False}))
+    assert run(["--target", "apple-36gb", "--hardware-json", str(short), "--json"]) != 0
+    out_short = json.loads(capsys.readouterr().out)
+    assert "iogpu.wired_limit_mb=" in json.dumps(out_short, ensure_ascii=False)
     hw = tmp_path / "hw.json"
     hw.write_text(json.dumps({"gpu_total_bytes": 36 * GiB, "gpu_free_bytes": 36 * GiB, "host_ram_bytes": 36 * GiB,
                               "nvme_free_bytes": 0, "unified": True, "device_name": "M6 (injected)",
                               "metal_working_set_bytes": 28_600_000_000, "nvme_capacity_known": False}))
     assert run(["--target", "apple-36gb", "--hardware-json", str(hw), "--json"]) == 0
     out2 = json.loads(capsys.readouterr().out)
-    assert out2["plan"]["resident_pool_slots"] == 6300
+    assert out2["plan"]["resident_pool_slots"] == 5500
 
 
 def test_serve_mlx_capacity_gate_blocks_before_loading_weights(tmp_path: Path, text_config: dict[str, object]) -> None:
@@ -105,9 +129,9 @@ def test_serve_mlx_capacity_gate_blocks_before_loading_weights(tmp_path: Path, t
     (tmp_path / "vtrino-manifest.json").write_text("{}")
     pin = hashlib.sha256(b"{}").hexdigest()
     plan = serve.mlx_capacity_gate(tmp_path, manifest_sha256=pin, detect=lambda **_: _apple(int(26.6 * GiB)))
-    assert plan.resident_pool_slots == 6300
+    assert plan.resident_pool_slots == 5500
     with pytest.raises(BlockError, match="iogpu.wired_limit_mb="):
-        serve.mlx_capacity_gate(tmp_path, manifest_sha256=pin, detect=lambda **_: _apple(27_000_000_000))
+        serve.mlx_capacity_gate(tmp_path, manifest_sha256=pin, detect=lambda **_: _apple(20_000_000_000))
     with pytest.raises(BlockError, match="does not match external pin"):  # pin が違えば config を読む前に止まる
         serve.mlx_capacity_gate(tmp_path, manifest_sha256="0" * 64, detect=lambda **_: _apple(int(26.6 * GiB)))
 
@@ -122,19 +146,23 @@ def test_pool_resident_all_uses_measured_reserves_unless_explicit() -> None:
     assert (partial.workspace_reserve_gib, partial.pool_resident_bytes) == (1.0, 9 * GiB)  # 部分常駐の既定は従来どおり
 
 
-def test_m6_32gib_needs_sysctl_and_fits_after_raising(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """M6 32GiB の実測値（apple-32gb target）: 既定の Metal 上限では BLOCK し sysctl の値を示す。その値へ上げれば容量 PASS。"""
+def test_m6_32gib_default_fits_and_legacy_6300_is_blocked_by_total_memory(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """M6 32GiB（apple-32gb）の既定 5,500 は Metal 推奨上限（24.96GiB）内で PASS する（余裕 約 1.46GiB、理論値）。
+
+    旧の 6,300 は Metal の上限だけでなく統合メモリの総量（32GiB）も超えるため、sysctl を上げても PASS しない（実測 2026-11-16）。
+    """
     from vtrino_engine.check import run
 
-    assert run(["--target", "apple-32gb", "--json"]) != 0
+    assert run(["--target", "apple-32gb", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["settings"]["pool_resident_all"] is True and out["plan"]["resident_pool_slots"] == 6300
-    reason = out["capacity_block_reason"]
-    assert "iogpu.wired_limit_mb=" in reason and "unified RAM (total)" in reason
-    need = int(reason.split("iogpu.wired_limit_mb=")[1].split()[0])
+    assert out["settings"]["pool_resident_all"] is True and out["plan"]["resident_pool_slots"] == 5500
     hw = tmp_path / "m6.json"
     hw.write_text(json.dumps({"gpu_total_bytes": 34_359_738_368, "gpu_free_bytes": 34_359_738_368,
                               "host_ram_bytes": 34_359_738_368, "nvme_free_bytes": 0, "unified": True,
-                              "device_name": "M6 after sysctl", "metal_working_set_bytes": need * MIB,
+                              "device_name": "M6 after sysctl", "metal_working_set_bytes": 27_197 * MIB,
                               "nvme_capacity_known": False}))
-    assert run(["--target", "apple-32gb", "--hardware-json", str(hw), "--json"]) == 0
+    assert run(["--target", "apple-32gb", "--vtrino-p2t-budget-slots", str(LEGACY_SLOTS), "--hardware-json", str(hw), "--json"]) != 0
+    out_legacy = json.loads(capsys.readouterr().out)
+    reason = out_legacy["capacity_block_reason"]
+    assert "unified RAM (total)" in reason  # 統合メモリの総量が超過（sysctl では解決しない）
+    assert run(["--target", "apple-32gb", "--hardware-json", str(hw), "--json"]) == 0  # 既定 5,500 は同じ実機で PASS

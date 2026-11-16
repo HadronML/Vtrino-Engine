@@ -24,7 +24,7 @@ DEFAULT_MAX_OUTPUT_TOKENS = 65_536
 NATIVE_CONTEXT_LENGTH = 262_144
 NATIVE_LAYERS = 48
 NATIVE_TOP_K = 10
-DEFAULT_P2T_BUDGET_SLOTS = 6_300
+DEFAULT_P2T_BUDGET_SLOTS = 5_500
 # device の構文（parse_device と同じ語彙）。CUDA の有無は実行時に parse_device が検査する。
 _DEVICE_SYNTAX = re.compile(r"cpu|cuda:(0|[1-9][0-9]*)")
 # 48 層 × 512 expert の全 slot 数。budget は各層 K≥10 を満たす必要があるため下限は 48×10。
@@ -74,7 +74,10 @@ class VtrinoSettings(BaseModel):
     turn_store_max_records: StrictInt = Field(default=64, ge=1)
     host_reserve_gib: float = Field(default=0.0, ge=0, strict=True)
     os_reserve_bytes: StrictInt = Field(default=6 * 2**30, ge=0)
-    router_reserve_bytes: StrictInt = Field(default=2**28, ge=0)
+    # router: P1s（119,975,680 B）＋D1（51,806,400 B）の配布 safetensors の実 byte の合計（2026-11-16 実測）。
+    router_reserve_bytes: StrictInt = Field(default=119_975_680 + 51_806_400, ge=0)
+    # DFlash2 drafter（NVFP4）の予約。推定 0.32 GiB（後段で実測に置き換える）。
+    drafter_reserve_bytes: StrictInt = Field(default=int(0.32 * 2**30), ge=0)
     io_staging_bytes: StrictInt = Field(default=2**29, ge=0)
     cpu_tile_bytes: StrictInt = Field(default=2**28, ge=0)
     checkpoint_reserve_bytes: StrictInt = Field(default=2**28, ge=0)

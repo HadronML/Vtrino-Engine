@@ -53,7 +53,7 @@ def test_torch_device_must_be_cpu_or_cuda_index() -> None:
 
 
 def test_32gb_8gb_default_budget_is_itemized_for_the_torch_device() -> None:
-    """torch の既定計上は cuda と同じ配置で、32GB/8GB の既存の期待値（CPU 27.7733 / GPU 6.0154 GiB）と一致する。"""
+    """torch の既定計上は cuda と同じ配置で、32GB/8GB の期待値（5,500 slot・router 0.16 GiB・drafter 0.32 GiB）と一致する。"""
     from vtrino_engine.config.hardware import target_hardware
     from vtrino_engine.config.memory import compute_plan, target_geometry
 
@@ -61,8 +61,8 @@ def test_32gb_8gb_default_budget_is_itemized_for_the_torch_device() -> None:
     plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-8gb"))
     cpu_used = sum(i.bytes for i in plan.items if i.location == "cpu")
     gpu_used = sum(i.bytes for i in plan.items if i.location == "gpu")
-    assert cpu_used / GiB == pytest.approx(27.7733, abs=0.002)
-    assert gpu_used / GiB == pytest.approx(6.0154, abs=0.002)
+    assert cpu_used / GiB == pytest.approx(25.6234, abs=0.002)
+    assert gpu_used / GiB == pytest.approx(6.3354, abs=0.002)
     assert plan.fits
 
 

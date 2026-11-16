@@ -58,9 +58,11 @@ class Executor:
     identity: str
     spec_taps: tuple[int, ...] = SPEC_TAP_LAYERS
     observer: Callable[[int, Any], None] | None = None
+    dynamic: Any = None  # routed.dynamic_runtime.DynamicRouting（全部動的 cache の routing。None なら従来の pool）
     state: StateHandle = field(init=False)
     position: int = field(default=0, init=False)
     observed_tokens: int = field(default=0, init=False)
+    _phase: str = field(default="prefill", init=False)
 
     def __post_init__(self) -> None:
         """設定の整合（層数・QSA の K scale・expert の所在）を先に検査する。"""
@@ -73,6 +75,10 @@ class Executor:
                 raise ValueError(f"layer {layer} routed expert count mismatch")
         self.state = self.backend.new_state(self.cfg, self.identity)
 
+    def _dynamic_logits(self, logits: Any) -> Any:
+        """動的 cache の routing 用に logits を FP32 の torch tensor として渡す（backend の handle をそのまま使う）。"""
+        return logits
+
     def forward(self, tokens: tuple[int, ...], *, phase: Phase, last_only: bool = False) -> StepResult:
         """token 列を 1 forward する。phase は pool の選択だけに使い、計算手順は同一。"""
         if not tokens:
@@ -80,6 +86,9 @@ class Executor:
         b, cfg = self.backend, self.cfg
         positions = tuple(range(self.position, self.position + len(tokens)))
         self.pool.begin(phase)
+        self._phase = phase
+        if self.dynamic is not None:
+            self.dynamic.begin_token(len(tokens))
         h = b.hc_expand(b.embedding(tokens, self.weights["embed.weight"]), cfg)
         taps: dict[int, TensorHandle] = {}
         for layer in range(cfg.layers):
@@ -115,7 +124,11 @@ class Executor:
         self.pool.observe(layer, b.observe(logits))  # mask 前の観測（許可集合の選択より前）
         if self.observer is not None:
             self.observer(layer, logits)  # P2T 記録用の mask 前 logits（同じ点・読取りのみ）
-        route: Route = b.route(logits, self.pool.allowed(layer))
+        if self.dynamic is not None:
+            # 動的 cache（全部動的・LRU・閾値＋上限）。読込みは置き場が行い、Route を既存の routed_moe へ渡す。
+            route: Route = self.dynamic.route_layer(layer, self._dynamic_logits(logits), self._phase)
+        else:
+            route = b.route(logits, self.pool.allowed(layer))
         routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
         shared = b.shared_expert(mixed_m, w, p + "mlp.")
         moe = b.add(routed, shared)
