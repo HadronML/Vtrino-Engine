@@ -58,6 +58,7 @@ class EngineConfig:
 
     p2t_mode: str = "dynamic"
     dynamic_policy: DynamicPolicy = field(default_factory=DynamicPolicy)  # 0.5%・16/2・prefill8。GPU token 記録で再検証する。
+    dynamic_overlap: str = "sync"  # 読込みと計算の重なり（sync 既定。overlap は shared expert と読込みを重ねる口）。
     p2t_budget_slots: int = 5500  # 合計 5,500 slot の全部動的 cache（決定 2026-11-16）
     turn_store_max_records: int = 64
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
@@ -71,6 +72,8 @@ class EngineConfig:
             raise BlockError("BLOCK p2t_mode must be dynamic or fixed")
         if not isinstance(self.dynamic_policy, DynamicPolicy):
             raise BlockError("BLOCK dynamic_policy must be a DynamicPolicy")
+        if self.dynamic_overlap not in ("sync", "overlap"):
+            raise BlockError("BLOCK dynamic_overlap must be sync or overlap")
         for name in ("p2t_budget_slots", "turn_store_max_records", "max_total_tokens", "max_output_tokens"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
@@ -219,7 +222,8 @@ class Engine:
                 self.experts = {layer: DynamicLayer(residency, layer) for layer in range(cfg.layers)}
             if residency.capacity != config.p2t_budget_slots:
                 raise BlockError("BLOCK dynamic cache capacity does not match p2t_budget_slots")
-            self.dynamic = DynamicRouting(residency, config.dynamic_policy, expert_bytes=residency.expert_bytes)
+            self.dynamic = DynamicRouting(residency, config.dynamic_policy, expert_bytes=residency.expert_bytes,
+                                          overlap=config.dynamic_overlap)
         elif isinstance(residency, DynamicResident):
             raise BlockError("BLOCK fixed mode cannot use DynamicResident")
         self.kv_scale = kv_scale

@@ -1,0 +1,194 @@
+"""E-A の GPU 確認スクリプト（用意のみ・このセッションでは実行しない）。
+
+実行は次の GPU レンタルで行う。CPU で通ったことを GPU の PASS に昇格しない。段ごとに JSON を 1 行出す。
+
+使い方（repo root で）: python scripts/gpu_check_ea.py <段> [device]
+  env       : CUDA・GPU 名・capability・TF32（無効化されているか）
+  parity    : toy 配布（48 層×512 expert）で、reference と torch(device) の greedy token 列・routed 出力を比べる
+              （device_min_tokens=1 で全呼出しを device 経路。bit 一致の検査は CPU の test で済み、ここは実 GPU の値）
+  overlap   : 同期（sync）と重なり（overlap）で出力が bit 一致か。window と async_copies（実転送の件数）を出す
+  w4a16     : 実寸法 10 expert の routed を token 数 1/4/16/64/256 で時間比較（W4A16 の実帯域の見積もりの元）
+  wait      : cache 外の読込みの待ち時間（device の slot へ送る copy の時間を expert 1 個ずつ測る）
+  toks      : toy 配布で decode の tok/s（同期 sync と overlap の比較。実モデルの tok/s ではない）
+  vram      : torch.cuda.mem_get_info と、本 backend が確保した slot・staging の実 byte
+
+安全: CUDA が無い device は生成時に BLOCK する（黙って CPU にしない）。実モデル（実重み）は読まない。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def out(stage: str, **kw: Any) -> None:
+    """段の結果を 1 行の JSON で出す（後で集計できるように）。"""
+    print(json.dumps({"stage": stage, **kw}, ensure_ascii=False, default=str), flush=True)
+
+
+def sync(device: str) -> None:
+    """計算の完了を待つ（時間計測の前後で使う）。CPU は no-op。"""
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+
+
+def stage_env(device: str) -> None:
+    """環境と、TF32 が無効化されているかを出す（参照と数値を揃える前提の確認）。"""
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+
+    TorchDeviceBackend(device)
+    info: dict[str, Any] = {"torch": torch.__version__, "cuda": torch.version.cuda, "available": torch.cuda.is_available()}
+    if torch.cuda.is_available():
+        info |= {
+            "name": torch.cuda.get_device_name(0),
+            "capability": torch.cuda.get_device_capability(0),
+            "allow_tf32_matmul": torch.backends.cuda.matmul.allow_tf32,
+            "allow_tf32_cudnn": torch.backends.cudnn.allow_tf32,
+        }
+    out("env", **info)
+
+
+def _toy_root() -> tuple[Path, str]:
+    """toy 配布を作る（検査用の合成重み。実重みは読まない）。"""
+    from tests.test_reference_loader import _write_distribution
+    from vtrino_engine.engine import toy_geometry
+
+    root = Path(tempfile.mkdtemp(prefix="ea-gpu-toy-", dir=str(ROOT / "scripts"))).resolve()
+    _, sha = _write_distribution(root, toy_geometry())
+    return root, sha
+
+
+def stage_parity(device: str) -> None:
+    """reference と torch(device) の greedy token 列を比べる（全呼出しを device 経路にする）。"""
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    ref = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig())
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    dev = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(), backend=backend)
+    msgs = [{"role": "user", "content": "hi"}]
+    a = ref.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="gpu-ref")
+    b = dev.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="gpu-dev")
+    out("parity", device=device, tokens_equal=a.generated == b.generated, reference=list(a.generated), device_tokens=list(b.generated),
+        route_counts=backend.route_counts, dynamic=b.p2t.dynamic and {k: b.p2t.dynamic[k] for k in ("loaded_experts", "evictions")})
+
+
+def stage_overlap(device: str) -> None:
+    """sync と overlap の出力が bit 一致か、重なりの余地（window）と実転送（async_copies）を出す。"""
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    msgs = [{"role": "user", "content": "hi"}]
+    results = {}
+    for mode in ("sync", "overlap"):
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode), backend=backend)
+        results[mode] = eng.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id=f"gpu-{mode}")
+    s, o = results["sync"], results["overlap"]
+    out("overlap", device=device, tokens_equal=s.generated == o.generated,
+        sync_window=s.p2t.dynamic["overlap_window_layers"], overlap_window=o.p2t.dynamic["overlap_window_layers"],
+        overlap_async_copies=o.p2t.dynamic["async_copies"])
+
+
+def stage_w4a16(device: str) -> None:
+    """実寸法の 10 expert・token 数 1/4/16/64/256 で routed の時間を測る（W4A16 の帯域見積もりの元）。
+
+    CPU の代用では時間は意味を持たない（帯域の検査にならない）。GPU でだけ数値として使う。
+    """
+    from vtrino_engine.backends.base import Route
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    timings: dict[int, float] = {}
+    for tokens in (1, 4, 16, 64, 256):
+        x = torch.randn(tokens, 2560, device=device).to(torch.bfloat16)
+        ids = torch.randint(0, 512, (tokens, 10), dtype=torch.int64, device=device)
+        rw = torch.full((tokens, 10), 0.1, dtype=torch.float32, device=device)
+        sync(device)
+        t0 = time.perf_counter()
+        backend.routed_moe(x, Route(ids, rw), {}, {})
+        sync(device)
+        timings[tokens] = time.perf_counter() - t0
+    out("w4a16", device=device, seconds=timings, note="device routed の実時間（実寸法の pool が無い場合は BLOCK するので、実配布で実行する）")
+
+
+def stage_wait(device: str) -> None:
+    """cache 外の読込み（pinned→device の copy）の待ち時間を expert 1 個ずつ測る。pinned の確保は起動時 1 回。"""
+    from vtrino_engine.backends.cuda.staging import open_stage
+
+    expert_bytes = 2_764_808  # 1 expert（NVFP4 の 9 tensor）の実 byte 数（design §2.2）
+    stage = open_stage(torch.device(device), slots=48, payload_bytes=expert_bytes)
+    payload = bytes(expert_bytes)
+    times: list[float] = []
+    for i in range(16):
+        sync(device)
+        t0 = time.perf_counter()
+        event = stage.ring.submit(i % 48, payload)
+        stage.lane.wait(event)
+        times.append(time.perf_counter() - t0)
+    out("wait", device=device, expert_bytes=expert_bytes, median_seconds=sorted(times)[len(times) // 2], samples=len(times),
+        pinned=stage.pinned)
+
+
+def stage_toks(device: str) -> None:
+    """toy 配布で decode の tok/s を sync と overlap で比べる（実モデルの tok/s ではない）。"""
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    rates: dict[str, float] = {}
+    for mode in ("sync", "overlap"):
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode), backend=backend)
+        t0 = time.perf_counter()
+        r = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=8, stop=(), request_id=f"toks-{mode}")
+        rates[mode] = len(r.generated) / (time.perf_counter() - t0)
+    out("toks", device=device, tok_per_s=rates, note="toy 配布の値。実モデルの tok/s は実配布の GPU 実行で測る")
+
+
+def stage_vram(device: str) -> None:
+    """VRAM の空きと総量、本 backend の staging の実 byte（計上と照合する元）。"""
+    free, total = torch.cuda.mem_get_info(torch.device(device).index or 0) if device.startswith("cuda") else (0, 0)
+    out("vram", device=device, free_bytes=int(free), total_bytes=int(total))
+
+
+STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "w4a16": stage_w4a16,
+          "wait": stage_wait, "toks": stage_toks, "vram": stage_vram}
+
+
+def main(argv: list[str]) -> int:
+    """段名と device を受けて実行する。未知の段名は BLOCK（黙って何もしない）。"""
+    if not argv or argv[0] not in STAGES:
+        print(f"BLOCK stage must be one of {sorted(STAGES)}", file=sys.stderr)
+        return 2
+    device = argv[1] if len(argv) > 1 else "cuda:0"
+    if not device.startswith("cuda") and device != "cpu":
+        print("BLOCK device must be cpu or cuda:N", file=sys.stderr)
+        return 2
+    STAGES[argv[0]](device)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

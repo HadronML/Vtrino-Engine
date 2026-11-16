@@ -70,15 +70,29 @@ class DynamicStats:
 
 
 class DynamicRouting:
-    """全層で共有する動的 cache の routing 口。Executor が層ごとに呼ぶ。"""
+    """全層で共有する動的 cache の routing 口。Executor が層ごとに呼ぶ。
 
-    def __init__(self, resident: DynamicResident, policy: DynamicPolicy, *, expert_bytes: int = 0) -> None:
-        """置き場と方針を受ける。expert 1 個の bytes は観測の byte 計算に使う（0 は観測のみ）。"""
+    読込みと計算の重なり（E-C2 の未実装項目）: `route_layer` は読込みを発行するだけで、完了は `await_loads` で待つ。
+    `sync` は発行の直後に待つ（従来と同じ順序）。`overlap` は routed 計算の直前まで待たずに、その間の計算（shared
+    expert）と読込みを重ねる。どちらも結果は同じ（読込みの値は同期でも非同期でも同じ bytes）。
+    """
+
+    def __init__(self, resident: DynamicResident, policy: DynamicPolicy, *, expert_bytes: int = 0,
+                 overlap: str = "sync") -> None:
+        """置き場と方針を受ける。expert 1 個の bytes は観測の byte 計算に使う（0 は観測のみ）。overlap は sync か overlap。"""
         if resident.layers != LAYERS or resident.experts != EXPERTS:
             raise BlockError("BLOCK dynamic routing requires 48 layers × 512 experts")
+        if overlap not in ("sync", "overlap"):
+            raise BlockError("BLOCK overlap mode must be sync or overlap")
         self.resident = resident
         self.policy = policy
         self.expert_bytes = expert_bytes
+        self.overlap_mode = overlap
+        # 観測: overlap_window_layers＝読込みの完了を routed 計算の直前まで遅らせた層の数（重なりの余地）。
+        # async_copies＝実際に計算と並行して転送した件数（CPU の代用では 0。CUDA の lane が入った時だけ増える）。
+        self.overlap_window_layers = 0
+        self.async_copies = 0
+        self._pending: list[Key] = []  # 発行済みで未完了の読込み（await_loads が完了させる）
         self.stats = DynamicStats()
         self._used: tuple[int, ...] = ()
         self._forward = DynamicStats()
@@ -91,11 +105,16 @@ class DynamicRouting:
         self._baseline = (self.resident.loads, self.resident.load_bytes, self.resident.evictions)
 
     def document(self) -> dict[str, Any]:
-        """読込みは置き場の実 counter の request 差分、routing 値は本物の選択の集計を返す。"""
+        """読込みは置き場の実 counter の request 差分、routing 値は本物の選択の集計を返す。
+
+        overlap は読込みと計算の重なりの口の観測（mode は sync／overlap、overlapped は重ねた呼出し数）。
+        """
         doc = self.stats.document()
         loads, size, evictions = self._baseline
         doc.update(loaded_experts=self.resident.loads - loads, loaded_bytes=self.resident.load_bytes - size,
-                   evictions=self.resident.evictions - evictions, routing_loaded_experts=self.stats.loads)
+                   evictions=self.resident.evictions - evictions, routing_loaded_experts=self.stats.loads,
+                   overlap=self.overlap_mode, overlap_window_layers=self.overlap_window_layers,
+                   async_copies=self.async_copies)
         return doc
 
     def end_forward(self, phase: Phase) -> None:
@@ -136,6 +155,19 @@ class DynamicRouting:
         keys: list[Key] = [(layer, e) for e in out.loads]
         if keys:
             self.resident.admit_many(keys, protect=kept_resident)
+        self._pending = keys
+        if self.overlap_mode == "sync":
+            self.await_loads()
         self.stats.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
         self._forward.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
         return Route(ids=out.ids, weights=out.weights)
+
+    def await_loads(self) -> None:
+        """発行済みの読込みの完了を待つ。overlap の層は routed 計算の直前まで遅らせた分を window として数える。
+
+        sync は route_layer の直後、overlap は routed 計算の直前に呼ぶ。未完了の読込みを残したまま次の層へ進ませない。
+        CPU の代用では転送が同期なので async_copies は増えない（重なりの実測ではないことを観測に残す）。
+        """
+        if self._pending and self.overlap_mode == "overlap":
+            self.overlap_window_layers += 1
+        self._pending = []

@@ -213,3 +213,27 @@ def test_mlx_dynamic_blocks_before_load(tmp_path: Path, monkeypatch: pytest.Monk
     monkeypatch.setattr(backend, "capabilities", lambda: Capabilities("mlx", (), "bf16", 262144))
     with pytest.raises(BlockError, match="dynamic.*MLX"):
         Engine.from_distribution(tmp_path, manifest_sha256="0" * 64, config=EngineConfig(), backend=backend)
+
+
+def test_overlap_mode_is_bit_identical_to_sync_and_records_the_window(byte_tokenizer: ChatTokenizer) -> None:
+    """読込みと計算の重なりの口（overlap）は sync と bit 一致の出力を出し、重なりの余地（window）を観測に出す。
+
+    CPU の代用では転送が同期なので async_copies は 0（重なりの実測ではないことを観測で残す）。
+    """
+    sync_eng = make_engine(byte_tokenizer)
+    overlap_eng = make_engine(byte_tokenizer, dynamic_overlap="overlap")
+    msgs = [{"role": "user", "content": "q"}]
+    a = generate(sync_eng, msgs, "ov-s")
+    b = generate(overlap_eng, msgs, "ov-o")
+    assert a.generated == b.generated
+    assert a.p2t.dynamic is not None and b.p2t.dynamic is not None
+    assert a.p2t.dynamic["overlap"] == "sync" and a.p2t.dynamic["overlap_window_layers"] == 0
+    assert b.p2t.dynamic["overlap"] == "overlap" and b.p2t.dynamic["overlap_window_layers"] > 0
+    assert b.p2t.dynamic["async_copies"] == 0
+    assert b.p2t.dynamic["loaded_experts"] == a.p2t.dynamic["loaded_experts"]
+
+
+def test_overlap_mode_rejects_unknown_values() -> None:
+    """重なりの方針は sync か overlap だけ。黙って既定へ戻さない。"""
+    with pytest.raises(BlockError, match="dynamic_overlap"):
+        EngineConfig(dynamic_overlap="async")

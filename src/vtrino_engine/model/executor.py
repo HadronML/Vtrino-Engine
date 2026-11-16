@@ -131,7 +131,14 @@ class Executor:
             self.observer(layer, logits)  # P2T 記録用の mask 前 logits（同じ点・読取りのみ）
         if self.dynamic is not None:
             # 動的 cache（全部動的・LRU・閾値＋上限）。読込みは置き場が行い、Route を既存の routed_moe へ渡す。
+            # overlap 方針では、読込みの完了を routed 計算の直前まで遅らせ、その間に shared expert の計算を重ねる。
             route: Route = self.dynamic.route_layer(layer, self._dynamic_logits(logits), self._phase)
+            if self.dynamic.overlap_mode == "overlap":
+                shared = b.shared_expert(mixed_m, w, p + "mlp.")
+                self.dynamic.await_loads()
+                routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
+                moe = b.add(routed, shared)
+                return b.hc_combine(h, moe, inj_m, cfg)
         else:
             route = b.route(logits, self.pool.allowed(layer))
         routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
