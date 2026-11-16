@@ -1,0 +1,115 @@
+"""MLX の動的 cache の置き場（slot の block・LRU・読込み）の検査。
+
+- 寸法・範囲・二重登録・容量超えは BLOCK（黙って直さない）。
+- 読込みは空き slot へ置き、満杯なら LRU の先頭を追い出す。使う常駐は保護する（`DynamicResident` の規則）。
+- 置き場の値は MLX の block 配列（`MLXResidentPool` と同じ作り直し規則）。1 件の書換えは block 1 個分の作り直し。
+- 同じ expert の計算は、置き場の内容が参照（numpy の expert）と一致する（Metal が要る検査は metal_only）。
+
+CPU で確かめられる寸法・規則の検査は Metal 不要。MLX の配列の実体を見る検査は Metal が無ければ skip。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pytest
+
+from vtrino_engine.errors import BlockError
+
+mx = pytest.importorskip("mlx.core")
+
+_METAL = mx.default_device().type == mx.DeviceType.gpu
+metal_only = pytest.mark.skipif(not _METAL, reason="MLX の既定 device が Metal GPU でない")
+
+
+class _FakeExpert:
+    """置き場の検査用の expert（寸法の合う nvfp4 の 9 tensor を返す）。値は (層, expert) から決まる（決定的）。
+
+    gate/up/down は全て [O=4, I=16] → data U8 [4, 8]・scale U8 [4, 1]（U32 packing は I/2=8 が 4 の倍数で満たす）。
+    """
+
+    def __init__(self, layers: int, experts: int) -> None:
+        self.layers, self.experts = layers, experts
+        self.reads: list[tuple[int, int]] = []
+
+    def __call__(self, layer: int, expert: int) -> dict[str, Any]:
+        self.reads.append((layer, expert))
+        rng = np.random.default_rng(1000 * layer + expert)
+        out: dict[str, Any] = {}
+        for proj in ("gate", "up", "down"):
+            out[proj] = rng.integers(0, 256, size=(4, 8), dtype=np.uint8)
+            out[proj + ".scale"] = rng.integers(0, 256, size=(4, 1), dtype=np.uint8)
+            out[proj + ".global"] = np.array([0.5], dtype=np.float32)
+        return out
+
+
+def test_dynamic_store_rejects_bad_dimensions_and_keys() -> None:
+    """寸法（容量・層・expert・block）と範囲外の key は BLOCK する（黙って直さない）。"""
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+
+    fake = _FakeExpert(2, 4)
+    with pytest.raises(BlockError):
+        MLXDynamicStore(capacity=0, layers=2, experts=4, get_expert=fake)
+    with pytest.raises(BlockError):
+        MLXDynamicStore(capacity=3, layers=2, experts=4, get_expert=fake, block=0)
+    store = MLXDynamicStore(capacity=3, layers=2, experts=4, get_expert=fake, block=2)
+    with pytest.raises(BlockError):
+        store.resident.admit((2, 0))  # 層の範囲外
+    with pytest.raises(BlockError):
+        store.resident.get(0, 1)  # 常駐でない expert は黙って読まない
+
+
+def test_dynamic_store_uses_the_resident_lru_rules() -> None:
+    """LRU の規則: 空きがあれば読む。満杯なら先頭（最も古い）を追い出す。touch は末尾へ。"""
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+
+    fake = _FakeExpert(2, 4)
+    store = MLXDynamicStore(capacity=2, layers=2, experts=4, get_expert=fake, block=2)
+    r = store.resident
+    r.admit((0, 0))
+    r.admit((0, 1))
+    r.touch([(0, 0)])  # (0,0) を末尾へ → 次の追い出しは (0,1)
+    evicted = r.admit((1, 2))
+    assert evicted == (0, 1)
+    assert r.contains((0, 0)) and r.contains((1, 2)) and not r.contains((0, 1))
+    assert r.evictions == 1
+
+
+def test_dynamic_store_protects_used_experts_from_eviction_in_the_same_layer() -> None:
+    """同じ層で使う常駐は、同じ呼出しの読込みのために追い出さない（候補が無ければ BLOCK）。"""
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+
+    fake = _FakeExpert(2, 4)
+    store = MLXDynamicStore(capacity=2, layers=2, experts=4, get_expert=fake, block=2)
+    r = store.resident
+    r.admit((0, 0))
+    r.admit((0, 1))
+    with pytest.raises(BlockError):
+        r.admit_many([(1, 2), (1, 3)], protect=[(0, 0), (0, 1)])
+    assert r.contains((0, 0)) and r.contains((0, 1))  # 途中で何も追い出さない
+
+
+@metal_only
+def test_dynamic_store_values_are_mlx_blocks_and_match_the_source_expert() -> None:
+    """Metal 上の動的置き場: 読んだ expert の nvfp4 配列（packed・E4M3 生 byte・global）は元の expert と bit 一致する。"""
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.backends.mlx.resident import expert_arrays
+    from vtrino_engine.backends.reference.synthetic import synthetic_model
+
+    model = synthetic_model(Geometry.toy())
+    cfg = model.cfg
+
+    def get(layer: int, expert: int) -> dict[str, Any]:
+        return model.experts[layer][expert]
+
+    store = MLXDynamicStore(capacity=3, layers=cfg.layers, experts=cfg.experts, get_expert=get, block=2)
+    store.resident.admit((1, 5))
+    slot = store.resident.slot_of((1, 5))
+    want = expert_arrays(model.experts[1][5])
+    got = store.slot_arrays(slot)
+    for proj in ("gate", "up", "down"):
+        assert np.array_equal(np.array(got[proj][0]), np.array(want[proj][0]))
+        assert np.array_equal(np.array(got[proj][1]), np.array(want[proj][1]))
+    assert store.block_rebuilds >= 1

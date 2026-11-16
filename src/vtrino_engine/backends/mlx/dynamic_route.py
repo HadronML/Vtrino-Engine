@@ -1,0 +1,158 @@
+"""動的 cache の routing 本体（MLX 経路・numpy・1 層ぶん）。torch を読まない。
+
+式の正本は `backends/reference/dynamic_route.py`（学習側 `route_threshold` と一致を fixture で検査済み）。ここは同じ式を
+numpy で書く。MLX 経路の実行時に torch を持ち込まないため、routing の入力は numpy 配列（logits は MLX から
+host へ 1 回だけ写す）。出力の形（ids・weights・各観測）は torch 版と同じ `DynamicRoute` を返す。
+
+- decode: 元の top-10 は mask 前 logit の降順（同点は expert 番号の昇順）。確率は full-512 softmax。
+- prefill: chunk 内の需要が高い cache 外 expert を prefill_cap 個だけ読む（閾値は使わない）。
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.dynamic_types import DynamicPolicy, DynamicRoute, Phase
+
+TOP_K = 10
+EXPERTS = 512
+
+
+def _top10(raw: np.ndarray) -> np.ndarray:
+    """mask 前 logit の上位 10（降順、同点は ID 昇順）。stable の argsort は同点を添字の昇順に保つ。"""
+    return np.argsort(-raw, axis=-1, kind="stable")[:, :TOP_K]
+
+
+def _softmax(x: np.ndarray) -> np.ndarray:
+    """行ごとの softmax（最大値を引く）。正本（torch の softmax）と同じく FP32 で計算する。"""
+    e = np.exp(x - x.max(axis=-1, keepdims=True))
+    out: np.ndarray = e / e.sum(axis=-1, keepdims=True)
+    return out
+
+
+def _check_inputs(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, ...], phase: str) -> None:
+    """形・有限性・常駐の範囲・used の長さ・phase を検査する（黙って直さない）。"""
+    if raw.ndim != 2 or raw.shape[1] != EXPERTS or not np.isfinite(raw).all():
+        raise BlockError("BLOCK dynamic routing logits must be a finite [N, 512] array")
+    if phase not in ("decode", "prefill"):
+        raise BlockError("BLOCK dynamic routing phase must be decode or prefill")
+    if phase == "decode" and len(used) != raw.shape[0]:
+        raise BlockError("BLOCK used counts must have one entry per token")
+    if any(type(e) is not int or not 0 <= e < EXPERTS for e in resident) or len(set(resident)) != len(resident):
+        raise BlockError("BLOCK resident expert IDs must be unique integers in [0, 512)")
+
+
+def _resident_mask(resident: tuple[int, ...]) -> np.ndarray:
+    """常駐 expert の bool マスク [512]。"""
+    mask = np.zeros(EXPERTS, dtype=bool)
+    if resident:
+        mask[list(resident)] = True
+    return mask
+
+
+def decode_route(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, ...], policy: DynamicPolicy) -> DynamicRoute:
+    """decode の routing（学習側 route_threshold と同じ規則）。raw は token×512 の mask 前 logit。"""
+    _check_inputs(raw, resident, used, "decode")
+    x = raw.astype(np.float32)
+    n = x.shape[0]
+    before = _top10(x)
+    original = _softmax(np.take_along_axis(x, before, axis=1))
+    probability = np.take_along_axis(_softmax(x), before, axis=1)
+    res = _resident_mask(resident)
+    resident_lane = res[before]
+    candidate = ~resident_lane & (probability >= policy.threshold)
+    rank = np.cumsum(candidate.astype(np.int32), axis=1)
+    used_t = np.asarray(used, dtype=np.int32)
+    remaining = np.maximum(policy.token_cap - used_t, 0)
+    extra = candidate & (rank <= policy.layer_cap) & (rank <= remaining[:, None])
+    none_left = ~(resident_lane | extra).any(axis=1)
+    forced = np.zeros_like(extra)
+    forced[:, 0] = none_left  # 救済: 上限を超えても top-1 を 1 個だけ読む
+    extra = extra | forced
+    keep = resident_lane | extra
+    selected = original * keep
+    weights = selected / np.maximum(selected.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny)
+    first_kept = np.argmax(keep.astype(np.int32), axis=1)[:, None]
+    filler = np.take_along_axis(before, first_kept, axis=1).repeat(TOP_K, axis=1)
+    ids = np.where(keep, before, filler)
+    dropped = (original * ~keep).sum(axis=1)
+    added = extra.sum(axis=1).astype(np.int64)
+    hits = (resident_lane & keep).sum(axis=1).astype(np.int64)
+    misses = (~resident_lane).sum(axis=1).astype(np.int64)
+    loads = tuple(sorted({int(e) for e in before[extra].tolist()}))
+    kept = tuple(sorted({int(e) for e in ids[keep].tolist()}))
+    used_out = tuple(int(v) for v in (used_t + added.astype(np.int32)).tolist())
+    return DynamicRoute(
+        ids=ids.astype(np.int64),
+        weights=weights.astype(np.float32),
+        added=tuple(int(v) for v in added.tolist()),
+        dropped=tuple(float(v) for v in dropped.tolist()),
+        forced=tuple(bool(v) for v in forced[:, 0].tolist()) if n else (),
+        hits=tuple(int(v) for v in hits.tolist()),
+        misses=tuple(int(v) for v in misses.tolist()),
+        loads=loads,
+        kept=kept,
+        used_out=used_out,
+    )
+
+
+def prefill_route(raw: np.ndarray, resident: tuple[int, ...], policy: DynamicPolicy) -> DynamicRoute:
+    """prefill の chunk の routing。chunk 内の需要（top-10 の重みの和）が高い cache 外 expert を prefill_cap 個だけ読む。"""
+    _check_inputs(raw, resident, (0,) * raw.shape[0], "prefill")
+    x = raw.astype(np.float32)
+    n = x.shape[0]
+    before = _top10(x)
+    original = _softmax(np.take_along_axis(x, before, axis=1))
+    demand = np.zeros(EXPERTS, dtype=np.float64)
+    np.add.at(demand, before.reshape(-1), original.reshape(-1))
+    res = _resident_mask(resident)
+    outside = [int(e) for e in np.nonzero(~res)[0].tolist() if demand[e] > 0]
+    ranked = sorted(outside, key=lambda e: (-float(demand[e]), e))
+    loads_set = set(ranked[: policy.prefill_cap])
+    pool = res.copy()
+    for e in loads_set:
+        pool[e] = True
+    in_pool = pool[before].copy()
+    any_left = in_pool.any(axis=1)
+    forced = np.zeros(n, dtype=bool)
+    for row in np.nonzero(~any_left)[0].tolist():
+        forced[row] = True
+        top1 = int(before[row, 0])
+        loads_set.add(top1)
+        pool[top1] = True
+        in_pool[row, 0] = True
+    keep = in_pool
+    selected = original * keep
+    weights = selected / np.maximum(selected.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny)
+    first_kept = np.argmax(keep.astype(np.int32), axis=1)[:, None]
+    ids = np.where(keep, before, np.take_along_axis(before, first_kept, axis=1).repeat(TOP_K, axis=1))
+    dropped = (original * ~keep).sum(axis=1)
+    hits = (res[before] & keep).sum(axis=1).astype(np.int64)
+    misses = (~res[before]).sum(axis=1).astype(np.int64)
+    zeros = tuple(0 for _ in range(n))
+    return DynamicRoute(
+        ids=ids.astype(np.int64),
+        weights=weights.astype(np.float32),
+        added=zeros,
+        dropped=tuple(float(v) for v in dropped.tolist()),
+        forced=tuple(bool(v) for v in forced.tolist()),
+        hits=tuple(int(v) for v in hits.tolist()),
+        misses=tuple(int(v) for v in misses.tolist()),
+        loads=tuple(sorted(loads_set)),
+        kept=tuple(sorted({int(e) for e in ids[keep].tolist()})),
+        used_out=zeros,
+    )
+
+
+def dynamic_route(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, ...], policy: DynamicPolicy, *,
+                  phase: Phase) -> DynamicRoute:
+    """phase に応じて decode・prefill の routing を選ぶ（torch 版 `dynamic_route` と同じ入出力）。"""
+    if phase == "decode":
+        return decode_route(raw, resident, used, policy)
+    if phase == "prefill":
+        return prefill_route(raw, resident, policy)
+    raise BlockError("BLOCK dynamic routing phase must be decode or prefill")
+
+
+__all__ = ["decode_route", "dynamic_route", "prefill_route"]

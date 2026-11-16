@@ -30,7 +30,7 @@ from vtrino_engine.dist.io import Tensor as DistTensor
 from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
 from vtrino_engine.errors import BlockError
 from vtrino_engine.p2t import P2TParams, load_hf_d1, load_hf_d1h, load_hf_p1s
-from vtrino_engine.routed.dynamic import SourceDynamicResident
+from vtrino_engine.routed.dynamic import DynamicResident, SourceDynamicResident
 from vtrino_engine.routed.resident import ResidentPool
 from vtrino_engine.routed.shared_slot import SharedStore
 from vtrino_engine.routed.source import ExpertRecord, ExpertSource, parse_offsets
@@ -238,7 +238,8 @@ def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tens
 
 def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30,
                       resident_slots: int | None = None,
-                      resident_factory: ResidentFactory | None = None, dynamic: bool = False) -> LoadedModel:
+                      resident_factory: ResidentFactory | None = None, dynamic: bool = False,
+                      dynamic_factory: ResidentFactory | None = None) -> LoadedModel:
     """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
 
     resident_slots を与えると pool を常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
@@ -248,8 +249,12 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     置き場の MLX 配列だけを持つ）。その時 `ResidentPool` は作らず、expert の値は RAM に複製しない（LRU も無効）。
     factory の expert 読みは `(層, expert) → dict` の関数で、置き場の差分読込からだけ呼ばれる。
     """
-    if dynamic and (resident_slots is None or resident_factory is not None):
-        raise BlockError("BLOCK dynamic loading requires resident_slots and does not accept a fixed resident factory")
+    if dynamic and resident_slots is None:
+        raise BlockError("BLOCK dynamic loading requires resident_slots")
+    if dynamic and resident_factory is not None and dynamic_factory is None:
+        raise BlockError("BLOCK dynamic loading does not accept a fixed resident factory (use dynamic_factory for MLX)")
+    if dynamic_factory is not None and not dynamic:
+        raise BlockError("BLOCK dynamic_factory requires dynamic=True")
     if resident_factory is not None and resident_slots is None:
         raise BlockError("BLOCK a resident factory requires resident_slots (the pool budget)")
     root = Path(root)
@@ -291,7 +296,21 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     table = parse_offsets(read_json(safe_path(root, "routed/expert-offsets.json")), layers=cfg.layers,
                           experts=cfg.experts, tensors_per_expert=9)
     source = ExpertSource(root, table)
-    if resident_factory is not None:
+    if dynamic_factory is not None:
+        # 動的 cache の置き場は factory（MLX）が持つ。RAM の SourceDynamicResident と RoutedExperts は作らない（二重持ちを作らない）。
+        def get_dynamic_expert(layer: int, expert: int) -> dict[str, Tensor]:
+            record = source.record(layer, expert)
+            return _split_expert(layer, expert, record, np.frombuffer(bytearray(source.read(layer, expert)), dtype=np.uint8))
+
+        if resident_slots is None:  # 上で検査済み
+            raise BlockError("BLOCK a dynamic factory requires resident_slots (the cache capacity)")
+        store_obj = dynamic_factory(SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k),
+                                    get_dynamic_expert)
+        resident = store_obj.resident  # 動的置き場の LRU（DynamicResident）。値は factory の置き場が持つ。
+        if not isinstance(resident, DynamicResident):
+            raise BlockError("BLOCK dynamic factory must return a store whose resident is a DynamicResident")
+        experts: dict[int, Any] = {layer: store_obj.layer(layer) for layer in range(cfg.layers)}
+    elif resident_factory is not None:
         # 常駐の置き場は factory（MLX）が持つ。numpy の ResidentPool・expert の LRU は作らない（二重持ちを作らない）。
         def get_expert(layer: int, expert: int) -> dict[str, Tensor]:
             record = source.record(layer, expert)
@@ -301,7 +320,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
             raise BlockError("BLOCK a resident factory requires resident_slots (the pool budget)")
         store = SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k)
         resident = resident_factory(store, get_expert)
-        experts: dict[int, Any] = {layer: resident.layer(layer) for layer in range(cfg.layers)}
+        experts = {layer: resident.layer(layer) for layer in range(cfg.layers)}
     else:
         resident = None
         if resident_slots is not None:

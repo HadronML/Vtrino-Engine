@@ -209,7 +209,7 @@ class Engine:
         self.experts = experts
         self.dynamic: Any = None
         if config.p2t_mode == "dynamic":
-            from vtrino_engine.backends.reference.dynamic_runtime import DynamicRouting
+            from vtrino_engine.routed.dynamic_runtime import DynamicRouting as CoreDynamicRouting
 
             if residency is not None and not isinstance(residency, DynamicResident):
                 raise BlockError("BLOCK dynamic mode requires DynamicResident, not a fixed resident pool")
@@ -227,10 +227,20 @@ class Engine:
             read_counts: Callable[[], dict[str, int]] | None = None
             if callable(reads):
                 read_counts = _read_counts_of(reads)
-            self.dynamic = DynamicRouting(residency, config.dynamic_policy, expert_bytes=residency.expert_bytes,
-                                          overlap=config.dynamic_overlap,
-                                          transfers=transfers() if callable(transfers) else None,
-                                          reads=read_counts)
+            route_fn = getattr(backend, "dynamic_route_fn", None)
+            if callable(route_fn):
+                # backend が routing を持つ（MLX は numpy の式）。torch を MLX 経路へ持ち込まない。
+                made: Any = route_fn()
+                self.dynamic = CoreDynamicRouting(residency, config.dynamic_policy, route_fn=made,
+                                                  expert_bytes=residency.expert_bytes, overlap=config.dynamic_overlap,
+                                                  transfers=transfers() if callable(transfers) else None, reads=read_counts)
+            else:
+                from vtrino_engine.backends.reference.dynamic_runtime import DynamicRouting
+
+                self.dynamic = DynamicRouting(residency, config.dynamic_policy, expert_bytes=residency.expert_bytes,
+                                              overlap=config.dynamic_overlap,
+                                              transfers=transfers() if callable(transfers) else None,
+                                              reads=read_counts)
         elif isinstance(residency, DynamicResident):
             raise BlockError("BLOCK fixed mode cannot use DynamicResident")
         self.kv_scale = kv_scale
@@ -275,10 +285,15 @@ class Engine:
         tokenizer = ChatTokenizer(root / "tokenizer.json")
         template = ChatTemplate((root / "chat_template.jinja").read_text(encoding="utf-8"))
         # backend が常駐の置き場を持つ（MLX）なら、RAM の numpy 置き場（ResidentPool）を作らず backend の置き場だけを持つ。
+        # 動的 cache は dynamic_factory（MLX の動的置き場）、固定 pool は resident_factory を使う。
         factory = getattr(chosen, "make_resident_pool", None)
+        dyn_factory = getattr(chosen, "make_dynamic_store", None)
+        dynamic = config.p2t_mode == "dynamic"
         loaded = load_distribution(root, manifest_sha256=manifest_sha256, expert_cache_bytes=expert_cache_bytes,
                                    resident_slots=config.p2t_budget_slots,
-                                   resident_factory=factory if callable(factory) else None, dynamic=config.p2t_mode == "dynamic")
+                                   resident_factory=None if dynamic or not callable(factory) else factory,
+                                   dynamic=dynamic,
+                                   dynamic_factory=dyn_factory if dynamic and callable(dyn_factory) else None)
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T requires {LAYERS} layers ×{EXPERTS} experts fixed (distribution uses {loaded.cfg.layers}×{loaded.cfg.experts})")
         attach = getattr(chosen, "attach_residency", None)
@@ -737,9 +752,13 @@ class _Accumulator:
 
 
 def _require_p2t_backend(backend: Backend, config: EngineConfig) -> None:
-    """MLX の動的 routing は E-B の範囲なので、重みや置き場の構築前に拒否する。"""
-    if config.p2t_mode == "dynamic" and backend.capabilities().device.startswith("mlx"):
-        raise BlockError("BLOCK dynamic P2T routing is not supported by MLX; use p2t_mode=fixed explicitly for comparison")
+    """動的 cache を実装していない MLX backend は、重みや置き場の構築前に拒否する（黙って固定 pool へ落とさない）。
+
+    MLX の動的 cache は `dynamic_route_fn`（numpy の routing）を持つ backend だけが使える。
+    """
+    if (config.p2t_mode == "dynamic" and backend.capabilities().device.startswith("mlx")
+            and not (callable(getattr(backend, "dynamic_route_fn", None)) and callable(getattr(backend, "make_dynamic_store", None)))):
+        raise BlockError("BLOCK dynamic P2T routing is not supported by this MLX backend; use p2t_mode=fixed explicitly for comparison")
 
 
 HISTORY_POOLS: tuple[str, ...] = ("a", "b", "c")

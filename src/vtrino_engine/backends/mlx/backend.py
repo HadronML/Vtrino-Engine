@@ -27,6 +27,7 @@ import numpy as np
 from vtrino_engine.backends.base import Capabilities, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.mlx import quant as q
+from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicLayer
 from vtrino_engine.backends.mlx.resident import MLXResidentPool, ResidentLayer
 from vtrino_engine.backends.mlx.state import MLXState, check_state, clone_data, state_nbytes
 from vtrino_engine.backends.ngram_math import ngram_row_ids
@@ -281,6 +282,12 @@ class MLXBackend:
     def make_resident_pool(self, store: SharedStore, get_expert: Callable[[int, int], Mapping[str, Any]]) -> MLXResidentPool:
         """routed pool の常駐置き場を MLX 上に作る（loader の factory）。RAM の numpy 置き場は作らない（二重持ちを作らない）。"""
         return MLXResidentPool(store, get_expert)
+
+    def make_dynamic_store(self, store: SharedStore, get_expert: Callable[[int, int], Mapping[str, Any]]) -> Any:
+        """動的 cache の置き場を MLX 上に作る（loader の dynamic_factory）。LRU は DynamicResident が持つ（正本）。"""
+        from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+
+        return MLXDynamicStore(capacity=store.slots, layers=store.layers, experts=store.experts, get_expert=get_expert)
 
     def materialize(self, data: bytes, dtype: str, shape: tuple[int, ...]) -> mx.array:
         """検査済み範囲の生 bytes を元 dtype/shape の MLX 配列にする（byte 数の不一致は拒否）。"""
@@ -789,7 +796,7 @@ class MLXBackend:
             raise ValueError("invalid route dtype/shape")
         if bool((rw < 0).any()) or not np.allclose(rw.sum(-1), 1.0, atol=1e-6, rtol=0):
             raise ValueError("route weights are not normalized")
-        if isinstance(experts, ResidentLayer):
+        if isinstance(experts, (ResidentLayer, MLXDynamicLayer)):
             return self._routed_moe_resident(a, ids, rw, experts, expert_map)
         chosen = sorted({int(v) for v in ids.reshape(-1).tolist()})
         for e in chosen:
@@ -812,7 +819,7 @@ class MLXBackend:
             out = out.at[mx.array(rows.astype(np.int64))].add(contrib)
         return _bf(out)
 
-    def _routed_moe_resident(self, a: mx.array, ids: np.ndarray, rw: np.ndarray, layer: ResidentLayer,
+    def _routed_moe_resident(self, a: mx.array, ids: np.ndarray, rw: np.ndarray, layer: ResidentLayer | MLXDynamicLayer,
                              expert_map: Mapping[int, int]) -> mx.array:
         """常駐の置き場から選ばれた (token, expert) の対だけを gather_qmm で計算し、token ごとに logical ID 昇順で加算する。
 
@@ -824,8 +831,13 @@ class MLXBackend:
         srt = np.argsort(ids, axis=1, kind="stable")
         ids_s = np.take_along_axis(ids, srt, axis=1)
         rw_s = np.take_along_axis(rw, srt, axis=1)
-        if bool((np.diff(ids_s, axis=1) == 0).any()):
-            raise ValueError("routed top-10 has a repeated expert")
+        # 動的 routing の filler（重み 0 の lane）は残した最初の lane の ID を指すため、同じ ID が重複しうる。
+        # 重複の検査は重み > 0 の lane だけで行う。重み 0 の lane を一意な負の値に置換してから行ごとに並べ、隣接を比べる。
+        unique_neg = -(np.arange(ids_s.shape[1], dtype=np.int64)[None, :] + 1)
+        keyed = np.where(rw_s > 0, ids_s, np.broadcast_to(unique_neg, ids_s.shape))
+        keyed.sort(axis=1)
+        if bool((np.diff(keyed, axis=1) == 0).any()):
+            raise ValueError("routed top-10 has a repeated expert (among live lanes)")
         for e in np.unique(ids_s).tolist():
             if expert_map.get(int(e)) != int(e):
                 raise BlockError("BLOCK expert_map must be the identity for the resident pool (the slot is the pool's map)")
@@ -1015,6 +1027,17 @@ class MLXBackend:
     def capabilities_device(self) -> str:
         """実行 device（検査用）。"""
         return str(mx.default_device())
+
+    def dynamic_route_fn(self) -> Callable[..., Any]:
+        """動的 cache の routing 関数（MLX 経路の numpy 版。torch を読まない）。logits は host へ写してから渡す。"""
+        from vtrino_engine.backends.mlx.dynamic_route import dynamic_route as _numpy_route
+
+        def route(logits: Any, resident: tuple[int, ...], used: tuple[int, ...], policy: Any, *, phase: str) -> Any:
+            """MLX の logits（BF16/FP32）を FP32 の numpy に写して routing する（値は変えない）。"""
+            raw = np.array(as_mx(logits).astype(F32)) if isinstance(logits, mx.array) else np.asarray(logits, dtype=np.float32)
+            return _numpy_route(raw, resident, used, policy, phase=phase)  # type: ignore[arg-type]
+
+        return route
 
 
 # --- 内部 ---------------------------------------------------------------------------------

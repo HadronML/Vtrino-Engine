@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Literal
 from vtrino_engine.errors import BlockError
 
 if TYPE_CHECKING:
-    from torch import Tensor
+    from typing import Any as Tensor  # torch（CPU 参照）と numpy（MLX）の双方の配列を受ける。型の名だけ。
 
 Phase = Literal["decode", "prefill"]
 
