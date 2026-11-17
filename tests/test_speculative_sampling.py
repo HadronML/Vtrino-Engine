@@ -1,26 +1,28 @@
-"""E-F3c §2 sampling の Engine 経由の検査（条件 A: 全常駐）。CPU・toy のみ。
+"""E-F3d §2: sampling の採否に渡る入力が、投機なし decode と一致することの決定的な検査（CPU・toy のみ）。
 
-設計（先に宣言）:
-- 比較対象: 最初の 2 token の結合分布（投機なし vs 投機あり、偽 drafter・sampling temperature 1.0）。
-- seed: 20261118 から試行ごとに +1（投機なし・投機ありで同じ列）。試行 N=60 ずつ。
-- 組の扱い: 2 token の組は多数に散るため、両側の合計件数の多い順に上位 K=5 組を個別に、残りを「その他」にまとめる
-  （K=5 は事前に決めた。まとめは両側の合計だけで決め、どちらの分布にも依らない）。
-- 判定: 2×6 表の χ² 同質性検定（自由度 5）。α = 0.001 の臨界値 20.515（χ² 表の標準値）。
-  期待度数 5 未満のセルがあれば検定は無効として BLOCK（結果を出さない）。
-- 依存: numpy のみ（scipy は使わない）。検出力は小標本のため弱い。合格は「明らかなずれがない」の証拠に限る（同一分布の証明ではない）。
-- 時間: 前景 180 秒に収めるため、投機なし・投機ありを別の test に分け、集計を作業ファイルへ保存して後で比べる。
+E-F3c の Engine 経由の χ² の xfail（240 回の生成・組が一様に散って検定が無効）を置き換える。採否の数式の分布の正しさは
+単体の χ²（tests/test_speculative.py の `decide_round` の検査）で示す。Engine 経由で示すのは「採否に渡る分布が正しい」こと:
+
+1. 投機の round の検証行 i（block の位置 i の入力の後の予測）が、同じ入力列を投機なしの decode で 1 token ずつ流したときの
+   行 i と np.array_equal（bit 一致）。全常駐の toy で成り立つ（probe: 行 0〜3 すべて maxabs 0.0）。
+2. 同じ行の履歴（penalty の入力）と sampling の設定が、投機なしの同じ位置と一致する。
+3. よって採否の式（単体 χ²）と合わせ、採用 token の分布は投機なしの sampling と同じ分布になる。
+
+検査の設計: 正解列は投機なしの greedy 生成。right の草案は正解（全採用の round の入力）、wrong の草案は必ず外す（位置 1 で
+不採用の round の入力）。注意: sampling の受理は確率 min(1, p/q) で決まるため、正解の草案でも全採用にはならない。乱数の
+消費順も投機なしと違うため、同じ seed で token 列が一致することは期待しない。
 """
 
 from __future__ import annotations
 
-import json
-from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 
+import vtrino_engine.model.executor as executor_mod
 from vtrino_engine.backends.base import Sampling
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer
 from vtrino_engine.engine import Engine, EngineConfig
@@ -28,106 +30,112 @@ from vtrino_engine.speculative import SpeculativeConfig
 
 TEMPLATE = Path(__file__).parent / "fixtures/chat/chat_template.jinja"
 FULL = 48 * 512
+VOCAB = 248320
+NO_THINK = {"enable_thinking": False}
+GREEDY = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
 SAMPLE = Sampling(temperature=1.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
-TRIALS = 60
 SEED = 20261118
-TOP_K = 5
-CRIT_001_DOF5 = 20.515  # χ² の α=0.001、自由度 5（表の標準値）
-WORK = Path("/Users/brulee/.hermes/profiles/coder/cache/scratch/sampling_counts_e_f3c.json")
 
 
-class _WrongDrafter:
-    """常に外す偽 drafter（点質量の草案。sampling では残差 max(0, p−q) の経路が効く）。"""
+class _Truth:
+    """正解列から草案を切り出す偽 drafter。right は正解、wrong は必ず外す。
+
+    position は絶対位置。最初の観測（prefill の全位置）の行数を prompt 長として覚え、生成上の index（position - prompt 長）で引く。
+    """
+
+    def __init__(self, truth: list[int], mode: str) -> None:
+        self.truth = truth
+        self.mode = mode
+        self.prompt_len: int | None = None
+
+    def observe_inputs(self, taps: Any) -> None:
+        """最初の観測（prefill）の行数を prompt 長として覚える。"""
+        if self.prompt_len is None:
+            self.prompt_len = len(taps)
 
     def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
-        del anchor, position
-        return tuple(7 for _ in range(block - 1))
+        """anchor の後ろの block-1 個（正解列の続き。wrong は +1 で必ず違う値）。"""
+        del anchor
+        assert self.prompt_len is not None, "observe_inputs must come first (the prefill taps)"
+        index = position - self.prompt_len
+        out = []
+        for k in range(block - 1):
+            idx = index + 1 + k
+            true = self.truth[idx] if idx < len(self.truth) else 0
+            out.append(true if self.mode == "right" else (true + 1) % VOCAB)
+        return tuple(out)
 
 
-def _engine(tok: ChatTokenizer, spec: SpeculativeConfig | None, draft: Any) -> Engine:
+def _engine(tok: ChatTokenizer, *, spec: SpeculativeConfig | None, draft: Any) -> Engine:
+    """全常駐の toy Engine（既存の Engine.toy）。spec が None なら投機なし。"""
     eng = Engine.toy(tokenizer=tok, template=ChatTemplate(TEMPLATE.read_text()),
                      config=EngineConfig(p2t_budget_slots=FULL, speculative=spec), draft_source=draft)
     eng.residency.fill([(layer, e) for layer in range(48) for e in range(512)])
     return eng
 
 
-def _collect(eng: Engine, tag: str, start: int, stop: int) -> dict[str, int]:
-    """試行 start..stop-1 の最初の 2 token の結合分布（組 'a,b' → 件数）。2 token 未満の試行は数えない。"""
-    counts: Counter[str] = Counter()
-    for s in range(start, stop):
-        out = eng.generate([{"role": "user", "content": "q"}], sampling=SAMPLE, max_tokens=2, stop=(),
-                           request_id=f"{tag}{s}", template_kwargs={"enable_thinking": False}, seed=SEED + s)
-        if len(out.generated) >= 2:
-            counts[f"{out.generated[0]},{out.generated[1]}"] += 1
-    return dict(counts)
+def _generate(eng: Engine, rid: str, *, sampling: Sampling, seed: int, max_tokens: int) -> Any:
+    msgs = [{"role": "user", "content": "q"}]
+    return eng.generate(msgs, sampling=sampling, max_tokens=max_tokens, stop=(), request_id=rid,
+                        template_kwargs=NO_THINK, seed=seed)
 
 
-def _merge_store(name: str, counts: dict[str, int]) -> None:
-    """集計を作業ファイルへ足し合わせて保存する（分割実行の結果をつなぐ）。"""
-    data: dict[str, Any] = json.loads(WORK.read_text()) if WORK.exists() else {}
-    merged: Counter[str] = Counter(data.get(name, {}))
-    merged.update(counts)
-    data[name] = dict(merged)
-    WORK.write_text(json.dumps(data, sort_keys=True))
+class _CaptureDecide:
+    """executor の decide_round を包み、呼出しごとの入力（行・草案・履歴・設定）を記録する。採否の結果は変えない。"""
+
+    def __init__(self, original: Callable[..., Any]) -> None:
+        self.original = original
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, rows: Any, drafts: Any, *, policy: Any, histories: Any, rng: Any, draft_q: Any = None) -> Any:
+        self.calls.append({"rows": np.array(rows, dtype=np.float64, copy=True), "drafts": tuple(drafts),
+                           "policy": policy, "histories": [tuple(h) for h in histories]})
+        return self.original(rows, drafts, policy=policy, histories=histories, rng=rng, draft_q=draft_q)
 
 
-def _load(name: str) -> dict[str, int]:
-    data = json.loads(WORK.read_text())
-    return {k: int(v) for k, v in data[name].items()}
+def _plain_rows(tok: ChatTokenizer, inputs: list[int]) -> list[np.ndarray]:
+    """投機なしの decode（既存の経路）で、prefill の後に inputs を 1 token ずつ流したときの各行（行 i は inputs[i] の後の logits）。"""
+    eng = _engine(tok, spec=None, draft=None)
+    _generate(eng, "prefill-end", sampling=GREEDY, seed=SEED, max_tokens=1)
+    conv = eng._conversation
+    assert conv is not None, "the prefill-end executor must be kept by the conversation"
+    ex = conv.executor
+    ex.observer = None
+    rows: list[np.ndarray] = []
+    for t in inputs:
+        logits: Any = ex.forward((t,), phase="decode", last_only=True).logits
+        rows.append(np.asarray(logits.detach().cpu().double().numpy(), dtype=np.float64)[0])
+    return rows
 
 
-def chi2_top_k(plain: dict[str, int], spec: dict[str, int], k: int = TOP_K) -> tuple[float, int, float]:
-    """2×(k+1) 表の χ² 同質性検定の統計量・自由度・最小期待度数。上位 k 組（両側の合計順）と「その他」にまとめる。"""
-    keys = set(plain) | set(spec)
-    totals = {key: plain.get(key, 0) + spec.get(key, 0) for key in keys}
-    top = sorted(keys, key=lambda key: (-totals[key], key))[:k]
-    rest = [key for key in keys if key not in top]
-    rows = []
-    for source in (plain, spec):
-        rows.append([source.get(key, 0) for key in top] + [sum(source.get(key, 0) for key in rest)])
-    obs = np.array(rows, dtype=np.float64)
-    col = obs.sum(axis=0)
-    row = obs.sum(axis=1, keepdims=True)
-    expected = row * col[None, :] / obs.sum()
-    min_expected = float(expected.min())
-    stat = float(((obs - expected) ** 2 / expected).sum())
-    dof = obs.shape[1] - 1
-    return stat, dof, min_expected
+def test_decide_rows_are_bit_identical_to_the_plain_decode_at_the_same_inputs(
+        byte_tokenizer: ChatTokenizer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """投機の round の decide_round に渡る行 i の logits が、投機なしの decode の同じ入力の後の行 i と bit 一致する。
 
-
-def test_sampling_plain_side_first_half(byte_tokenizer: ChatTokenizer) -> None:
-    """投機なし（全常駐・sampling）の試行 0..29 を集計して保存する（前景 180 秒に収める分割）。"""
-    _merge_store("plain", _collect(_engine(byte_tokenizer, None, None), "p", 0, TRIALS // 2))
-
-
-def test_sampling_plain_side_second_half(byte_tokenizer: ChatTokenizer) -> None:
-    """投機なしの試行 30..59。"""
-    _merge_store("plain", _collect(_engine(byte_tokenizer, None, None), "p", TRIALS // 2, TRIALS))
-
-
-def test_sampling_spec_side_first_half(byte_tokenizer: ChatTokenizer) -> None:
-    """投機あり（偽 drafter・block 4・sampling）の試行 0..29。"""
-    _merge_store("spec", _collect(_engine(byte_tokenizer, SpeculativeConfig(block=4), _WrongDrafter()), "s", 0, TRIALS // 2))
-
-
-def test_sampling_spec_side_second_half(byte_tokenizer: ChatTokenizer) -> None:
-    """投機ありの試行 30..59。"""
-    _merge_store("spec", _collect(_engine(byte_tokenizer, SpeculativeConfig(block=4), _WrongDrafter()), "s", TRIALS // 2, TRIALS))
-
-
-@pytest.mark.xfail(strict=True, reason=(
-    "E-F3c sampling 未解決: 2 token の組が 60 試行で 60 種類に散り、最小期待度数 0.50 < 5 で χ² 検定が無効（BLOCK）。"
-    "結果を見て組を粗くすると事後の基準変更になるため、この実行では変えない。次の依頼で事前宣言の設計に直す。"))
-def test_sampling_first_two_tokens_joint_distribution_matches_plain() -> None:
-    """(sampling) 投機ありの最初の 2 token の結合分布が、投機なしと同質（χ²、自由度 5、α = 0.001）。
-
-    前の 2 test が保存した集計を読む（無ければ BLOCK）。期待度数 5 未満のセルがあれば検定は無効として BLOCK する。
+    SAMPLE で投機し、正解の草案を渡す。実測（E-F3d probe10）: sampling の受理は min(1, p/q) で決まり、正解の草案でも
+    15 中 0 件しか受理されない（偽の草案と同じ）。よって、この test が覆うのは拒否の round の行の一致であり、全採用の round の
+    一致ではない（全採用は GREEDY の test_speculative_engine.py が覆う）。入力は round 自身のもの（anchor は確定列の末尾、
+    草案は decide に渡った列）を、投機なしの decode に 1 token ずつ流す。
     """
-    if not WORK.exists():
-        raise AssertionError("BLOCK sampling counts are missing (run the two collection tests first)")
-    plain, spec = _load("plain"), _load("spec")
-    assert sum(plain.values()) == TRIALS and sum(spec.values()) == TRIALS, (sum(plain.values()), sum(spec.values()))
-    stat, dof, min_expected = chi2_top_k(plain, spec)
-    assert dof == TOP_K, dof
-    assert min_expected >= 5.0, f"BLOCK expected count {min_expected:.2f} < 5: the test is not valid"
-    assert stat < CRIT_001_DOF5, f"joint distribution differs: chi2={stat:.3f} dof={dof} crit={CRIT_001_DOF5}"
+    truth = list(_generate(_engine(byte_tokenizer, spec=None, draft=None), "plain", sampling=GREEDY, seed=SEED,
+                           max_tokens=6).generated)
+    capture = _CaptureDecide(executor_mod.decide_round)
+    monkeypatch.setattr(executor_mod, "decide_round", capture)
+    spec = _generate(_engine(byte_tokenizer, spec=SpeculativeConfig(block=4), draft=_Truth(truth, "right")),
+                     "spec", sampling=SAMPLE, seed=SEED, max_tokens=6)
+    assert spec.speculative is not None and spec.speculative["verify_steps"] >= 1
+    assert capture.calls, "decide_round must be called on the speculative path"
+    first = capture.calls[0]
+    drafts = first["drafts"]
+    anchor = first["histories"][0][-1]
+    block_inputs = [anchor, *drafts]
+    plain = _plain_rows(byte_tokenizer, block_inputs)
+    rows = first["rows"]
+    assert rows.shape[0] == len(block_inputs)
+    for i in range(rows.shape[0]):
+        assert np.array_equal(rows[i], plain[i]), (i, float(np.max(np.abs(rows[i] - plain[i]))))
+    # 設定は投機なしと同じ sampling（SAMPLE）。行 i の履歴は草案の先頭 i 個で終わる。
+    assert first["policy"] == SAMPLE
+    for i, history in enumerate(first["histories"]):
+        if i > 0:
+            assert history[len(history) - i:] == tuple(drafts[:i]), (i, history, drafts)

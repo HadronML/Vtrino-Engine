@@ -40,10 +40,13 @@ HEADS, KV_HEADS, HEAD_DIM, INTERMEDIATE, THETA, EPS = 4, 2, 8, 48, 10000.0, 1e-6
 BLOCKS = (4, 8)
 # 事前宣言の判定基準（実行前に固定）: 草案・候補・経路は完全一致。hidden・logits は最大絶対誤差 1e-5 以下。
 TOLERANCE = {"draft_tokens": "exact", "candidates": "exact", "path": "exact", "hidden_max_abs": 1e-5, "logits_max_abs": 1e-5}
-# 文脈長と anchor（anchor の位置 = ctx-1、anchor 自身の HC を含む）。anchor_id は mask と重ならない値。
+# anchor の絶対位置 t と anchor_id（anchor_id は mask と重ならない値）。tap は位置 0..t の行（t+1 行、
+# 行 t は anchor 自身の HC）。文脈は上流の推論と同じく [lo, t) だけ（anchor の行は入らない）、block の RoPE は t から。
+# 学習側の式は V1-Flash b6983a2 の DraftRecorder.hidden_float（lo = max(0, t+1-window)、context_start=lo）。
+WINDOW_LO_RULE = "lo = max(0, t + 1 - window)"
 CASES = (
-    {"name": "c0", "ctx": 12, "anchor_id": 7},
-    {"name": "c1", "ctx": 5, "anchor_id": 11},
+    {"name": "c0", "anchor_pos": 11, "anchor_id": 7},
+    {"name": "c1", "anchor_pos": 4, "anchor_id": 11},
 )
 
 
@@ -90,19 +93,25 @@ def main() -> None:
 
     results: dict[str, Any] = {}
     for case in CASES:
-        ctx, anchor_id = int(case["ctx"]), int(case["anchor_id"])
+        anchor_pos, anchor_id = int(case["anchor_pos"]), int(case["anchor_id"])
         # HC の生値 [N, streams*H] → 学習側 hc_mean → BF16 へ丸める（Engine の taps の値域と同じ）。
+        # 行は位置 0..anchor_pos（anchor 自身の行を含む）。
         taps: list[torch.Tensor] = []
         for k in LAYER_IDS:
-            raw = torch.randn(ctx, STREAMS * HIDDEN, generator=gen)
+            raw = torch.randn(anchor_pos + 1, STREAMS * HIDDEN, generator=gen)
             mean = run.hc_mean(raw, streams=STREAMS, hidden_size=HIDDEN).to(torch.bfloat16)
             taps.append(mean)
             tensors[f"{case['name']}/tap{k}"] = mean.contiguous()
+        # 学習側 DraftRecorder.hidden_float と同じ窓: lo = max(0, t+1-window)、文脈は [lo, t)（anchor の行は入らない）。
+        window = int(shape.window)
+        lo = max(0, anchor_pos + 1 - window)
         with torch.no_grad():
-            context = model.backbone.project_context(run.stack_context([t.float() for t in taps], spec))
+            stacks = [t[lo:anchor_pos] for t in taps]
+            context = model.backbone.project_context(run.stack_context([t.float() for t in stacks], spec))
             for block in BLOCKS:
                 out = run.draft_block(model, spec, context=context, anchor_id=anchor_id, embed=embed,
-                                      lm_head=lm_head, block=block, return_logits=True, return_hidden=True)
+                                      lm_head=lm_head, block=block, return_logits=True, return_hidden=True,
+                                      context_start=lo)
                 prefix = f"{case['name']}/b{block}"
                 tensors[f"{prefix}/hidden"] = out["hidden"].detach().float().contiguous()
                 tensors[f"{prefix}/logits"] = out["logits"].detach().float().contiguous()

@@ -427,6 +427,7 @@ class Engine:
         try:
             # 再利用した分を除く新しい区間だけを prefill。最後の位置の logits で最初の token を決める。
             segments: list[Segment] = []
+            prefill_taps: list[dict[int, Any]] = []  # 投機の drafter 用（prompt 全位置の tap。区間は先頭から連続していること）
             for start, end, seg_pool in self._prefill_plan(prompt, cache, method, flow, _p2t_effort(kwargs), bounds, flow_cached):
                 if self.dynamic is not None:
                     p1s_input = prompt[-flow.p1s_input_tokens:] if end == len(prompt) else prompt[:end]
@@ -434,15 +435,24 @@ class Engine:
                 executor.pool.swap_prefill(seg_pool)
                 chunk = prompt[start:end]
                 forward_flow.begin(chunk, phase_prefill=True)
-                logits = executor.forward(chunk, phase="prefill", last_only=True).logits
+                prefill_step = executor.forward(chunk, phase="prefill", last_only=True)
+                logits = prefill_step.logits
                 forward_flow.end()
                 segments.append(Segment(start, end, seg_pool))
+                if self.config.speculative is not None:
+                    prefill_taps.extend(_tap_rows(prefill_step.taps, end - start))
             boundary = executor.snapshot()
             if self.config.speculative is not None:
+                if self.draft_source is None:
+                    raise BlockError("BLOCK speculative decoding needs a draft source (DraftSource)")
+                if cache.reused_tokens > 0 or len(prefill_taps) != len(prompt):
+                    raise BlockError("BLOCK speculative decoding needs the prefill taps of every prompt position "
+                                     "(the prompt's KV was reused, so the drafter has no tap for the reused span)")
+                self.draft_source.observe_inputs(tuple(prefill_taps))
                 finish, stop_token = self._speculative_decode(
                     logits=logits, limit=limit, executor=executor, forward_flow=forward_flow, sampling=sampling,
                     rng=rng, generated=generated, decoder=decoder, parser=parser, acc=acc, stop=stop,
-                    check=check,
+                    check=check, prompt_len=len(prompt),
                 )
                 held = ""
             else:
@@ -515,7 +525,7 @@ class Engine:
     def _speculative_decode(self, *, logits: Any, limit: int, executor: Executor, forward_flow: _Observed,
                             sampling: Sampling, rng: np.random.Generator, generated: list[int],
                             decoder: IncrementalDecoder, parser: StreamParser, acc: _Accumulator,
-                            stop: tuple[str, ...], check: Callable[[], None] | None) -> tuple[str, int | None]:
+                            stop: tuple[str, ...], check: Callable[[], None] | None, prompt_len: int) -> tuple[str, int | None]:
         """投機の decode 区間（config.speculative 明示時）。戻りは (finish, stop_token)。
 
         round（草案 B-1 個 → 検証 → 採否 → 巻戻し → commit）を回す。確定列は逐次 decode と同じ規則で 1 つずつ流す:
@@ -543,7 +553,9 @@ class Engine:
             if check is not None:
                 check()
             # anchor は確定済み（生成に入れ済み・KV には未入力）。草案は drafter が確定済みの文脈から作る。
-            drafts: tuple[int, ...] = self.draft_source.draft(anchor, spec.block, len(generated) - 1) if spec.block > 1 else ()
+            # 草案の位置は anchor の絶対位置（prompt 長＋生成上の index）。上流の推論の block の RoPE の起点（E-F3d）。
+            anchor_pos = prompt_len + len(generated) - 1
+            drafts: tuple[int, ...] = self.draft_source.draft(anchor, spec.block, anchor_pos) if spec.block > 1 else ()
             if len(drafts) != spec.block - 1:
                 raise BlockError("BLOCK draft source must return block-1 tokens")
             base = len(generated)  # anchor は既に generated に入っている（確定列の i 番目の生成長は base+i+1）
@@ -563,6 +575,8 @@ class Engine:
             )
             self._spec_stats.record_round(emitted=len(out.tokens), accepted_drafts=out.accepted, replayed=out.replayed,
                                           installed=out.installed, reserve_peak=out.inputs)
+            # 採用された入力（anchor と採用草案）の tap を drafter へ。次の round の文脈は、この観測の末までの行。
+            self.draft_source.observe_inputs(tuple(out.taps))
             for index, token in enumerate(out.tokens):
                 if token in EOS_TOKENS:
                     return "stop", token
@@ -927,6 +941,21 @@ def _p2t_effort(kwargs: dict[str, Any]) -> str:
 def _allowed(rows: np.ndarray) -> tuple[tuple[int, ...], ...]:
     """P2T の層×expert の pool（bool）を、層ごとの許可 expert ID の tuple にする。"""
     return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in rows)
+
+
+def _tap_rows(taps: dict[int, Any], count: int) -> list[dict[int, Any]]:
+    """forward の tap（層 → [count, H] の handle）を、位置ごとの dict の列（入力順）にする。
+
+    行の取り出しは torch の tensor の行の添字だけ（読取り。状態を変えない）。形が合わなければ BLOCK。
+    """
+    rows: list[dict[int, Any]] = [{} for _ in range(count)]
+    for layer, value in taps.items():
+        shape = tuple(getattr(value, "shape", ()))
+        if len(shape) != 2 or shape[0] != count:
+            raise BlockError(f"BLOCK prefill tap must be [positions, H]: layer {layer} {shape}")
+        for j in range(count):
+            rows[j][layer] = value[j]
+    return rows
 
 
 def _to_numpy_fp32(value: Any) -> np.ndarray:

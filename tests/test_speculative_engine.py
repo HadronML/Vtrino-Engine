@@ -31,7 +31,8 @@ GREEDY = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, 
 class _ScriptedDrafter:
     """事前に決めた正解列（`truth`）から草案を切り出す偽 drafter。`mode` が 'right' なら正解、'wrong' なら必ず外す。
 
-    草案の位置は anchor の生成上の位置 position から引く（anchor の次の token が truth[position]）。
+    草案の位置は anchor の絶対位置（prompt 長＋生成上の index）で渡されるため、最初の observe（prefill の全位置）の行数を
+    prompt 長として覚え、生成上の index（position - prompt 長）で正解列を引く。
     """
 
     def __init__(self, truth: list[int], mode: str, vocab: int) -> None:
@@ -40,17 +41,25 @@ class _ScriptedDrafter:
         self.mode = mode
         self.vocab = vocab
         self.calls = 0
+        self.prompt_len: int | None = None
+
+    def observe_inputs(self, taps: Any) -> None:
+        """Engine の観測（最初は prefill の全位置）。最初の観測の行数を prompt 長として覚える。"""
+        if self.prompt_len is None:
+            self.prompt_len = len(taps)
 
     def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
         """anchor の後ろの B-1 個。right は正解列の続き（anchor の次から）、wrong は正解と必ず違う値。
 
-        position は anchor の generated 上の index（anchor 自身の位置）。草案の 1 個目は truth[position+1]。
+        position は anchor の絶対位置。生成上の index は position - prompt 長（anchor 自身の位置）。草案の 1 個目は truth[index+1]。
         """
         del anchor
         self.calls += 1
+        assert self.prompt_len is not None, "observe_inputs must come first (the prefill taps)"
+        index = position - self.prompt_len
         out: list[int] = []
         for k in range(block - 1):
-            idx = position + 1 + k
+            idx = index + 1 + k
             true = self.truth[idx] if idx < len(self.truth) else 0
             out.append(true if self.mode == "right" else (true + 1) % self.vocab)
         return tuple(out)

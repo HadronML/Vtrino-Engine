@@ -65,12 +65,13 @@ def _argmax(row: torch.Tensor) -> int:
     return int(torch.argmax(row).item())
 
 
-def _reference_from_prefill(tok: ChatTokenizer, *, budget: int, fill: bool, block: int) -> tuple[Any, int, Any]:
-    """投機なし Engine の prefill 末の実行器・最初の anchor（generated[0]）・生の expert 表を返す。
+def _reference_from_prefill(tok: ChatTokenizer, *, budget: int, fill: bool, block: int) -> tuple[Any, int, Any, int]:
+    """投機なし Engine の prefill 末の実行器・最初の anchor（generated[0]）・生の expert 表・prompt 長を返す。
 
     参照の予備 slot は投機の Engine と同じ（block 長に合わせた max_verify_block）にする。投機の round は使わず、
     prefill の後に投機なしの 1 token の生成（max_tokens=1）だけ行う。会話に残る実行器は prefill 末の状態のまま。
     観測の口（observer）は参照に不要なので外す。生の expert 表は合成モデルの packed tensor（参照の forward が読む）。
+    prompt 長は drafter の位置（絶対位置 = prompt 長＋生成上の index）を参照で Engine と同じにするために返す。
     """
     eng = _engine(tok, budget=budget, fill=fill, spec=SpeculativeConfig(block=block), draft=_wrong_none())
     out = _run(eng, "prefill-only", max_tokens=1)
@@ -78,13 +79,17 @@ def _reference_from_prefill(tok: ChatTokenizer, *, budget: int, fill: bool, bloc
     assert conv is not None, "the prefill-end executor must be kept by the conversation"
     ex = conv.executor
     ex.observer = None
-    return ex, out.generated[0], eng._source_experts
+    return ex, out.generated[0], eng._source_experts, len(out.prompt_ids)
 
 
 def _wrong_none() -> Any:
     """参照の生成は投機を使わないので、draft_source は呼ばれない（投機なしの 1 token の生成に使う空の出し手）。"""
 
     class _Never:
+        def observe_inputs(self, taps: Any) -> None:
+            """観測は受けるが、草案は作らない（契約上の観測の呼出しは許す。草案の呼出しだけを禁じる）。"""
+            del taps
+
         def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
             raise AssertionError("the reference must not call the drafter")
 
@@ -93,7 +98,7 @@ def _wrong_none() -> Any:
 
 
 def _reference_rounds(ex: Any, anchor: int, *, block: int, drafter: Callable[[int, int, int], tuple[int, ...]],
-                      generated: list[int], limit: int, raw_experts: Any) -> tuple[list[int], list[dict[str, Any]]]:
+                      generated: list[int], limit: int, raw_experts: Any, prompt_len: int) -> tuple[list[int], list[dict[str, Any]]]:
     """投機なしの参照を、block 規則の 1 round ずつ作る（投機の round 本体を共有しない）。
 
     1 round: (1) 検証 block（anchor＋草案）を forward_verify で流す（cache は block 中は変わらない）
@@ -101,10 +106,11 @@ def _reference_rounds(ex: Any, anchor: int, *, block: int, drafter: Callable[[in
     (3) KV・GDN の状態を round 前へ戻し、採用分だけを検証時の routing を固定して decode で流す（F2 の参照の作り方）
     (4) 位置・観測を round 前へ戻し、commit_verify(採用入力数) で cache を block 末に反映する。
     戻りは生成列（limit で打ち切り）と、round ごとの記録（anchor の位置・草案・採否・層ごとの BlockRoute）。
+    草案の位置は Engine と同じ絶対位置（prompt 長＋生成上の index）。
     """
     records: list[dict[str, Any]] = []
     while len(generated) < limit:
-        position = len(generated) - 1
+        position = prompt_len + len(generated) - 1
         drafts = drafter(anchor, block, position)
         if len(drafts) != block - 1:
             raise AssertionError("reference drafter must return block-1 tokens")
@@ -171,9 +177,12 @@ def test_condition_b_default_capacity_engine_matches_block_rule_reference(byte_t
     一致すれば、Engine の投機 round は block 規則を正しく実装している（実装の欠陥ではない）。
     """
     truth = _plain(byte_tokenizer, budget=DEFAULT_BUDGET, fill=False)
-    ex, anchor, raw = _reference_from_prefill(byte_tokenizer, budget=DEFAULT_BUDGET, fill=False, block=block)
-    ref, _ = _reference_rounds(ex, anchor, block=block, drafter=_wrong(list(truth)).draft, generated=[anchor],
-                               limit=TRUTH_LEN, raw_experts=raw)
+    ex, anchor, raw, prompt_len = _reference_from_prefill(byte_tokenizer, budget=DEFAULT_BUDGET, fill=False, block=block)
+    drafter = _wrong(list(truth))
+    # 参照の drafter も Engine と同じ契約（prefill の全位置の観測を先に受ける、位置は絶対位置）で呼ぶ。
+    drafter.observe_inputs(tuple({} for _ in range(prompt_len)))
+    ref, _ = _reference_rounds(ex, anchor, block=block, drafter=drafter.draft, generated=[anchor],
+                               limit=TRUTH_LEN, raw_experts=raw, prompt_len=prompt_len)
     eng = _engine(byte_tokenizer, budget=DEFAULT_BUDGET, spec=SpeculativeConfig(block=block), draft=_wrong(list(truth)))
     out = _run(eng, f"B{block}", max_tokens=TRUTH_LEN)
     assert tuple(ref) == out.generated, f"engine {out.generated} vs block-rule reference {tuple(ref)}"

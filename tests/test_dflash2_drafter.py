@@ -126,11 +126,13 @@ def test_draft_matches_training_side_fixture(case_name: str, block: int) -> None
     """草案・候補・経路は完全一致、hidden（位置 1..B-1）・logits は宣言した許容差以内。"""
     meta, shape, weights, raw = _fixture()
     case = _case(meta, case_name)
-    ctx = len(raw[f"{case_name}/tap{shape.layer_ids[0]}"])
-    taps = {k: raw[f"{case_name}/tap{k}"] for k in shape.layer_ids}
-    context = project_context(weights, shape, taps, anchor_pos=ctx - 1)
+    # E-F3d: fixture は上流の推論と同じ式（anchor の位置 t、文脈は [lo, t)、block は lo から連続して t から）。
+    t = int(case["anchor_pos"])
+    lo = max(0, t + 1 - shape.window)
+    taps = {k: raw[f"{case_name}/tap{k}"][lo:t] for k in shape.layer_ids}
+    context = project_context(weights, shape, taps, anchor_pos=t - lo - 1)
     out = draft_block(weights, shape, context=context, anchor_id=case["anchor_id"], embed=raw["embed"],
-                      lm_head=raw["lm_head"], block=block)
+                      lm_head=raw["lm_head"], block=block, context_start=lo)
     key = f"{case_name}/b{block}"
     tol = meta["tolerance"]
     assert list(out.draft_tokens) == meta["results"][f"{case_name}-b{block}"]["draft"]

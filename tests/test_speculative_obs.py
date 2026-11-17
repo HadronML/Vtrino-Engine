@@ -91,16 +91,24 @@ def _msgs() -> list[dict[str, Any]]:
 
 
 class _Wrong:
-    """常に外す偽 drafter（正解列から切り出し、必ず違う値）。"""
+    """常に外す偽 drafter（正解列から切り出し、必ず違う値）。position は絶対位置なので、最初の観測の行数（prompt 長）を引く。"""
 
     def __init__(self, truth: list[int]) -> None:
         self.truth = truth
+        self.prompt_len: int | None = None
+
+    def observe_inputs(self, taps: Any) -> None:
+        """最初の観測（prefill の全位置）の行数を prompt 長として覚える。"""
+        if self.prompt_len is None:
+            self.prompt_len = len(taps)
 
     def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
         del anchor
+        assert self.prompt_len is not None, "observe_inputs must come first (the prefill taps)"
+        index = position - self.prompt_len
         out = []
         for k in range(block - 1):
-            idx = position + 1 + k
+            idx = index + 1 + k
             true = self.truth[idx] if idx < len(self.truth) else 0
             out.append((true + 1) % VOCAB)
         return tuple(out)

@@ -6,12 +6,12 @@
   "cases": [
     {
       "anchor_id": 7,
-      "ctx": 12,
+      "anchor_pos": 11,
       "name": "c0"
     },
     {
       "anchor_id": 11,
-      "ctx": 5,
+      "anchor_pos": 4,
       "name": "c1"
     }
   ],
@@ -26,55 +26,55 @@
   "results": {
     "c0-b4": {
       "argmax_top1": [
-        12,
         9,
+        16,
         9
       ],
       "draft": [
-        12,
         9,
+        15,
         9
       ],
-      "walk_differs_from_argmax": false
+      "walk_differs_from_argmax": true
     },
     "c0-b8": {
       "argmax_top1": [
-        12,
-        4,
         9,
         11,
+        10,
+        4,
         4,
         4,
         4
       ],
       "draft": [
         9,
-        4,
+        11,
         9,
         4,
-        4,
-        4,
+        19,
+        19,
         4
       ],
       "walk_differs_from_argmax": true
     },
     "c1-b4": {
       "argmax_top1": [
-        9,
-        4,
+        15,
+        15,
         4
       ],
       "draft": [
-        4,
-        4,
+        15,
+        11,
         4
       ],
       "walk_differs_from_argmax": true
     },
     "c1-b8": {
       "argmax_top1": [
-        9,
-        11,
+        15,
+        4,
         4,
         4,
         4,
@@ -82,13 +82,13 @@
         4
       ],
       "draft": [
-        9,
-        11,
+        15,
         4,
         4,
         4,
-        19,
-        4
+        15,
+        4,
+        15
       ],
       "walk_differs_from_argmax": true
     }
