@@ -63,7 +63,7 @@ def _toy_root() -> tuple[Path, str]:
     from tests.test_reference_loader import _write_distribution
     from vtrino_engine.engine import toy_geometry
 
-    root = Path(tempfile.mkdtemp(prefix="ea-gpu-toy-", dir=str(ROOT / "scripts"))).resolve()
+    root = Path(tempfile.mkdtemp(prefix="ea-gpu-toy-")).resolve()  # repo の外（作業木を汚さない）
     _, sha = _write_distribution(root, toy_geometry())
     return root, sha
 
@@ -170,26 +170,41 @@ def stage_pinned_bw(device: str) -> None:
 
 
 def stage_w4a16(device: str) -> None:
-    """実寸法の 10 expert・token 数 1/4/16/64/256 で routed の時間を測る（W4A16 の帯域見積もりの元）。
+    """実寸法（hidden 2560・intermediate 640・NVFP4）の合成 expert 10 個で、routed の時間を token 数 1/4/16/64/256 で測る。
 
-    CPU の代用では時間は意味を持たない（帯域の検査にならない）。GPU でだけ数値として使う。
+    計算は device 経路と同じ参照の式（`packed_linear`: NVFP4 を BF16 に復元して token ごとの積和）を device 上で行う。
+    これは今の実装の速さであり、専用 kernel の速さではない。CPU の代用では時間は意味を持たない（GPU でだけ数値として使う）。
     """
-    from vtrino_engine.backends.base import Route
-    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
-    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    import numpy as np
 
-    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    from vtrino_engine.backends.base import Route
+    from vtrino_engine.backends.reference.ops import ReferenceBackend
+    from vtrino_engine.backends.reference.synthetic import _routed
+
+    dev = torch.device(device)
+    rng = np.random.default_rng(20261117)
+    hidden, inter = 2560, 640
+    experts: dict[int, dict[str, torch.Tensor]] = {}
+    for e in range(10):
+        item: dict[str, torch.Tensor] = {}
+        for proj, shape in (("gate", (inter, hidden)), ("up", (inter, hidden)), ("down", (hidden, inter))):
+            data, block, global_ = _routed(rng, *shape)
+            item[proj], item[proj + ".scale"], item[proj + ".global"] = data.to(dev), block.to(dev), global_.to(dev)
+        experts[e] = item
+    expert_bytes = sum(int(t.numel() * t.element_size()) for t in experts[0].values())
+    backend = ReferenceBackend(dev)
     timings: dict[int, float] = {}
     for tokens in (1, 4, 16, 64, 256):
-        x = torch.randn(tokens, 2560, device=device).to(torch.bfloat16)
-        ids = torch.randint(0, 512, (tokens, 10), dtype=torch.int64, device=device)
-        rw = torch.full((tokens, 10), 0.1, dtype=torch.float32, device=device)
+        x = torch.randn(tokens, hidden, device=dev).to(torch.bfloat16)
+        ids = torch.stack([torch.randperm(10, device=dev) for _ in range(tokens)]).to(torch.int64)
+        rw = torch.full((tokens, 10), 0.1, dtype=torch.float32, device=dev)
         sync(device)
         t0 = time.perf_counter()
-        backend.routed_moe(x, Route(ids, rw), {}, {})
+        backend.routed_moe(x, Route(ids, rw), experts, {e: e for e in range(10)})
         sync(device)
         timings[tokens] = time.perf_counter() - t0
-    out("w4a16", device=device, seconds=timings, note="device routed の実時間（実寸法の pool が無い場合は BLOCK するので、実配布で実行する）")
+    out("w4a16", device=device, seconds=timings, expert_bytes=expert_bytes, experts=10,
+        note="参照の式（NVFP4 復元＋token ごとの積和）の device 実時間。専用 W4A16 kernel の値ではない")
 
 
 def stage_wait(device: str) -> None:
@@ -259,7 +274,8 @@ def stage_slot_compare(device: str) -> None:
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap="sync", p2t_budget_slots=480),
                                        backend=backend)
         gen = torch.Generator(device="cpu").manual_seed(3)
-        x = (torch.randn((16, 2560), generator=gen) * 0.5).to(torch.bfloat16).to(device)
+        from vtrino_engine.engine import toy_geometry
+        x = (torch.randn((16, toy_geometry().hidden), generator=gen) * 0.5).to(torch.bfloat16).to(device)
         samples: list[float] = []
         for _ in range(7):
             eng.dynamic.begin_token(16)
