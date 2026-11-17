@@ -44,7 +44,7 @@ from vtrino_engine.p2t.request_flow import RequestFlow
 from vtrino_engine.p2t.turn_store import TurnStore
 from vtrino_engine.routed.dynamic import DynamicLayer, DynamicResident
 from vtrino_engine.routed.dynamic_types import DynamicPolicy
-from vtrino_engine.speculative import SpeculativeConfig
+from vtrino_engine.speculative import SpecStats, SpeculativeConfig, stop_index
 
 EOS_TOKENS: tuple[int, ...] = (248044, 248046)
 IM_END = 248046
@@ -156,7 +156,10 @@ class P2TReport:
 
 @dataclass(frozen=True)
 class GenerationResult:
-    """1 request の結果。非 stream と SSE の組立ての両方の元になる。"""
+    """1 request の結果。非 stream と SSE の組立ての両方の元になる。
+
+    speculative は投機の要約（SpecStats.document）。投機なしの request は None（x_vtrino に出さない）。
+    """
 
     request_id: str
     prompt_ids: tuple[int, ...]
@@ -169,6 +172,7 @@ class GenerationResult:
     cache: CacheReport
     p2t: P2TReport
     history_pool: str = "c"
+    speculative: dict[str, Any] | None = None
 
 
 @dataclass
@@ -216,13 +220,20 @@ class Engine:
         config: EngineConfig,
         chooser: Callable[[int, tuple[int, ...]], int] | None = None,
         residency: Any = None,
+        draft_source: Any = None,
     ) -> None:
         """依存を受け取る。chooser は検査用の注入点（None なら backend の sample を使う）。
 
         residency は pool を RAM に常駐させる置き場（`routed.resident.ResidentPool`）。与えると pool の切替えの
         たびに差分の expert を読み込む（None は toy・検証用で、pool の切替えは件数だけ数える）。
+        draft_source は投機の草案の出し手（`speculative.DraftSource`）。config.speculative を明示した時だけ必須。
         """
         _require_p2t_backend(backend, config)
+        if config.speculative is not None and draft_source is None:
+            raise BlockError("BLOCK speculative decoding needs a draft source (DraftSource)")
+        self.draft_source = draft_source
+        self._spec_stats: SpecStats | None = None
+
         self.backend = backend
         self.cfg = cfg
         self.weights = weights
@@ -281,14 +292,14 @@ class Engine:
 
     @classmethod
     def toy(cls, *, tokenizer: ChatTokenizer, template: ChatTemplate, config: EngineConfig,
-            chooser: Callable[[int, tuple[int, ...]], int] | None = None) -> Engine:
+            chooser: Callable[[int, tuple[int, ...]], int] | None = None, draft_source: Any = None) -> Engine:
         """CPU 参照 backend と合成 toy 重み（48 層・512 expert、幅だけ縮小）で作る。検査専用。"""
         from vtrino_engine.backends.reference.ops import ReferenceBackend
 
         model = _toy_model()
         return cls(backend=ReferenceBackend(), cfg=model.cfg, weights=model.weights, experts=model.experts,
                    kv_scale=model.kv_scale, params=toy_params(), tokenizer=tokenizer, template=template,
-                   config=config, chooser=chooser)
+                   config=config, chooser=chooser, draft_source=draft_source)
 
     @classmethod
     def from_distribution(cls, root: Path, *, manifest_sha256: str, config: EngineConfig,
@@ -427,31 +438,40 @@ class Engine:
                 forward_flow.end()
                 segments.append(Segment(start, end, seg_pool))
             boundary = executor.snapshot()
-            for step in range(limit):
-                if check is not None:
-                    check()
-                token = self._choose(step, logits, tuple(generated), sampling, rng)
-                if token in EOS_TOKENS:
-                    finish = "stop"
-                    stop_token = token
-                    break
-                generated.append(token)
-                piece = decoder.push(token)
-                held += piece
-                try:
-                    held = self._emit(held, stop, parser, acc, final=False)
-                except _Stop:
-                    finish = "stop"
-                    break
-                if step + 1 >= limit:
-                    break
-                forward_flow.begin((token,), phase_prefill=False)
-                logits = executor.forward((token,), phase="decode", last_only=True).logits
-                forward_flow.end()
+            if self.config.speculative is not None:
+                finish, stop_token = self._speculative_decode(
+                    logits=logits, limit=limit, executor=executor, forward_flow=forward_flow, sampling=sampling,
+                    rng=rng, generated=generated, decoder=decoder, parser=parser, acc=acc, stop=stop,
+                    check=check,
+                )
+                held = ""
+            else:
+                for step in range(limit):
+                    if check is not None:
+                        check()
+                    token = self._choose(step, logits, tuple(generated), sampling, rng)
+                    if token in EOS_TOKENS:
+                        finish = "stop"
+                        stop_token = token
+                        break
+                    generated.append(token)
+                    piece = decoder.push(token)
+                    held += piece
+                    try:
+                        held = self._emit(held, stop, parser, acc, final=False)
+                    except _Stop:
+                        finish = "stop"
+                        break
+                    if step + 1 >= limit:
+                        break
+                    forward_flow.begin((token,), phase_prefill=False)
+                    logits = executor.forward((token,), phase="decode", last_only=True).logits
+                    forward_flow.end()
             if finish != "stop":
                 held += decoder.flush()
                 held = self._emit(held, stop, parser, acc, final=True)
                 acc.add(parser.finish())
+
         except _Stop:
             finish = "stop"
             acc.add(parser.finish())  # stop の一致は finish を一度だけ呼ぶ（_emit では呼ばない）
@@ -472,6 +492,7 @@ class Engine:
         dynamic_doc = None if self.dynamic is None else self.dynamic.document()
         if dynamic_doc is not None:
             logging.getLogger(__name__).info("Dynamic cache request=%s stats=%s", request_id, json.dumps(dynamic_doc))
+        spec_doc = self._spec_stats.document() if self.config.speculative is not None and self._spec_stats is not None else None
         return GenerationResult(
             request_id=request_id,
             prompt_ids=prompt,
@@ -486,11 +507,74 @@ class Engine:
                         flow_decode_pool=None if flow.decode_pool is None else _allowed(flow.decode_pool),
                         loaded_experts=loaded + (executor.pool.loaded - loaded_before), segments=tuple(segments), dynamic=dynamic_doc),
             history_pool=method,
+            speculative=spec_doc,
         )
 
     # --- 内部 -----------------------------------------------------------------------------------
 
+    def _speculative_decode(self, *, logits: Any, limit: int, executor: Executor, forward_flow: _Observed,
+                            sampling: Sampling, rng: np.random.Generator, generated: list[int],
+                            decoder: IncrementalDecoder, parser: StreamParser, acc: _Accumulator,
+                            stop: tuple[str, ...], check: Callable[[], None] | None) -> tuple[str, int | None]:
+        """投機の decode 区間（config.speculative 明示時）。戻りは (finish, stop_token)。
+
+        round（草案 B-1 個 → 検証 → 採否 → 巻戻し → commit）を回す。確定列は逐次 decode と同じ規則で 1 つずつ流す:
+        EOS は確定せず止まる、token は generated に入れて decoder と _emit に通す、stop 文字列・limit で止まる。
+        停止が決まった round は、停止位置までの入力だけを KV に入れる（speculative.stop_index で commit 前に決める）。
+        """
+        if self.draft_source is None:
+            raise BlockError("BLOCK speculative decoding needs a draft source (DraftSource)")
+        spec = self.config.speculative
+        if spec is None:
+            raise BlockError("BLOCK speculative decode needs config.speculative")
+        if limit < 1:
+            return "length", None
+        self._spec_stats = SpecStats(block=spec.block)
+        anchor = self._choose(0, logits, tuple(generated), sampling, rng)
+        if anchor in EOS_TOKENS:
+            return "stop", anchor
+        held = ""
+        # 最初の anchor は逐次の step 0 と同じ規則で確定する（EOS は止まる・生成に入れて decoder と _emit に通す）。
+        generated.append(anchor)
+        held = self._emit(held + decoder.push(anchor), stop, parser, acc, final=False)
+        if len(generated) >= limit:
+            return "length", None
+        while True:
+            if check is not None:
+                check()
+            # anchor は確定済み（生成に入れ済み・KV には未入力）。草案は drafter が確定済みの文脈から作る。
+            drafts: tuple[int, ...] = self.draft_source.draft(anchor, spec.block, len(generated) - 1) if spec.block > 1 else ()
+            if len(drafts) != spec.block - 1:
+                raise BlockError("BLOCK draft source must return block-1 tokens")
+            base = len(generated)  # anchor は既に generated に入っている（確定列の i 番目の生成長は base+i+1）
+            histories = [tuple(generated) + tuple(drafts[:i]) for i in range(len(drafts) + 1)]
+
+            def stop_at(confirmed: tuple[int, ...], base: int = base) -> int | None:
+                """停止位置（副作用なし）。stop 文字列の判定は確定列を足した全文で行う（decoder の複製で文字を作る）。"""
+                return stop_index(confirmed, base=base, limit=limit, eos=frozenset(EOS_TOKENS),
+                                  text_of=lambda ids: self.tokenizer.decode([*generated, *ids]), stops=stop)
+
+            out = executor.speculate_round(
+                anchor, drafts=drafts, policy=sampling, histories=histories, rng=rng,
+                stop_after=stop_at,
+                on_verify_begin=lambda block: forward_flow.begin_verify(block),
+                on_verify_end=lambda: forward_flow.end(),
+                on_accept=lambda k: forward_flow.accept(k),
+            )
+            self._spec_stats.record_round(emitted=len(out.tokens), accepted_drafts=out.accepted, replayed=out.replayed,
+                                          installed=out.installed, reserve_peak=out.inputs)
+            for index, token in enumerate(out.tokens):
+                if token in EOS_TOKENS:
+                    return "stop", token
+                generated.append(token)
+                held = self._emit(held + decoder.push(token), stop, parser, acc, final=False)
+                if len(generated) >= limit:
+                    return "length", None
+                if index == len(out.tokens) - 1:
+                    anchor = token
+
     def _emit(self, held: str, stop: tuple[str, ...], parser: StreamParser, acc: _Accumulator, *, final: bool) -> str:
+
         """stop を検査し、確定した文字列だけを parser へ渡す。stop 一致は _Stop を投げる。"""
         cut = stop_cut(held, stop) if stop else None
         if cut is not None:
@@ -722,13 +806,18 @@ class Engine:
 
 
 class _Observed:
-    """実行器の observer を RequestFlow へ橋渡しする。forward の境界と層の順序を検査する。"""
+    """実行器の observer を RequestFlow へ橋渡しする。forward の境界と層の順序を検査する。
+
+    投機の検証 forward は `begin_verify`〜`end_verify` で観測を積み、`accept_verify(k)` で採用分（KV に入った
+    入力 k 個）だけを decode の観測に数える。不採用の位置・再 forward（観測を通らない）は数えない。
+    """
 
     def __init__(self, engine: Engine, flow: RequestFlow) -> None:
         """対象の flow を持つ。"""
         self._engine = engine
         self._flow = flow
         self._pending: tuple[tuple[int, ...] | None, bool] | None = None
+        self._verify_open = False
 
     def begin(self, tokens: tuple[int, ...], *, phase_prefill: bool) -> None:
         """forward の前に RequestFlow へ forward の開始を伝える。"""
@@ -739,13 +828,31 @@ class _Observed:
         else:
             self._flow.begin_forward(n, tokens)
 
+    def begin_verify(self, tokens: tuple[int, ...]) -> None:
+        """投機の検証 forward を始める（decode の中だけ）。tokens は検証 block の入力（anchor＋草案）。"""
+        self._flow.begin_verify(len(tokens), tokens)
+        self._verify_open = True
+
     def observe(self, layer: int, logits: Any) -> None:
-        """実行器の mask 前 logits を RequestFlow へ渡す（層ごと）。BF16 は FP32 へ戻してから numpy にする。"""
-        self._flow.observe_layer(layer, _to_numpy_fp32(logits))
+        """実行器の mask 前 logits を RequestFlow へ渡す（層ごと）。検証中は位置ごとの観測へ回す。BF16 は FP32 へ戻す。"""
+        value = _to_numpy_fp32(logits)
+        if self._verify_open:
+            self._flow.observe_verify_layer(layer, value)
+        else:
+            self._flow.observe_layer(layer, value)
 
     def end(self) -> None:
-        """forward の終わりに観測を閉じる。"""
-        self._flow.end_forward()
+        """forward の終わりに観測を閉じる（検証中は end_verify）。"""
+        if self._verify_open:
+            self._flow.end_verify()
+            self._verify_open = False
+        else:
+            self._flow.end_forward()
+
+    def accept(self, accepted: int) -> None:
+        """検証 block のうち先頭 accepted 個（KV に入った入力）を decode の観測に数える。"""
+        self._flow.accept_verify(accepted)
+
 
 
 @dataclass

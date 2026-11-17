@@ -48,9 +48,11 @@ class DraftSource(Protocol):
     """草案の出し手（drafter）。core は torch を持たないため、実装は backend 側（reference 等）が与える。
 
     draft は、確定済みの末尾の tap（`window` 行まで）と anchor を受け、B-1 個の草案 token を返す。
+    position は anchor の生成上の位置（生成済みの token 数。anchor 自身を含む直前までの数）。偽 drafter の検査や、
+    確定列の位置で正解を引く実装に使う。
     """
 
-    def draft(self, anchor: int, block: int) -> tuple[int, ...]:
+    def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
         """anchor の後ろに続く草案 block-1 個。確定済み文脈は実装が保持する（tap の窓）。"""
         ...
 
@@ -212,6 +214,33 @@ class SpecStats:
         }
 
 
+def stop_index(confirmed: tuple[int, ...], *, base: int, limit: int, eos: frozenset[int], text_of: Any,
+               stops: tuple[str, ...]) -> int | None:
+    """確定列のうち、逐次 decode と同じ規則で止まる位置（index）を返す。止まらなければ None。
+
+    逐次の規則（engine の decode と同じ順）:
+    - EOS は確定させず止まる（その位置の token は generated に入らない）。戻り index は EOS の位置。
+    - token を generated に入れた後、stop 文字列が完成したら止まる（その token は generated に残る）。
+    - generated の長さが limit に達したら、その token で止まる。
+
+    base は確定列より前の generated の長さ。text_of(tokens) は generated 全体の本文（stop 判定用）を返す。
+    判定は副作用なし（parser・decoder を触らない）。
+    """
+    for i, token in enumerate(confirmed):
+        if token in eos:
+            return i
+        if base + i + 1 >= limit:
+            return i
+        if stops and stop_text_hits(text_of(confirmed[: i + 1]), stops):
+            return i
+    return None
+
+
+def stop_text_hits(text: str, stops: tuple[str, ...]) -> bool:
+    """stop 文字列の一致（先頭からの一致の有無）。chat.parse.stop_cut と同じ判定。"""
+    return any(s and s in text for s in stops)
+
+
 __all__ = [
     "SPEC_BLOCKS",
     "DraftSource",
@@ -220,5 +249,7 @@ __all__ = [
     "SpeculativeConfig",
     "decide_round",
     "sample_dense",
+    "stop_index",
+    "stop_text_hits",
     "target_distribution",
 ]

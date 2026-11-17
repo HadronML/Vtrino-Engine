@@ -38,6 +38,8 @@ class SpecRound:
 
     logits は検証 forward の行（[B, V] の handle）、replayed は採用 k<B の再 forward の token 数（全採用・採用 0 は 0）、
     installed は block 末に LRU へ入った読込みの件数。
+    inputs は KV に入った入力の数（anchor を含む。停止で打ち切った時は停止位置までに縮む）。
+    taps は KV に入った入力ごとの tap（層 5/15/25/35/45 の HC 平均。入力順の dict の列。検証と再 forward で同じ式）。
     """
 
     tokens: tuple[int, ...]
@@ -46,6 +48,8 @@ class SpecRound:
     replayed: int
     installed: int
     rejected_loads: tuple[Key, ...] = ()  # 不採用 token（位置 k 以降）の読込み。commit で LRU 先頭へ入る（検査用の観測）
+    inputs: int = 0
+    taps: tuple[dict[int, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -241,7 +245,11 @@ class Executor:
         return StepResult(logits, taps, positions)
 
     def speculate_round(self, anchor: int, *, drafts: tuple[int, ...], policy: Sampling, histories: list[tuple[int, ...]],
-                        rng: Any, draft_q: list[Any] | None = None) -> SpecRound:
+                        rng: Any, draft_q: list[Any] | None = None, stop_after: Callable[[tuple[int, ...]], int | None] | None = None,
+                        on_verify_begin: Callable[[tuple[int, ...]], None] | None = None,
+                        on_verify_end: Callable[[], None] | None = None,
+                        on_accept: Callable[[int], None] | None = None,
+                        ) -> SpecRound:
         """投機の 1 round: 検証 forward（[anchor]＋草案）→ 採否 → 巻戻し（採用 k<B）→ commit_verify(k)。
 
         順序（依頼 E-F3）:
@@ -253,7 +261,9 @@ class Executor:
            全採用（k=B）なら再 forward は不要。
         5. commit_verify(k)（LRU は採用 token の使用と読込みだけで反映。不採用の読込みは LRU 先頭）。
 
-        戻り SpecRound の tokens は確定した token 列（草案の採用分＋bonus）。logits は検証 forward の最後の位置の行。
+        stop_after は確定 token 列を受け、停止する位置（その位置の token を最後に確定する index）を返す（停止しないなら None）。
+        停止位置 s があれば、KV に入る入力は anchor と確定列の先頭 s 個（停止 token は forward しない）に縮める。
+        戻り SpecRound の tokens は確定した token 列（停止の時は停止位置までの token 列）。logits は検証 forward の行。
         """
         if self.dynamic is None or not hasattr(self.dynamic, "begin_block"):
             raise BlockError("BLOCK speculative round needs the block-capable dynamic cache (p2t_mode=dynamic)")
@@ -261,22 +271,48 @@ class Executor:
             raise BlockError("BLOCK speculative round is larger than the verify block the cache was built for")
         snap = self._round_checkpoint()
         block = (anchor,) + tuple(drafts)
+        if on_verify_begin is not None:
+            on_verify_begin(block)
         verify = self.forward_verify(block)
+        if on_verify_end is not None:
+            on_verify_end()
         rows = _host_rows(verify.logits)  # 採否の入力（FP64 の numpy、[B, V]）。CPU 参照（torch）の経路だけ（MLX は E-G 以降）
         routes = self._verify_routes()
         decision = decide_round(rows, drafts, policy=policy, histories=histories, rng=rng, draft_q=draft_q)
+        tokens = decision.tokens
         k = decision.accepted + 1  # anchor は必ず採用（草案の採用 accepted 個と合わせて accepted+1 個の入力）
+        # 停止: 確定列を 1 つずつ見て、停止位置 s（その token を確定した後に止まる）までの入力だけを KV に入れる。
+        # 停止 token（EOS 等）は forward しない（decode と同じ）ので、入力は anchor と確定列の先頭 s 個になる。
+        if stop_after is not None:
+            s = stop_after(tokens)
+            if s is not None:
+                if not 0 <= s < len(tokens):
+                    raise BlockError("BLOCK stop index is outside the confirmed tokens")
+                tokens = tokens[: s + 1]
+                k = min(k, s + 1)
+        if on_accept is not None:
+            on_accept(k)
         # 不採用 token（位置 k 以降）の読込み: commit で LRU の先頭へ入る（学習側と同じ規則）。検査・観測に返す。
         rejected = tuple(sorted({(layer, e) for layer, route in routes.items() for j in range(k, len(block)) for e in route.token_loads[j]}))
         replayed = 0
+        taps = self._verify_taps_of(verify, k)
         if k < len(block):
             self._restore_round(snap)
             if k > 0:
-                self._replay_fixed(block[:k], routes)
+                taps = self._replay_fixed(block[:k], routes)
                 replayed = k
         installed = self.commit_verify(k)
-        return SpecRound(tokens=decision.tokens, accepted=decision.accepted, logits=verify.logits,
-                         replayed=replayed, installed=installed, rejected_loads=rejected)
+        return SpecRound(tokens=tokens, accepted=min(decision.accepted, len(tokens) - 1), logits=verify.logits,
+                         replayed=replayed, installed=installed, rejected_loads=rejected, inputs=k, taps=taps)
+
+    def _verify_taps_of(self, verify: StepResult, k: int) -> tuple[dict[int, Any], ...]:
+        """検証 forward の tap から、採用の先頭 k 位置の行を取る（入力順の dict の列）。全採用ならこれをそのまま使う。"""
+        rows: list[dict[int, Any]] = []
+        for j in range(k):
+            rows.append({layer: self.backend.rows(t, (j,)) for layer, t in verify.taps.items()})
+        return tuple(rows)
+
+
 
     def max_verify_block(self) -> int:
         """動的 cache が受けられる検証 block の最大 token 数（予備の物理 slot から決まる。(token_cap+48)×B の B）。"""
@@ -289,35 +325,43 @@ class Executor:
         return _RoundCheckpoint(self.backend.snapshot(self.state), self.position, self.observed_tokens, self.pool.snapshot())
 
     def _restore_round(self, snap: _RoundCheckpoint) -> None:
-        """backend 状態・位置・観測・pool だけを戻す。動的 cache（予備を含む）は触らない（検証 block は開いたまま）。"""
+        """backend 状態・位置・観測・pool の観測 mass だけを戻す。動的 cache（予備を含む）は触らない（検証 block は開いたまま）。
+
+        pool の phase・decode pool の決定は戻さない。decode の決定は turn に 1 回（`TwoPhasePool.begin`）で、動的 cache では
+        D1 の並び（`set_order`）を伴う。戻すと毎 round 決め直して LRU の使用順を D1 の並びで上書きし、投機なしの decode と
+        block 規則の参照からずれる（E-F3c の index 9 の原因）。
+        """
         self.backend.restore(self.state, snap.state)
         self.position, self.observed_tokens = snap.position, snap.observed
-        self.pool.restore(snap.pool)
+        _phase, _current, _decode, mass, _loaded = snap.pool
+        self.pool.mass = {k: v.copy() for k, v in mass.items()}
 
     def _verify_routes(self) -> dict[int, Any]:
         """直前の検証 block の層ごとの routing（BlockRoute）。再 forward の固定 routing に使う。"""
         return dict(self.dynamic.block_layers())
 
-    def _replay_fixed(self, tokens: tuple[int, ...], routes: dict[int, Any]) -> None:
+    def _replay_fixed(self, tokens: tuple[int, ...], routes: dict[int, Any]) -> tuple[dict[int, Any], ...]:
         """採用分の token を、検証時の routing を固定して 1 位置ずつ再 forward する（cache は変えない・読込みはしない）。
 
         `forward` の decode 分岐（検証 block を開く）を通さない専用の経路。KV・GDN・QSA の状態は checkpoint から進め直す。
-        P2T の観測は呼出側（request_flow）が採用分だけ数える。
+        戻りは入力順の tap（検証 forward と同じ層・同じ hc_mean の式）。P2T の観測は呼出側（request_flow）が採用分だけ数える。
         """
+        out: list[dict[int, Any]] = []
         for j, token in enumerate(tokens):
-            self._forward_fixed((token,), routes, j)
+            out.append(self._forward_fixed((token,), routes, j))
+        return tuple(out)
 
-    def _forward_fixed(self, tokens: tuple[int, ...], routes: dict[int, Any], j: int) -> None:
+    def _forward_fixed(self, tokens: tuple[int, ...], routes: dict[int, Any], j: int) -> dict[int, Any]:
         """固定 routing の 1 token 再 forward（検証 block の routing を層ごとに固定して流す。cache・読込みは変えない）。
 
         手順は `_layer`・`_verify_layer` と同じ。routing だけが検証時の `BlockRoute` の位置 j（ids・weights）になる。
-        戻りの logits は捨てる（投機の採否は検証 forward の行で決める）。位置・観測は `commit_verify` が採用分だけ進める。
+        戻りは spec_taps の層の hc_mean（検証 forward の tap と同じ式）。logits は捨てる（投機の採否は検証 forward の行で決める）。
+        位置・観測は `commit_verify` が採用分だけ進める。
         """
         b, cfg, w = self.backend, self.cfg, self.weights
         positions = (self.position + j,)
-        self.pool.begin("decode")
-        self._phase = "decode"
         h = b.hc_expand(b.embedding(tokens, w["embed.weight"]), cfg)
+        taps: dict[int, Any] = {}
         for layer in range(cfg.layers):
             p = f"layers.{layer}."
             if layer in cfg.ple_layers:
@@ -339,7 +383,10 @@ class Executor:
             shared = b.shared_expert(mixed_m, w, p + "mlp.")
             moe = b.add(routed, shared)
             h = b.hc_combine(h, moe, inj_m, cfg)
-        del h  # 戻りの hidden は捨てる（投機の採否は検証 forward の行で決める）
+            if layer in self.spec_taps:
+                taps[layer] = b.hc_mean(h, cfg)
+        return taps
+
 
     def commit_verify(self, accepted: int) -> int:
         """検証 block の反映（先頭 accepted 個の token を採用）。採用分だけ位置・観測を進め、LRU を block 末に反映する。

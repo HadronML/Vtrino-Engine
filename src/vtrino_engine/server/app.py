@@ -282,7 +282,7 @@ def completion_body(request_id: str, result: GenerationResult, req: NormalizedRe
             {"id": f"call_{i}", "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
             for i, c in enumerate(result.calls)
         ]
-    return {
+    body: dict[str, Any] = {
         "id": request_id,
         "object": "chat.completion",
         "created": int(time.time()),
@@ -295,6 +295,9 @@ def completion_body(request_id: str, result: GenerationResult, req: NormalizedRe
                      "history_pool": result.history_pool, "prefill_segments": len(result.p2t.segments),
                      "loaded_experts": result.p2t.loaded_experts, "dynamic_cache": result.p2t.dynamic},
     }
+    if result.speculative is not None:
+        body["x_vtrino"]["speculative"] = result.speculative
+    return body
 
 
 def chunk_event(request_id: str, created: int, delta: dict[str, Any], *, finish: str | None = None) -> bytes:
