@@ -38,6 +38,7 @@ from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
 GREEDY = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
 NBYTES = 16
+RESERVE = (16 + 48) * 8  # 検証 block の最大（token_cap 16・block 8）の予備 slot
 POLICY = DynamicPolicy(threshold=0.5, token_cap=16, layer_cap=2)  # 閾値が高く、1 token は top-1 の救済で読む
 
 
@@ -114,8 +115,8 @@ class RecordingLane:
 def recording_stage(trace: Trace, resident: DynamicResident) -> Stage:
     """偽 lane の Stage（pinned の代用として pinned=True を名乗る。実 pinned の帯域は gpu-pending）。"""
     host = np.zeros((DEFAULT_STAGING_ROWS, resident.expert_bytes), dtype=np.uint8)
-    lane = RecordingLane(trace, slots=resident.capacity, nbytes=resident.expert_bytes, host=host)
-    ring = StagingRing(host=host, slots=resident.capacity, payload_bytes=resident.expert_bytes, lane=lane)
+    lane = RecordingLane(trace, slots=resident.physical_slots, nbytes=resident.expert_bytes, host=host)
+    ring = StagingRing(host=host, slots=resident.physical_slots, payload_bytes=resident.expert_bytes, lane=lane)
     return Stage(ring=ring, lane=lane, pinned=True)
 
 
@@ -135,7 +136,7 @@ def payload(layer: int, expert: int, nbytes: int = NBYTES) -> np.ndarray:
 
 def toy_resident(trace: Trace, *, capacity: int = 8) -> tuple[DynamicResident, DeviceSlotMirror]:
     """偽 lane の device slot を付けた動的 cache（48 層×512 expert、bytes は小さい）。"""
-    resident = DynamicResident(capacity, 48, 512, loader=lambda layer, expert: payload(layer, expert),
+    resident = DynamicResident(capacity, 48, 512, reserve_slots=RESERVE, loader=lambda layer, expert: payload(layer, expert),
                                expert_bytes=NBYTES)
     mirror = DeviceSlotMirror(resident, recording_stage(trace, resident))
     return resident, mirror
@@ -174,7 +175,7 @@ def test_dynamic_routing_factories_always_pass_an_explicit_device(monkeypatch: p
     raw[:, 100:110] = torch.linspace(5.0, 4.0, 10)
     dynamic_route(raw, (0, 100), (0, 0, 0), POLICY, phase="decode")
     dynamic_route(raw, (0, 100), (0,) * 3, POLICY, phase="prefill")
-    resident = DynamicResident(8, 48, 512, loader=lambda layer, expert: payload(layer, expert), expert_bytes=NBYTES)
+    resident = DynamicResident(8, 48, 512, reserve_slots=RESERVE, loader=lambda layer, expert: payload(layer, expert), expert_bytes=NBYTES)
     routing = DynamicRouting(resident, POLICY, expert_bytes=NBYTES)
     routing.begin_token(3)
     routing.route_layer(0, raw, "decode")
@@ -440,7 +441,7 @@ def test_device_slots_on_a_fixed_pool_block() -> None:
 def test_device_slot_mirror_refuses_to_attach_after_loads() -> None:
     """hook は空の cache に付ける。読込み後に付けると、既に載った slot の copy が漏れるため BLOCK する。"""
     trace = Trace()
-    resident = DynamicResident(8, 48, 512, loader=lambda layer, expert: payload(layer, expert), expert_bytes=NBYTES)
+    resident = DynamicResident(8, 48, 512, reserve_slots=RESERVE, loader=lambda layer, expert: payload(layer, expert), expert_bytes=NBYTES)
     resident.admit((0, 1))
     with pytest.raises(BlockError, match="before the first load"):
         DeviceSlotMirror(resident, recording_stage(trace, resident))

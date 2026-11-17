@@ -110,9 +110,14 @@ def test_model_switch_full_input_and_history_checkpoints(byte_tokenizer: ChatTok
 
 
 def test_engine_decode_matches_direct_routing_then_moe(byte_tokenizer: ChatTokenizer, monkeypatch: pytest.MonkeyPatch) -> None:
-    """同一の mask 前 logits・入力を独立 routing→参照 MoE に渡し、全層の decode 出力を比較する。"""
+    """同一の mask 前 logits・入力を独立 routing→参照 MoE に渡し、全層の decode 出力を比較する。
+
+    decode は検証 block（B=1）の規則で routing する（P2T v2）ため、観測点は `route_block_layer` の戻り（BlockRoute）にする。
+    独立の routing は同じ block 規則の正本 `block_route`（torch）で、同じ入力・同じ `used`・同じ常駐から作る。
+    （旧版は即時 `route_layer` を観測していた。decode の規則を block に揃えたため、観測点を移した。）
+    """
     from vtrino_engine.backends.base import Route
-    from vtrino_engine.backends.reference.dynamic_route import dynamic_route
+    from vtrino_engine.backends.reference.dynamic_block_route import block_route
     from vtrino_engine.backends.reference.ops import ReferenceBackend
 
     eng = make_engine(byte_tokenizer)
@@ -120,15 +125,16 @@ def test_engine_decode_matches_direct_routing_then_moe(byte_tokenizer: ChatToken
     original = eng.backend.routed_moe
     pending: dict[int, Any] = {}
     compared: list[int] = []
-    # 初期化後に DynamicRouting の実呼出しを観測する（routing の置換はしない）。
-    route_layer = eng.dynamic.route_layer
+    observed = eng.dynamic.route_block_layer
 
-    def route(layer: int, logits: Any, phase: str) -> Any:
-        if phase == "decode":
-            out = dynamic_route(logits, eng.residency.resident_ids(layer), eng.dynamic._used,
-                                eng.dynamic.policy, phase="decode")
-            pending[layer] = Route(out.ids, out.weights)
-        return route_layer(layer, logits, phase)
+    def route_block(layer: int, inputs: Any) -> Any:
+        """block の 1 層を実行し、同じ入力から独立に作った routing を pending に保存する（比較用）。"""
+        used = eng.dynamic._block.used
+        resident = tuple(eng.residency.resident_ids(layer))
+        out = observed(layer, inputs)
+        indep = block_route(inputs, resident, used, eng.dynamic.policy, semantics="union", count_forced_in_used=True)
+        pending[layer] = Route(indep.ids, indep.weights)
+        return out
 
     def moe(x: Any, routed: Any, experts: Any, expert_map: Any) -> Any:
         got = original(x, routed, experts, expert_map)
@@ -139,7 +145,7 @@ def test_engine_decode_matches_direct_routing_then_moe(byte_tokenizer: ChatToken
             compared.append(layer)
         return got
 
-    monkeypatch.setattr(eng.dynamic, "route_layer", route)
+    monkeypatch.setattr(eng.dynamic, "route_block_layer", route_block)
     monkeypatch.setattr(eng.backend, "routed_moe", moe)
     generate(eng, [{"role": "user", "content": "q"}], "parity")
     assert compared == list(range(48)) * 2
@@ -150,10 +156,11 @@ def test_engine_decode_caps_rescue_and_lru(byte_tokenizer: ChatTokenizer, monkey
     eng = make_engine(byte_tokenizer)
     linear = eng.backend.linear
     state = {"decode": False}
-    original = eng.dynamic.route_layer
+    original = eng.dynamic.route_block_layer
 
-    def route(layer: int, logits: Any, phase: str) -> Any:
-        if phase == "decode":
+    def route(layer: int, logits: Any) -> Any:
+        """decode の block（B=1）の入力 logits を、gate の制御値に差し替えてから block の 1 層を実行する。"""
+        if eng.dynamic.block_open:
             # top10 の末尾に hit を1つ残し、上限超過後の不要な救済を避ける。
             ids = eng.residency.resident_ids(layer)
             missing = [e for e in range(512) if e not in ids][:9]
@@ -164,9 +171,9 @@ def test_engine_decode_caps_rescue_and_lru(byte_tokenizer: ChatTokenizer, monkey
             if state["decode"]:
                 logits.fill_(0)  # 閾値1・上限0では全廃棄→top1救済
                 eng.dynamic.policy = DynamicPolicy(threshold=1.0, token_cap=0, layer_cap=0)
-        return original(layer, logits, phase)
+        return original(layer, logits)
 
-    monkeypatch.setattr(eng.dynamic, "route_layer", route)
+    monkeypatch.setattr(eng.dynamic, "route_block_layer", route)
     def choose(step: int, _history: Any) -> int:
         state["decode"] = step >= 1
         return (65, 66, 248046)[min(step, 2)]
@@ -174,7 +181,8 @@ def test_engine_decode_caps_rescue_and_lru(byte_tokenizer: ChatTokenizer, monkey
     out = generate(eng, [{"role": "user", "content": "q"}], "limits")
     assert out.p2t.dynamic is not None
     dec = [f for f in out.p2t.dynamic["forwards"] if f["phase"] == "decode"]
-    assert dec[0]["per_token_loads"] == [16]
+    # 1 token の読込みのうち上限内（token_cap）は救済を除いて 16。救済（全廃棄の top-1）は上限外で 1 個ずつ（block 規則）。
+    assert dec[0]["loaded_experts"] - dec[0]["forced_top1"] == 16
     assert max(dec[0]["per_layer_loads"]) <= 2
     assert dec[1]["forced_top1"] > 0 and dec[1]["loaded_experts"] > 0
     assert out.p2t.dynamic["evictions"] > 0

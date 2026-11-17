@@ -105,8 +105,13 @@ class RequestFlow:
         self._in_forward = False
         self._forward_n = 0
         self._forward_is_decode = False
+        self._forward_is_verify = False
         self._forward_observe_start = 0
         self._seen_layers: set[int] = set()
+        self._verify_fed: tuple[int, ...] = ()
+        self._verify_mass: np.ndarray | None = None
+        self._pending_verify: tuple[tuple[int, ...], np.ndarray] | None = None
+        self._decode_positions = 0
         self._finished = False
         self.failure: str | None = None
 
@@ -221,6 +226,87 @@ class RequestFlow:
         """失敗を記録して閉じる。記録は登録しない（COMPLETE の後だけ登録する）。"""
         self._finished = True
         self.failure = reason
+
+    def begin_verify(self, n: int, token_ids: tuple[int, ...]) -> None:
+        """検証 forward（多 token・decode 中だけ）を始める。token_ids は検証 block の入力（n 件、生成列の続き）。
+
+        decode の pool が決まった後にだけ許す（prefill 中は BLOCK）。観測は位置ごとに別に積む（accept_verify で採用分だけ
+        decode_mass へ数える。不採用の位置の観測を数えない）。
+        """
+        self._check_open()
+        if self._in_forward:
+            raise BlockError("BLOCK previous forward has not been closed with end_forward")
+        if not self.prefill_done:
+            raise BlockError("BLOCK verify forward is allowed only in decode (after prefill)")
+        if self._pending_verify is not None:
+            raise BlockError("BLOCK previous verify forward has not been accepted or discarded")
+        if type(n) is not int or n < 1 or type(token_ids) is not tuple or len(token_ids) != n:
+            raise BlockError("BLOCK verify forward needs n token IDs for n positions")
+        if any(type(t) is not int for t in token_ids):
+            raise BlockError("BLOCK verify token IDs must be integers")
+        self._in_forward = True
+        self._forward_n = n
+        self._forward_is_decode = True
+        self._forward_is_verify = True
+        self._verify_fed = tuple(int(t) for t in token_ids)
+        self._verify_mass = np.zeros((n, LAYERS, EXPERTS), np.float64)
+        self._seen_layers = set()
+
+    def observe_verify_layer(self, layer: int, logits: np.ndarray) -> None:
+        """検証 forward の 1 層ぶんの観測（位置ごと）。decode_mass へは accept_verify まで数えない。"""
+        if not self._in_forward or not self._forward_is_verify:
+            raise BlockError("BLOCK observed before begin_verify")
+        if type(layer) is not int or not 0 <= layer < LAYERS or layer in self._seen_layers:
+            raise BlockError(f"BLOCK layers out of range or duplicated: {layer}")
+        x = np.asarray(logits)
+        if x.shape != (self._forward_n, EXPERTS):
+            raise BlockError(f"BLOCK logits shape ({self._forward_n}, {EXPERTS}) does not match: {x.shape}")
+        if not np.issubdtype(x.dtype, np.floating) or not np.all(np.isfinite(x)):
+            raise BlockError("BLOCK logits must be finite floats")
+        buf = self._verify_mass
+        if buf is None:
+            raise BlockError("BLOCK internal: verify forward has no observation buffer")
+        for j in range(self._forward_n):
+            accumulate_top10(buf[j, layer], x[j:j + 1])
+        self._seen_layers.add(layer)
+
+    def end_verify(self) -> None:
+        """検証 forward を閉じる。全 48 層の観測が揃っていなければ BLOCK。採用は accept_verify で決める。"""
+        if not self._in_forward or not self._forward_is_verify:
+            raise BlockError("BLOCK tried to close a verify forward that is not open")
+        if self._seen_layers != set(range(LAYERS)):
+            raise BlockError(f"BLOCK layers without observation: {sorted(set(range(LAYERS)) - self._seen_layers)}")
+        self._in_forward = False
+        self._forward_is_verify = False
+        if self._verify_mass is None:
+            raise BlockError("BLOCK internal: verify forward has no observation buffer")
+        self._pending_verify = (self._verify_fed, self._verify_mass)
+        self._verify_mass = None
+
+    def accept_verify(self, accepted: int) -> None:
+        """検証 block の先頭 accepted 個（0 以上・件数以下）を採用する。採用分の入力 token と観測だけを decode に数える。
+
+        不採用の位置の観測は数えない（F3 の採否はこの口の引数）。0 は全棄却（decode は進まない）。
+        """
+        pending = self._pending_verify
+        if pending is None:
+            raise BlockError("BLOCK no verify forward has been closed")
+        fed, mass = pending
+        if mass is None:
+            raise BlockError("BLOCK internal: verify forward has no observation")
+        if type(accepted) is not int or not 0 <= accepted <= len(fed):
+            raise BlockError("BLOCK accepted tokens must be between 0 and the verify forward size")
+        self._decode_fed.extend(fed[:accepted])
+        self._decode_positions += accepted
+        for j in range(accepted):
+            self.decode_mass += mass[j]
+        self._pending_verify = None
+
+    def discard_verify(self) -> None:
+        """検証 block を採用せずに捨てる（decode は進まない）。"""
+        if self._pending_verify is None:
+            raise BlockError("BLOCK no verify forward has been closed")
+        self._pending_verify = None
 
     def _check_open(self) -> None:
         """完了・失敗後の操作を拒否する。"""

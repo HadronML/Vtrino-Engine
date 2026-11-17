@@ -49,12 +49,12 @@ def open_device_slots(device: torch.device, resident: DynamicResident) -> Stage:
 
     CUDA の空きは `torch.cuda.mem_get_info` で見る（CPU の代用は検査しない）。
     """
-    need = vram_need_bytes(resident.capacity, resident.expert_bytes)
+    need = vram_need_bytes(resident.physical_slots, resident.expert_bytes)
     if device.type == "cuda" and torch.cuda.is_available():
         free, _total = torch.cuda.mem_get_info(device.index or 0)
         if need > int(free):
             raise BlockError(f"BLOCK VRAM is short for the device slots: need {need} bytes, free {int(free)} bytes")
-    return open_stage(device, slots=resident.capacity, payload_bytes=resident.expert_bytes)
+    return open_stage(device, slots=resident.physical_slots, payload_bytes=resident.expert_bytes)
 
 
 class DeviceSlotMirror:
@@ -67,8 +67,8 @@ class DeviceSlotMirror:
         """置き場と staging を受ける。cache に読込みが既にあれば BLOCK（hook は空の cache に付ける）。"""
         if resident.loads != 0 or resident.snapshot():
             raise BlockError("BLOCK device slot mirror must be attached before the first load")
-        if stage.buffer.shape[0] != resident.capacity:
-            raise BlockError("BLOCK staging slot count does not match the resident capacity")
+        if stage.buffer.shape[0] != resident.physical_slots:
+            raise BlockError("BLOCK staging slot count does not match the physical slots (capacity + reserve)")
         if stage.buffer.shape[1] != resident.expert_bytes:
             raise BlockError("BLOCK staging payload bytes do not match the expert bytes")
         self.resident = resident

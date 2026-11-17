@@ -22,6 +22,7 @@ from vtrino_engine.routed.dynamic_types import DynamicPolicy, Phase
 
 LAYERS = 48
 EXPERTS = 512
+TOP = 10
 
 # routing 関数の形: (logits, 常駐の expert ID, 既使用数, 方針, phase=) → DynamicRoute（ids・weights の型は関数が決める）。
 RouteFn = Callable[..., Any]
@@ -73,6 +74,18 @@ class DynamicStats:
         }
 
 
+@dataclass
+class _OpenBlock:
+    """開いている検証 block の状態（層の進み・token の既使用数・採用の検査用の結果）。"""
+
+    size: int
+    semantics: str
+    used: tuple[int, ...]
+    count_forced_in_used: bool = True
+    layers_done: int = 0
+    routes: list[Any] = field(default_factory=list)  # 層ごとの BlockRoute（block 末の反映に使う）
+
+
 class DynamicRouting:
     """全層で共有する動的 cache の routing 口。Executor が層ごとに呼ぶ。
 
@@ -82,12 +95,14 @@ class DynamicRouting:
     """
 
     def __init__(self, resident: DynamicResident, policy: DynamicPolicy, *, route_fn: RouteFn, expert_bytes: int = 0,
-                 overlap: str = "sync", transfers: Any = None, reads: Callable[[], dict[str, int]] | None = None) -> None:
+                 overlap: str = "sync", transfers: Any = None, reads: Callable[[], dict[str, int]] | None = None,
+                 block_route_fn: RouteFn | None = None) -> None:
         """置き場と方針と routing 関数を受ける。expert 1 個の bytes は観測の byte 計算に使う（0 は観測のみ）。
 
         overlap は sync か overlap。transfers（`DeviceSlotMirror`）を与えると、読込みは device slot へ実際に発行される。
         None は CPU の bytes 置き場だけ（発行は無く、観測の async_copies は 0）。
         reads は backend の expert 単位の読みの累計（device_slot_reads・host_staged_reads・cpu_host_reads）。None なら観測に出さない。
+        block_route_fn は検証 block（多 token）の routing 関数（plan を作る式の正本）。None なら検証 block は BLOCK。
         """
         if resident.layers != LAYERS or resident.experts != EXPERTS:
             raise BlockError("BLOCK dynamic routing requires 48 layers × 512 experts")
@@ -95,9 +110,14 @@ class DynamicRouting:
             raise BlockError("BLOCK overlap mode must be sync or overlap")
         if not callable(route_fn):
             raise BlockError("BLOCK dynamic routing requires a route function")
+        if block_route_fn is not None and not callable(block_route_fn):
+            raise BlockError("BLOCK verify routing function must be callable")
         self.resident = resident
         self.policy = policy
         self._route_fn = route_fn
+        self._block_route_fn = block_route_fn
+        self._block: _OpenBlock | None = None
+
         self.expert_bytes = expert_bytes
         self.overlap_mode = overlap
         self.transfers = transfers
@@ -171,7 +191,10 @@ class DynamicRouting:
         → 不足分を読む（使う常駐は追い出さない）。読込みは置き場の hook（transfers があれば device slot への発行）で行う。
         sync は発行の直後に host が待つ。overlap は await_loads まで待たない（routed 計算の直前に待つ）。
         decode は token 上限を層を跨いで使う（_used を更新）。prefill は chunk 単位（token 上限は使わない）。
+        検証 block の最中は即時反映の口を使わない（block 末の commit_block で反映する）。
         """
+        if self._block is not None:
+            raise BlockError("BLOCK a verify block is open (use route_block_layer; the immediate route is not allowed)")
         if self._pending:
             raise BlockError("BLOCK previous layer loads are not awaited (the next layer must not start before the wait)")
         resident = tuple(self.resident.resident_ids(layer))
@@ -191,6 +214,139 @@ class DynamicRouting:
         self.stats.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
         self._forward.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
         return Route(ids=out.ids, weights=out.weights)
+
+    # --- 検証 block（多 token の検証 forward）-----------------------------------------------------
+
+    def begin_block(self, size: int, *, semantics: str, count_forced_in_used: bool = True) -> None:
+        """検証 block を開く。size は block の token 数（予備 slot の上限は (token_cap + 48) × size）。
+
+        count_forced_in_used は、全廃棄の救済 top-1 を token の既使用数（token 上限）に数えるか。
+        既定 True は decode（`decode_route`）と同じ Engine の規則。False は学習側 `block_replay` と同じ規則
+        （救済は上限に数えない）で、学習側との比較の検査にだけ使う。
+
+        block 中は cache を変えず、読込みは予備 slot へ置く（`route_block_layer`）。block 末の反映は `commit_block`。
+        開いたまま次の block は BLOCK。device slot の発行（transfers）を持つ置き場では未対応（BLOCK）。
+        """
+        if self._block_route_fn is None:
+            raise BlockError("BLOCK verify routing is not configured for this dynamic routing")
+        if self._block is not None:
+            raise BlockError("BLOCK a verify block is already open (commit or discard it first)")
+        if self._pending:
+            raise BlockError("BLOCK previous layer loads are not awaited (a verify block must not start mid-layer)")
+        if type(size) is not int or size < 1:
+            raise BlockError("BLOCK verify block size must be a positive integer")
+        if semantics not in ("union", "causal"):
+            raise BlockError("BLOCK verify semantics must be union or causal")
+        limit = (self.policy.token_cap + LAYERS) * size
+        self.resident.begin_reserve(limit)
+        self._block = _OpenBlock(size=size, semantics=semantics, used=(0,) * size,
+                                 count_forced_in_used=count_forced_in_used)
+        self._forward = DynamicStats(tokens=size)
+        self._forward_evictions = self.resident.evictions
+        self.stats.per_token_loads = []  # begin_token と同じ: 前の forward の token 長を持ち越さない
+        self.stats.tokens += size
+
+    def block_size(self) -> int:
+        """開いている block の token 数。開いていなければ BLOCK。"""
+        if self._block is None:
+            raise BlockError("BLOCK no verify block is open")
+        return self._block.size
+
+    def route_block_layer(self, layer: int, inputs: Any) -> Any:
+        """検証 block の 1 層ぶん。inputs は raw logits（token×512、mask 前）か、(lanes, probs) の組（token×10）。
+
+        logits の時は routing 関数（torch の `block_route`）が lane と確率を作る。組の時はそのまま使う（検査用）。
+        順序: 層は 0 から昇順に 1 回ずつ（飛び・重複は BLOCK）。使う常駐は cache に既にある lane の判定だけ行い、
+        cache は変えない（LRU は block 末）。戻りは `BlockRoute`（routed_moe へ渡す ids・weights を含む）。
+        """
+        block = self._block
+        if block is None:
+            raise BlockError("BLOCK no verify block is open")
+        if layer != block.layers_done:
+            raise BlockError(f"BLOCK verify layers must run in order: expected {block.layers_done}, got {layer}")
+        resident = tuple(self.resident.resident_ids(layer))
+        route_fn = self._block_route_fn
+        if route_fn is None:
+            raise BlockError("BLOCK verify routing is not configured for this dynamic routing")
+        plan_out = route_fn(inputs, resident, block.used, self.policy, semantics=block.semantics,
+                            count_forced_in_used=block.count_forced_in_used)
+        loads = [(layer, e) for e in plan_out.loads if not self.resident.contains((layer, e))]
+        self.resident.reserve_keys(loads)
+        self._pending = list(loads)  # 予備の発行（device slot の copy）。await_block_loads が完了させる
+        block.used = plan_out.used_out
+        block.routes.append(plan_out)
+        block.layers_done += 1
+        self.stats.add(layer, plan_out, loaded_bytes=len(loads) * self.expert_bytes)
+        self._forward.add(layer, plan_out, loaded_bytes=len(loads) * self.expert_bytes)
+        return plan_out
+
+    def block_layers(self) -> list[tuple[int, Any]]:
+        """開いている block の層ごとの routing（層順）。検査・再生の観測に使う。"""
+        if self._block is None:
+            raise BlockError("BLOCK no verify block is open")
+        return list(enumerate(self._block.routes))
+
+    def commit_block(self, accepted: int, *, touch_order: str = "lane", load_order: str = "lane") -> int:
+        """block 末の反映。先頭 accepted 個の token の使用と読込みを、学習側 `block_replay` と同じ順で LRU へ反映する。
+
+        順序（token 順 → 層順）: その token の cache に居る lane を、lane の順に使用（LRU の末尾へ）→ その token の読込みを
+        cache へ入れる（予備から、空きが無ければ LRU の先頭を追い出す）。
+        不採用 token（accepted より後）の読込みは、読込み自体は予備にあるので、採用の後に先頭（最も古い）へ入れる。
+        戻りは反映した読込みの件数（不採用分を含む）。使用は採用 token の分だけ。
+        """
+        block = self._block
+        if block is None:
+            raise BlockError("BLOCK no verify block is open")
+        if type(accepted) is not int or not 0 <= accepted <= block.size:
+            raise BlockError("BLOCK accepted tokens must be between 0 and the block size")
+        if block.layers_done != LAYERS:
+            raise BlockError(f"BLOCK verify block is incomplete ({block.layers_done} of {LAYERS} layers)")
+        if touch_order != "lane" or load_order != "lane":
+            raise BlockError("BLOCK verify commit orders are fixed to the learning side (lane order)")
+        if self.transfers is not None:
+            self.transfers.await_all(host=True)  # 反映の前に、予備の発行（copy）を全て完了させる（反映は host の bytes の対応表だけ）
+        self._pending = []
+        installed = 0
+        for j in range(block.size):
+            for layer, route in enumerate(block.routes):
+                if j < accepted:
+                    for k in range(TOP):
+                        self.resident.use_cached((layer, int(route.lanes[j][k])))
+                for expert in route.token_loads[j]:
+                    key = (layer, expert)
+                    if self.resident.contains(key):
+                        continue
+                    if j < accepted:
+                        self.resident.install_reserved(key, at_head=False)
+                    else:
+                        self.resident.install_reserved(key, at_head=True)
+                    installed += 1
+        self.resident.end_reserve()
+        self._block = None
+        return installed
+
+    def await_block_loads(self) -> None:
+        """検証 block の予備の発行の完了を待つ（置き場の `await_all`）。次の層の routed 計算の前に必ず呼ぶ。
+
+        予備は host の bytes を置き場へ発行したもの（device slot なら copy）。待たずに計算へ読むと内容が化ける。
+        """
+        if self._block is None:
+            raise BlockError("BLOCK no verify block is open")
+        if self.transfers is not None:
+            self.transfers.await_all(host=self.overlap_mode == "sync")
+        self._pending = []
+
+    def discard_block(self) -> None:
+        """開いている block を捨てる（予備は破棄し、cache は変えない）。"""
+        if self._block is None:
+            raise BlockError("BLOCK no verify block is open")
+        self.resident.end_reserve()
+        self._block = None
+
+    @property
+    def block_open(self) -> bool:
+        """検証 block が開いているか。"""
+        return self._block is not None
 
     def settle_placement(self) -> None:
         """置き場の入替え（初期配置・pool 切替え・checkpoint 復元）の後に呼ぶ。device slot の copy を host で全て完了させる。"""

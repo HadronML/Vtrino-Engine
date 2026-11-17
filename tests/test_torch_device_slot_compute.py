@@ -55,8 +55,8 @@ def ordered_stage_factory(trace: Trace) -> Any:
 
     def make(resident: DynamicResident) -> Stage:
         host = np.zeros((DEFAULT_STAGING_ROWS, resident.expert_bytes), dtype=np.uint8)
-        lane = OrderedLane(trace, slots=resident.capacity, nbytes=resident.expert_bytes, host=host)
-        ring = StagingRing(host=host, slots=resident.capacity, payload_bytes=resident.expert_bytes, lane=lane)
+        lane = OrderedLane(trace, slots=resident.physical_slots, nbytes=resident.expert_bytes, host=host)
+        ring = StagingRing(host=host, slots=resident.physical_slots, payload_bytes=resident.expert_bytes, lane=lane)
         return Stage(ring=ring, lane=lane, pinned=True)
 
     return make

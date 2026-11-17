@@ -76,3 +76,30 @@ class DynamicRoute:
     loads: tuple[int, ...]
     kept: tuple[int, ...]
     used_out: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class BlockRoute:
+    """検証 block（B 位置を 1 回の forward で通す）の 1 層ぶんの routing 結果。DynamicRoute の全項目に加えて以下を持つ。
+
+    - token_loads: token ごとに読む expert（読んだ順。候補の順・救済の top-1 を末尾に含む）。予備 slot と block 末の反映の正本。
+    - lanes・lane_probs: token ごとの top-10 の ID と確率（mask 前・512 の softmax）。block 末の使用（touch）の順と判定に使う。
+    - retention: token ごとの保持率（この層で残した lane の確率和 ÷ top-10 の確率和）。
+    - ids・weights の形は DynamicRoute と同じ [B, 10]。
+    """
+
+    ids: Tensor
+    weights: Tensor
+    added: tuple[int, ...]
+    dropped: tuple[float, ...]
+    forced: tuple[bool, ...]
+    hits: tuple[int, ...]
+    misses: tuple[int, ...]
+    loads: tuple[int, ...]
+    kept: tuple[int, ...]
+    used_out: tuple[int, ...]
+    token_loads: tuple[tuple[int, ...], ...]
+    lanes: tuple[tuple[int, ...], ...]
+    lane_probs: tuple[tuple[float, ...], ...]
+    keep: tuple[tuple[bool, ...], ...]
+    retention: tuple[float, ...]

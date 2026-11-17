@@ -287,7 +287,8 @@ class MLXBackend:
         """動的 cache の置き場を MLX 上に作る（loader の dynamic_factory）。LRU は DynamicResident が持つ（正本）。"""
         from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
 
-        return MLXDynamicStore(capacity=store.slots, layers=store.layers, experts=store.experts, get_expert=get_expert)
+        return MLXDynamicStore(capacity=store.slots, layers=store.layers, experts=store.experts, get_expert=get_expert,
+                               reserve_slots=store.reserve)
 
     def materialize(self, data: bytes, dtype: str, shape: tuple[int, ...]) -> mx.array:
         """検査済み範囲の生 bytes を元 dtype/shape の MLX 配列にする（byte 数の不一致は拒否）。"""
@@ -1036,6 +1037,19 @@ class MLXBackend:
             """MLX の logits（BF16/FP32）を FP32 の numpy に写して routing する（値は変えない）。"""
             raw = np.array(as_mx(logits).astype(F32)) if isinstance(logits, mx.array) else np.asarray(logits, dtype=np.float32)
             return _numpy_route(raw, resident, used, policy, phase=phase)  # type: ignore[arg-type]
+
+        return route
+
+    def dynamic_block_route_fn(self) -> Callable[..., Any]:
+        """検証 block の routing 関数（MLX 経路の numpy 版。torch を読まない）。logits は host へ写してから渡す。"""
+        from vtrino_engine.backends.mlx.dynamic_route import block_route as _numpy_block_route
+
+        def route(logits: Any, resident: tuple[int, ...], used: tuple[int, ...], policy: Any, *, semantics: str,
+                  count_forced_in_used: bool) -> Any:
+            """MLX の logits（BF16/FP32）を FP32 の numpy に写して block routing する（値は変えない）。"""
+            raw = np.array(as_mx(logits).astype(F32)) if isinstance(logits, mx.array) else np.asarray(logits, dtype=np.float32)
+            return _numpy_block_route(raw, resident, used, policy, semantics=semantics,
+                                      count_forced_in_used=count_forced_in_used)
 
         return route
 

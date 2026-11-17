@@ -13,7 +13,8 @@ from __future__ import annotations
 import numpy as np
 
 from vtrino_engine.errors import BlockError
-from vtrino_engine.routed.dynamic_types import DynamicPolicy, DynamicRoute, Phase
+from vtrino_engine.routed.dynamic_block import block_route_from_plan, plan_block
+from vtrino_engine.routed.dynamic_types import BlockRoute, DynamicPolicy, DynamicRoute, Phase
 
 TOP_K = 10
 EXPERTS = 512
@@ -145,6 +146,41 @@ def prefill_route(raw: np.ndarray, resident: tuple[int, ...], policy: DynamicPol
     )
 
 
+def block_route(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, ...], policy: DynamicPolicy, *,
+                semantics: str, count_forced_in_used: bool) -> BlockRoute:
+    """検証 block の 1 層ぶん（numpy・MLX 経路）。torch 版 reference.dynamic_block_route.block_route と同じ式。
+
+    決定は routed.dynamic_block.plan_block（numpy の正本）を使い、ここは ids・重み・捨てた mass を作るだけ。
+    lane の順は元の top-10（降順・同点は ID 昇順）。raw は token×512 の mask 前 logit。
+    """
+    _check_inputs(raw, resident, used, "decode")
+    x = raw.astype(np.float32)
+    before = _top10(x)
+    original = _softmax(np.take_along_axis(x, before, axis=1))
+    probability = np.take_along_axis(_softmax(x), before, axis=1)
+    lanes = before.astype(np.int64)
+    probs = probability.astype(np.float32)
+    order = np.empty(probs.shape, dtype=np.int64)
+    for j in range(probs.shape[0]):
+        order[j] = np.lexsort((lanes[j], -probs[j]))
+    plan = plan_block(
+        lanes, probs, order, resident=frozenset(resident), used=used,
+        threshold=policy.threshold, token_cap=policy.token_cap, layer_cap=policy.layer_cap,
+        semantics=semantics, count_forced_in_used=count_forced_in_used,
+    )
+    keep = plan.keep
+    selected = original * keep
+    weights = selected / np.maximum(selected.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny)
+    first_kept = np.argmax(keep.astype(np.int32), axis=1)[:, None]
+    filler = np.take_along_axis(before, first_kept, axis=1).repeat(TOP_K, axis=1)
+    ids = np.where(keep, before, filler)
+    dropped = (original * ~keep).sum(axis=1)
+    return block_route_from_plan(
+        plan, lanes=lanes, probs=probs, ids=ids.astype(np.int64), weights=weights.astype(np.float32),
+        dropped=tuple(float(v) for v in dropped.tolist()),
+    )
+
+
 def dynamic_route(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, ...], policy: DynamicPolicy, *,
                   phase: Phase) -> DynamicRoute:
     """phase に応じて decode・prefill の routing を選ぶ（torch 版 `dynamic_route` と同じ入出力）。"""
@@ -155,4 +191,4 @@ def dynamic_route(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, .
     raise BlockError("BLOCK dynamic routing phase must be decode or prefill")
 
 
-__all__ = ["decode_route", "dynamic_route", "prefill_route"]
+__all__ = ["block_route", "decode_route", "dynamic_route", "prefill_route"]

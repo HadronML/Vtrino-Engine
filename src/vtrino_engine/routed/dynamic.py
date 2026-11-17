@@ -6,7 +6,15 @@
 - 使った expert は末尾へ移す（touch）。LFU は採らない（ここには実装しない）。
 - 1 呼出しで読む expert は互いに追い出さない。cache に無い expert の使用・二重登録・範囲外は BLOCK する（黙って読み替えない）。
 
-値（配布の位置の bytes、GPU の slot など）は任意の object。`place`・`vacate` で置き場の書込み・解放を通知する。
+物理 slot（E-F2c の決定。(i) 採用）:
+- 物理 slot は capacity（常駐の上限 C）＋ reserve_slots（検証 block の予備の上限 R）個。
+- 対応表（key → 物理 slot）が正本。常駐（_lru）も予備（_reserve）も同じ物理 slot の集合から取る。
+- 予備の読込み（reserve_keys）は空きの物理 slot へ置き、置き場の hook（place）で発行する。
+- block 末の反映（install_reserved）は、予備の物理 slot をそのまま常駐の対応表へ移す（copy も書込みもしない）。
+  常駐が満杯なら LRU の先頭を追い出し、その物理 slot は空きに戻す（予備の slot は使わない）。
+- 追い出した物理 slot の再利用は、置き場が守る（DeviceSlotMirror の guard。その slot を最後に読んだ計算の後に copy する）。
+
+値（配布の位置の bytes、GPU の slot など）は任意の object。place・vacate で置き場の書込み・解放を通知する。
 """
 
 from __future__ import annotations
@@ -27,7 +35,7 @@ Hook = Callable[[int, int, int], None]  # (slot, layer, expert)
 
 
 class DynamicResident:
-    """(層, expert) → slot の LRU cache。容量は全層で共有する。"""
+    """(層, expert) → 物理 slot の LRU cache。常駐の上限（capacity）は全層で共有する。"""
 
     def __init__(
         self,
@@ -39,21 +47,28 @@ class DynamicResident:
         expert_bytes: int = 0,
         place: Hook | None = None,
         vacate: Hook | None = None,
+        reserve_slots: int = 0,
     ) -> None:
-        """寸法と読込みの hook を検査して受ける。容量・層・expert は正の整数（bool 除く）。"""
+        """寸法と読込みの hook を検査して受ける。容量・層・expert は正の整数（bool 除く）。reserve_slots は予備の物理 slot 数（0 以上）。"""
         for name, value in (("capacity", capacity), ("layers", layers), ("experts", experts)):
             if type(value) is not int or value <= 0:
                 raise BlockError(f"BLOCK {name} must be a positive integer")
         if type(expert_bytes) is not int or expert_bytes < 0:
             raise BlockError("BLOCK expert_bytes must be an integer ≥ 0")
+        if type(reserve_slots) is not int or reserve_slots < 0:
+            raise BlockError("BLOCK reserve_slots must be an integer ≥ 0")
         self.capacity, self.layers, self.experts = capacity, layers, experts
+        self.reserve_slots = reserve_slots
+        self.physical_slots = capacity + reserve_slots
         self.expert_bytes = expert_bytes
         self._loader, self._place, self._vacate = loader, place, vacate
         self._settle: Callable[[], None] | None = None  # 入替えの終わりに呼ぶ（device slot の copy の完了待ち）
-        self._lru: OrderedDict[Key, int] = OrderedDict()  # 先頭ほど古い（追い出し候補）
-        self._values: list[Any] = [None] * capacity
-        self._free: list[int] = list(range(capacity))
+        self._lru: OrderedDict[Key, int] = OrderedDict()  # 常駐: key → 物理 slot（先頭ほど古い＝追い出し候補）
+        self._values: list[Any] = [None] * self.physical_slots
+        self._free: list[int] = list(range(self.physical_slots))
         self._utility: np.ndarray | None = None
+        self._reserve: OrderedDict[Key, int] = OrderedDict()  # 検証 block の予備: key → 物理 slot（block の間だけ）
+        self._reserve_limit: int | None = None
         self.loads = 0
         self.load_bytes = 0
         self.evictions = 0
@@ -67,77 +82,122 @@ class DynamicResident:
         if type(layer) is not int or type(expert) is not int or not (0 <= layer < self.layers and 0 <= expert < self.experts):
             raise BlockError(f"BLOCK expert key out of range: layer={layer} expert={expert}")
 
+    def _no_block_open(self, op: str) -> None:
+        """検証 block の最中は、常駐を変える操作を受けない（block 末の反映だけが常駐を変える）。"""
+        if self._reserve_limit is not None:
+            raise BlockError(f"BLOCK {op} while a verify block is open (commit or discard it first)")
+
     def _take_free(self) -> int | None:
-        """最も小さい空き slot を取る。無ければ None。"""
+        """最も小さい空き物理 slot を取る。無ければ None。"""
         if not self._free:
             return None
         self._free.sort()
         return self._free.pop(0)
 
     def _take_required(self) -> int:
-        """空き slot を必ず取る。無ければ BLOCK（呼出側が容量を先に確かめている前提の検査）。"""
+        """空きの物理 slot を必ず取る。無ければ BLOCK（呼出側が容量を先に確かめている前提の検査）。"""
         slot = self._take_free()
         if slot is None:
             raise BlockError("BLOCK internal: no free slot although the capacity check passed")
         return slot
 
-    def _load(self, key: Key, slot: int) -> None:
-        """読込み（値・置き場の書込み・統計）。呼出側が slot を確保済みであること。"""
+    def _write(self, key: Key, slot: int) -> None:
+        """読込み（loader）→ 物理 slot の値 → 置き場の hook（発行）。対応表と統計は呼出側が更新する。"""
         value = self._loader(key[0], key[1]) if self._loader is not None else None
         self._values[slot] = value
         if self._place is not None:
             self._place(slot, key[0], key[1])
+
+    def _load(self, key: Key, slot: int) -> None:
+        """常駐への読込み（値・置き場の書込み・対応表・統計）。呼出側が物理 slot を確保済みであること。"""
+        self._write(key, slot)
         self._lru[key] = slot
         self.loads += 1
         self.load_bytes += self.expert_bytes
 
-    def _release(self, key: Key) -> int:
-        """key を cache から外し、slot を空けて返す（置き場の解放・統計の追い出し）。"""
-        slot = self._lru.pop(key)
+    def _drop_slot(self, slot: int, key: Key) -> None:
+        """物理 slot を空きに戻す（置き場の解放 hook。未完了の copy は置き場が待つ）。統計は呼出側が数える。"""
         if self._vacate is not None:
             self._vacate(slot, key[0], key[1])
         self._values[slot] = None
         self._free.append(slot)
+
+    def _release(self, key: Key) -> int:
+        """常駐から key を外し、物理 slot を空けて返す（追い出しとして統計に数える）。"""
+        slot = self._lru.pop(key)
+        self._drop_slot(slot, key)
         self.evictions += 1
         return slot
+
+    def _make_room(self, incoming: int, protected: Iterable[Key]) -> list[Key]:
+        """常駐 ＋ incoming が capacity を超えないよう、LRU の先頭から protected 以外を追い出す。
+
+        候補が足りなければ BLOCK（何も追い出さない）。追い出した key を LRU の並びの順に返す。
+        """
+        need = len(self._lru) + incoming - self.capacity
+        if need <= 0:
+            return []
+        guard = set(protected)
+        candidates = [k for k in self._lru if k not in guard]
+        if need > len(candidates):
+            raise BlockError("BLOCK cannot admit: not enough eviction candidates outside the protected set")
+        evicted = candidates[:need]
+        for key in evicted:
+            self._release(key)
+        return evicted
 
     # --- 参照 ---------------------------------------------------------------------------------
 
     def contains(self, key: Key) -> bool:
-        """(層, expert) が常駐しているか。"""
+        """(層, expert) が常駐しているか（予備は含まない）。"""
         return key in self._lru
+
+    def resident_count(self) -> int:
+        """常駐の件数（予備は含まない）。"""
+        return len(self._lru)
 
     def order(self) -> list[Key]:
         """LRU の並び（先頭が最も古い＝追い出し候補）。"""
         return list(self._lru.keys())
 
     def resident_ids(self, layer: int) -> tuple[int, ...]:
-        """層の常駐 expert ID（昇順）。"""
+        """層の常駐 expert ID（昇順。予備は含まない）。"""
         if type(layer) is not int or not 0 <= layer < self.layers:
             raise BlockError("BLOCK layer out of range")
         return tuple(sorted(e for (lay, e) in self._lru if lay == layer))
 
+    def occupied_slots(self) -> set[int]:
+        """常駐と予備が使っている物理 slot の集合。"""
+        return set(self._lru.values()) | set(self._reserve.values())
+
     def slot_of(self, key: Key) -> int:
-        """常駐の slot。無ければ BLOCK。"""
-        if key not in self._lru:
+        """key の物理 slot（常駐・予備のどちらも対応表から引く）。どちらでもなければ BLOCK。"""
+        slot = self._lru.get(key)
+        if slot is None:
+            slot = self._reserve.get(key)
+        if slot is None:
             raise BlockError(f"BLOCK expert is not resident: {key}")
-        return self._lru[key]
+        return slot
 
     def raw(self, layer: int, expert: int) -> Any:
-        """常駐なら値（loader が返したもの）、無ければ None。"""
+        """常駐なら値（loader が返したもの）、無ければ None（予備は見ない）。"""
         slot = self._lru.get((layer, expert))
         return None if slot is None else self._values[slot]
 
     def get(self, layer: int, expert: int) -> Any:
-        """常駐の値を返す。常駐でなければ BLOCK（黙って読まない）。"""
-        if (layer, expert) not in self._lru:
+        """常駐の値、または検証 block 中の予備の値を返す（計算に使う。対応表を経由する）。どちらでもなければ BLOCK（黙って読まない）。"""
+        slot = self._lru.get((layer, expert))
+        if slot is None:
+            slot = self._reserve.get((layer, expert))
+        if slot is None:
             raise BlockError(f"BLOCK expert is not resident: layer={layer} expert={expert}")
-        return self._values[self._lru[(layer, expert)]]
+        return self._values[slot]
 
     # --- 更新 ---------------------------------------------------------------------------------
 
     def fill(self, keys: Iterable[Key]) -> None:
         """空の cache に初期内容を入れる（与えた順に読み、先頭ほど追い出されやすい）。"""
+        self._no_block_open("fill")
         if self._lru:
             raise BlockError("BLOCK fill requires an empty cache")
         items = list(keys)
@@ -149,14 +209,15 @@ class DynamicResident:
         self._settled()
 
     def admit(self, key: Key) -> Key | None:
-        """1 expert を読む。空きが無ければ LRU の先頭を追い出す。追い出した key を返す（無ければ None）。"""
+        """1 expert を読む。常駐が満杯なら LRU の先頭を追い出す。追い出した key を返す（無ければ None）。"""
+        self._no_block_open("admit")
         self._check_key(key)
         if key in self._lru:
             raise BlockError(f"BLOCK expert is already resident: {key}")
         evicted: Key | None = None
-        if not self._free:
+        if len(self._lru) >= self.capacity:
             evicted = next(iter(self._lru))
-            self._release(evicted)  # 解放された slot は空きに戻る（同じ呼出しで直ちに再利用する）
+            self._release(evicted)
         self._load(key, self._take_required())
         return evicted
 
@@ -165,6 +226,7 @@ class DynamicResident:
 
         入りきらなければ BLOCK（容量を超えて黙って捨てない）。追い出した key を LRU 順に返す。
         """
+        self._no_block_open("admit")
         items = list(keys)
         if len(set(items)) != len(items):
             raise BlockError("BLOCK duplicate keys in one admission")
@@ -174,29 +236,100 @@ class DynamicResident:
                 raise BlockError(f"BLOCK expert is already resident: {key}")
         if len(items) > self.capacity:
             raise BlockError("BLOCK admission exceeds the cache capacity")
-        need = len(items) - len(self._free)
-        if need <= 0:
-            for key in items:
-                self._load(key, self._take_required())
-            return ()
-        protected = set(items) | set(protect)
-        candidates = [k for k in self._lru if k not in protected]
-        if need > len(candidates):
-            raise BlockError("BLOCK cannot admit: not enough eviction candidates outside the protected set")
-        evicted = tuple(candidates[:need])
-        for key in evicted:
-            self._release(key)
+        evicted = tuple(self._make_room(len(items), protected=[*items, *protect]))
         for key in items:
             self._load(key, self._take_required())
         return evicted
 
     def touch(self, keys: Iterable[Key]) -> None:
         """使った expert を LRU の末尾へ移す。常駐でない key は BLOCK（黙って読み替えない）。"""
+        self._no_block_open("touch")
         for key in keys:
             if key not in self._lru:
                 raise BlockError(f"BLOCK touched expert is not resident: {key}")
             self._lru.move_to_end(key)
             self.hits += 1
+
+    # --- 検証 block の予備（block 中は常駐の対応表を変えず、block 末に反映する）-----------------
+
+    def begin_reserve(self, limit: int) -> None:
+        """検証 block の予備を開く。上限（件数）を与える。上限は予備の物理 slot 数を超えられない（超えれば BLOCK）。"""
+        if self._reserve_limit is not None:
+            raise BlockError("BLOCK reserve is already open (the previous block was not committed or discarded)")
+        if type(limit) is not int or limit <= 0:
+            raise BlockError("BLOCK reserve limit must be a positive integer")
+        if limit > self.reserve_slots:
+            raise BlockError(
+                f"BLOCK verify block needs {limit} reserve slots, but the cache has {self.reserve_slots} (raise reserve_slots for this block size)"
+            )
+        self._reserve_limit = limit
+        self._reserve = OrderedDict()
+
+    def reserve_open(self) -> bool:
+        """予備が開いているか。"""
+        return self._reserve_limit is not None
+
+    def reserve_count(self) -> int:
+        """予備の件数（開いていなければ 0）。"""
+        return len(self._reserve)
+
+    def reserve_keys(self, keys: Iterable[Key]) -> None:
+        """予備の物理 slot へ読む（全件を検査してから読む。上限超えは何も読まずに BLOCK）。読込みは cache の loads に数える。
+
+        常駐に既にある key・予備に既にある key・範囲外・重複は BLOCK。読んだ値は空きの物理 slot に置き、常駐の対応表は変えない。
+        """
+        if self._reserve_limit is None:
+            raise BlockError("BLOCK reserve is not open")
+        items = list(keys)
+        if len(set(items)) != len(items):
+            raise BlockError("BLOCK duplicate keys in one reserve request")
+        for key in items:
+            self._check_key(key)
+            if key in self._lru or key in self._reserve:
+                raise BlockError(f"BLOCK expert is already resident or reserved: {key}")
+        if len(self._reserve) + len(items) > self._reserve_limit:
+            raise BlockError(f"BLOCK reserve exceeds its limit ({self._reserve_limit} experts for this block)")
+        if len(self._lru) + len(self._reserve) + len(items) > self.physical_slots:
+            raise BlockError(f"BLOCK resident and reserved experts exceed the physical slots ({self.physical_slots})")
+        for key in items:
+            slot = self._take_required()
+            try:
+                self._write(key, slot)
+            except BaseException:
+                self._free.append(slot)  # 読めなかった slot は空きへ戻す（対応表には入れない）
+                raise
+            self._reserve[key] = slot
+            self.loads += 1
+            self.load_bytes += self.expert_bytes
+
+    def install_reserved(self, key: Key, *, at_head: bool) -> None:
+        """予備の 1 件を常駐へ入れる（対応表の付け替えのみ・copy しない）。常駐が満杯なら LRU の先頭を追い出す。
+
+        at_head なら先頭（最も古い）に置く。予備の物理 slot は、その key の常駐の slot になる。
+        """
+        if key not in self._reserve:
+            raise BlockError(f"BLOCK expert is not reserved: {key}")
+        if len(self._lru) >= self.capacity:
+            self._release(next(iter(self._lru)))  # 追い出した slot は空きに戻る（予備の slot は使わない）
+        self._lru[key] = self._reserve.pop(key)
+        if at_head:
+            self._lru.move_to_end(key, last=False)
+
+    def end_reserve(self) -> None:
+        """予備を閉じる（残りは捨てる。常駐の対応表は変えない）。捨てた物理 slot は空きに戻す。"""
+        for key, slot in list(self._reserve.items()):
+            self._drop_slot(slot, key)
+        self._reserve = OrderedDict()
+        self._reserve_limit = None
+        self._settled()
+
+    def use_cached(self, key: Key) -> bool:
+        """常駐なら LRU の末尾へ移して True、無ければ何もせず False（block 末の使用の反映に使う）。"""
+        if key not in self._lru:
+            return False
+        self._lru.move_to_end(key)
+        self.hits += 1
+        return True
 
     def set_order(self, utility: np.ndarray) -> None:
         """初期化の効用（層×expert、有限）を与える。次の pool_loader で常駐の並びを効用の低い順にする。"""
@@ -212,6 +345,7 @@ class DynamicResident:
         old は使わない（cache が正本）。
         """
         del old
+        self._no_block_open("pool switch")
         if len(new) != self.layers:
             raise BlockError("BLOCK pool layer count mismatch")
         wanted: set[Key] = set()
@@ -223,13 +357,7 @@ class DynamicResident:
         if len(wanted) > self.capacity:
             raise BlockError("BLOCK pool exceeds the cache capacity")
         to_load = [k for k in sorted(wanted) if k not in self._lru]
-        need = len(to_load) - len(self._free)
-        if need > 0:
-            candidates = [k for k in self._lru if k not in wanted]
-            if need > len(candidates):
-                raise BlockError("BLOCK pool switch: not enough eviction candidates")
-            for key in candidates[:need]:
-                self._release(key)
+        self._make_room(len(to_load), protected=wanted)
         utility = self._utility
         if utility is not None:
             to_load.sort(key=lambda k: (utility[k[0], k[1]], k))
@@ -258,6 +386,7 @@ class DynamicResident:
 
     def restore(self, snap: tuple[Key, ...]) -> None:
         """checkpoint の並びへ戻す。足りない expert は読み直す（loader の呼出しとして数える）、余分は追い出す。"""
+        self._no_block_open("restore")
         target = list(snap)
         if len(set(target)) != len(target) or len(target) > self.capacity:
             raise BlockError("BLOCK snapshot has duplicates or exceeds the capacity")
@@ -295,12 +424,13 @@ class SourceDynamicResident(DynamicResident):
     """配布の ExpertSource と既存 staging/raw MoE が共有する動的 bytes 置き場。固定 pool は作らない。"""
 
     def __init__(self, source: ExpertSource, store: SharedStore) -> None:
-        """全 expert の同一 byte 数を検査し、既存の source 読みを loader にする。"""
+        """全 expert の同一 byte 数を検査し、既存の source 読みを loader にする。予備の物理 slot は store.reserve。"""
         sizes = {source.record(layer, expert).size for layer in range(store.layers) for expert in range(store.experts)}
         if len(sizes) != 1:
             raise BlockError("BLOCK routed expert bytes differ per expert (do not fit the dynamic cache)")
         self.source, self.store = source, store
-        super().__init__(store.slots, store.layers, store.experts, loader=self._read, expert_bytes=sizes.pop())
+        super().__init__(store.slots, store.layers, store.experts, loader=self._read, expert_bytes=sizes.pop(),
+                         reserve_slots=store.reserve)
 
     def _read(self, layer: int, expert: int) -> np.ndarray:
         """expert の連続 bytes を1回だけ読み、raw 計算と tensor view の両方に使う。"""

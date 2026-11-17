@@ -48,7 +48,11 @@ def bases_from_resident(resident: ResidentPool | SourceDynamicResident, *, layer
     bases = np.zeros(resident.store.experts, dtype=np.uint64)
     for expert in np.unique(ids):
         expert_id = int(expert)
-        raw = resident.raw(layer, expert_id)
+        if isinstance(resident, SourceDynamicResident):
+            # 動的 cache: 常駐に加え、検証 block 中の予備 slot の bytes も計算に使う（get は予備も読み、無ければ BLOCK）。
+            raw = resident.get(layer, expert_id)
+        else:
+            raw = resident.raw(layer, expert_id)
         if raw is None:
             raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert_id}). The CPU path does not read from a file")
         bases[expert_id] = raw.ctypes.data

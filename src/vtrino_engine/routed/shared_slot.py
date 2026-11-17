@@ -33,14 +33,17 @@ class SharedStore:
     layers: int
     experts: int
     min_k: int
+    reserve: int = 0  # 検証 block の予備の物理 slot 数（動的 cache だけが使う。固定 pool は 0）
 
     def __post_init__(self) -> None:
         """寸法と範囲を検査する（黙って範囲を変えない）。"""
-        for name, value in (("slots", self.slots), ("layers", self.layers), ("experts", self.experts), ("min_k", self.min_k)):
+        for name, value in (("slots", self.slots), ("layers", self.layers), ("experts", self.experts), ("min_k", self.min_k), ("reserve", self.reserve)):
             if type(value) is not int:
                 raise BlockError(f"BLOCK {name} must be an int")
         if self.layers <= 0 or self.experts <= 0 or self.min_k <= 0:
             raise BlockError("BLOCK layers, experts, and min_k must be positive")
+        if self.reserve < 0:
+            raise BlockError("BLOCK reserve must be ≥ 0")
         if not self.layers * self.min_k <= self.slots <= self.layers * self.experts:
             raise BlockError(
                 f"BLOCK budget {self.slots} out of range: must be ≥ layers×K ({self.layers * self.min_k}) and ≤ layers×expert ({self.layers * self.experts})"

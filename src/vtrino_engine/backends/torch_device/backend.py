@@ -295,11 +295,17 @@ class TorchDeviceBackend(ReferenceBackend):
         return self._stage
 
     def _submit_expert(self, stage: Stage, layer: int, expert: int, *, slot: int) -> Any:
-        """expert の packed bytes（常駐 pool の行）を staging へ詰め、device の slot へ copy を発行する。"""
+        """expert の packed bytes（常駐 pool の行）を staging へ詰め、device の slot へ copy を発行する。
+
+        動的 cache では、検証 block 中の予備 slot の bytes も読む（`get`）。
+        """
         assert self._resident is not None
-        raw = self._resident.raw(layer, expert)
-        if raw is None:
-            raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert}). The device path also does not read from a file")
+        if isinstance(self._resident, SourceDynamicResident):
+            raw = self._resident.get(layer, expert)
+        else:
+            raw = self._resident.raw(layer, expert)
+            if raw is None:
+                raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert}). The device path also does not read from a file")
         self.read_counts["host_staged_reads"] += 1
         return stage.ring.submit(slot, raw, after=self._guards[slot])
 

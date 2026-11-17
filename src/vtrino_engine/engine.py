@@ -60,10 +60,16 @@ class EngineConfig:
     dynamic_policy: DynamicPolicy = field(default_factory=DynamicPolicy)  # 0.5%・16/2・prefill8。GPU token 記録で再検証する。
     dynamic_overlap: str = "sync"  # 読込みと計算の重なり（sync 既定。overlap は shared expert と読込みを重ねる口）。
     p2t_budget_slots: int = 5500  # 合計 5,500 slot の全部動的 cache（決定 2026-11-16）
+    max_verify_block: int = 1  # 検証 block の最大 token 数（予備の物理 slot を決める。decode は 1）
     turn_store_max_records: int = 64
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     history_pool: str = "c"  # KV の無い会話の prefill の pool（決定 2026-11-11、既定 c）
+
+    @property
+    def reserve_slots(self) -> int:
+        """検証 block の予備の物理 slot 数（最悪 1 block の読込み = 16×B ＋ 救済 48×B）。E-F2c の決定（物理 slot ＝ 容量 C ＋ 予備 R）。"""
+        return (self.dynamic_policy.token_cap + LAYERS) * self.max_verify_block
 
     def __post_init__(self) -> None:
         """上限と方式を検査する（正の整数・出力 ≤ 合計・方式の語彙）。黙って縮めない。"""
@@ -74,7 +80,7 @@ class EngineConfig:
             raise BlockError("BLOCK dynamic_policy must be a DynamicPolicy")
         if self.dynamic_overlap not in ("sync", "overlap"):
             raise BlockError("BLOCK dynamic_overlap must be sync or overlap")
-        for name in ("p2t_budget_slots", "turn_store_max_records", "max_total_tokens", "max_output_tokens"):
+        for name in ("p2t_budget_slots", "max_verify_block", "turn_store_max_records", "max_total_tokens", "max_output_tokens"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise BlockError(f"BLOCK {name} must be a positive integer")
@@ -218,7 +224,8 @@ class Engine:
                 item = experts[0][0]
                 expert_bytes = sum(int(v.numel()) * int(v.element_size()) for v in item.values())
                 residency = DynamicResident(config.p2t_budget_slots, cfg.layers, cfg.experts,
-                                            loader=lambda layer, expert: experts[layer][expert], expert_bytes=expert_bytes)
+                                            loader=lambda layer, expert: experts[layer][expert], expert_bytes=expert_bytes,
+                                            reserve_slots=config.reserve_slots)
                 self.experts = {layer: DynamicLayer(residency, layer) for layer in range(cfg.layers)}
             if residency.capacity != config.p2t_budget_slots:
                 raise BlockError("BLOCK dynamic cache capacity does not match p2t_budget_slots")
@@ -231,9 +238,12 @@ class Engine:
             if callable(route_fn):
                 # backend が routing を持つ（MLX は numpy の式）。torch を MLX 経路へ持ち込まない。
                 made: Any = route_fn()
+                block_fn = getattr(backend, "dynamic_block_route_fn", None)
+                made_block: Any = block_fn() if callable(block_fn) else None
                 self.dynamic = CoreDynamicRouting(residency, config.dynamic_policy, route_fn=made,
                                                   expert_bytes=residency.expert_bytes, overlap=config.dynamic_overlap,
-                                                  transfers=transfers() if callable(transfers) else None, reads=read_counts)
+                                                  transfers=transfers() if callable(transfers) else None, reads=read_counts,
+                                                  block_route_fn=made_block)
             else:
                 from vtrino_engine.backends.reference.dynamic_runtime import DynamicRouting
 
@@ -293,7 +303,8 @@ class Engine:
                                    resident_slots=config.p2t_budget_slots,
                                    resident_factory=None if dynamic or not callable(factory) else factory,
                                    dynamic=dynamic,
-                                   dynamic_factory=dyn_factory if dynamic and callable(dyn_factory) else None)
+                                   dynamic_factory=dyn_factory if dynamic and callable(dyn_factory) else None,
+                                   reserve_slots=config.reserve_slots)
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T requires {LAYERS} layers ×{EXPERTS} experts fixed (distribution uses {loaded.cfg.layers}×{loaded.cfg.experts})")
         attach = getattr(chosen, "attach_residency", None)

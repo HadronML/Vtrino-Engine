@@ -59,22 +59,27 @@ class MLXDynamicStore:
     """MLX の動的 cache の置き場。`resident` は LRU（正本は DynamicResident）。値は slot 単位の block。"""
 
     def __init__(self, *, capacity: int, layers: int, experts: int, get_expert: ExpertGetter,
-                 block: int = RESIDENT_BLOCK) -> None:
-        """寸法を検査し、LRU の hook を結ぶ。block 配列は最初の書込みで作る（空の置き場は作らない）。"""
+                 block: int = RESIDENT_BLOCK, reserve_slots: int = 0) -> None:
+        """寸法を検査し、LRU の hook を結ぶ。block 配列は最初の書込みで作る（空の置き場は作らない）。
+
+        物理 slot は capacity（常駐）＋ reserve_slots（検証 block の予備）。配列の寸法は物理 slot 数で作る。
+        """
         if type(block) is not int or block < 1:
             raise BlockError("BLOCK dynamic store block size must be a positive int")
         if type(capacity) is not int or capacity < 1:
             raise BlockError("BLOCK dynamic store capacity must be a positive int")
         self.capacity, self.layers, self.experts = capacity, layers, experts
+        self.reserve_slots = reserve_slots
+        self.physical_slots = capacity + reserve_slots
         self.block = block
         self.get_expert = get_expert
-        self.n_blocks = -(-capacity // block)
+        self.n_blocks = -(-self.physical_slots // block)
         self.blocks: list[_Block | None] = [None] * self.n_blocks
         self.block_rebuilds = 0
         self._shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None = None
         self._loaded: Arrays | None = None  # loader が読んだ直後の値（place が slot へ書いたら消す）
         self.resident = DynamicResident(capacity, layers, experts, loader=self._read, place=self._place,
-                                        vacate=self._vacate)
+                                        vacate=self._vacate, reserve_slots=reserve_slots)
 
     def layer(self, layer: int) -> MLXDynamicLayer:
         """層の expert の view（Executor の `experts[layer]` に渡す）。計算は `routed_moe` が置き場から行う（ResidentLayer と同じ口）。"""
@@ -83,18 +88,22 @@ class MLXDynamicStore:
         return MLXDynamicLayer(self, layer)
 
     def slots_of(self, layer: int, experts: np.ndarray) -> np.ndarray:
-        """(層, expert の配列) の置き場 slot。常駐でない expert が 1 つでもあれば BLOCK（黙って 0 にしない）。"""
+        """(層, expert の配列) の置き場 slot。常駐でも予備（検証 block 中の読込み）でもない expert が 1 つでもあれば BLOCK（黙って 0 にしない）。
+
+        物理 slot の対応表（`DynamicResident.slot_of`）は常駐と予備の両方を引く（E-F2c）。decode も block 規則なので、
+        forward 中に読んだ expert は予備にあり、block 末まで常駐にならない。
+        """
         slots = []
         for e in experts.tolist():
-            key = (layer, int(e))
-            if not self.resident.contains(key):
-                raise BlockError(f"BLOCK routed expert is not resident (dynamic cache miss): layer={layer} expert={e}")
-            slots.append(self.resident.slot_of(key))
+            try:
+                slots.append(self.resident.slot_of((layer, int(e))))
+            except BlockError as exc:
+                raise BlockError(f"BLOCK routed expert is not resident (dynamic cache miss): layer={layer} expert={e}") from exc
         return np.asarray(slots, dtype=np.int64)
 
     def block_len(self, b: int) -> int:
         """block b の行数（最後の block は capacity までの端数）。"""
-        return min(self.block, self.capacity - b * self.block)
+        return min(self.block, self.physical_slots - b * self.block)
 
     def _read(self, layer: int, expert: int) -> Arrays:
         """配布の expert を nvfp4 の形で読む。寸法は最初の expert で決め、以後は一致を検査する。"""
@@ -129,7 +138,7 @@ class MLXDynamicStore:
         """
         if self._loaded is None:
             raise BlockError("BLOCK dynamic store has no loaded value for the slot")
-        live = {slot for slot in self.resident._lru.values() if slot // self.block == b and slot != new_slot}
+        live = {slot for slot in self.resident.occupied_slots() if slot // self.block == b and slot != new_slot}
         rows: dict[int, Arrays] = {}
         old = self.blocks[b]
         if old is not None:
@@ -169,7 +178,7 @@ class MLXDynamicStore:
 
     def slot_arrays(self, slot: int) -> Arrays:
         """slot の配列（検査用）。書かれていない slot は BLOCK（参照されない値を読まない）。"""
-        if not 0 <= slot < self.capacity:
+        if not 0 <= slot < self.physical_slots:
             raise BlockError("BLOCK slot out of range")
         blk = self.blocks[slot // self.block]
         if blk is None:

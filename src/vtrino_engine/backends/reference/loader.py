@@ -169,10 +169,12 @@ class RoutedExperts(Mapping[int, dict[str, Tensor]]):
             raise KeyError(expert)
         record = self._source.record(self._layer, expert)
         if self._resident is not None:
+            if isinstance(self._resident, SourceDynamicResident):
+                # 動的 cache: 常駐に加え、検証 block 中の予備 slot の値も計算に使う（DynamicResident.get が BLOCK する）。
+                raw = self._resident.get(self._layer, expert)
+                return _split_expert(self._layer, expert, record, raw)
             raw = self._resident.raw(self._layer, expert)
             if raw is None:
-                if isinstance(self._resident, SourceDynamicResident):
-                    raise BlockError(f"BLOCK dynamic expert is not resident: layer={self._layer} expert={expert}")
                 self._resident.misses += 1
                 raw = np.frombuffer(bytearray(self._source.read(self._layer, expert)), dtype=np.uint8)
             return _split_expert(self._layer, expert, record, raw)
@@ -239,7 +241,7 @@ def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tens
 def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30,
                       resident_slots: int | None = None,
                       resident_factory: ResidentFactory | None = None, dynamic: bool = False,
-                      dynamic_factory: ResidentFactory | None = None) -> LoadedModel:
+                      dynamic_factory: ResidentFactory | None = None, reserve_slots: int = 0) -> LoadedModel:
     """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
 
     resident_slots を与えると pool を常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
@@ -304,7 +306,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
 
         if resident_slots is None:  # 上で検査済み
             raise BlockError("BLOCK a dynamic factory requires resident_slots (the cache capacity)")
-        store_obj = dynamic_factory(SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k),
+        store_obj = dynamic_factory(SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k, reserve=reserve_slots),
                                     get_dynamic_expert)
         resident = store_obj.resident  # 動的置き場の LRU（DynamicResident）。値は factory の置き場が持つ。
         if not isinstance(resident, DynamicResident):
@@ -324,7 +326,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     else:
         resident = None
         if resident_slots is not None:
-            store = SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k)
+            store = SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k, reserve=reserve_slots if dynamic else 0)
             resident = SourceDynamicResident(source, store) if dynamic else ResidentPool(source, store)
         cache = _ExpertCache(0 if dynamic else expert_cache_bytes)
         experts = {layer: RoutedExperts(layer, cfg.experts, source, resident, cache) for layer in range(cfg.layers)}

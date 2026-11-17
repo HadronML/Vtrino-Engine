@@ -1,0 +1,50 @@
+{
+  "union-1": {
+    "retention_mean": 0.21048041188897884,
+    "retention_p5": 0.19754033308542004,
+    "retention_min": 0.19559571625414698,
+    "loads_per_token": 48.34375,
+    "loads_per_block_max": 54,
+    "decode_tokens": 64
+  },
+  "union-4": {
+    "retention_mean": 0.21090061545599537,
+    "retention_p5": 0.19806543127519666,
+    "retention_min": 0.1936058610163075,
+    "loads_per_token": 47.453125,
+    "loads_per_block_max": 198,
+    "decode_tokens": 64
+  },
+  "union-8": {
+    "retention_mean": 0.21138629175735713,
+    "retention_p5": 0.19793848632858735,
+    "retention_min": 0.19213187349353547,
+    "loads_per_token": 46.1875,
+    "loads_per_block_max": 377,
+    "decode_tokens": 64
+  },
+  "causal-1": {
+    "retention_mean": 0.21048041188897884,
+    "retention_p5": 0.19754033308542004,
+    "retention_min": 0.19559571625414698,
+    "loads_per_token": 48.34375,
+    "loads_per_block_max": 54,
+    "decode_tokens": 64
+  },
+  "causal-4": {
+    "retention_mean": 0.21026666401292737,
+    "retention_p5": 0.19729922772346128,
+    "retention_min": 0.1936058610163075,
+    "loads_per_token": 47.453125,
+    "loads_per_block_max": 198,
+    "decode_tokens": 64
+  },
+  "causal-8": {
+    "retention_mean": 0.21027625686644547,
+    "retention_p5": 0.19693087625271494,
+    "retention_min": 0.19213187349353547,
+    "loads_per_token": 46.1875,
+    "loads_per_block_max": 377,
+    "decode_tokens": 64
+  }
+}
