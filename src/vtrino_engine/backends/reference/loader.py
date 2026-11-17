@@ -7,7 +7,7 @@
 - routed: `routed/expert-offsets.json` の位置（部品 B の `routed.source`）から読む。本番は P2T pool を RAM の共有 slot に
   常駐させ（`routed.resident.ResidentPool`、切替えは差分読込）、検証用には bytes 上限付き LRU で読む。
 - N-gram 表（約 51GB）は memmap で開き、引く行だけが page-in される。
-- KV の K scale・P2T の P1s/D1H も配布物から読む。
+- KV の K scale・P2T の P1s/D1 も配布物から読む（decode の router は D1。D1H は配布に入れない）。
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from vtrino_engine.dist.contract import ngram_geometry
 from vtrino_engine.dist.io import Tensor as DistTensor
 from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
 from vtrino_engine.errors import BlockError
-from vtrino_engine.p2t import P2TParams, load_hf_d1, load_hf_d1h, load_hf_p1s
+from vtrino_engine.p2t import P2TParams, load_hf_d1, load_hf_p1s
 from vtrino_engine.routed.dynamic import DynamicResident, SourceDynamicResident
 from vtrino_engine.routed.resident import ResidentPool
 from vtrino_engine.routed.shared_slot import SharedStore
@@ -336,11 +336,10 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
             if k_scale is None or k_scale.numel() != 1:
                 raise BlockError(f"BLOCK QSA layer {layer} has no K scale")
             kv_scale[layer] = float(k_scale.reshape(()))
-    for family in ("P1s", "D1H", "D1"):
+    for family in ("P1s", "D1"):
         if not safe_path(root, f"prouter/{family}").is_dir():
             raise BlockError(f"BLOCK distribution has no PromptRouter-{family} (prouter/{family}); no fallback router is used")
     params = P2TParams(p1s=load_hf_p1s(safe_path(root, "prouter/P1s"), expected_layers=cfg.layers, expected_experts=cfg.experts),
-                       d1h=load_hf_d1h(safe_path(root, "prouter/D1H"), expected_layers=cfg.layers, expected_experts=cfg.experts),
                        d1=load_hf_d1(safe_path(root, "prouter/D1"), expected_layers=cfg.layers, expected_experts=cfg.experts))
     return LoadedModel(cfg, weights, experts, kv_scale, params, manifest_sha256, resident)
 

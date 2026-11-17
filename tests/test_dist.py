@@ -16,7 +16,7 @@ from vtrino_engine.dist.contract import TensorSpec, ngram_geometry, ngram_heads,
 from vtrino_engine.dist.io import Tensor, file_pin, json_bytes, read_json, read_tensors, write_tensors
 from vtrino_engine.errors import BlockError
 from vtrino_engine.ngram import MmapTable
-from vtrino_engine.p2t import load_hf_d1h, load_hf_p1s
+from vtrino_engine.p2t import load_hf_d1, load_hf_p1s
 
 
 def put_json(path: Path, value: dict) -> None:
@@ -42,7 +42,7 @@ def materials(root: Path, *, config: dict | None = None, recovery_raw: dict[str,
     既定の単一値を上書きする（FP8 code と BF16 scale の決定的な値など）。`components` は dense FP8 変種の成分（既定は空）。
     """
     c = toy_config() if config is None else config
-    paths = {k: root/k for k in ("recovery", "routed", "source", "router", "calibration", "assets")}
+    paths = {k: root/k for k in ("recovery", "routed", "source", "router", "decode_router", "calibration", "assets")}
     for p in paths.values():
         p.mkdir(parents=True)
     put_json(paths["source"] / "config.json", c)
@@ -73,6 +73,14 @@ def materials(root: Path, *, config: dict | None = None, recovery_raw: dict[str,
     dc = common | {"router": "PromptRouter-D1H", "feature_width": 10, "beta": 0.6}
     put_json(paths["router"] / "router_config.json", {"schema_version": "vtrino.train.gb2-combined-router.v1",
         "budget": 2, "family": {"prefill": "P1s", "decode": "D1H"}, "config": {"prefill_config": pc, "decode_config": dc}})
+    # decode の材料は PromptRouter-D1 の export（prior F64 [5,L,E]・weights F32 [L,E+5,E]）。combined の decode（D1H）は使わない。
+    t = c["text_config"]
+    d1_width = t["num_experts"] + 4 + 1
+    d1 = {"prior": TensorSpec("F64", (5, t["num_hidden_layers"], t["num_experts"])),
+          "weights": TensorSpec("F32", (t["num_hidden_layers"], d1_width, t["num_experts"]))}
+    write_tensors(paths["decode_router"] / "model.safetensors", {n: memory_tensor(s) for n, s in d1.items()}, chunk_bytes=7)
+    put_json(paths["decode_router"] / "config.json", {"router": "PromptRouter-D1", "layers": t["num_hidden_layers"],
+        "experts": t["num_experts"], "effort_vocab": ["low", "medium", "non-thinking", "xhigh"], "budget": 8154, "minimum_k": 10})
     stats = {"count": 16, "amax": 1.0, "p999": 1.0, "p9999": 1.0, "histogram": [[0x3f80, 16]]}
     artifact = {"schema": "vtrino.train.k-calibration.v1", "model_identity": {k: "a"*64 for k in ("checkpoint", "p2t", "weight")},
                 "input_sha256": "b"*64, "expected_rows": 1, "kv_heads": 1, "head_dim": 16,
@@ -110,7 +118,8 @@ def test_build_verify_loaders_expert_bytes_resume(tmp_path: Path) -> None:
     build(plan, expected_sha256=digest, output=out, buffer_bytes=11)
     assert before == {p:p.stat().st_mtime_ns for p in before}
     assert load_hf_p1s(out / "prouter/P1s", expected_layers=2, expected_experts=2, expected_buckets=8).head.shape == (3, 4)
-    assert load_hf_d1h(out / "prouter/D1H", expected_layers=2, expected_experts=2).weights.shape == (2, 10, 2)
+    d1 = load_hf_d1(out / "prouter/D1", expected_layers=2, expected_experts=2)
+    assert d1.prior.shape == (5, 2, 2) and d1.weights.shape == (2, 2 + 4 + 1, 2)
     with pytest.raises(ValueError):
         load_hf_p1s(out / "prouter/P1s")
     with MmapTable(out / "ngram/ngram-manifest.json", cache_bytes=0, max_lookup_rows=12) as table:

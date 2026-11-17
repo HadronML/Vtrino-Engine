@@ -19,10 +19,8 @@ from vtrino_engine.p2t import (
     EXPERTS,
     LAYERS,
     MIN_K,
-    HistoryTurn,
     allocate_pool,
-    causal_history,
-    mixed_utility,
+    d1_utility,
     p1s_utility,
     sha256_of,
     toy_params,
@@ -56,12 +54,11 @@ def build_cases() -> list[dict[str, object]]:
                           "expected_pool_ids": _pool_ids(allocate_pool(utility, BUDGET, MIN_K)),
                           "utility_sha256": sha256_of(utility)})
     mass = _mass_fixture()
-    turn = HistoryTurn(invocation_index=0, decode_tokens=9, token_ids=tuple(range(9)), mass=mass)
-    history, has = causal_history(1, (turn,))
     for effort in EFFORTS:
-        utility = mixed_utility(mass, effort, history, has, params)
+        # decode の既定は D1（履歴を使わず、prompt 全体の mass と effort だけ）。履歴の入力は持たない。
+        utility = d1_utility(mass, effort, params)
         cases.append({"name": f"decode-{effort}", "phase": "decode", "effort": effort,
-                      "mass_sha256": sha256_of(mass), "history_sha256": sha256_of(history), "has": has,
+                      "mass_sha256": sha256_of(mass),
                       "expected_pool_ids": _pool_ids(allocate_pool(utility, BUDGET, MIN_K)),
                       "utility_sha256": sha256_of(utility)})
     return cases

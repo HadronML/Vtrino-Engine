@@ -241,7 +241,7 @@ class D1HParams:
 
 @dataclass(frozen=True)
 class D1Params:
-    """PromptRouter-D1（decode の初期 pool）の重み。prior は 4×48×512（FP64）、weights は 48×516×512（FP32）。"""
+    """PromptRouter-D1（decode の初期 pool）の重み。prior は 5×48×512（効果 4 種＋全体平均、FP64）、weights は 48×517×512（FP32）。"""
 
     prior: np.ndarray
     weights: np.ndarray
@@ -249,10 +249,10 @@ class D1Params:
 
 @dataclass(frozen=True)
 class P2TParams:
-    """fixture・配布物の重み一式。d1 は decode の既定の router（省略時は None、D1 を使う経路だけ要求する）。"""
+    """重み一式。d1 は decode の既定の router（配布の検査が要求する）、d1h は比較用の旧 router（配布には入れない・省略可）。"""
 
     p1s: P1sParams
-    d1h: D1HParams
+    d1h: D1HParams | None = None
     d1: D1Params | None = None
 
 
@@ -290,6 +290,8 @@ def d1h_utility(mass: np.ndarray, effort: str, history: np.ndarray, has: bool, p
         raise ValueError("BLOCK invalid history (shape, non-negative, consistency with has, layer-sum limit)")
     meta = np.tile(effort_one_hot(effort), (LAYERS, 1))
     z = np.concatenate([np.sqrt(x), np.sqrt(h), np.full((LAYERS, 1), float(has)), meta], axis=1)
+    if params.d1h is None:
+        raise ValueError("BLOCK PromptRouter-D1H parameters are not loaded (comparison-only router)")
     prior = params.d1h.prior[EFFORTS.index(effort)]
     out: np.ndarray = prior + np.einsum("lp,lpe->le", z, params.d1h.weights.astype(np.float64))
     return out
@@ -368,7 +370,7 @@ def toy_params() -> P2TParams:
     weights = (hash_unit(TOY_SEED + 6, LAYERS * width * EXPERTS) * 0.001).reshape(LAYERS, width, EXPERTS)
     # D1（入力幅 512＋effort 4＋bias 1）の toy 重み。式は別シードで決定的に作る。
     d1_width = EXPERTS + efforts + 1
-    d1_prior = hash_unit(TOY_SEED + 7, efforts * LAYERS * EXPERTS).reshape(efforts, LAYERS, EXPERTS) * 0.01
+    d1_prior = hash_unit(TOY_SEED + 7, (efforts + 1) * LAYERS * EXPERTS).reshape(efforts + 1, LAYERS, EXPERTS) * 0.01
     d1_weights = (hash_unit(TOY_SEED + 8, LAYERS * d1_width * EXPERTS) * 0.001).reshape(LAYERS, d1_width, EXPERTS)
     return P2TParams(
         p1s=P1sParams(trunk=trunk.astype(np.float32), head=head.astype(np.float32),
@@ -432,7 +434,8 @@ def load_hf_d1h(root: Path, *, expected_layers: int = LAYERS, expected_experts: 
 def load_hf_d1(root: Path, *, expected_layers: int = LAYERS, expected_experts: int = EXPERTS) -> D1Params:
     """HF 配布の D1（decode の初期 pool の router）を読み、router 名・tensor 形状を検査する。
 
-    配布の D1 は入力が sqrt(層 L1 の mass)（512）＋effort（4）＋bias（1）の 517 幅。全層 FP32。
+    実 export の prior は (5, 48, 512): 効果 4 種（EFFORTS 順）＋全体平均の fallback 行。配布の D1 は入力が
+    sqrt(層 L1 の mass)（512）＋effort（4）＋bias（1）の 517 幅。全層 FP32（weights）・FP64（prior）。
     """
     from safetensors.numpy import load_file
 
@@ -440,7 +443,7 @@ def load_hf_d1(root: Path, *, expected_layers: int = LAYERS, expected_experts: i
     tensors = load_file(str(root / "model.safetensors"))
     efforts = len(config["effort_vocab"])
     width = expected_experts + efforts + 1
-    expected = {"prior": ((efforts, expected_layers, expected_experts), np.float64),
+    expected = {"prior": ((efforts + 1, expected_layers, expected_experts), np.float64),
                 "weights": ((expected_layers, width, expected_experts), np.float32)}
     if set(tensors) != set(expected) or any(tensors[k].shape != s or tensors[k].dtype != d for k, (s, d) in expected.items()):
         raise ValueError("BLOCK D1 tensor set, shape, or dtype does not match the expectation")

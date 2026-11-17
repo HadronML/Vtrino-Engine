@@ -24,6 +24,7 @@ from vtrino_engine.p2t import (
     P2TParams,
     allocate_pool,
     causal_history,
+    d1_utility,
     d1h_utility,
     effort_one_hot,
     mask_logits,
@@ -165,9 +166,8 @@ def test_fixture_is_deterministic_and_small() -> None:
         if case["phase"] == "prefill":
             utility = p1s_utility(tuple(case["prompt_tokens"]), case["effort"], params)
         else:
-            mass = _mass_fixture_from_cases()
-            history, has = causal_history(1, (HistoryTurn(0, 9, tuple(range(9)), mass),))
-            utility = mixed_utility(mass, case["effort"], history, has, params)
+            # decode の既定は D1（履歴を使わず、prompt 全体の mass と effort だけで決まる）。
+            utility = d1_utility(_mass_fixture_from_cases(), case["effort"], params)
         pool = allocate_pool(utility, budget, MIN_K)
         assert [list(map(int, np.flatnonzero(r))) for r in pool] == case["expected_pool_ids"], case["name"]
         assert pool.sum() == budget
@@ -176,7 +176,7 @@ def test_fixture_is_deterministic_and_small() -> None:
 
 
 def _mass_fixture_from_cases() -> np.ndarray:
-    """fixture 生成と同じ式の decode 用 mass（scripts/make_p2t_fixture.py と一致させる）。"""
+    """fixture 生成と同じ式の decode 用 mass（scripts/make_p2t_fixture.py と一致させる）。層和は 9（D1 は層 L1 で正規化するため値の大きさには依らない）。"""
     raw = np.abs(np.sin(np.arange(LAYERS * EXPERTS, dtype=np.float64).reshape(LAYERS, EXPERTS) * 0.37)) + 0.01
     return raw * (9.0 / raw.sum(axis=1, keepdims=True))
 

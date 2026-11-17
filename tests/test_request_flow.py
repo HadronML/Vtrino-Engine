@@ -1,4 +1,4 @@
-"""1 request の routing 観測の流れ（lookup→P1s prefill→観測→D1H decode→完了時の記録）。CPU・toy 重み。"""
+"""1 request の routing 観測の流れ（lookup→P1s prefill→観測→D1 decode→完了時の記録）。CPU・toy 重み。"""
 
 from __future__ import annotations
 

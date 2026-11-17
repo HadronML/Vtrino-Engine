@@ -1,4 +1,4 @@
-"""部品E の RoutingBackend の実装（部品B2）。P1s/D1H を配布形式 F の `prouter/` から読み、観測と pool を結ぶ。
+"""部品E の RoutingBackend の実装（部品B2）。P1s（prefill）と D1（decode）を配布形式 F の `prouter/` から読み、観測と pool を結ぶ。
 
 - `prepare(bridge)`: forward の前（graph 外）に、bridge の pool 区間を mask 用の device tensor へ書く。
   区間が prefill と decode を跨ぐ場合は、行ごとに pool を選ぶ（初回制限: 同時 batch は1 request のみ）。
@@ -15,15 +15,20 @@ from typing import Any
 import numpy as np
 
 from vtrino_engine.errors import BlockError
-from vtrino_engine.p2t import EXPERTS, LAYERS, P2TParams, load_hf_d1h, load_hf_p1s
+from vtrino_engine.p2t import EXPERTS, LAYERS, P2TParams, load_hf_d1, load_hf_p1s
 from vtrino_engine.server.contracts import WorkerBridge
 
 
 def load_prouter_params(prouter_root: Path) -> P2TParams:
-    """配布形式 F の `prouter/P1s` と `prouter/D1H` を読み、検査付きの P2TParams を返す。"""
-    if not (prouter_root / "P1s").is_dir() or not (prouter_root / "D1H").is_dir():
-        raise BlockError("BLOCK prouter/P1s or prouter/D1H is missing")
-    return P2TParams(p1s=load_hf_p1s(prouter_root / "P1s"), d1h=load_hf_d1h(prouter_root / "D1H"))
+    """配布形式 F の `prouter/P1s`（prefill）と `prouter/D1`（decode）を読み、検査付きの P2TParams を返す。
+
+    D1H は配布に入れない。D1 が無い（旧 D1H だけの配布）場合は理由付きで BLOCK する（黙って D1H へ退避しない）。
+    """
+    if not (prouter_root / "P1s").is_dir():
+        raise BlockError("BLOCK prouter/P1s is missing")
+    if not (prouter_root / "D1").is_dir():
+        raise BlockError("BLOCK prouter/D1 (PromptRouter-D1) is missing; a D1H-only distribution is not accepted")
+    return P2TParams(p1s=load_hf_p1s(prouter_root / "P1s"), d1h=None, d1=load_hf_d1(prouter_root / "D1"))
 
 
 class P2TRoutingBackend:

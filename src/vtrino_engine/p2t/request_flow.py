@@ -1,17 +1,17 @@
 """1 request の routing 観測の流れ（vLLM 非依存の状態機械・CPU）。
 
 流れ: request 受付 → 会話 prefix で過去 turn を引く（`TurnStore.lookup`）→ P1s で prefill pool を決める（prompt 全体）
-→ prefill（cache に無い token だけ forward。mask 前の mass を観測）→ 観測 mass と過去 turn の鎖で D1H の decode pool
+→ prefill（cache に無い token だけ forward。mask 前の mass を観測）→ 観測 mass で PromptRouter-D1 の decode pool
 → decode（mask 前の mass を観測）→ COMPLETE の後にだけ記録を登録（`complete`）。
 
 規則（決定 2026-11-10「複数 turn の prefill」）:
 - この request で cache に無い token は、この turn の P1s pool（prompt 全体の予測）で prefill する。
-- decode は D1H pool（この request の prefill 観測＋過去 turn の鎖。過去 turn が無ければ has=False）。
+- decode は D1 pool（この request の prefill 観測だけから決める。D1 は過去 turn を入力に使わない）。
 - 過去 turn の記録が欠ければ BLOCK せず has=False（`TurnStore` が件数化してログに出す）。
 
 観測の定義は `routing_observe.accumulate_top10`（正本と同じ top-10 softmax）。一致記録の累積で cache 済み
 部分を補い、絶対位置が記録の prefix 長未満の再計算 token は加算しない。decode 履歴・EMA は別管理する。
-記録が無く cache 部分を補えなければ、件数化・警告し得られた部分だけで D1H を決める。
+記録が無く cache 部分を補えなければ、件数化・警告し得られた部分だけで D1 を決める（D1 は履歴を使わないため、欠落は decode の入力に影響しない）。
 """
 
 from __future__ import annotations
@@ -116,7 +116,7 @@ class RequestFlow:
         return self._prefill_seen == self._new_tokens
 
     def pool_for_forward(self) -> np.ndarray:
-        """次（または進行中）の forward に使う pool。prefill は P1s、decode は D1H。decode の pool は prefill 完了後に決まる。"""
+        """次（または進行中）の forward に使う pool。prefill は P1s、decode は D1。decode の pool は prefill 完了後に決まる。"""
         if not self.prefill_done or self.decode_pool is None:
             return self.prefill_pool
         return self.decode_pool
@@ -176,7 +176,7 @@ class RequestFlow:
         self._seen_layers.add(layer)
 
     def end_forward(self) -> None:
-        """forward を閉じる。全 48 層の観測が揃っていなければ BLOCK。prefill が終われば D1H の decode pool を決める。"""
+        """forward を閉じる。全 48 層の観測が揃っていなければ BLOCK。prefill が終われば D1 の decode pool を決める。"""
         if not self._in_forward:
             raise BlockError("BLOCK tried to close a forward that is not open")
         if self._seen_layers != set(range(LAYERS)):

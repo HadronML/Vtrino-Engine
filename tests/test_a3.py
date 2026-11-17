@@ -84,7 +84,7 @@ def _conversation(params: P2TParams, mode: str) -> tuple[list[np.ndarray], list[
 
 @pytest.mark.parametrize("mode", ["exact", "block"])
 def test_cache_and_no_cache_have_same_d1h_input(params: P2TParams, mode: str) -> None:
-    """同一 logit の全 prompt 一括観測と各 cache 経路の D1H 入力が一致する。"""
+    """同一 logit の全 prompt 一括観測と各 cache 経路の D1 入力が一致する。"""
     reference, records = _conversation(params, "none")
     actual, cached_records = _conversation(params, mode)
     for a, b in zip(reference, actual, strict=True):

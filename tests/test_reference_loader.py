@@ -134,10 +134,13 @@ def _write_distribution(root: Path, g: Geometry) -> tuple[dict[str, Any], str]:
 
 
 def _write_router(root: Path, g: Geometry) -> None:
-    """P1s/D1H/D1 を配布形式で書く。48×512（P2T の固定寸法）は toy_params の値、それ以外は 0（読込形の検査専用）。"""
+    """P1s/D1 を配布形式で書く（D1H は配布に入れない）。48×512（P2T の固定寸法）は toy_params の値、それ以外は 0（読込形の検査専用）。
+
+    D1 の prior は実 export と同じ 5 行（効果 4 種＋全体平均）。
+    """
     from safetensors.numpy import save_file
 
-    from vtrino_engine.p2t import D1H_BETA, EFFORTS, toy_params
+    from vtrino_engine.p2t import EFFORTS, toy_params
 
     n = g.layers * g.experts
     d1_width = g.experts + len(EFFORTS) + 1
@@ -146,19 +149,15 @@ def _write_router(root: Path, g: Geometry) -> None:
         p1s = {"trunk": params.p1s.trunk, "head": params.p1s.head, "bias": params.p1s.bias, "base": params.p1s.base}
         p1s_cfg = {"hash_buckets": HASH_BUCKETS, "hidden_size": int(params.p1s.trunk.shape[1]),
                    "tf_scale": params.p1s.tf_scale, "head_divisor": params.p1s.head_divisor}
-        d1h = {"prior": params.d1h.prior, "weights": params.d1h.weights}
         assert params.d1 is not None
         d1 = {"prior": params.d1.prior, "weights": params.d1.weights}
     else:
         p1s = {"trunk": np.zeros((HASH_BUCKETS + len(EFFORTS), 3), np.float32), "head": np.zeros((3, n), np.float32),
                "bias": np.zeros(n, np.float32), "base": np.zeros(n, np.float32)}
         p1s_cfg = {"hash_buckets": HASH_BUCKETS, "hidden_size": 3, "tf_scale": 32, "head_divisor": 512}
-        d1h = {"prior": np.zeros((len(EFFORTS), g.layers, g.experts), np.float64),
-               "weights": np.zeros((g.layers, 2 * g.experts + 6, g.experts), np.float32)}
-        d1 = {"prior": np.zeros((len(EFFORTS), g.layers, g.experts), np.float64),
+        d1 = {"prior": np.zeros((len(EFFORTS) + 1, g.layers, g.experts), np.float64),
               "weights": np.zeros((g.layers, d1_width, g.experts), np.float32)}
-    for family, tensors, cfg in (("P1s", p1s, p1s_cfg), ("D1H", d1h, {"feature_width": 2 * g.experts + 6, "beta": D1H_BETA}),
-                                 ("D1", d1, {})):
+    for family, tensors, cfg in (("P1s", p1s, p1s_cfg), ("D1", d1, {})):
         d = root / "prouter" / family
         d.mkdir(parents=True)
         save_file(tensors, str(d / "model.safetensors"))

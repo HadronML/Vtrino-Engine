@@ -157,7 +157,7 @@ def _pool_of(rows: Any) -> tuple[tuple[int, ...], ...]:
 
 @pytest.mark.parametrize("path", ["splice", "prompt-prefix", "new"])
 def test_each_turn_uses_its_own_p2t_pools(tokenizer: ChatTokenizer, template: ChatTemplate, path: str) -> None:
-    """どの経路でも、新しい区間はこの turn の P1s pool、decode は RequestFlow の D1H pool で計算する（決定 #100）。
+    """どの経路でも、新しい区間はこの turn の P1s pool、decode は RequestFlow の D1 pool で計算する（決定 #100）。
 
     以前は KV 再利用の経路で前 turn の decode pool のまま prefill し、decode pool も1回目のまま固定だった。
     実行器の pool も RequestFlow の pool（履歴・effort を使う）ではなく別に作った pool だった。

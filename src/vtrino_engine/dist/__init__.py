@@ -46,11 +46,11 @@ from vtrino_engine.dist.io import (
 from vtrino_engine.dist.precision import scale_bits_exact
 from vtrino_engine.errors import BlockError
 from vtrino_engine.ngram import MmapTable
-from vtrino_engine.p2t import load_hf_d1h, load_hf_p1s
+from vtrino_engine.p2t import load_hf_d1, load_hf_p1s
 
 ASSETS = {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json",
           "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "README.md"}
-ROLES = {"source", "recovery", "routed", "router", "calibration", "assets"}
+ROLES = {"source", "recovery", "routed", "router", "decode_router", "calibration", "assets"}
 # 最終リリースの Recovery（step 155 のマージ・dense FP8・262144 serving 封印）。2026-11-13 upload・全 file readback 済み。
 # 旧 identity 世代（4f2c963e…）は最終ではないため使わない。
 FINAL_RECOVERY_REVISION: str | None = "9de7705bb3046b366944de2d3e327652302a9a5e"
@@ -59,6 +59,8 @@ PINS: dict[str, tuple[str, str | None]] = {
     "routed": ("brulee-1/Qwen3.8-Flash-Next-self-mse-nvfp4-cache-v1", "8eb273f44ed1e35d025e5a3e60649acb23cd7026"),
     "recovery": ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION),
     "router": ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION),
+    # decode の PromptRouter-D1 export の来歴。配布の D1 の revision はまだ固定していない（None は BLOCK）。
+    "decode_router": ("HadronML/PromptRouter-D1", None),
 }
 FORMAT = "vtrino.dist.v2"
 
@@ -289,11 +291,14 @@ def expert_offsets(config: dict[str, Any], tensors: dict[str, dict[str, Tensor]]
 
 
 def _router_parts(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: int) -> tuple[dict[str, dict[str, Tensor]], dict[str, Any]]:
-    """最終combined routerからprefixだけを除いてAの配布形式へ分割する。"""
+    """prefill（P1s）は最終 combined router の prefix を外して取り、decode（D1）は PromptRouter-D1 export（decode_router）から取る。
+
+    学習側 combined router の decode 部分（D1H）は配布に入れない。D1 は export の config・形・dtype・有限性・SHA を検査する。
+    """
     rc = read_json(_path(plan, "router", "router_config.json"))
     if (rc.get("schema_version") != "vtrino.train.gb2-combined-router.v1"
-            or rc.get("family") != {"prefill": "P1s", "decode": "D1H"} or rc.get("budget") != plan.budget):
-        raise BlockError("final combined router family/budget/schema mismatch")
+            or rc.get("family", {}).get("prefill") != "P1s" or rc.get("budget") != plan.budget):
+        raise BlockError("final combined router prefill family/budget/schema mismatch")
     data = read_tensors(_path(plan, "router", "model.safetensors"),
                         expected_identity=plan.materials["router"]._identities["model.safetensors"])
     if sum(t.spec.size for t in data.values()) > max_router_bytes:
@@ -301,36 +306,57 @@ def _router_parts(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: 
     out: dict[str, dict[str, Tensor]] = {}
     configs: dict[str, Any] = {}
     t = text(config)
-    for phase, family, names in (("prefill", "P1s", {"trunk", "head", "bias", "base"}), ("decode", "D1H", {"prior", "weights"})):
-        values = {n.removeprefix(phase+"."):v for n,v in data.items() if n.startswith(phase+".")}
-        if set(values) != names:
-            raise BlockError("combined router tensors missing or extra")
-        cfg = rc.get("config", {}).get(phase+"_config")
-        if (not isinstance(cfg, dict) or cfg.get("router") != "PromptRouter-"+family
-                or cfg.get("layers") != t["num_hidden_layers"] or cfg.get("experts") != t["num_experts"]):
-            raise BlockError("combined router config does not match the model")
-        configs[f"prouter/{family}/config.json"] = {**cfg, "budget": plan.budget}
-        out[f"prouter/{family}/model.safetensors"] = values
-    if len(data) != 6:
-        raise BlockError("extra combined router tensor")
+    values = {n.removeprefix("prefill."): v for n, v in data.items() if n.startswith("prefill.")}
+    if set(values) != {"trunk", "head", "bias", "base"}:
+        raise BlockError("combined router prefill tensors missing or extra")
+    cfg = rc.get("config", {}).get("prefill_config")
+    if (not isinstance(cfg, dict) or cfg.get("router") != "PromptRouter-P1s"
+            or cfg.get("layers") != t["num_hidden_layers"] or cfg.get("experts") != t["num_experts"]):
+        raise BlockError("combined router prefill config does not match the model")
+    configs["prouter/P1s/config.json"] = {**cfg, "budget": plan.budget}
+    out["prouter/P1s/model.safetensors"] = values
+    # 学習側 combined router の decode 部分（prefix "decode."）は捨てる。それ以外の tensor は許さない。
+    extra = {n for n in data if not n.startswith(("prefill.", "decode."))}
+    if extra:
+        raise BlockError("extra combined router tensor outside prefill/decode")
     if plan.origin == "production":
-        if not isinstance(rc.get("parameter_digest"), str):
-            raise BlockError("combined router parameter digest missing")
-        digests = {}
-        for phase, family in (("prefill", "P1s"), ("decode", "D1H")):
-            digest = hashlib.sha256()
-            for name, tensor in sorted(out[f"prouter/{family}/model.safetensors"].items()):
-                dtype = {"F32": "torch.float32", "F64": "torch.float64"}.get(tensor.spec.dtype)
-                if dtype is None:
-                    raise BlockError("invalid router dtype")
-                digest.update(repr((name, dtype, tensor.spec.shape)).encode())
-                for start in range(0, tensor.spec.size, CHUNK):
-                    digest.update(tensor.read(start, min(CHUNK, tensor.spec.size-start)))
-            digests[phase] = digest.hexdigest()
-        # 学習側combined-routerだけは空白付きJSONをdigestに使う。
-        import json
-        if hashlib.sha256(json.dumps(digests, sort_keys=True, allow_nan=False).encode()).hexdigest() != rc["parameter_digest"]:
-            raise BlockError("combined router parameter digest mismatch")
+        # 学習側 parameter_digest は prefill＋decode（D1H）の二段で計算されており、decode を配布から外した今は再現できない。
+        # 照合できない digest を黙って通さず、production の build を BLOCK する（toy は digest を持たない）。
+        raise BlockError("production combined router parameter digest cannot be verified without the D1H decode part (fail-closed)")
+    return out, configs
+
+
+def _decode_router_parts(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: int) -> tuple[dict[str, dict[str, Tensor]], dict[str, Any]]:
+    """decode の PromptRouter-D1 export を、config・形・dtype・有限性の検査付きで取り込む（prouter/D1 へ写す）。
+
+    export の model.safetensors は prior（F64 [5,L,E]）と weights（F32 [L,E+5,E]）だけを持つこと、config は router 名・
+    layers/experts・効果語彙が一致すること、plan の pin（size/SHA）と一致することを要求する。D1H の名前は受理しない。
+    """
+    cfg = read_json(_path(plan, "decode_router", "config.json"))
+    t = text(config)
+    if cfg.get("router") == "PromptRouter-D1H":
+        raise BlockError("decode router is PromptRouter-D1H (legacy); the distribution accepts PromptRouter-D1 only")
+    if (cfg.get("router") != "PromptRouter-D1" or cfg.get("layers") != t["num_hidden_layers"]
+            or cfg.get("experts") != t["num_experts"] or cfg.get("effort_vocab") != ["low", "medium", "non-thinking", "xhigh"]):
+        raise BlockError("PromptRouter-D1 config does not match the model (router/layers/experts/effort_vocab)")
+    if cfg.get("budget") != 8154 or cfg.get("minimum_k") != 10:
+        raise BlockError("PromptRouter-D1 training budget/minimum_k does not match the fixed values (8154/10)")
+    data = read_tensors(_path(plan, "decode_router", "model.safetensors"),
+                        expected_identity=plan.materials["decode_router"]._identities["model.safetensors"])
+    if sum(v.spec.size for v in data.values()) > max_router_bytes:
+        raise BlockError("decode router load payload limit exceeded")
+    width = t["num_experts"] + len(cfg["effort_vocab"]) + 1
+    expected = {"prior": TensorSpec("F64", (len(cfg["effort_vocab"]) + 1, t["num_hidden_layers"], t["num_experts"])),
+                "weights": TensorSpec("F32", (t["num_hidden_layers"], width, t["num_experts"]))}
+    if set(data) != set(expected) or any(data[k].spec != v for k, v in expected.items()):
+        raise BlockError("PromptRouter-D1 tensor set, shape, or dtype does not match the expectation")
+    for tensor in data.values():
+        dtype = np.float64 if tensor.spec.dtype == "F64" else np.float32
+        for offset in range(0, tensor.spec.size, CHUNK):
+            if not np.isfinite(np.frombuffer(tensor.read(offset, min(CHUNK, tensor.spec.size - offset)), dtype=dtype)).all():
+                raise BlockError("non-finite value in PromptRouter-D1")
+    out = {"prouter/D1/model.safetensors": dict(data)}
+    configs = {"prouter/D1/config.json": {**cfg, "budget": plan.budget}}
     return out, configs
 
 
@@ -365,6 +391,9 @@ def _prepare(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: int) 
             tensors[name] = tensor
     _check_specs(tensors, output_specs(config, comps))
     routers, router_configs = _router_parts(plan, config, max_router_bytes=max_router_bytes)
+    d1_tensors, d1_configs = _decode_router_parts(plan, config, max_router_bytes=max_router_bytes)
+    routers.update(d1_tensors)
+    router_configs.update(d1_configs)
     return tensors, routers, router_configs
 
 
@@ -467,7 +496,7 @@ def _vtrino_config(plan: BuildPlan) -> dict[str, Any]:
     """vLLM configから独立した配布metadataを返す。実行設定とは混同しない。"""
     return {"schema_version": 1, "format": FORMAT, "origin": plan.origin, "budget": plan.budget,
             "routed_offsets": "routed/expert-offsets.json", "ngram_manifest": "ngram/ngram-manifest.json",
-            "p1s": "prouter/P1s", "d1h": "prouter/D1H", "kv_scales": "kv/k-scales.safetensors",
+            "p1s": "prouter/P1s", "d1": "prouter/D1", "kv_scales": "kv/k-scales.safetensors",
             "kv_policy": "kv/kv-policy.json", "routed_activation": "W4A16_NVFP4"}
 
 
@@ -588,7 +617,7 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         raise BlockError("standard vLLM config does not match the independently generated values")
     groups = layout(config, comps)
     wanted_files = (set(groups) | ASSETS | {"prouter/P1s/model.safetensors", "prouter/P1s/config.json",
-        "prouter/D1H/model.safetensors", "prouter/D1H/config.json", "model.safetensors.index.json", "config.json",
+        "prouter/D1/model.safetensors", "prouter/D1/config.json", "model.safetensors.index.json", "config.json",
         "vtrino_config.json", "provenance/source-config.json", "routed/expert-offsets.json", "ngram/ngram-manifest.json",
         "kv/k-calibration.json", "kv/kv-policy.json", "kv/k-scales.safetensors"})
     if set(files) != wanted_files:
@@ -629,7 +658,7 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         raise BlockError("N-gram geometry/config mismatch")
     with MmapTable(safe_path(root, "ngram/ngram-manifest.json"), cache_bytes=0, max_lookup_rows=1):
         pass
-    for family, loader in (("P1s", load_hf_p1s), ("D1H", load_hf_d1h)):
+    for family, loader in (("P1s", load_hf_p1s), ("D1", load_hf_d1)):
         router = safe_path(root, f"prouter/{family}/model.safetensors")
         spec = read_tensors(router)
         if sum(t.spec.size for t in spec.values()) > max_router_bytes:

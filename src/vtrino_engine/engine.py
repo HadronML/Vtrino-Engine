@@ -363,7 +363,7 @@ class Engine:
         flow = p2t.flow
 
         def decide(_mass: np.ndarray) -> tuple[tuple[int, ...], ...]:
-            # RequestFlow が prefill の観測と過去 turn の鎖から D1H で決めた pool をそのまま使う。
+            # RequestFlow が prefill の観測から PromptRouter-D1 で決めた pool をそのまま使う。
             if flow.decode_pool is None:
                 raise BlockError("BLOCK RequestFlow's decode pool is not decided before decode")
             if self.dynamic is not None:
@@ -622,7 +622,7 @@ class Engine:
 
     def _replay_history(self, prompt: tuple[int, ...], bounds: list[tuple[int, int]], executor: Executor,
                         kwargs: dict[str, Any], request_id: str) -> int:
-        """方式 a: 過去 turn ごとに RequestFlow を作り、prompt 区間を P1s pool で prefill、応答を D1H pool で1 token ずつ
+        """方式 a: 過去 turn ごとに RequestFlow を作り、prompt 区間を P1s pool で prefill、応答を D1 pool で1 token ずつ
         decode として forward し、完了時に記録を登録する（自前会話と同じ手順）。KV の長さ（最後の応答の終わり）を返す。
 
         応答を1 token ずつ流すため、この経路の prefill は decode の速さになる（長い履歴では遅い）。

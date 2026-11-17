@@ -3,7 +3,7 @@
 配布エンジンでは request が独立に届くため、完了した turn の記録（prefix の token 列、過去 turn の ID の鎖、
 mask 前の decode 集約・prefix 内の累積観測）をプロセス内に保持する。学習側（Vtrino-V1-Flash `src/vtrino/train/gb2_prompt_context.py:96`）
 は過去 turn が欠ければ BLOCK するが、配布エンジンでは LRU 退避・別モデルからの切替え・再起動で記録が消えうる。
-そのため欠落は BLOCK せず has=False（履歴なし）で D1H を使い、件数を数えてログに出す（黙らない）。
+そのため欠落は BLOCK せず has=False（履歴なし）として扱い、件数を数えてログに出す（黙らない）。D1 は履歴を入力にしない。
 未来の turn・同じ invocation の重複・同じ turn の二重登録は記録の不整合なので引き続き BLOCK する。
 
 - 記録は request の完了（COMPLETE）後にだけ登録する（呼出側 `request_flow.RequestFlow.complete` が行う）。
@@ -104,7 +104,7 @@ class TurnRecord:
 
 @dataclass(frozen=True)
 class LookupResult:
-    """会話の照合結果。found が偽のとき turns は空で、D1H には has=False（履歴なし）を渡す。
+    """会話の照合結果。found が偽のとき turns は空で、履歴なし（has=False）として扱う。
 
     - matched_record: 履歴の鎖が欠けて found=False でも、一致記録の累積観測は独立に利用できる。
     - invocation_index: 当該 turn の会話内の番号（一致した記録の次。一致なしは 0）。
@@ -185,7 +185,7 @@ class TurnStore:
         """cache があるのに累積で補えない prompt 観測を件数化する（BLOCK しない）。"""
         self.incomplete_prefill_lookups += 1
         logger.warning(
-            "request %s: cannot obtain observations for the whole prompt (%d cached tokens lack observations). D1H is decided from the observations obtained",
+            "request %s: cannot obtain observations for the whole prompt (%d cached tokens lack observations). PromptRouter-D1 is decided from the observations obtained",
             request_id,
             missing_tokens,
         )
@@ -193,4 +193,4 @@ class TurnStore:
     def _count_missing(self, reason: str) -> None:
         """欠落を1件数え、ログに出す（黙って has=False にしない）。"""
         self.missing_lookups += 1
-        logger.warning("past-turn record missing (%s). Using D1H with no history (has=False)", reason)
+        logger.warning("past-turn record missing (%s). Treating the request as having no history (has=False)", reason)
