@@ -19,13 +19,56 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
+
 from vtrino_engine.backends.base import Backend, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.errors import BlockError
 from vtrino_engine.model.pool import Phase, TwoPhasePool
+from vtrino_engine.p2t import LAYERS
 from vtrino_engine.routed.dynamic import Key
+from vtrino_engine.speculative import decide_round
 
 SPEC_TAP_LAYERS: tuple[int, ...] = (5, 15, 25, 35, 45)
+
+
+@dataclass(frozen=True)
+class SpecRound:
+    """投機の 1 round の結果。tokens は確定した token 列（草案の採用分＋bonus）、accepted は採用した草案の数。
+
+    logits は検証 forward の行（[B, V] の handle）、replayed は採用 k<B の再 forward の token 数（全採用・採用 0 は 0）、
+    installed は block 末に LRU へ入った読込みの件数。
+    """
+
+    tokens: tuple[int, ...]
+    accepted: int
+    logits: TensorHandle
+    replayed: int
+    installed: int
+    rejected_loads: tuple[Key, ...] = ()  # 不採用 token（位置 k 以降）の読込み。commit で LRU 先頭へ入る（検査用の観測）
+
+
+@dataclass(frozen=True)
+class _RoundCheckpoint:
+    """投機 round の巻戻し用の checkpoint（backend 状態・位置・観測・pool）。動的 cache の並びは持たない（block 中は変わらない）。"""
+
+    state: StateHandle
+    position: int
+    observed: int
+    pool: Any
+
+
+def _host_rows(logits: TensorHandle) -> Any:
+    """検証 forward の logits（CPU 参照の torch tensor）を FP64 の numpy [B, V] にする。採否の入力（CPU 参照だけ）。"""
+    to_float = getattr(logits, "double", None)
+    if not callable(to_float):
+        raise BlockError("BLOCK speculative decoding needs CPU reference logits (torch tensor)")
+    arr = np.asarray(to_float().detach().cpu().numpy(), dtype=np.float64)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2:
+        raise BlockError("BLOCK verify logits must be [positions, vocab]")
+    return arr
 
 
 @dataclass(frozen=True)
@@ -196,6 +239,107 @@ class Executor:
         self._verify_tokens = len(tokens)
         self._verify_positions = positions
         return StepResult(logits, taps, positions)
+
+    def speculate_round(self, anchor: int, *, drafts: tuple[int, ...], policy: Sampling, histories: list[tuple[int, ...]],
+                        rng: Any, draft_q: list[Any] | None = None) -> SpecRound:
+        """投機の 1 round: 検証 forward（[anchor]＋草案）→ 採否 → 巻戻し（採用 k<B）→ commit_verify(k)。
+
+        順序（依頼 E-F3）:
+        1. forward 境界の checkpoint（backend 状態・位置・観測・pool）を取る。動的 cache の並びも控える。
+        2. 検証 forward（`forward_verify`。読込みは予備へ、cache は変えない）。
+        3. 採否（`decide_round`。greedy は argmax、sampling は標準の speculative sampling）。
+        4. 採用 k<B: backend 状態・位置・観測・pool を checkpoint へ戻し、検証時の routing（BlockRoute）を固定して
+           採用分 k token だけを再 forward する（routing は再計算しない: 再計算で routing が変わると出力が変わる）。
+           全採用（k=B）なら再 forward は不要。
+        5. commit_verify(k)（LRU は採用 token の使用と読込みだけで反映。不採用の読込みは LRU 先頭）。
+
+        戻り SpecRound の tokens は確定した token 列（草案の採用分＋bonus）。logits は検証 forward の最後の位置の行。
+        """
+        if self.dynamic is None or not hasattr(self.dynamic, "begin_block"):
+            raise BlockError("BLOCK speculative round needs the block-capable dynamic cache (p2t_mode=dynamic)")
+        if len(drafts) + 1 > self.max_verify_block():
+            raise BlockError("BLOCK speculative round is larger than the verify block the cache was built for")
+        snap = self._round_checkpoint()
+        block = (anchor,) + tuple(drafts)
+        verify = self.forward_verify(block)
+        rows = _host_rows(verify.logits)  # 採否の入力（FP64 の numpy、[B, V]）。CPU 参照（torch）の経路だけ（MLX は E-G 以降）
+        routes = self._verify_routes()
+        decision = decide_round(rows, drafts, policy=policy, histories=histories, rng=rng, draft_q=draft_q)
+        k = decision.accepted + 1  # anchor は必ず採用（草案の採用 accepted 個と合わせて accepted+1 個の入力）
+        # 不採用 token（位置 k 以降）の読込み: commit で LRU の先頭へ入る（学習側と同じ規則）。検査・観測に返す。
+        rejected = tuple(sorted({(layer, e) for layer, route in routes.items() for j in range(k, len(block)) for e in route.token_loads[j]}))
+        replayed = 0
+        if k < len(block):
+            self._restore_round(snap)
+            if k > 0:
+                self._replay_fixed(block[:k], routes)
+                replayed = k
+        installed = self.commit_verify(k)
+        return SpecRound(tokens=decision.tokens, accepted=decision.accepted, logits=verify.logits,
+                         replayed=replayed, installed=installed, rejected_loads=rejected)
+
+    def max_verify_block(self) -> int:
+        """動的 cache が受けられる検証 block の最大 token 数（予備の物理 slot から決まる。(token_cap+48)×B の B）。"""
+        reserve = int(getattr(self.dynamic.resident, "reserve_slots", 0))
+        per_token = int(self.dynamic.policy.token_cap) + LAYERS
+        return reserve // per_token if per_token > 0 else 0
+
+    def _round_checkpoint(self) -> _RoundCheckpoint:
+        """投機 round の巻戻し用 checkpoint（backend 状態・位置・観測・pool。動的 cache の並びは控えるだけ）。"""
+        return _RoundCheckpoint(self.backend.snapshot(self.state), self.position, self.observed_tokens, self.pool.snapshot())
+
+    def _restore_round(self, snap: _RoundCheckpoint) -> None:
+        """backend 状態・位置・観測・pool だけを戻す。動的 cache（予備を含む）は触らない（検証 block は開いたまま）。"""
+        self.backend.restore(self.state, snap.state)
+        self.position, self.observed_tokens = snap.position, snap.observed
+        self.pool.restore(snap.pool)
+
+    def _verify_routes(self) -> dict[int, Any]:
+        """直前の検証 block の層ごとの routing（BlockRoute）。再 forward の固定 routing に使う。"""
+        return dict(self.dynamic.block_layers())
+
+    def _replay_fixed(self, tokens: tuple[int, ...], routes: dict[int, Any]) -> None:
+        """採用分の token を、検証時の routing を固定して 1 位置ずつ再 forward する（cache は変えない・読込みはしない）。
+
+        `forward` の decode 分岐（検証 block を開く）を通さない専用の経路。KV・GDN・QSA の状態は checkpoint から進め直す。
+        P2T の観測は呼出側（request_flow）が採用分だけ数える。
+        """
+        for j, token in enumerate(tokens):
+            self._forward_fixed((token,), routes, j)
+
+    def _forward_fixed(self, tokens: tuple[int, ...], routes: dict[int, Any], j: int) -> None:
+        """固定 routing の 1 token 再 forward（検証 block の routing を層ごとに固定して流す。cache・読込みは変えない）。
+
+        手順は `_layer`・`_verify_layer` と同じ。routing だけが検証時の `BlockRoute` の位置 j（ids・weights）になる。
+        戻りの logits は捨てる（投機の採否は検証 forward の行で決める）。位置・観測は `commit_verify` が採用分だけ進める。
+        """
+        b, cfg, w = self.backend, self.cfg, self.weights
+        positions = (self.position + j,)
+        self.pool.begin("decode")
+        self._phase = "decode"
+        h = b.hc_expand(b.embedding(tokens, w["embed.weight"]), cfg)
+        for layer in range(cfg.layers):
+            p = f"layers.{layer}."
+            if layer in cfg.ple_layers:
+                h = b.ple(h, tokens, w, self.state, layer, cfg)
+            mixed_a, inj_a = b.hc_mix(h, w, cfg, p + "attn_hc.")
+            if cfg.is_qsa(layer):
+                q, k, v, gate = b.qsa_project(mixed_a, w, layer, positions, cfg)
+                b.kv_append(self.state, layer, k, v, k_scale=self.kv_scale[layer])
+                selection = b.qsa_index(mixed_a, w, self.state, layer, positions, cfg)
+                core = b.qsa_attention(q, gate, selection, self.state, layer, positions, cfg)
+                attn = b.linear(core, w, p + "self_attn.o_proj.weight")
+            else:
+                attn = b.gdn(mixed_a, w, self.state, layer, cfg)
+            h = b.hc_combine(h, attn, inj_a, cfg)
+            mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
+            routed_block = routes[layer]
+            route = Route(ids=routed_block.ids[j:j + 1], weights=routed_block.weights[j:j + 1])
+            routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
+            shared = b.shared_expert(mixed_m, w, p + "mlp.")
+            moe = b.add(routed, shared)
+            h = b.hc_combine(h, moe, inj_m, cfg)
+        del h  # 戻りの hidden は捨てる（投機の採否は検証 forward の行で決める）
 
     def commit_verify(self, accepted: int) -> int:
         """検証 block の反映（先頭 accepted 個の token を採用）。採用分だけ位置・観測を進め、LRU を block 末に反映する。

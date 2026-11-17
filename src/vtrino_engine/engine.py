@@ -44,6 +44,7 @@ from vtrino_engine.p2t.request_flow import RequestFlow
 from vtrino_engine.p2t.turn_store import TurnStore
 from vtrino_engine.routed.dynamic import DynamicLayer, DynamicResident
 from vtrino_engine.routed.dynamic_types import DynamicPolicy
+from vtrino_engine.speculative import SpeculativeConfig
 
 EOS_TOKENS: tuple[int, ...] = (248044, 248046)
 IM_END = 248046
@@ -65,6 +66,7 @@ class EngineConfig:
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     history_pool: str = "c"  # KV の無い会話の prefill の pool（決定 2026-11-11、既定 c）
+    speculative: SpeculativeConfig | None = None  # 投機的デコード（明示指定のみ。既定は None＝投機なし。F4 で既定化）
 
     @property
     def reserve_slots(self) -> int:
@@ -72,7 +74,10 @@ class EngineConfig:
         return (self.dynamic_policy.token_cap + LAYERS) * self.max_verify_block
 
     def __post_init__(self) -> None:
-        """上限と方式を検査する（正の整数・出力 ≤ 合計・方式の語彙）。黙って縮めない。"""
+        """上限と方式を検査する（正の整数・出力 ≤ 合計・方式の語彙）。黙って縮めない。
+
+        投機は動的 cache の検証 block を使う。投機の block 長で予備の物理 slot を決める（max_verify_block を上書きする）。
+        """
         _check_history_pool(self.history_pool)
         if self.p2t_mode not in ("dynamic", "fixed"):
             raise BlockError("BLOCK p2t_mode must be dynamic or fixed")
@@ -86,6 +91,16 @@ class EngineConfig:
                 raise BlockError(f"BLOCK {name} must be a positive integer")
         if self.max_output_tokens > self.max_total_tokens:
             raise BlockError("BLOCK max_output_tokens must be ≤ max_total_tokens")
+        if self.speculative is not None:
+            if not isinstance(self.speculative, SpeculativeConfig):
+                raise BlockError("BLOCK speculative must be a SpeculativeConfig or None")
+            if self.p2t_mode != "dynamic":
+                raise BlockError("BLOCK speculative decoding needs p2t_mode=dynamic (the verify block is a dynamic-cache block)")
+            if self.speculative.block > 1 and self.max_verify_block < self.speculative.block:
+                # 投機の block 長に予備の物理 slot を合わせる（黙って小さくしない: 明示の max_verify_block と矛盾するなら BLOCK）。
+                if self.max_verify_block != 1:
+                    raise BlockError("BLOCK max_verify_block must equal the speculative block size when both are set")
+                object.__setattr__(self, "max_verify_block", self.speculative.block)
 
 
 @dataclass(frozen=True)

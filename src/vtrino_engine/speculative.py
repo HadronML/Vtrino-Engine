@@ -1,0 +1,224 @@
+"""投機的デコード（DFlash2）の採否・分布の変換・観測（numpy のみ・torch 非依存）。
+
+採否の式（1 round の草案 d_1..d_{B-1}、検証 block の位置 i の target の分布 p_i、草案の分布 q_i）:
+
+- greedy（temperature 0）: 位置 i の target の argmax が d_{i+1} と一致する限り採用する。最初の不一致の位置では
+  target の argmax を 1 つ採用して止める（bonus）。全部一致なら最後の位置の argmax を bonus にする。確定数は 1〜B。
+  乱数は使わない。
+- sampling（標準の speculative sampling）: 位置 i で u ~ U[0,1) を引き、u < min(1, p_i(d)/q_i(d)) なら d を採用する。
+  棄却したら残差 r = max(0, p_i - q_i) / Σ max(0, p_i - q_i) から 1 token を引いて止める。全部採用なら最後の位置の p から
+  bonus を引く。この手順で採用 token の分布は p に一致する（証明: 採用 d の確率 q(d)·min(1,p/q) と残差の和が p(x)）。
+  草案は greedy walk の決定的な値なので、q_i は草案位置の点質量（δ）を既定にする。一般の q は `draft_q` で与えられる。
+
+分布 p・q の変換は backend の sample と同じ規則を両方に掛ける（順序は backend と同じ）:
+  繰返し（repetition: 出現済みの logit を正なら割り、負なら掛ける）→ presence/frequency の減算 → temperature
+  （0 なら penalty 後の argmax の one-hot）→ top-k（降順・同点は ID 昇順）→ min-p（最大確率の比）→ top-p → 正規化。
+  草案 q も同じ規則（点質量の場合は変換後も点質量のまま）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+import numpy as np
+
+from vtrino_engine.backends.base import Sampling
+from vtrino_engine.errors import BlockError
+
+SPEC_BLOCKS: tuple[int, ...] = (1, 4, 8)
+
+
+@dataclass(frozen=True)
+class SpeculativeConfig:
+    """投機的デコードの設定。block は検証 block の token 数（1 は草案 0 個＝既存の decode と同じ経路）。
+
+    既定は None（投機なし）。F4 で既定化するまで、明示指定の経路だけで使う。
+    """
+
+    block: int = 8
+
+    def __post_init__(self) -> None:
+        """block は drafter が対応する値だけ受ける（黙って丸めない）。"""
+        if type(self.block) is not int or self.block not in SPEC_BLOCKS:
+            raise BlockError(f"BLOCK speculative block must be one of {SPEC_BLOCKS}")
+
+
+class DraftSource(Protocol):
+    """草案の出し手（drafter）。core は torch を持たないため、実装は backend 側（reference 等）が与える。
+
+    draft は、確定済みの末尾の tap（`window` 行まで）と anchor を受け、B-1 個の草案 token を返す。
+    """
+
+    def draft(self, anchor: int, block: int) -> tuple[int, ...]:
+        """anchor の後ろに続く草案 block-1 個。確定済み文脈は実装が保持する（tap の窓）。"""
+        ...
+
+
+@dataclass(frozen=True)
+class RoundDecision:
+    """1 round の採否。tokens は確定する token 列（草案の採用分 ＋ bonus）、accepted は採用した草案の数。"""
+
+    accepted: int
+    tokens: tuple[int, ...]
+
+
+def _check_dist(q: np.ndarray, vocab: int) -> None:
+    """草案の分布の検査（有限・非負・総和 1・語彙長）。外れは BLOCK。"""
+    if q.shape != (vocab,) or not np.all(np.isfinite(q)) or np.any(q < 0) or abs(float(q.sum()) - 1.0) > 1e-9:
+        raise BlockError("BLOCK draft distribution must be a finite non-negative vector summing to 1")
+
+
+def target_distribution(logits: Any, policy: Sampling, history: tuple[int, ...]) -> np.ndarray:
+    """1 位置の logits から、backend の sample と同じ変換を掛けた分布（FP64・総和 1）を返す。
+
+    temperature 0 は penalty 後の argmax（同点は ID の小さい方）の one-hot。
+    """
+    a = np.asarray(logits, np.float64).copy()
+    vocab = a.shape[0]
+    if a.ndim != 1 or vocab < 1:
+        raise BlockError("BLOCK distribution needs a 1-D logits row")
+    if policy.temperature < 0 or not 0 < policy.top_p <= 1 or not 0 <= policy.min_p <= 1 or policy.repetition <= 0:
+        raise BlockError("BLOCK invalid sampling policy")
+    if type(policy.top_k) is not int or policy.top_k < 0:
+        raise BlockError("BLOCK top_k must be an integer ≥ 0")
+    if any(type(t) is not int or not 0 <= t < vocab for t in history):
+        raise BlockError("BLOCK history token ID out of range")
+    counts = np.bincount(np.asarray(history, np.int64), minlength=vocab).astype(np.float64) if history else np.zeros(vocab)
+    seen = counts > 0
+    penal = np.where(a > 0, a / policy.repetition, a * policy.repetition)
+    a = np.where(seen, penal, a)
+    a = a - policy.presence * seen - policy.frequency * counts
+    if policy.temperature == 0:
+        dist = np.zeros(vocab)
+        dist[int(np.flatnonzero(a == a.max())[0])] = 1.0
+        return dist
+    a = a / policy.temperature
+    order = np.argsort(-a, kind="stable")
+    if policy.top_k:
+        order = order[: policy.top_k]
+    shifted = a[order] - a[order].max()
+    probs = np.exp(shifted)
+    probs = probs / probs.sum()
+    keep = probs >= probs[0] * policy.min_p
+    order, probs = order[keep], probs[keep]
+    cum = np.cumsum(probs)
+    keep_top_p = (cum - probs) < policy.top_p
+    order, probs = order[keep_top_p], probs[keep_top_p]
+    probs = probs / probs.sum()
+    dist = np.zeros(vocab)
+    dist[order] = probs
+    return dist
+
+
+def sample_dense(dist: np.ndarray, uniform: float) -> int:
+    """分布から、注入された一様乱数 uniform で 1 token を引く（backend の sample と同じ順序・同じ区間の規則）。"""
+    if not 0.0 <= uniform < 1.0:
+        raise BlockError("BLOCK uniform must be in [0, 1)")
+    order = np.argsort(-dist, kind="stable")
+    cum = np.cumsum(dist[order])
+    positive = int(np.count_nonzero(dist))
+    index = int(np.searchsorted(cum, uniform, side="right"))
+    return int(order[min(index, positive - 1)])
+
+
+def decide_round(rows: Any, drafts: tuple[int, ...], *, policy: Sampling, histories: list[tuple[int, ...]], rng: Any,
+                 draft_q: list[np.ndarray] | None = None) -> RoundDecision:
+    """1 round の採否（上の式）。rows は検証 block の logits（B 行、行 i は草案 d_{i+1} の予測）、drafts は B-1 個。
+
+    histories[i] は行 i の penalty の履歴（確定済み＋草案の先頭 i 個）。rng は `random()` を持つ（sampling だけが使う）。
+    draft_q は草案位置ごとの分布（None なら点質量）。greedy は乱数を引かない。
+    """
+    n = len(rows)
+    if n != len(drafts) + 1 or len(histories) != n:
+        raise BlockError("BLOCK verify rows must be one more than the drafts, with one history per row")
+    if any(type(t) is not int for t in drafts):
+        raise BlockError("BLOCK draft tokens must be integers")
+    vocab = len(rows[0])
+    if policy.temperature == 0:
+        tokens: list[int] = []
+        for i, d in enumerate(drafts):
+            top = int(np.argmax(target_distribution(rows[i], policy, histories[i])))
+            if top != d:
+                tokens.append(top)
+                return RoundDecision(accepted=i, tokens=tuple(tokens))
+            tokens.append(d)
+        tokens.append(int(np.argmax(target_distribution(rows[n - 1], policy, histories[n - 1]))))
+        return RoundDecision(accepted=len(drafts), tokens=tuple(tokens))
+    tokens = []
+    for i, d in enumerate(drafts):
+        p = target_distribution(rows[i], policy, histories[i])
+        if draft_q is None:
+            q = np.zeros(vocab)
+            q[d] = 1.0
+        else:
+            q = np.asarray(draft_q[i], np.float64)
+            _check_dist(q, vocab)
+        if q[d] <= 0.0:
+            raise BlockError("BLOCK draft token has zero proposal probability")
+        alpha = min(1.0, float(p[d] / q[d]))
+        if float(rng.random()) < alpha:
+            tokens.append(d)
+            continue
+        residual = np.maximum(p - q, 0.0)
+        mass = float(residual.sum())
+        if mass <= 0.0:
+            raise BlockError("BLOCK residual distribution is empty (p equals q on a rejected draft)")
+        tokens.append(sample_dense(residual / mass, float(rng.random())))
+        return RoundDecision(accepted=i, tokens=tuple(tokens))
+    bonus = target_distribution(rows[n - 1], policy, histories[n - 1])
+    tokens.append(sample_dense(bonus, float(rng.random())))
+    return RoundDecision(accepted=len(drafts), tokens=tuple(tokens))
+
+
+@dataclass
+class SpecStats:
+    """1 request の投機の観測（x_vtrino に出す材料）。round ごとに積み、document で要約する。"""
+
+    block: int
+    emitted: list[int] = field(default_factory=list)
+    accepted_drafts: list[int] = field(default_factory=list)
+    replayed: list[int] = field(default_factory=list)
+    installed: list[int] = field(default_factory=list)
+    reserve_peak: list[int] = field(default_factory=list)
+
+    def record_round(self, *, emitted: int, accepted_drafts: int, replayed: int, installed: int, reserve_peak: int) -> None:
+        """1 検証 step の結果。emitted は確定 token 数、replayed は再 forward した token 数（0 なら再計算なし）。"""
+        self.emitted.append(emitted)
+        self.accepted_drafts.append(accepted_drafts)
+        self.replayed.append(replayed)
+        self.installed.append(installed)
+        self.reserve_peak.append(reserve_peak)
+
+    def document(self) -> dict[str, Any]:
+        """要約。空の request でも全項目を返す（既定値 0）。"""
+        steps = len(self.emitted)
+        hist: dict[str, int] = {}
+        for e in self.emitted:
+            hist[str(e)] = hist.get(str(e), 0) + 1
+        loads = self.installed
+        return {
+            "block": self.block,
+            "verify_steps": steps,
+            "emitted_histogram": hist,
+            "emitted_per_step_mean": (sum(self.emitted) / steps) if steps else 0.0,
+            "drafts_total": (self.block - 1) * steps,
+            "accepted_drafts_total": sum(self.accepted_drafts),
+            "replays": sum(1 for r in self.replayed if r > 0),
+            "replayed_tokens": sum(self.replayed),
+            "loads_per_block_max": max(loads) if loads else 0,
+            "loads_per_block_mean": (sum(loads) / steps) if steps else 0.0,
+            "reserve_slots_max": max(self.reserve_peak) if self.reserve_peak else 0,
+        }
+
+
+__all__ = [
+    "SPEC_BLOCKS",
+    "DraftSource",
+    "RoundDecision",
+    "SpecStats",
+    "SpeculativeConfig",
+    "decide_round",
+    "sample_dense",
+    "target_distribution",
+]
