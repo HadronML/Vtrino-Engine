@@ -1,0 +1,374 @@
+"""DFlash2 drafter の reference 実行器（torch CPU）。学習側の式を素朴に写す。
+
+出典（式・dtype・丸めは学習側と同じ。Apache-2.0 の DFlash2 / SGLang 由来の式を、学習側の torch 実装から移植）:
+- Vtrino-V1-Flash `src/vtrino/train/gb2_dflash2_backbone.py`（RMSNorm・RoPE・block 注意マスク・GroupedConv・
+  Attention・MLP・DecoderLayer・DFlash2Backbone）
+- Vtrino-V1-Flash `src/vtrino/train/gb2_dflash2_measure.py`（grouped_conv・selector_scores・greedy_path）
+- Vtrino-V1-Flash `src/vtrino/train/gb2_dflash2_run.py`（hc_mean・stack_context・draft_block）
+
+入力の作り方（Engine の executor の既存 taps を読むだけで、target の計算は変えない）:
+- 文脈は層 5/15/25/35/45 の HC 平均（BF16）を連結して fc → hidden_norm。文脈は `taps[: anchor+1]`（anchor 自身を含む）。
+- block 入力は [anchor, mask×(B-1)]（B は 4 か 8）。位置は文脈 0..ctx-1、block は ctx..ctx+B-1。
+- 草案は位置 1..B-1 の hidden から target lm_head の top-K 候補を出し、candidate selector の greedy walk で決める。
+  単純な argmax ではない。
+
+core には置かない（torch を使うため。`tests/test_package.py` の境界）。F2 の多 token 検証 forward の入力にも同じ hidden を使う。
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+BLOCK_CHOICES: tuple[int, ...] = (4, 8)
+
+
+@dataclass(frozen=True)
+class DrafterShape:
+    """drafter の形状（学習側 BackboneShape と同じ項目）。toy でも実寸法でも同じ検査を通す。"""
+
+    hidden: int
+    layers: int
+    heads: int
+    kv_heads: int
+    head_dim: int
+    intermediate: int
+    layer_ids: tuple[int, ...]
+    vocab: int
+    mask_id: int
+    rank: int
+    top_k: int
+    group: int
+    taps: int
+    window: int
+    rope_theta: float
+    eps: float
+
+    def __post_init__(self) -> None:
+        """形状の前提を検査する（外れたら BLOCK）。学習側 check_config の数値制約に相当する。"""
+        if self.heads % self.kv_heads or self.head_dim % 2 or self.head_dim < 2:
+            raise ValueError("BLOCK drafter head geometry (heads % kv_heads, even head_dim)")
+        if self.hidden % self.group or self.taps != 2 or self.window < 2 or self.top_k < 1 or self.rank < 1:
+            raise ValueError("BLOCK drafter conv/window/selector geometry")
+        if len(self.layer_ids) != self.layers:
+            raise ValueError("BLOCK drafter layer_ids must match layer count")
+
+    @property
+    def context_features(self) -> int:
+        """target の tap 数 × hidden（文脈の fc 入力幅）。"""
+        return len(self.layer_ids) * self.hidden
+
+    def tensor_shapes(self) -> dict[str, tuple[int, ...]]:
+        """学習側 checkpoint と同じ名前・形状の表（backbone. を外した名前）。"""
+        h, groups = self.hidden, self.hidden // self.group
+        q_out, kv_out = self.heads * self.head_dim, self.kv_heads * self.head_dim
+        shapes: dict[str, tuple[int, ...]] = {
+            "fc.weight": (h, self.context_features),
+            "hidden_norm.weight": (h,),
+            "norm.weight": (h,),
+            "candidate_selector.hidden_projection.weight": (self.rank, h),
+            "candidate_selector.predecessor_codebook": (self.vocab, self.rank),
+            "candidate_selector.successor_codebook": (self.vocab, self.rank),
+        }
+        for i in range(self.layers):
+            p = f"layers.{i}."
+            shapes.update({
+                p + "input_layernorm.weight": (h,),
+                p + "post_attention_layernorm.weight": (h,),
+                p + "self_attn.q_proj.weight": (q_out, h),
+                p + "self_attn.k_proj.weight": (kv_out, h),
+                p + "self_attn.v_proj.weight": (kv_out, h),
+                p + "self_attn.o_proj.weight": (h, q_out),
+                p + "self_attn.q_norm.weight": (self.head_dim,),
+                p + "self_attn.k_norm.weight": (self.head_dim,),
+                p + "mlp.gate_proj.weight": (self.intermediate, h),
+                p + "mlp.up_proj.weight": (self.intermediate, h),
+                p + "mlp.down_proj.weight": (h, self.intermediate),
+            })
+            for conv in ("attention_conv", "mlp_conv"):
+                shapes[p + conv + ".base_kernel"] = (2, self.taps, h)
+                shapes[p + conv + ".kernel_projection.weight"] = (2 * self.taps * groups, h)
+        return shapes
+
+
+@dataclass(frozen=True)
+class DrafterWeights:
+    """checkpoint 名の重み表。名前と形状が 1 対 1 でなければ BLOCK する（欠落・余剰・形状違い・dtype 違い）。"""
+
+    tensors: Mapping[str, Tensor]
+
+    @classmethod
+    def from_tensors(cls, shape: DrafterShape, tensors: Mapping[str, Tensor]) -> DrafterWeights:
+        """検査して作る。float32 の重みだけを受理する（学習側 toy と同じ dtype）。"""
+        expected = shape.tensor_shapes()
+        missing = sorted(set(expected) - set(tensors))
+        extra = sorted(set(tensors) - set(expected))
+        if missing or extra:
+            raise ValueError(f"BLOCK drafter tensor names missing={missing[:3]} extra={extra[:3]}")
+        for name, want in expected.items():
+            value = tensors[name]
+            if tuple(value.shape) != want:
+                raise ValueError(f"BLOCK drafter tensor shape {name}={tuple(value.shape)} expected {want}")
+            if value.dtype != torch.float32:
+                raise ValueError(f"BLOCK drafter tensor dtype {name}={value.dtype} expected float32")
+        return cls(dict(tensors))
+
+    def __getitem__(self, name: str) -> Tensor:
+        return self.tensors[name]
+
+
+@dataclass(frozen=True)
+class DraftResult:
+    """1 block の草案。hidden は位置 1..B-1 の最終層 hidden（A21 の DraftHead の入力、F1 では返すだけ）。"""
+
+    draft_tokens: tuple[int, ...]
+    candidate_ids: Tensor
+    path_indices: tuple[int, ...]
+    logits: Tensor
+    hidden: Tensor
+
+
+def hc_mean(hidden: Tensor, *, streams: int = 4, hidden_size: int = 2560) -> Tensor:
+    """[N, streams*H] → [N, H]。学習側 reshape(N, streams, H).mean(dim=1) と同じ式（stream 主順）。"""
+    if hidden.ndim != 2 or hidden.shape[1] != streams * hidden_size:
+        raise ValueError("BLOCK HC hidden must be [N, streams*H] before the stream mean")
+    return hidden.reshape(hidden.shape[0], streams, hidden_size).mean(dim=1)
+
+
+def block_input_ids(anchor_id: int, mask_id: int, block: int) -> tuple[int, ...]:
+    """block 入力 [anchor, mask×(B-1)]。B は学習側の計測値 4 か 8 だけ。"""
+    if block not in BLOCK_CHOICES:
+        raise ValueError("BLOCK drafter block must be 4 or 8")
+    return (anchor_id,) + (mask_id,) * (block - 1)
+
+
+def _rms(x: Tensor, weight: Tensor, eps: float) -> Tensor:
+    """RMSNorm（float32 で正規化し、weight を掛けて元の dtype へ戻す）。学習側 RMSNorm と同じ。"""
+    x32 = x.float()
+    out = x32 * torch.rsqrt(x32.pow(2).mean(-1, keepdim=True) + eps)
+    return (out * weight.float()).to(x.dtype)
+
+
+def _rope_cos_sin(positions: Tensor, head_dim: int, theta: float) -> tuple[Tensor, Tensor]:
+    """neox 形式の cos/sin（学習側 rope_cos_sin と同じ）。"""
+    half = head_dim // 2
+    inv = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32, device=positions.device) / half))
+    angles = positions.float()[:, None] * inv[None, :]
+    emb = torch.cat([angles, angles], dim=-1)
+    return emb.cos(), emb.sin()
+
+
+def _apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+    """x [N, heads, head_dim] に neox RoPE（float32 計算・dtype 復元）。"""
+    half = x.shape[-1] // 2
+    x32 = x.float()
+    rotated = torch.cat([-x32[..., half:], x32[..., :half]], dim=-1)
+    return (x32 * cos[:, None, :] + rotated * sin[:, None, :]).to(x.dtype)
+
+
+def _block_mask(n: int, block: int, window: int, ctx: int, device: torch.device) -> Tensor:
+    """query の可視マスク（True が可視）。block 内は双方向。文脈は block 先頭より前の直近 (window-1) 位置だけ。"""
+    q = torch.arange(n, device=device)
+    k = torch.arange(ctx + n, device=device)
+    block_of_q = q // block
+    block_of_k = (k - ctx) // block
+    in_block = (k[None, :] >= ctx) & (block_of_k[None, :] == block_of_q[:, None])
+    block_start = ctx + block_of_q * block
+    lo = block_start[:, None] - (window - 1)
+    in_ctx = (k[None, :] < ctx) & (k[None, :] >= lo)
+    return in_block | in_ctx
+
+
+def _grouped_conv(hidden: Tensor, delta: Tensor, base: Tensor, block: int, groups: int, group: int, taps: int) -> Tensor:
+    """学習側 grouped_conv と同じ式。位置 i の tap t は同じ block 内の i−t だけを読む。"""
+    n, h = hidden.shape
+    if h != groups * group or delta.shape != (n, taps, groups) or base.shape != (taps, h):
+        raise ValueError("BLOCK grouped conv shape")
+    if n % block:
+        raise ValueError("BLOCK grouped conv length must be a multiple of block")
+    blocks = hidden.reshape(n, groups, group)
+    coefficients = base.view(1, taps, groups, group) + delta.unsqueeze(-1)
+    out: Tensor = coefficients[:, 0] * blocks
+    position = torch.arange(n, device=hidden.device) % block
+    for tap in range(1, taps):
+        shifted = F.pad(blocks[:-tap], (0, 0, 0, 0, tap, 0))
+        shifted = torch.where((position >= tap).view(-1, 1, 1), shifted, torch.zeros((), dtype=shifted.dtype, device=shifted.device))
+        out = out + coefficients[:, tap] * shifted
+    return out.reshape(n, h)
+
+
+def project_context(weights: DrafterWeights, shape: DrafterShape, taps: Mapping[int, Tensor], *, anchor_pos: int) -> Tensor:
+    """target の tap（層ごとの HC 平均 [N, H]）を文脈 [anchor_pos+1, H] にする（anchor 自身を含む）。
+
+    学習側 stack_context（層順連結）→ fc → hidden_norm。anchor より後ろの行は読まない。
+    """
+    if sorted(taps) != sorted(shape.layer_ids):
+        raise ValueError("BLOCK drafter context needs exactly the configured tap layers")
+    rows = [taps[k] for k in shape.layer_ids]
+    n = rows[0].shape[0]
+    if not 0 <= anchor_pos < n:
+        raise ValueError("BLOCK drafter anchor position outside the tap rows")
+    for r in rows:
+        if r.ndim != 2 or r.shape != (n, shape.hidden):
+            raise ValueError("BLOCK drafter tap shape must be [N, H]")
+    # 学習側 fixture と同じ順: tap（BF16）→ float32 へ上げる → 層順に連結 → fc。
+    stacked = torch.cat([r[: anchor_pos + 1].float() for r in rows], dim=1)
+    if stacked.shape[1] != shape.context_features:
+        raise ValueError("BLOCK drafter context feature dim")
+    fc = F.linear(stacked, weights["fc.weight"])
+    return _rms(fc, weights["hidden_norm.weight"], shape.eps)
+
+
+def _attention(shape: DrafterShape, weights: DrafterWeights, layer: int, x: Tensor, ctx_kv: tuple[Tensor, Tensor],
+               positions: Tensor, ctx: int, block: int) -> Tensor:
+    """self_attn（block の query・文脈＋block の key/value）。学習側 Attention・DecoderLayer._attend と同じ順。"""
+    p = f"layers.{layer}.self_attn."
+    n = x.shape[0]
+    q = F.linear(x, weights[p + "q_proj.weight"]).reshape(n, shape.heads, shape.head_dim)
+    q = _rms(q, weights[p + "q_norm.weight"], shape.eps)
+    cos, sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta)
+    q = _apply_rope(q, cos, sin)
+    k_blk = _rms(F.linear(x, weights[p + "k_proj.weight"]).reshape(n, shape.kv_heads, shape.head_dim), weights[p + "k_norm.weight"], shape.eps)
+    k_blk = _apply_rope(k_blk, cos, sin)
+    v_blk = F.linear(x, weights[p + "v_proj.weight"]).reshape(n, shape.kv_heads, shape.head_dim)
+    k = torch.cat([ctx_kv[0], k_blk], dim=0)
+    v = torch.cat([ctx_kv[1], v_blk], dim=0)
+    rep = shape.heads // shape.kv_heads
+    k = k.repeat_interleave(rep, dim=1).float()
+    v = v.repeat_interleave(rep, dim=1).float()
+    mask = _block_mask(n, block, shape.window, ctx, x.device)
+    scores = torch.einsum("qhd,khd->hqk", q.float(), k) / math.sqrt(shape.head_dim)
+    scores = scores.masked_fill(~mask[None], float("-inf"))
+    out = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v)
+    return F.linear(out.reshape(n, shape.heads * shape.head_dim).to(x.dtype), weights[p + "o_proj.weight"])
+
+
+def _context_kv(shape: DrafterShape, weights: DrafterWeights, layer: int, context: Tensor, positions: Tensor) -> tuple[Tensor, Tensor]:
+    """文脈の K/V（層ごと。学習側 Attention.kv と同じ: k_proj → k_norm → RoPE、v_proj）。"""
+    p = f"layers.{layer}.self_attn."
+    k = _rms(F.linear(context, weights[p + "k_proj.weight"]).reshape(-1, shape.kv_heads, shape.head_dim), weights[p + "k_norm.weight"], shape.eps)
+    v = F.linear(context, weights[p + "v_proj.weight"]).reshape(-1, shape.kv_heads, shape.head_dim)
+    cos, sin = _rope_cos_sin(positions, shape.head_dim, shape.rope_theta)
+    return _apply_rope(k, cos, sin), v
+
+
+def _mlp(weights: DrafterWeights, layer: int, x: Tensor) -> Tensor:
+    """SwiGLU（gate/up/down、bias なし）。"""
+    p = f"layers.{layer}.mlp."
+    return F.linear(F.silu(F.linear(x, weights[p + "gate_proj.weight"])) * F.linear(x, weights[p + "up_proj.weight"]), weights[p + "down_proj.weight"])
+
+
+def _conv(shape: DrafterShape, weights: DrafterWeights, layer: int, name: str, x: Tensor, block: int) -> tuple[Tensor, Tensor]:
+    """GroupedConv.prepare（係数の前半で畳み込み、後半の係数を返す）。"""
+    p = f"layers.{layer}.{name}."
+    groups = shape.hidden // shape.group
+    coef = F.linear(x, weights[p + "kernel_projection.weight"]).reshape(*x.shape[:-1], 2, shape.taps, groups)
+    base = weights[p + "base_kernel"]
+    return _grouped_conv(x, coef[..., 0, :, :], base[0], block, groups, shape.group, shape.taps), coef[..., 1, :, :]
+
+
+def _conv_finish(shape: DrafterShape, weights: DrafterWeights, layer: int, name: str, x: Tensor, coef: Tensor, block: int) -> Tensor:
+    """GroupedConv.finish（後半の基底で畳み込む）。"""
+    base = weights[f"layers.{layer}.{name}.base_kernel"]
+    groups = shape.hidden // shape.group
+    return _grouped_conv(x, coef, base[1], block, groups, shape.group, shape.taps)
+
+
+def _decoder_layer(shape: DrafterShape, weights: DrafterWeights, layer: int, positions: Tensor, x: Tensor,
+                   ctx_kv: tuple[Tensor, Tensor], ctx: int, block: int, residual: Tensor | None) -> tuple[Tensor, Tensor]:
+    """1 層。学習側 DecoderLayer.forward の残差融合の順序をそのまま書く。"""
+    p = f"layers.{layer}."
+    if residual is None:
+        residual = x
+        x = _rms(x, weights[p + "input_layernorm.weight"], shape.eps)
+    else:
+        residual = x + residual
+        x = _rms(residual, weights[p + "input_layernorm.weight"], shape.eps)
+    conv, coef = _conv(shape, weights, layer, "attention_conv", x, block)
+    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block)
+    attn = _conv_finish(shape, weights, layer, "attention_conv", attn_out, coef, block)
+    residual = attn + residual
+    x = _rms(residual, weights[p + "post_attention_layernorm.weight"], shape.eps)
+    conv_m, coef_m = _conv(shape, weights, layer, "mlp_conv", x, block)
+    mlp = _mlp(weights, layer, conv_m)
+    return _conv_finish(shape, weights, layer, "mlp_conv", mlp, coef_m, block), residual
+
+
+def backbone_forward(shape: DrafterShape, weights: DrafterWeights, block_embeds: Tensor, context: Tensor,
+                     positions: Tensor) -> Tensor:
+    """backbone の forward。block_embeds [B, H]、context [ctx, H]（project_context 済み）、positions [ctx+B]。戻り [B, H]。"""
+    ctx, block = context.shape[0], block_embeds.shape[0]
+    if block not in BLOCK_CHOICES or positions.shape != (ctx + block,):
+        raise ValueError("BLOCK drafter block size (4 or 8) / positions must cover context and block")
+    x = block_embeds
+    residual: Tensor | None = None
+    for layer in range(shape.layers):
+        ctx_kv = _context_kv(shape, weights, layer, context, positions[:ctx])
+        x, residual = _decoder_layer(shape, weights, layer, positions, x, ctx_kv, ctx, block, residual)
+    total = x + residual if residual is not None else x
+    return _rms(total, weights["norm.weight"], shape.eps)
+
+
+def greedy_path(scores: Tensor) -> Tensor:
+    """greedy walk（学習側 greedy_path と同じ）。スロット0 は p=0 行の argmax、以後は前スロットで選んだ候補の行の argmax。
+    形 [B,E,K,K] → [B,E]（候補位置）。
+    """
+    b, e, _k, _ = scores.shape
+    first = scores[:, 0, 0].argmax(dim=-1)
+    path = [first]
+    current = first
+    for slot in range(1, e):
+        row = scores[torch.arange(b, device=scores.device), slot, current]
+        current = row.argmax(dim=-1)
+        path.append(current)
+    return torch.stack(path, dim=1)
+
+
+def _selector_scores(anchor: Tensor, cand: Tensor, unary: Tensor, hidden: Tensor, pred_table: Tensor, succ_table: Tensor) -> Tensor:
+    """score[b,e,p,c] = unary[b,e,c] + <pred_table[pred[b,e,p]] ⊙ hidden[b,e], succ_table[cand[b,e,c]]>（学習側と同じ）。"""
+    b, _e, k = cand.shape
+    pred_ids = torch.cat([anchor[:, None, None].expand(b, 1, k), cand[:, :-1]], dim=1)
+    predecessors = pred_table[pred_ids]
+    successors = succ_table[cand]
+    interaction = torch.einsum("bepr,becr->bepc", predecessors * hidden[:, :, None], successors)
+    return unary[:, :, None, :] + interaction
+
+
+def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor, anchor_id: int, embed: Tensor,
+                lm_head: Tensor, block: int, context_start: int = 0) -> DraftResult:
+    """1 block の草案（学習側 draft_block と同じ式）。
+
+    位置 1..B-1 の hidden から lm_head の top-K 候補を出し、candidate selector の greedy walk で草案を決める。
+    embed・lm_head は BF16 のまま掛ける（学習側と同じ）。context_start は文脈先頭の絶対位置（窓の切出しに使う）。
+    """
+    if block not in BLOCK_CHOICES:
+        raise ValueError("BLOCK drafter block must be 4 or 8")
+    if type(context_start) is not int or context_start < 0:
+        raise ValueError("BLOCK drafter context_start must be a non-negative int")
+    if not 0 <= anchor_id < shape.vocab:
+        raise ValueError("BLOCK drafter anchor id outside vocabulary")
+    device = context.device
+    ids = torch.tensor(block_input_ids(anchor_id, shape.mask_id, block), dtype=torch.long, device=device)
+    block_embeds = embed[ids].to(torch.float32)
+    ctx = context.shape[0]
+    positions = torch.arange(context_start, context_start + ctx + block, dtype=torch.long, device=device)
+    hidden = backbone_forward(shape, weights, block_embeds, context, positions)
+    pred_hidden = hidden[1:]
+    rank_hidden = F.linear(pred_hidden, weights["candidate_selector.hidden_projection.weight"])
+    logits = (pred_hidden.to(lm_head.dtype) @ lm_head.T).float()
+    unary, cand = torch.topk(logits, shape.top_k, dim=-1)
+    scores = _selector_scores(torch.tensor([anchor_id], device=device), cand[None], unary[None], rank_hidden[None],
+                              weights["candidate_selector.predecessor_codebook"].float(),
+                              weights["candidate_selector.successor_codebook"].float())
+    idx = greedy_path(scores)[0]
+    tokens = tuple(cand.gather(1, idx[:, None])[:, 0].tolist())
+    return DraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(idx.tolist()), logits=logits, hidden=pred_hidden)
+
+
+__all__ = ["BLOCK_CHOICES", "DraftResult", "DrafterShape", "DrafterWeights", "backbone_forward", "block_input_ids",
+           "draft_block", "greedy_path", "hc_mean", "project_context"]

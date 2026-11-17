@@ -1,0 +1,132 @@
+{
+  "blocks": [
+    4,
+    8
+  ],
+  "cases": [
+    {
+      "anchor_id": 7,
+      "ctx": 12,
+      "name": "c0"
+    },
+    {
+      "anchor_id": 11,
+      "ctx": 5,
+      "name": "c1"
+    }
+  ],
+  "dtypes": {
+    "embed": "bf16",
+    "lm_head": "bf16",
+    "output_hidden": "fp32",
+    "output_logits": "fp32",
+    "taps": "bf16",
+    "weights": "fp32"
+  },
+  "results": {
+    "c0-b4": {
+      "argmax_top1": [
+        12,
+        9,
+        9
+      ],
+      "draft": [
+        12,
+        9,
+        9
+      ],
+      "walk_differs_from_argmax": false
+    },
+    "c0-b8": {
+      "argmax_top1": [
+        12,
+        4,
+        9,
+        11,
+        4,
+        4,
+        4
+      ],
+      "draft": [
+        9,
+        4,
+        9,
+        4,
+        4,
+        4,
+        4
+      ],
+      "walk_differs_from_argmax": true
+    },
+    "c1-b4": {
+      "argmax_top1": [
+        9,
+        4,
+        4
+      ],
+      "draft": [
+        4,
+        4,
+        4
+      ],
+      "walk_differs_from_argmax": true
+    },
+    "c1-b8": {
+      "argmax_top1": [
+        9,
+        11,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "draft": [
+        9,
+        11,
+        4,
+        4,
+        4,
+        19,
+        4
+      ],
+      "walk_differs_from_argmax": true
+    }
+  },
+  "schema": "vtrino.engine.dflash2-drafter-toy.v1",
+  "seed": 20261117,
+  "shape": {
+    "eps": 1e-06,
+    "group": 16,
+    "head_dim": 8,
+    "heads": 4,
+    "hidden": 32,
+    "intermediate": 48,
+    "kv_heads": 2,
+    "layer_ids": [
+      5,
+      15,
+      25,
+      35,
+      45
+    ],
+    "layers": 5,
+    "mask_id": 3,
+    "rank": 4,
+    "rope_theta": 10000.0,
+    "streams": 4,
+    "taps": 2,
+    "top_k": 3,
+    "vocab": 20,
+    "window": 3
+  },
+  "source": "Vtrino-V1-Flash src/vtrino/train/gb2_dflash2_run.py draft_block（+ backbone・measure の式）",
+  "tolerance": {
+    "candidates": "exact",
+    "draft_tokens": "exact",
+    "hidden_max_abs": 1e-05,
+    "logits_max_abs": 1e-05,
+    "path": "exact"
+  },
+  "torch": "2.13.0"
+}
