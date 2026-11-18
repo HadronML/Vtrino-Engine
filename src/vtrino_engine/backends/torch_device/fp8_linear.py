@@ -129,7 +129,7 @@ def _w8a16_kernel() -> Any:
             w = codes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
             s = tl.load(scale_ptr + (rn[None, :] // 128) * scale_stride + (k0 // 128), mask=rn[None, :] < N, other=1.0).to(tl.float32)
             wb = (w * s).to(tl.bfloat16).to(tl.float32)
-            acc += tl.dot(xa.to(tl.float32), wb)
+            acc += tl.dot(xa.to(tl.float32), wb, input_precision="ieee")
         tl.store(out_ptr + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=(rm[:, None] < M) & (rn[None, :] < N))
 
     _KERNEL_CACHE["w8a16"] = _kernel

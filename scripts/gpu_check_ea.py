@@ -1074,12 +1074,59 @@ def stage_routed_speed(device: str) -> None:
         note="交互測定（現行 → 融合）。CPU 混雑の影響を見るため、同じ時間帯に取る。帯域の下限は 272 GB/s（4060）")
 
 
+def _counting_wrapper(original: Any, calls: dict[str, int]) -> Any:
+    """元の関数を必ず呼ぶ wrapper（呼出し回数を calls["n"] に数える）。ループ変数を閉じ込めない（E-H4b）。"""
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        """元の関数を呼び、呼出し回数を 1 つ増やす。"""
+        calls["n"] += 1
+        return original(*args, **kwargs)
+
+    return counting
+
+
+def stage_fused_e2e(device: str) -> None:
+    """融合（E-H4b）の end-to-end: 実寸法の縮小配布（`--root`）で、reference・device（融合 off）・device（融合 on）の greedy token 列を比べる。
+
+    融合 on の時に `fused_routed_cuda` が実際に呼ばれた回数も出す（経路が使われたことの確認）。
+    融合は CUDA のみ（TorchDeviceBackend が CPU の on を BLOCK する）。配布は `--root` で固定パスを指定する。
+    """
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    msgs = [{"role": "user", "content": "hi"}]
+    ref = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None, p2t_budget_slots=44))
+    a = ref.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="e2e-ref")
+    results: dict[str, Any] = {"reference": list(a.generated)}
+    for label, fused in (("device_off", False), ("device_fused", True)):
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), fused_routed=fused)
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
+        calls = {"n": 0}
+        from vtrino_engine.backends.torch_device import backend as backend_mod
+
+        original = backend_mod.fused_routed_cuda
+        try:
+            backend_mod.fused_routed_cuda = _counting_wrapper(original, calls)  # type: ignore[assignment]
+            b = eng.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id=f"e2e-{label}")
+        finally:
+            backend_mod.fused_routed_cuda = original  # type: ignore[assignment]
+        results[label] = {"tokens": list(b.generated), "tokens_equal_reference": list(b.generated) == list(a.generated),
+                          "fused_calls": calls["n"]}
+    out("fused_e2e", device=device, root=str(root), sha=sha, results=results,
+        note="縮小配布（層 4・expert 12・語彙 8192、寸法は実寸法の hidden 2560・intermediate 640）。実重みは未使用。")
+
+
 STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "overlap_time": stage_overlap_time,
           "dense_parity": stage_dense_parity, "dense_speed": stage_dense_speed, "sync_count": stage_sync_count,
           "decode_time": stage_decode_time, "layer_parity": stage_layer_parity, "decode_profile": stage_decode_profile,
           "decode_layers": stage_decode_layers, "finite_cost": stage_finite_cost, "finite_share": stage_finite_share,
           "pinned_bw": stage_pinned_bw, "w4a16": stage_w4a16, "wait": stage_wait, "toks": stage_toks, "vram": stage_vram,
-          "slot_compare": stage_slot_compare, "routed_parity": stage_routed_parity, "routed_speed": stage_routed_speed}
+          "slot_compare": stage_slot_compare, "routed_parity": stage_routed_parity, "routed_speed": stage_routed_speed,
+          "fused_e2e": stage_fused_e2e}
 
 
 def main(argv: list[str]) -> int:

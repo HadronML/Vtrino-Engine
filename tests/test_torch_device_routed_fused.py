@@ -253,14 +253,14 @@ def test_cuda_fused_routed_matches_the_reference_within_the_tolerance() -> None:
     if not torch.cuda.is_available():
         pytest.skip("CUDA が無い（Mac は skip。host の 4060 で実行）")
     gen = torch.Generator().manual_seed(11)
-    dev = torch.device("cuda")
+    dev = torch.device("cuda:0")
     pool, tokens = 12, 8
     experts = {e: _expert(gen, H, I) for e in range(pool)}
     x = (torch.randn((tokens, H), generator=gen) * 0.3).to(BF).to(dev)
     ids, rw = _route(gen, tokens, pool)
     ids, rw = ids.to(dev), rw.to(dev)
     gpu_experts = {e: {k: v.to(dev) for k, v in ex.items()} for e, ex in experts.items()}
-    ref = ReferenceBackend("cuda").routed_moe(x, Route(ids, rw), gpu_experts, {e: e for e in gpu_experts})
+    ref = ReferenceBackend(dev).routed_moe(x, Route(ids, rw), gpu_experts, {e: e for e in gpu_experts})
     layout = layout_sequential(hidden=H, inter=I)
     plan = plan_routed(ids.tolist())
     rows = torch.stack([pack_expert_bytes(experts[e], layout) for e in plan.experts]).to(dev)
@@ -269,3 +269,37 @@ def test_cuda_fused_routed_matches_the_reference_within_the_tolerance() -> None:
     got = work.combine(rw)
     rel = float((got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-30))
     assert rel < 1e-2
+
+
+@pytest.mark.cuda
+def test_cuda_triton_kernel_matches_the_reference_within_the_tolerance() -> None:
+    """融合 kernel（fused_routed_cuda、Triton）と参照の差（host の 4060 で実行。Mac は skip）。
+
+    許容は段の床に合わせる: 相対 L2 <= 1e-3、かつ 1 格子以内の割合 >= 99.9%（H2・H4b と同じ考え方）。
+    M=1 は参照と bit 一致（ieee の FP32 積和）。
+    """
+    from vtrino_engine.backends.torch_device.fused_routed_triton import fused_routed_cuda, global_table
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA が無い（Mac は skip。host の 4060 で実行）")
+    gen = torch.Generator().manual_seed(11)
+    dev = torch.device("cuda:0")
+    pool, tokens = 12, 8
+    experts = {e: _expert(gen, H, I) for e in range(pool)}
+    x = (torch.randn((tokens, H), generator=gen) * 0.3).to(BF).to(dev)
+    ids, rw = _route(gen, tokens, pool)
+    ids, rw = ids.to(dev), rw.to(dev)
+    gpu_experts = {e: {k: v.to(dev) for k, v in ex.items()} for e, ex in experts.items()}
+    ref = ReferenceBackend(dev).routed_moe(x, Route(ids, rw), gpu_experts, {e: e for e in gpu_experts})
+    layout = layout_sequential(hidden=H, inter=I)
+    plan = plan_routed(ids.tolist())
+    rows = torch.stack([pack_expert_bytes(experts[e], layout) for e in plan.experts]).to(dev)
+    globs = global_table([(float(experts[e]["gate.global"]), float(experts[e]["up.global"]), float(experts[e]["down.global"]))
+                          for e in plan.experts], dev)
+    got = fused_routed_cuda(x, plan, layout, rows, globs, rw)
+    rel = float((got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-30))
+    d = (got.float() - ref.float()).abs()
+    ulp = torch.pow(2.0, torch.floor(torch.log2(ref.float().abs().clamp_min(1e-38))) - 7.0)
+    within = float((d <= ulp).float().mean())
+    assert rel <= 1e-3
+    assert within >= 0.999
