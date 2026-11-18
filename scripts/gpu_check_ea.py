@@ -24,7 +24,7 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor
@@ -515,8 +515,152 @@ def _sync_warn_total(device: str, eng: Any, msgs: list[dict[str, str]], greedy: 
         note="warn モードの件数（同期の総数の目安。検出できない同期がある旨は torch の警告文どおり）")
 
 
+def _decode_time_once(eng: Any, msgs: list[dict[str, str]], greedy: Any, device: str, rid: str, *, max_tokens: int) -> float:
+    """generate（max_tokens 個）の時間（秒）。GPU は計測の前後で同期する。"""
+    sync(device)
+    t0 = time.perf_counter()
+    eng.generate(msgs, sampling=greedy, max_tokens=max_tokens, stop=(), request_id=rid)
+    sync(device)
+    return time.perf_counter() - t0
+
+
+def stage_decode_time(device: str) -> None:
+    """decode 1 token の実時間（中央値）と、その内訳（Engine の作成・初回・generate）。toy 配布の値（実寸法の decode は別段）。
+
+    1 token の値は「2 token 生成の時間」と「1 token 生成の時間」の差で取る（prefill を外す）。
+    Engine の作成は計測の外に出し、内訳を別に出す（作成・初回が支配的だと decode の値が読めないため）。
+    """
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    msgs = [{"role": "user", "content": "hi"}]
+    # 1 会話 1 Engine（同じ会話の再利用は P2T の prompt を空にする）。token 数 1 と 8 の生成時間の差を、
+    # 追加の 7 token 分の decode の時間とする（初回の確保・JIT は両方に入り、差からは消える）。
+    samples: dict[int, list[float]] = {1: [], 8: []}
+    created: list[float] = []
+    for n in (1, 8):
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+        t0 = time.perf_counter()
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
+        created.append(time.perf_counter() - t0)
+        samples[n].append(_decode_time_once(eng, msgs, greedy, device, f"dt-{n}", max_tokens=n))
+    out(
+        "decode_time", device=device, toy=True, engine_create_seconds=created[0],
+        generate_1tok_seconds=samples[1][0], generate_8tok_seconds=samples[8][0],
+        decode_per_token_upper_bound=(samples[8][0] - samples[1][0]) / 7,
+        note="toy 配布（寸法は縮小）。1 会話 1 Engine の 1 回ずつ。(8 tok − 1 tok)/7 は初回の確保を含まない上の目安（1 回だけ・ばらつき未評価）",
+    )
+
+
+def stage_layer_parity(device: str) -> None:
+    """層ごとの parity（E-H2b）。参照の実 run の層入力を device の同じ式へ 1 層ずつ流し、判定を出す。
+
+    判定は 2δ の基準: 上位 10 の入れ替わりは、10 位と 11 位の余裕が各 logit の揺れの 2 倍以下の行で起きうる。
+    行ごとに「top10 が変わった行は余裕 ≤ 2×max|Δlogit| か」を数え、説明できない変化（式の差の疑い）を出す。
+    参照の実 run と device の実 run の対応は、forward の順と層順で取る（前層の差は持ち込むが、局所も併記する）。
+    """
+    from vtrino_engine import engine as engine_mod
+    from vtrino_engine.backends.base import Route, Sampling
+    from vtrino_engine.backends.reference.ops import ReferenceBackend
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    ref = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None))
+    dev = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None),
+                                   backend=TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1)))
+    msgs = [{"role": "user", "content": "hi"}]
+    rec_r: list[tuple[int, Any]] = []
+    rec_d: list[tuple[int, Any]] = []
+    rec_x: list[tuple[int, Any, Any, dict[int, dict[str, Any]]]] = []  # 参照の routed 入力・route・使った expert の bytes
+    rec_out: list[Any] = []  # 参照の routed の出力（局所 routed の比較元）
+    orig_observe = engine_mod._Observed.observe
+    orig_routed = ref.backend.routed_moe
+
+    def routed_rec(x: Any, route: Any, experts: Any, expert_map: Any) -> Any:
+        """参照の routed の入力・route・使う expert・出力を記録する（値は変えない）。expert は呼出し時に取る（動的 cache は後から引けない）。"""
+        out_ref = orig_routed(x, route, experts, expert_map)
+        xv, rv = cast(Any, x), cast(Any, route)
+        used_ids = sorted({int(v) for v in rv.ids.reshape(-1).tolist()})
+        used = {e: {k: cast(Any, t).detach().clone() for k, t in experts[e].items()} for e in used_ids}
+        rec_x.append((int(experts.layer), xv.detach().clone(), Route(rv.ids.detach().clone(), rv.weights.detach().clone()), used))
+        rec_out.append(cast(Any, out_ref).detach().float().cpu())
+        return out_ref
+
+    def make(store: list[tuple[int, Any]]) -> Any:
+        def wrapped(self_: Any, layer: int, logits: Any) -> None:
+            """mask 前の logits を読取りのみで記録してから、元の observe を必ず呼ぶ。"""
+            store.append((layer, logits.detach().float().cpu()))
+            orig_observe(self_, layer, logits)
+        return wrapped
+
+    try:
+        ref.backend.routed_moe = routed_rec  # type: ignore[method-assign]
+        engine_mod._Observed.observe = make(rec_r)  # type: ignore[method-assign]
+        ref.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="lp-ref")
+        ref.backend.routed_moe = orig_routed  # type: ignore[method-assign]
+        engine_mod._Observed.observe = make(rec_d)  # type: ignore[method-assign]
+        dev.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="lp-dev")
+    finally:
+        ref.backend.routed_moe = orig_routed  # type: ignore[method-assign]
+        engine_mod._Observed.observe = orig_observe  # type: ignore[method-assign]
+
+    # 局所: 参照の入力 x・route を device の同じ式へ 1 層ずつ流し、router（gate）と routed を比べる
+    db = cast(TorchDeviceBackend, dev.backend)
+    local_top_changed = 0
+    local_unexplained = 0
+    local_routed_max = 0.0
+    local_router_max = 0.0
+    for idx, ((layer_r, logits_r), (layer_x, x, route, used)) in enumerate(zip(rec_r, rec_x, strict=True)):
+        assert layer_r == layer_x
+        x_d = x.to(db.device)
+        gate = db.linear(x_d, dev.weights, f"layers.{layer_r}.mlp.gate.weight").float().cpu()
+        local_router_max = max(local_router_max, float((gate.double() - logits_r.double()).abs().max()))
+        cls = _classify_2delta(logits_r, gate)
+        local_top_changed += cls["changed"]
+        local_unexplained += cls["unexplained"]
+        # routed: 参照の route が使った expert の bytes を device へ送り、参照の routed 式（ReferenceBackend）を device で流す
+        experts_here = {e: {k: t.to(db.device) for k, t in v.items()} for e, v in used.items()}
+        route_d = Route(ids=route.ids.to(db.device), weights=route.weights.to(db.device))
+        out_d = ReferenceBackend.routed_moe(cast(ReferenceBackend, db), x_d, route_d, experts_here,
+                                            {e: e for e in used}).float().cpu()
+        out_r = rec_out[idx]
+        local_routed_max = max(local_routed_max, float((out_r.double() - out_d.double()).abs().max()))
+    # 実 run: forward・層順で対応させ、top10 の変化を 2δ の基準で分類する
+    actual = _classify_2delta(torch.cat([t for _, t in rec_r]), torch.cat([t for _, t in rec_d]))
+    out(
+        "layer_parity", device=device, layers_observed=len(rec_r),
+        local_router_max_abs=local_router_max, local_top10_changed=local_top_changed, local_unexplained=local_unexplained,
+        local_routed_max_abs=local_routed_max,
+        actual_run=actual,
+        rule="2δ: 余裕 ≤ 2×max|Δlogit| の行で top10 が変わりうる（片側の基準は ≤ max|Δlogit|）",
+    )
+
+
+def _classify_2delta(ref: Any, dev: Any) -> dict[str, Any]:
+    """行ごとの top10 の変化を 2δ の基準で分類する（説明できる・説明できない）。"""
+    a = ref.double().reshape(-1, ref.shape[-1])
+    b = dev.double().reshape(-1, dev.shape[-1])
+    top11 = torch.topk(a, 11, dim=-1).values
+    margin = top11[:, 9] - top11[:, 10]
+    delta = (a - b).abs().max(dim=-1).values
+    ta = torch.argsort(-a, dim=-1, stable=True)[:, :10].sort(dim=-1).values
+    tb = torch.argsort(-b, dim=-1, stable=True)[:, :10].sort(dim=-1).values
+    changed = (ta != tb).any(dim=-1)
+    unexplained = changed & (margin > 2 * delta)
+    return {"rows": int(a.shape[0]), "changed": int(changed.sum()), "unexplained": int(unexplained.sum()),
+            "max_abs_delta": float((a - b).abs().max()), "min_margin": float(margin.min())}
+
+
 STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "overlap_time": stage_overlap_time,
           "dense_parity": stage_dense_parity, "dense_speed": stage_dense_speed, "sync_count": stage_sync_count,
+          "decode_time": stage_decode_time, "layer_parity": stage_layer_parity,
           "pinned_bw": stage_pinned_bw, "w4a16": stage_w4a16, "wait": stage_wait, "toks": stage_toks, "vram": stage_vram,
           "slot_compare": stage_slot_compare}
 

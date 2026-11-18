@@ -86,6 +86,7 @@ class TorchDeviceBackend(ReferenceBackend):
         self.read_counts: dict[str, int] = {"device_slot_reads": 0, "host_staged_reads": 0, "cpu_host_reads": 0}
         self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
         self._fp8: dict[str, FP8Weight] = {}  # 読込み時に検査済みの FP8 重み（CUDA の W8A16 kernel が使う）
+        self._pinned_rows: Tensor | None = None  # host 行の pinned 常駐 buffer（同じ stream の copy は順に完了する前提で再利用する）
         if spec.kind == "cuda":
             # FP32 積和の定義を保つ（TF32 は仮数を削るため参照と違う数値になる）。
             torch.backends.cuda.matmul.allow_tf32 = False
@@ -150,8 +151,20 @@ class TorchDeviceBackend(ReferenceBackend):
     def host_rows(self, table: TensorHandle, ids: Tensor, name: str) -> Tensor:
         """host 常駐の表なら CPU で行を引いてから device へ送る（値は同じ）。device にある表は参照と同じ。"""
         if isinstance(table, Tensor) and table.device.type == "cpu" and self.device.type != "cpu":
-            return check_tensor(table, name, torch.device("cpu"))[ids.to("cpu")].to(self.device)
+            # ids が CPU なら同期は起きない（呼出側が CPU の ID を渡す）。引いた行は pinned の常駐 buffer へ詰め、非同期に送る（値は同じ）。
+            rows = check_tensor(table, name, torch.device("cpu"))[ids.to("cpu")]
+            staged = self._pinned_for(rows)
+            staged.copy_(rows)
+            return staged.to(self.device, non_blocking=True)
         return super().host_rows(table, ids, name)
+
+    def _pinned_for(self, rows: Tensor) -> Tensor:
+        """行の形に合う pinned の常駐 buffer を返す（形・dtype が同じなら再利用し、違えば作り直す）。"""
+        cached = self._pinned_rows
+        if cached is None or cached.shape != rows.shape or cached.dtype != rows.dtype:
+            cached = torch.empty(rows.shape, dtype=rows.dtype, pin_memory=True)
+            self._pinned_rows = cached
+        return cached
 
     def attach_residency(self, resident: ResidentPool | SourceDynamicResident, cpu_moe: NativeMoE | None = None) -> None:
         """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。

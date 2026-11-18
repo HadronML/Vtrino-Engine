@@ -500,9 +500,10 @@ class ReferenceBackend:
         n = len(h)
         if len(tokens) != n or any(type(t) is not int or not 0 <= t < cfg.vocab for t in tokens):
             raise ValueError("invalid PLE token")
-        ids: Tensor = ngram_rows(cfg, tokens, st, layer, self.device)
+        # 行 ID は CPU で作る（表は host 常駐なので、引く行 ID を device から読み戻さない）。global は device 上の 0 次元 tensor（float() の同期を避ける。値は同じ）。
+        ids: Tensor = ngram_rows(cfg, tokens, st, layer, torch.device("cpu"))
         table_rows = self.host_rows(weights[p + "table"], ids.reshape(-1), "ple table")
-        table_global = float(check_tensor(weights[p + "table.global"], "ple global", self.device).float())
+        table_global = check_tensor(weights[p + "table.global"], "ple global", self.device).float()
         emb = (e4m3_decode(table_rows) * table_global).reshape(n, -1)
         if emb.shape[1] != cfg.ple_dim:
             raise ValueError("PLE embedding width does not match ple_dim")
@@ -532,12 +533,28 @@ class ReferenceBackend:
 
     def observe(self, logits: TensorHandle) -> tuple[tuple[float, ...], ...]:
         """mask 前の logit の上位 10（同点は ID 昇順）だけを FP64 softmax して token ごとの質量にする。"""
+        return tuple(tuple(float(v) for v in row) for row in self.observe_mass(logits).tolist())
+
+    def observe_mass(self, logits: TensorHandle) -> Tensor:
+        """observe の質量を device 上の FP64 tensor [N,E] で返す（host へ取り出さない。forward の終わりに 1 回だけ取り出す用）。
+
+        式は `observe` と同じ（上位 10 だけの softmax）。値は同じで、同期だけが無い。
+        """
         a = check_tensor(logits, "observe", self.device).double()
         if a.ndim != 2 or a.shape[1] < 10:
             raise ValueError("observe requires [N,E] with E>=10")
         top = torch.argsort(-a, dim=-1, stable=True)[:, :10]
-        mass = torch.zeros_like(a).scatter(1, top, torch.softmax(a.gather(1, top), dim=-1))
-        return tuple(tuple(float(v) for v in row) for row in mass.tolist())
+        return torch.zeros_like(a).scatter(1, top, torch.softmax(a.gather(1, top), dim=-1))
+
+    def observe_stack_host(self, masses: list[Tensor]) -> list[tuple[tuple[float, ...], ...]]:
+        """層ごとの observe_mass を 1 回の取り出しで host の tuple にする（各層は observe の tuple と同じ形）。
+
+        stack して 1 回の `tolist` で取り出す（層ごとの同期を作らない）。値は observe の tuple 版と同じ。
+        """
+        if not masses:
+            return []
+        stacked = torch.stack(masses)  # [L, N, E]（device 上）
+        return [tuple(tuple(float(v) for v in row) for row in layer) for layer in stacked.tolist()]
 
     def route(self, logits: TensorHandle, allowed: tuple[int, ...]) -> Route:
         """許可集合の中から上位 10（同点は ID 昇順）を選び、その 10 個だけで softmax する。"""

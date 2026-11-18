@@ -131,6 +131,7 @@ class Executor:
     _phase: str = field(default="prefill", init=False)
     _verify_tokens: int = field(default=0, init=False)
     _verify_positions: tuple[int, ...] = field(default=(), init=False)
+    _pending_observe: list[tuple[int, Any, Any]] = field(default_factory=list, init=False)  # forward 中の mask 前観測（層順）
 
     def __post_init__(self) -> None:
         """設定の整合（層数・QSA の K scale・expert の所在）を先に検査する。"""
@@ -147,6 +148,40 @@ class Executor:
         """動的 cache の routing 用に logits を FP32 の torch tensor として渡す（backend の handle をそのまま使う）。"""
         return logits
 
+    def _defer_observe(self, layer: int, logits: TensorHandle) -> None:
+        """mask 前の logits を層順に溜める（forward の終わりに `_flush_observe` で 1 回だけ取り出す）。
+
+        observe の値（上位 10 の FP64 mass）と RequestFlow へ渡す順序（層順）は変えない。取り出しを forward の末尾へ移すだけ。
+        mass を読む処理は forward の途中に無い（pool.allowed は mass を読まず、decode の決定は forward 開始時）ため、
+        末尾の取り出しで routing は変わらない。backend が `observe_mass` を持たない（MLX など）時は即時のまま。
+        """
+        b = self.backend
+        observe_mass = getattr(b, "observe_mass", None)
+        if observe_mass is None:
+            self.pool.observe(layer, b.observe(logits))  # 即時（tuple を返す backend）。値と順序は従来どおり
+            if self.observer is not None:
+                self.observer(layer, logits)
+            return
+        self._pending_observe.append((layer, observe_mass(logits), logits))
+
+    def _flush_observe(self) -> None:
+        """溜めた観測を、forward の終わりに 1 回の取り出しで host へ移し、層順に pool と observer へ渡す。層の欠落・重複は BLOCK。
+
+        層ごとの mass をまとめて host へ移すのは backend（`observe_stack_host`）の仕事（executor は torch を読まない）。
+        """
+        pending, self._pending_observe = self._pending_observe, []
+        if not pending:
+            return
+        layers = [layer for layer, _, _ in pending]
+        if layers != sorted(layers) or len(set(layers)) != len(layers):
+            raise BlockError("BLOCK deferred observations must be unique and in layer order")
+        stack = getattr(self.backend, "observe_stack_host")  # noqa: B009  # deferred を作った backend（observe_mass を持つ）だけが通る
+        host = stack([mass for _, mass, _ in pending])  # forward の終わりの 1 回だけの取り出し
+        for (layer, _, logits), rows in zip(pending, host, strict=True):
+            self.pool.observe(layer, rows)
+            if self.observer is not None:
+                self.observer(layer, logits)
+
     def forward(self, tokens: tuple[int, ...], *, phase: Phase, last_only: bool = False) -> StepResult:
         """token 列を 1 forward する。phase は pool の選択だけに使い、計算手順は同一。
 
@@ -156,6 +191,7 @@ class Executor:
         """
         if not tokens:
             raise ValueError("empty token sequence is not executed")
+        self._pending_observe = []  # 前の forward が途中で抜けた時の観測を混ぜない
         if phase == "decode" and self.dynamic is not None and len(tokens) == 1 and hasattr(self.dynamic, "begin_block"):
             return self._decode_block_one(tokens, last_only=last_only)
         b, cfg = self.backend, self.cfg
@@ -174,6 +210,7 @@ class Executor:
         if last_only:
             final = b.rows(final, (len(tokens) - 1,))
         logits = b.linear(final, self.weights, "lm_head.weight")
+        self._flush_observe()  # forward の終わりに、溜めた mask 前観測を層順で 1 回取り出す（P2T の観測の順）
         self.position += len(tokens)
         self.observed_tokens += len(tokens)
         if self.dynamic is not None:
@@ -209,9 +246,7 @@ class Executor:
         h = b.hc_combine(h, attn, inj_a, cfg)
         mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
         logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
-        self.pool.observe(layer, b.observe(logits))  # mask 前の観測（許可集合の選択より前）
-        if self.observer is not None:
-            self.observer(layer, logits)  # P2T 記録用の mask 前 logits（同じ点・読取りのみ）
+        self._defer_observe(layer, logits)  # mask 前の観測は forward の終わりに層順で 1 回だけ取り出す（P2T の意味は同じ）
         if self.dynamic is not None:
             # 動的 cache（全部動的・LRU・閾値＋上限）。読込みは置き場が行い、Route を既存の routed_moe へ渡す。
             # overlap 方針では、読込みの完了を routed 計算の直前まで遅らせ、その間に shared expert の計算を重ねる。
@@ -255,6 +290,7 @@ class Executor:
         if last_only:
             final = b.rows(final, (len(tokens) - 1,))
         logits = b.linear(final, self.weights, "lm_head.weight")
+        self._flush_observe()  # 検証 forward の観測も forward の終わりに層順で取り出す（採用分の数え方は decode 側の accept_verify）
         self._verify_tokens = len(tokens)
         self._verify_positions = positions
         return StepResult(logits, taps, positions)
@@ -439,9 +475,7 @@ class Executor:
         h = b.hc_combine(h, attn, inj_a, cfg)
         mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
         logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
-        self.pool.observe(layer, b.observe(logits))
-        if self.observer is not None:
-            self.observer(layer, logits)
+        self._defer_observe(layer, logits)
         routed_block = self.dynamic.route_block_layer(layer, logits)
         self.dynamic.await_block_loads()  # 予備の発行を待つ（device slot の予備を計算に読む前に完了させる。decode の await と同じ順序）
         route = Route(ids=routed_block.ids, weights=routed_block.weights)
