@@ -60,13 +60,32 @@ def stage_env(device: str) -> None:
     out("env", **info)
 
 
+_TOY_ROOT: Path | None = None  # --root で指定された固定パス（段をまたいで再利用する）
+
+
 def _toy_root() -> tuple[Path, str]:
-    """toy 配布を作る（検査用の合成重み。実重みは読まない）。"""
+    """toy 配布を作る（検査用の合成重み。実重みは読まない）。
+
+    --root を指定した時は固定パスに 1 回だけ作り、以後の段は再利用する（作成が約 105 秒かかるため）。
+    manifest の SHA は配布の外（`<root>.sha256`）へ書く（配布の中へ余分なファイルを置かない）。
+    既にある配布を作り直すのは --rebuild-root を明示した時だけ。SHA の無い既存配布は BLOCK（黙って作り直さない）。
+    """
     from tests.test_reference_loader import _write_distribution
     from vtrino_engine.engine import toy_geometry
 
-    root = Path(tempfile.mkdtemp(prefix="ea-gpu-toy-")).resolve()  # repo の外（作業木を汚さない）
+    if _TOY_ROOT is None:
+        root = Path(tempfile.mkdtemp(prefix="ea-gpu-toy-")).resolve()  # repo の外（作業木を汚さない）
+        _, sha = _write_distribution(root, toy_geometry())
+        return root, sha
+    root = _TOY_ROOT
+    sidecar = root.parent / (root.name + ".sha256")
+    if sidecar.exists():
+        return root, sidecar.read_text(encoding="utf-8").strip()
+    if root.exists() and any(root.iterdir()):
+        raise RuntimeError(f"BLOCK toy root exists without its SHA sidecar: {root} (rebuild with --rebuild-root)")
+    root.mkdir(parents=True, exist_ok=True)
     _, sha = _write_distribution(root, toy_geometry())
+    sidecar.write_text(sha + "\n", encoding="utf-8")
     return root, sha
 
 
@@ -556,6 +575,248 @@ def stage_decode_time(device: str) -> None:
     )
 
 
+def stage_decode_profile(device: str) -> None:
+    """decode 1 token の定常（2 token 目以降）を torch.profiler で取り、時間の上位を出す（E-H2c）。
+
+    計測対象は `generate` 内の decode 1 回（`executor.forward((token,), phase="decode")`）だけ。
+    prefill と初回の確保・expert 読込みは含めない。実装は `executor.forward` を計測用に包むだけで、
+    値・呼出し順は変えない（包んだ後も元の関数の戻り値を返す）。
+    toy の expert は毎 token 読まれる寸法のため、読込みの時間は op 名で別に数える（`load` を含む op）。
+    計測は CPU と CUDA の両方、record_shapes なし。出力は上位 25 op（時間降順）と decode の wall。
+    """
+    from torch.profiler import ProfilerActivity, profile
+
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+    from vtrino_engine.model import executor as executor_mod
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    msgs = [{"role": "user", "content": "hi"}]
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
+    # 定常化: 4 token まで流して、初回の確保・expert 読込みを計測の外に出す。
+    eng.generate(msgs, sampling=greedy, max_tokens=4, stop=(), request_id="dp-warm")
+    # decode 1 回だけを囲む（decode の呼出しは 1 token の forward）。
+    real_forward = executor_mod.Executor.forward
+    spans: list[float] = []
+    profs: list[Any] = []
+    activities = [ProfilerActivity.CPU] + ([ProfilerActivity.CUDA] if device.startswith("cuda") else [])
+
+    def timed_forward(self: Any, tokens: tuple[int, ...], *, phase: Any, last_only: bool = False) -> Any:
+        """decode 1 token の forward だけを profile で囲む（値は変えない。他の呼出しは素通し）。"""
+        if phase == "decode" and len(tokens) == 1 and len(spans) < 2:
+            sync(device)
+            t0 = time.perf_counter()
+            with profile(activities=activities, record_shapes=False) as prof:
+                res = real_forward(self, tokens, phase=phase, last_only=last_only)
+                sync(device)
+            spans.append(time.perf_counter() - t0)
+            profs.append(prof)
+            return res
+        return real_forward(self, tokens, phase=phase, last_only=last_only)
+
+    executor_mod.Executor.forward = timed_forward  # type: ignore[method-assign]
+    try:
+        eng.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="dp-run")
+    finally:
+        executor_mod.Executor.forward = real_forward  # type: ignore[method-assign]
+    if not profs:
+        raise RuntimeError("BLOCK decode forward was not observed (profile did not run)")
+    prof = profs[-1]  # 定常（warm の後の 2 回目以降）の 1 token を出す
+    on_cuda = device.startswith("cuda")
+    # torch 2.13 の FunctionEventAvg は合計の属性として self_cpu_time_total・self_device_time_total を持つ（cuda_time_total は無い）。
+    key = "self_device_time_total" if on_cuda else "self_cpu_time_total"
+    top = sorted(prof.key_averages(), key=lambda r: float(getattr(r, key)), reverse=True)[:25]
+    table = [{"name": r.key, "count": int(r.count), "self_cpu_ms": round(r.self_cpu_time_total / 1000.0, 3),
+              "self_device_ms": round(float(getattr(r, "self_device_time_total", 0.0)) / 1000.0, 3)} for r in top]
+    total_cpu = sum(float(r.self_cpu_time_total) for r in prof.key_averages()) / 1000.0
+    total_dev = sum(float(getattr(r, "self_device_time_total", 0.0)) for r in prof.key_averages()) / 1000.0
+    out("decode_profile", device=device, toy=True, decode_forward_seconds=spans, sort_key=key,
+        profiled_self_cpu_ms=round(total_cpu, 3), profiled_self_device_ms=round(total_dev, 3), top=table)
+
+
+def stage_decode_layers(device: str) -> None:
+    """decode 1 token の時間を、層の演算（GDN・QSA・HC・routed・dynamic route・observe・有限検査）の名前ごとに集計する（E-H2c）。
+
+    executor と backend の呼出しを計測用に包むだけで、値・呼出し順は変えない（包みは戻り値をそのまま返す）。
+    各呼出しの wall を `time.perf_counter`（CUDA は前後で同期）で足し、名前ごとの合計と回数を出す。
+    同期の回数は `torch.cuda.set_sync_debug_mode` で数える（warn の件数は別段 sync_count が測る）。
+    """
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+    from vtrino_engine.model import executor as executor_mod
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    msgs = [{"role": "user", "content": "hi"}]
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
+    eng.generate(msgs, sampling=greedy, max_tokens=4, stop=(), request_id="dl-warm")  # 初回の確保・expert 読込みを外す
+
+    acc: dict[str, list[float]] = {}
+    armed = [False]
+
+    def wrap(obj: Any, attr: str, label: str) -> None:
+        """obj.attr を計測で包む（armed の時だけ時間を足す。戻り値は変えない）。"""
+        real = getattr(obj, attr)
+
+        def timed(*args: Any, **kwargs: Any) -> Any:
+            if not armed[0]:
+                return real(*args, **kwargs)
+            sync(device)
+            t0 = time.perf_counter()
+            res = real(*args, **kwargs)
+            sync(device)
+            acc.setdefault(label, []).append(time.perf_counter() - t0)
+            return res
+
+        setattr(obj, attr, timed)
+
+    b = eng.backend
+    for attr, label in (("gdn", "gdn"), ("qsa_project", "qsa_project"), ("qsa_index", "qsa_index"),
+                        ("qsa_attention", "qsa_attention"), ("kv_append", "kv_append"), ("hc_mix", "hc_mix"),
+                        ("hc_combine", "hc_combine"), ("routed_moe", "routed_moe"), ("shared_expert", "shared_expert"),
+                        ("observe_mass", "observe"), ("ple", "ple"), ("linear", "linear"), ("route", "route")):
+        wrap(b, attr, label)
+    # generate のたびに Executor が作られるため、作成を包んで dynamic の計測を付ける。
+    real_init = executor_mod.Executor.__init__
+
+    def init_wrapped(self: Any, *args: Any, **kwargs: Any) -> None:
+        """Executor の作成後に、dynamic cache の演算の時間を取る包みを付ける（値は変えない）。"""
+        real_init(self, *args, **kwargs)
+        dyn = getattr(self, "dynamic", None)
+        if dyn is not None and hasattr(dyn, "route_layer"):
+            wrap(dyn, "route_layer", "dynamic_route")
+        if dyn is not None and hasattr(dyn, "await_loads"):
+            wrap(dyn, "await_loads", "dynamic_await_loads")
+
+    executor_mod.Executor.__init__ = init_wrapped  # type: ignore[method-assign]
+    real_flush = executor_mod.Executor._flush_observe
+
+    def timed_flush(self: Any) -> Any:
+        """forward の終わりの観測の取り出し（層順の一括）の時間。"""
+        if not armed[0]:
+            return real_flush(self)
+        sync(device)
+        t0 = time.perf_counter()
+        res = real_flush(self)
+        sync(device)
+        acc.setdefault("observe_flush", []).append(time.perf_counter() - t0)
+        return res
+
+    executor_mod.Executor._flush_observe = timed_flush  # type: ignore[method-assign]
+    real_forward = executor_mod.Executor.forward
+    decode_walls: list[float] = []
+
+    def timed_forward(self: Any, tokens: tuple[int, ...], *, phase: Any, last_only: bool = False) -> Any:
+        """decode 1 token の forward の wall を取る（定常の 2 回目以降だけ armed にする）。"""
+        if phase == "decode" and len(tokens) == 1 and len(decode_walls) < 2:
+            armed[0] = len(decode_walls) == 1
+            sync(device)
+            t0 = time.perf_counter()
+            res = real_forward(self, tokens, phase=phase, last_only=last_only)
+            sync(device)
+            decode_walls.append(time.perf_counter() - t0)
+            armed[0] = False
+            return res
+        return real_forward(self, tokens, phase=phase, last_only=last_only)
+
+    executor_mod.Executor.forward = timed_forward  # type: ignore[method-assign]
+    try:
+        eng.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="dl-run")
+    finally:
+        executor_mod.Executor.forward = real_forward  # type: ignore[method-assign]
+        executor_mod.Executor._flush_observe = real_flush  # type: ignore[method-assign]
+        executor_mod.Executor.__init__ = real_init  # type: ignore[method-assign]
+    if len(decode_walls) < 2:
+        raise RuntimeError("BLOCK decode forward was not observed twice")
+    table = {k: {"calls": len(v), "total_ms": round(sum(v) * 1000.0, 3)} for k, v in acc.items()}
+    out("decode_layers", device=device, toy=True, decode_forward_seconds=decode_walls, by_label=table,
+        note="定常の 2 回目の decode のみ（1 回目は warm 後の初回。包みの計測は各呼出しを前後で同期するため、wall は包まない時より大きい）")
+
+
+def stage_finite_cost(device: str) -> None:
+    """device 上の有限検査 1 回（`bool(isfinite().all())`）の時間を、decode の典型の大きさで測る（E-H2c）。
+
+    decode 1 token に通る有限検査の回数（CPU の計数の概数）と掛けて、有限検査だけの時間の上限を出す。
+    同期（host への読出し）の 1 回ごとの待ちを含む。値は計算しない（検査の時間だけ）。
+    """
+    from vtrino_engine.backends.reference.state import check_tensor
+
+    dev = torch.device(device)
+    shapes = {"hidden_row": (1, 2560), "stream_row": (1, 4 * 2560), "logits_row": (1, 512), "proj": (1, 10240)}
+    res: dict[str, dict[str, float]] = {}
+    for label, shape in shapes.items():
+        x = torch.randn(shape, dtype=torch.bfloat16, device=dev)
+        for _ in range(20):
+            check_tensor(x, "warm", dev)
+        sync(device)
+        reps = 200
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            check_tensor(x, "probe", dev)
+        sync(device)
+        res[label] = {"per_call_us": round((time.perf_counter() - t0) / reps * 1e6, 2)}
+    out("finite_cost", device=device, per_shape=res,
+        note="check_tensor（有限検査込み）1 回の時間。同期（bool の読出し）を含む。CPU 混雑下の値（参考）")
+
+
+def stage_finite_share(device: str) -> None:
+    """decode 1 token の時間のうち、有限検査（check_tensor の isfinite）の時間の割合を測る（E-H2c の律速の切り分け）。
+
+    `check_tensor` を計測用に「有限検査を飛ばす版」へ一時的に差し替えて、同じ decode の時間を比べる。
+    差し替えは計測中だけで、値は変わる（検査を飛ばす）。割合の目安として使い、正本の意味は変えない。
+    """
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.reference import ops as ops_mod
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    msgs = [{"role": "user", "content": "hi"}]
+
+    def decode_wall(skip_finite: bool) -> float:
+        """1 会話 1 Engine で generate(max_tokens=2) の wall を取る（decode は 1 回を含む）。skip_finite で有限検査を飛ばす。
+
+        同じ会話の再利用は prompt を空にして BLOCK するため、会話ごとに Engine を作る。初回の確保も両条件に同じだけ入る。
+        """
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
+        real_ops = ops_mod.check_tensor
+        real_finite = backend._finite  # type: ignore[attr-defined]
+
+        def no_finite(value: Any, name: str, dev: Any = None) -> Any:
+            """有限検査だけ飛ばす（型・device の検査は残す）。"""
+            if not isinstance(value, torch.Tensor) or value.device != (torch.device("cpu") if dev is None else dev):
+                raise TypeError(f"{name}: tensor handle is required")
+            return value
+
+        if skip_finite:
+            ops_mod.check_tensor = no_finite  # type: ignore[assignment]
+            backend._finite = lambda x, name: no_finite(x, name, backend.device)  # type: ignore[method-assign,attr-defined]
+        try:
+            sync(device)
+            t0 = time.perf_counter()
+            eng.generate(msgs, sampling=greedy, max_tokens=2, stop=(), request_id="fs-run")
+            sync(device)
+            return time.perf_counter() - t0
+        finally:
+            ops_mod.check_tensor = real_ops  # type: ignore[assignment]
+            backend._finite = real_finite  # type: ignore[attr-defined]
+
+    base = [decode_wall(skip_finite=False) for _ in range(2)]
+    skipped = [decode_wall(skip_finite=True) for _ in range(2)]
+    out("finite_share", device=device, toy=True, with_finite_s=base, without_finite_s=skipped,
+        note="1 会話 1 Engine の generate(max_tokens=2) の wall（prefill と decode 1 回を含む）。有限検査を飛ばした版は値が変わるため、時間の割合の目安のみ")
+
+
 def stage_layer_parity(device: str) -> None:
     """層ごとの parity（E-H2b）。参照の実 run の層入力を device の同じ式へ 1 層ずつ流し、判定を出す。
 
@@ -660,22 +921,48 @@ def _classify_2delta(ref: Any, dev: Any) -> dict[str, Any]:
 
 STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "overlap_time": stage_overlap_time,
           "dense_parity": stage_dense_parity, "dense_speed": stage_dense_speed, "sync_count": stage_sync_count,
-          "decode_time": stage_decode_time, "layer_parity": stage_layer_parity,
+          "decode_time": stage_decode_time, "layer_parity": stage_layer_parity, "decode_profile": stage_decode_profile,
+          "decode_layers": stage_decode_layers, "finite_cost": stage_finite_cost, "finite_share": stage_finite_share,
           "pinned_bw": stage_pinned_bw, "w4a16": stage_w4a16, "wait": stage_wait, "toks": stage_toks, "vram": stage_vram,
           "slot_compare": stage_slot_compare}
 
 
 def main(argv: list[str]) -> int:
-    """段名と device を受けて実行する。未知の段名は BLOCK（黙って何もしない）。"""
-    if not argv or argv[0] not in STAGES:
+    """段名と device を受けて実行する。未知の段名は BLOCK（黙って何もしない）。
+
+    任意: `--root PATH`（toy 配布の固定パス。作ったら以後の段で再利用）、`--rebuild-root`（既存の配布を作り直す明示指定）。
+    """
+    global _TOY_ROOT
+    args = list(argv)
+    if "--root" in args:
+        i = args.index("--root")
+        if i + 1 >= len(args):
+            print("BLOCK --root needs a path", file=sys.stderr)
+            return 2
+        _TOY_ROOT = Path(args[i + 1]).resolve()
+        del args[i:i + 2]
+    if "--rebuild-root" in args:
+        args.remove("--rebuild-root")
+        if _TOY_ROOT is None:
+            print("BLOCK --rebuild-root needs --root", file=sys.stderr)
+            return 2
+        for p in (_TOY_ROOT, _TOY_ROOT.parent / (_TOY_ROOT.name + ".sha256")):
+            if p.is_dir():
+                import shutil
+
+                shutil.rmtree(p)
+            elif p.exists():
+                p.unlink()
+    if not args or args[0] not in STAGES:
         print(f"BLOCK stage must be one of {sorted(STAGES)}", file=sys.stderr)
         return 2
-    device = argv[1] if len(argv) > 1 else "cuda:0"
+    device = args[1] if len(args) > 1 else "cuda:0"
     if not device.startswith("cuda") and device != "cpu":
         print("BLOCK device must be cpu or cuda:N", file=sys.stderr)
         return 2
-    STAGES[argv[0]](device)
+    STAGES[args[0]](device)
     return 0
+
 
 
 if __name__ == "__main__":

@@ -164,6 +164,12 @@ class Executor:
             return
         self._pending_observe.append((layer, observe_mass(logits), logits))
 
+    def _flush_finite(self) -> None:
+        """backend が遅延した有限検査を持つ時だけ、forward の終わりに 1 回で判定する（CPU 参照は no-op）。"""
+        flush = getattr(self.backend, "finite_flush", None)
+        if flush is not None:
+            flush()
+
     def _flush_observe(self) -> None:
         """溜めた観測を、forward の終わりに 1 回の取り出しで host へ移し、層順に pool と observer へ渡す。層の欠落・重複は BLOCK。
 
@@ -211,6 +217,7 @@ class Executor:
             final = b.rows(final, (len(tokens) - 1,))
         logits = b.linear(final, self.weights, "lm_head.weight")
         self._flush_observe()  # forward の終わりに、溜めた mask 前観測を層順で 1 回取り出す（P2T の観測の順）
+        self._flush_finite()  # device 経路の有限検査を 1 回で判定する（CPU は no-op。非有限なら BLOCK）
         self.position += len(tokens)
         self.observed_tokens += len(tokens)
         if self.dynamic is not None:
@@ -291,6 +298,7 @@ class Executor:
             final = b.rows(final, (len(tokens) - 1,))
         logits = b.linear(final, self.weights, "lm_head.weight")
         self._flush_observe()  # 検証 forward の観測も forward の終わりに層順で取り出す（採用分の数え方は decode 側の accept_verify）
+        self._flush_finite()  # 検証 forward の有限検査も forward の終わりに 1 回で判定する
         self._verify_tokens = len(tokens)
         self._verify_positions = positions
         return StepResult(logits, taps, positions)

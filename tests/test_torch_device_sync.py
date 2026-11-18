@@ -70,3 +70,51 @@ def test_packed_linear_positive_global_is_checked_at_load_not_per_call() -> None
     assert ops.nvfp4_global_checked(torch.tensor(2.0)) is not None
     with pytest.raises(ValueError, match="positive"):
         ops.nvfp4_global_checked(torch.tensor(-1.0))
+
+
+def test_reference_check_tensor_still_rejects_nonfinite_immediately() -> None:
+    """CPU 参照の有限検査は従来どおり即時に拒否する（正本の意味を変えない）。"""
+    from vtrino_engine.backends.reference.state import check_tensor
+
+    bad = torch.tensor([1.0, float("nan")])
+    with pytest.raises(ValueError, match="non-finite"):
+        check_tensor(bad, "x")
+
+
+def test_device_finite_check_is_deferred_to_one_flush_and_names_the_site() -> None:
+    """device 経路の有限検査は計算中に同期せず、forward の終わりの 1 回の flush で BLOCK し、検査点の名前を出す。
+
+    CPU では device 経路の検査を `FiniteGuard` に積むだけの動きを確かめる（同期は GPU でしか起きないため、
+    同期の実数は host の sync_count 段が測る）。
+    """
+    from vtrino_engine.backends.reference.state import FiniteGuard
+
+    guard = FiniteGuard()
+    good = torch.tensor([1.0, 2.0])
+    assert guard.check(good, "ok-site") is good  # 積むだけ（値は同じ、例外は投げない）
+    guard.check(torch.tensor([1.0, float("inf")]), "bad-site")
+    with pytest.raises(BlockError, match="bad-site"):
+        guard.flush()
+    guard.flush()  # 1 回目の flush で状態を消す（次の forward に持ち越さない）
+
+
+def test_cpu_device_path_keeps_immediate_finite_rejection() -> None:
+    """TorchDeviceBackend が CPU の時は、有限検査を従来どおり即時に拒否する（遅延は CUDA の device 経路だけ）。"""
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+
+    backend = TorchDeviceBackend("cpu")
+    bad = torch.tensor([[1.0, float("nan")]], dtype=BF)
+    weights = {"w": torch.ones(2, 2, dtype=BF)}
+    with pytest.raises(ValueError, match="non-finite"):
+        backend.linear(bad, weights, "w")
+
+
+def test_reference_linear_keeps_immediate_finite_rejection() -> None:
+    """CPU 参照（ReferenceBackend）の線形は非有限を即時に拒否する（正本の意味は変えない）。"""
+    from vtrino_engine.backends.reference.ops import ReferenceBackend
+
+    backend = ReferenceBackend("cpu")
+    bad = torch.tensor([[1.0, float("nan")]], dtype=BF)
+    weights = {"w": torch.ones(2, 2, dtype=BF)}
+    with pytest.raises(ValueError, match="non-finite"):
+        backend.linear(bad, weights, "w")

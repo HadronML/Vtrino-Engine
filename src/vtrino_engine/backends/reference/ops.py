@@ -220,13 +220,20 @@ class ReferenceBackend:
 
     def linear(self, x: TensorHandle, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
         """BF16 重み、または E4M3 block128（scale は BF16）。FP8 は厳密 BF16 に復元できる時だけ受理する。"""
-        a = check_tensor(x, "linear input", self.device)
+        a = self._finite(x, "linear input")
         if a.dtype != BF or a.ndim != 2:
             raise ValueError("linear input must be BF16[N,I]")
         wf = dense_matrix(weights, name, self.device)
         if a.shape[1] != wf.shape[1]:
             raise ValueError("linear inner dimensions do not match")
         return bf(matmul_rows(a.float(), wf))
+
+    def _finite(self, x: TensorHandle, name: str) -> Tensor:
+        """有限検査の口。CPU 参照は即時に検査する（`check_tensor`）。device 経路の backend は遅延（FiniteGuard）へ差し替える。"""
+        return check_tensor(x, name, self.device)
+
+    def finite_flush(self) -> None:
+        """forward の終わりに、遅延した有限検査をまとめて判定する。CPU 参照は即時のため何もしない。"""
 
     def rows(self, x: TensorHandle, indices: tuple[int, ...]) -> Tensor:
         """指定行の取り出し。"""

@@ -23,7 +23,7 @@ from vtrino_engine.backends.cpu.native import NativeMoE
 from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.reference.ops import BF, ReferenceBackend, bf, packed_linear
-from vtrino_engine.backends.reference.state import check_tensor
+from vtrino_engine.backends.reference.state import FiniteGuard, check_handle, check_tensor
 from vtrino_engine.backends.torch_device.cpu_route import cpu_routed_moe
 from vtrino_engine.backends.torch_device.device import parse_device
 from vtrino_engine.backends.torch_device.device_slots import DeviceSlotMirror, open_device_slots, resolve_device_slots
@@ -87,10 +87,22 @@ class TorchDeviceBackend(ReferenceBackend):
         self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
         self._fp8: dict[str, FP8Weight] = {}  # 読込み時に検査済みの FP8 重み（CUDA の W8A16 kernel が使う）
         self._pinned_rows: Tensor | None = None  # host 行の pinned 常駐 buffer（同じ stream の copy は順に完了する前提で再利用する）
+        self._guard: FiniteGuard | None = FiniteGuard() if spec.kind == "cuda" else None  # device 経路の有限検査（遅延）
         if spec.kind == "cuda":
             # FP32 積和の定義を保つ（TF32 は仮数を削るため参照と違う数値になる）。
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
+
+    def _finite(self, x: TensorHandle, name: str) -> Tensor:
+        """CUDA は有限検査を forward 末の 1 回の flush へ遅らせる（同期を計算の途中で起こさない）。CPU は即時（参照と同じ）。"""
+        if self._guard is None:
+            return super()._finite(x, name)
+        return self._guard.check(check_handle(x, name, self.device), name)
+
+    def finite_flush(self) -> None:
+        """forward の終わりに、積んだ有限検査を 1 回で判定する（非有限なら BLOCK、検査点名つき）。CPU は no-op。"""
+        if self._guard is not None:
+            self._guard.flush()
 
     def capabilities(self) -> Capabilities:
         """実行 device を申告する。数値 policy は参照と同じ。"""
