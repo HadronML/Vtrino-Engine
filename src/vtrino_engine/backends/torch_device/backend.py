@@ -22,21 +22,30 @@ from vtrino_engine.backends.base import Capabilities, Geometry, Route
 from vtrino_engine.backends.cpu.native import NativeMoE
 from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
+from vtrino_engine.backends.reference.loader import expert_pieces
 from vtrino_engine.backends.reference.ops import BF, ReferenceBackend, bf, packed_linear
 from vtrino_engine.backends.reference.state import FiniteGuard, check_handle, check_tensor
 from vtrino_engine.backends.torch_device.cpu_route import cpu_routed_moe
 from vtrino_engine.backends.torch_device.device import parse_device
 from vtrino_engine.backends.torch_device.device_slots import DeviceSlotMirror, open_device_slots, resolve_device_slots
 from vtrino_engine.backends.torch_device.fp8_linear import FP8Weight, linear_cuda, prepare_fp8_weights
+from vtrino_engine.backends.torch_device.fused_routed_triton import fused_routed_cuda
 from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
 from vtrino_engine.backends.torch_device.hybrid import Route as RouteKind
+from vtrino_engine.backends.torch_device.routed_fused import Layout, layout_from_pieces, plan_routed
 from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic import SourceDynamicResident
 from vtrino_engine.routed.resident import ResidentPool
 
 # device 経路の staging 上限（tile あたりの expert 数）。§2.2 の 48 expert 二重 buffer（約 253MiB）を目安にする。
 DEVICE_TILE_EXPERTS = 48
+
+
+def _globals_of(row: Tensor, layout: Layout) -> Tensor:
+    """expert の bytes 行から、gate・up・down の global（FP32[3]）を取り出す（bytes の整列しない位置は 4 byte ずつ読む）。"""
+    parts = [row[p.glob:p.glob + 4].clone().view(torch.float32).reshape(()) for p in (layout.gate, layout.up, layout.down)]
+    return torch.stack(parts)
 
 
 @dataclass(frozen=True)
@@ -63,15 +72,22 @@ class TorchDeviceBackend(ReferenceBackend):
     """指定 device 上で `ReferenceBackend` の全操作を実行する。routed MoE は hybrid（経路を記録する）。"""
 
     def __init__(self, device: str = "cpu", *, policy: HybridPolicy | None = None, device_slots: bool | None = None,
-                 stage_factory: Any = None) -> None:
+                 stage_factory: Any = None, fused_routed: bool | None = None) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         device_slots は動的 cache の device slot（読込みを device へ発行する鏡）の on/off。None は既定（CUDA の時だけ on）。
         stage_factory は検査用の注入口（偽 lane）。None なら `open_device_slots`（実 lane）を使う。
+        fused_routed は device 経路の融合 kernel（E-H4）の on/off。None は既定（off）。CUDA 以外での on は BLOCK する。
         """
         spec = parse_device(device)
         super().__init__(spec.torch_device)
         self.spec = spec
+        if fused_routed is not None and type(fused_routed) is not bool:
+            raise BlockError("BLOCK fused_routed must be a bool or None")
+        if fused_routed and spec.kind != "cuda":
+            raise BlockError("BLOCK fused routed kernel requires a CUDA device (the CPU path is the reference)")
+        self.fused_routed = bool(fused_routed)
+
         self.policy = HybridPolicy() if policy is None else policy
         self._resident: ResidentPool | SourceDynamicResident | None = None
         self._cpu_moe: NativeMoE | None = None
@@ -86,6 +102,7 @@ class TorchDeviceBackend(ReferenceBackend):
         self.read_counts: dict[str, int] = {"device_slot_reads": 0, "host_staged_reads": 0, "cpu_host_reads": 0}
         self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
         self._fp8: dict[str, FP8Weight] = {}  # 読込み時に検査済みの FP8 重み（CUDA の W8A16 kernel が使う）
+        self._layout: Layout | None = None  # 融合 kernel の expert の layout（初回の融合呼出しで 1 回作る）
         self._pinned_rows: Tensor | None = None  # host 行の pinned 常駐 buffer（同じ stream の copy は順に完了する前提で再利用する）
         self._guard: FiniteGuard | None = FiniteGuard() if spec.kind == "cuda" else None  # device 経路の有限検査（遅延）
         if spec.kind == "cuda":
@@ -262,9 +279,12 @@ class TorchDeviceBackend(ReferenceBackend):
         読むのは `DeviceSlotMirror.read`（完了を待った後だけ。未完了は BLOCK）。読んだ計算の完了を `mark_guard` で記録し、
         その slot を追い出した後の copy がその後に走るようにする。host の bytes は staging し直さない（host_staged_reads は 0）。
         加算順は logical ID 昇順（host staging 版と同じ）なので、出力は bit 一致する。
+        fused_routed が有効な時（CUDA のみ）は、使う expert の行を 1 つの配列に集めて融合 kernel（E-H4）で計算する。
         """
         assert self._resident is not None and self._transfers is not None
         mirror = self._transfers
+        if self.fused_routed:
+            return self._device_routed_fused(x, ids, rw, layer=layer)
         n = int(x.shape[0])
         ids = ids.to(self.device)
         rw = rw.to(self.device)
@@ -286,6 +306,44 @@ class TorchDeviceBackend(ReferenceBackend):
             out[rows] = out[rows] + down.float() * weight[:, None]
             mirror.mark_guard(slot)  # この slot を読み終えた印（追い出し後の copy はこの後に走る）
         return bf(out)
+
+    def _device_routed_fused(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
+        """融合 kernel の device slot 経路（E-H4）: 使う expert の slot 行（完了済み）を plan の順（expert ID 昇順）に集め、1 回の融合で計算する。
+
+        slot の完了検査（DeviceSlotMirror.read）と、読んだ計算の完了の記録（mark_guard）は既存の経路と同じ。
+        global（FP32）は bytes の外の小さい配列として作り、kernel へ渡す。
+        """
+        assert self._resident is not None and self._transfers is not None
+        mirror = self._transfers
+        ids_cpu = ids.to("cpu")  # 計画（整数）は host で作る（expert の集合の決定）
+        rw_cpu = rw.to("cpu")
+        plan = plan_routed(ids_cpu.tolist(), rw_cpu.tolist())  # 動的 route は重複 lane を畳む（重み 0 の filler を含む）
+        layout = self._fused_layout()
+        slots = [mirror.resident.slot_of((layer, e)) for e in plan.experts]
+        rows_list = []
+        globals_list = []
+        for e, slot in zip(plan.experts, slots, strict=True):
+            row = mirror.read(slot)  # 完了済みの slot だけ読む（未完了なら BLOCK）
+            self.read_counts["device_slot_reads"] += 1
+            rows_list.append(row)
+            globals_list.append(_globals_of(row, layout))
+        rows = torch.stack(rows_list)
+        globals_t = torch.stack(globals_list)
+        out = fused_routed_cuda(x.to(self.device), plan, layout, rows, globals_t, rw.to(self.device))
+        for slot in slots:
+            mirror.mark_guard(slot)  # 読み終えた印（追い出し後の copy はこの後に走る）
+        return out
+
+    def _fused_layout(self) -> Layout:
+        """融合 kernel の expert の layout（常駐 pool の寸法と、9 tensor の位置から作る。1 回だけ作る）。"""
+        if self._layout is None:
+            if self._resident is None:
+                raise BlockError("BLOCK attach_residency (resident pool) is required before the fused path")
+            record = self._resident.source.record(0, 0)
+            pieces = expert_pieces(0, 0, record)
+            self._layout = layout_from_pieces(pieces, nbytes=self._resident.expert_bytes)
+        return self._layout
+
 
     def _device_routed_staged(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
         """device 経路: expert を tile に分け、tile ごとに復元して BF16 で積和する（logical ID 昇順の FP32 加算）。

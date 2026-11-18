@@ -919,12 +919,167 @@ def _classify_2delta(ref: Any, dev: Any) -> dict[str, Any]:
             "max_abs_delta": float((a - b).abs().max()), "min_margin": float(margin.min())}
 
 
+def stage_routed_parity(device: str) -> None:
+    """実寸法の routed（hidden 2560・intermediate 640・expert 10）の parity と床（E-H4）。
+
+    参照は ReferenceBackend.routed_moe（正本）。床は同じ復元重みで加算順だけ変えた GEMM（x @ W.T）と参照の丸めの位置。
+    kernel（融合）と参照の相対 L2・1 格子以内の割合・bit 一致を、M=1・4・8・64 で出す。合成の乱数 NVFP4（実重みなし）。
+    """
+    from tests.test_torch_device_routed_fused import _expert, _route
+    from vtrino_engine.backends.base import Route
+    from vtrino_engine.backends.reference.ops import BF, ReferenceBackend
+    from vtrino_engine.backends.torch_device.fused_routed_triton import fused_routed_cuda, global_table
+    from vtrino_engine.backends.torch_device.routed_fused import layout_sequential, pack_expert_bytes, plan_routed
+
+    dev = torch.device(device)
+    h, inter, pool = 2560, 640, 12
+    gen = torch.Generator(device="cpu").manual_seed(20261119)
+    experts = {e: _expert(gen, h, inter) for e in range(pool)}
+    layout = layout_sequential(hidden=h, inter=inter)
+    gpu = {e: {k: v.to(dev) for k, v in ex.items()} for e, ex in experts.items()}
+    res: dict[str, Any] = {}
+    for m in (1, 4, 8, 64):
+        x = (torch.randn((m, h), generator=gen) * 0.3).to(BF).to(dev)
+        ids, rw = _route(gen, m, pool)
+        ids, rw = ids.to(dev), rw.to(dev)
+        ref = ReferenceBackend(dev).routed_moe(x, Route(ids, rw), gpu, {e: e for e in gpu})
+        plan = plan_routed(ids.cpu().tolist())
+        rows = torch.stack([pack_expert_bytes(experts[e], layout) for e in plan.experts]).to(dev)
+        globs = global_table([(float(experts[e]["gate.global"]), float(experts[e]["up.global"]),
+                               float(experts[e]["down.global"])) for e in plan.experts], dev)
+        got = fused_routed_cuda(x, plan, layout, rows, globs, rw)
+        fl = _routed_floor(x, ids, rw, gpu, h, dev)
+        sync(device)
+        res[f"M{m}"] = {"kernel_rel_l2": _rel(got, ref), "floor_rel_l2": _rel(fl, ref),
+                        "kernel_within_1ulp": _within_one_ulp(got, ref), "floor_within_1ulp": _within_one_ulp(fl, ref),
+                        "kernel_bit_equal": float((got == ref).float().mean()),
+                        "kernel_max_abs": float((got.float() - ref.float()).abs().max()),
+                        "ref_absmax": float(ref.float().abs().max()), "blocks": plan.blocks}
+    out("routed_parity", device=device, rows=res,
+        note="合成の乱数 NVFP4（実重みなし）。許容: 相対 L2 <= 1e-3 かつ 1 格子以内 >= 99.9%（H2 と同じ考え方）")
+
+
+def _ulp_bf16(v: Tensor) -> Tensor:
+    """要素ごとの BF16 の 1 格子（仮数 7bit）。"""
+    a = v.float().abs().clamp_min(1e-38)
+    return torch.pow(2.0, torch.floor(torch.log2(a)) - 7.0)
+
+
+def _within_one_ulp(got: Tensor, ref: Tensor) -> float:
+    """参照の要素ごとの格子で、|got - ref| <= 1 格子 の割合。"""
+    d = (got.float() - ref.float()).abs()
+    return float((d <= _ulp_bf16(ref)).float().mean())
+
+
+def _routed_floor(x: Tensor, ids: Tensor, rw: Tensor, gpu: dict[int, dict[str, Tensor]], h: int, dev: torch.device) -> Tensor:
+    """床: 同じ復元重みで加算順だけ変えた GEMM（x @ W.T）と、参照の丸めの位置で routed を作る。"""
+    from vtrino_engine.backends.reference.ops import BF, nvfp4_decode
+
+    n = x.shape[0]
+    acc = torch.zeros(n, h, dtype=torch.float32, device=dev)
+    for e in sorted({int(v) for v in ids.reshape(-1).tolist()}):
+        mask = ids == e
+        rows = torch.nonzero(mask.any(dim=1)).flatten()
+        weight = (rw * mask.float()).sum(dim=1)[rows]
+        w = gpu[e]
+        xr = x[rows].float()
+        g = (xr @ nvfp4_decode(w["gate"], w["gate.scale"], w["gate.global"]).float().T).to(BF).float()
+        u = (xr @ nvfp4_decode(w["up"], w["up.scale"], w["up.global"]).float().T).to(BF).float()
+        mixed = (torch.nn.functional.silu(g).to(BF).float() * u).to(BF).float()
+        d = (mixed @ nvfp4_decode(w["down"], w["down.scale"], w["down.global"]).float().T).to(BF).float()
+        acc[rows] = acc[rows] + d * weight[:, None]
+    return acc.to(BF)
+
+
+def _current_call(ref_be: Any, x: Tensor, route: Any, gpu: dict[int, dict[str, Tensor]]) -> Any:
+    """現行の経路（参照の routed_moe）を呼ぶ関数を作る（ループ変数を閉じ込めない）。"""
+
+    def call() -> None:
+        """現行の経路。"""
+        ref_be.routed_moe(x, route, gpu, {e: e for e in gpu})
+
+    return call
+
+
+def _fused_call(x: Tensor, plan: Any, layout: Any, rows: Tensor, globs: Tensor, rw: Tensor, index: Any) -> Any:
+    """融合の経路を呼ぶ関数を作る（index は作り済み。ループ変数を閉じ込めない）。"""
+    from vtrino_engine.backends.torch_device.fused_routed_triton import fused_routed_cuda
+
+    def call() -> None:
+        """融合。"""
+        fused_routed_cuda(x, plan, layout, rows, globs, rw, index=index)
+
+    return call
+
+
+def stage_routed_speed(device: str) -> None:
+    """1 層の routed の時間と GB/s。現行（参照の torch 経路）と融合 kernel を同じ条件で交互に測る（E-H4）。
+
+    交互: 現行 → 融合 を 3 セット。各セットは中央値。融合の plan の device index は呼出し前に 1 回作る（decode の定常と同じ）。
+    帯域の下限は、使う expert の実 bytes ÷ 272 GB/s（RTX 4060。他の GPU では帯域を引数で変える）。
+    """
+    import statistics
+
+    from tests.test_torch_device_routed_fused import _expert, _route
+    from vtrino_engine.backends.base import Route
+    from vtrino_engine.backends.reference.ops import BF, ReferenceBackend
+    from vtrino_engine.backends.torch_device.fused_routed_triton import global_table, make_device_index
+    from vtrino_engine.backends.torch_device.routed_fused import layout_sequential, pack_expert_bytes, plan_routed
+
+    dev = torch.device(device)
+    h, inter, pool = 2560, 640, 12
+    gen = torch.Generator(device="cpu").manual_seed(4060)
+    experts = {e: _expert(gen, h, inter) for e in range(pool)}
+    layout = layout_sequential(hidden=h, inter=inter)
+    gpu = {e: {k: v.to(dev) for k, v in ex.items()} for e, ex in experts.items()}
+    bw = 272e9
+
+    def timed(fn: Any, n: int) -> float:
+        """中央値（ms）。前後で同期する。"""
+        samples = []
+        for _ in range(n):
+            sync(device)
+            t0 = time.perf_counter()
+            fn()
+            sync(device)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+        return statistics.median(samples)
+
+    rows_out: dict[str, Any] = {}
+    for m in (1, 4, 8, 64):
+        x = (torch.randn((m, h), generator=gen) * 0.3).to(BF).to(dev)
+        ids, rw = _route(gen, m, pool)
+        ids, rw = ids.to(dev), rw.to(dev)
+        plan = plan_routed(ids.cpu().tolist())
+        rows = torch.stack([pack_expert_bytes(experts[e], layout) for e in plan.experts]).to(dev)
+        globs = global_table([(float(experts[e]["gate.global"]), float(experts[e]["up.global"]),
+                               float(experts[e]["down.global"])) for e in plan.experts], dev)
+        index = make_device_index(plan, dev)
+        cur = _current_call(ReferenceBackend(dev), x, Route(ids, rw), gpu)
+        fused = _fused_call(x, plan, layout, rows, globs, rw, index)
+        for _ in range(5):
+            cur()
+            fused()
+        sets = [{"current_ms": timed(cur, 20), "fused_ms": timed(fused, 20)} for _ in range(3)]
+        cur_ms = statistics.median(s["current_ms"] for s in sets)
+        fus_ms = statistics.median(s["fused_ms"] for s in sets)
+        real_bytes = len(plan.experts) * layout.nbytes
+        floor_ms = real_bytes / bw * 1000.0
+        rows_out[f"M{m}"] = {"experts": len(plan.experts), "blocks": plan.blocks, "current_ms": round(cur_ms, 3),
+                             "fused_ms": round(fus_ms, 3), "speedup": round(cur_ms / fus_ms, 2),
+                             "fused_GBps": round(real_bytes / (fus_ms / 1000.0) / 1e9, 1),
+                             "floor_ms_bw272": round(floor_ms, 3), "fused_over_floor": round(fus_ms / floor_ms, 1),
+                             "sets": [{k: round(v, 3) for k, v in s.items()} for s in sets]}
+    out("routed_speed", device=device, rows=rows_out,
+        note="交互測定（現行 → 融合）。CPU 混雑の影響を見るため、同じ時間帯に取る。帯域の下限は 272 GB/s（4060）")
+
+
 STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "overlap_time": stage_overlap_time,
           "dense_parity": stage_dense_parity, "dense_speed": stage_dense_speed, "sync_count": stage_sync_count,
           "decode_time": stage_decode_time, "layer_parity": stage_layer_parity, "decode_profile": stage_decode_profile,
           "decode_layers": stage_decode_layers, "finite_cost": stage_finite_cost, "finite_share": stage_finite_share,
           "pinned_bw": stage_pinned_bw, "w4a16": stage_w4a16, "wait": stage_wait, "toks": stage_toks, "vram": stage_vram,
-          "slot_compare": stage_slot_compare}
+          "slot_compare": stage_slot_compare, "routed_parity": stage_routed_parity, "routed_speed": stage_routed_speed}
 
 
 def main(argv: list[str]) -> int:
