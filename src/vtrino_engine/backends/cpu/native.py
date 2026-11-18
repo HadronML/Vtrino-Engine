@@ -25,7 +25,10 @@ from vtrino_engine.errors import BlockError
 ABI_VERSION = 3
 PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2}
 CSRC = Path(__file__).with_name("csrc") / "vt_nvfp4_moe.c"
-LIB_NAME = "_vt_nvfp4_moe" + (".dylib" if sys.platform == "darwin" else ".so")
+# Linux の名前を `_vt_nvfp4_moe.so` にすると、pkgutil・import 系が Python の拡張 module と見なして import しようとし
+# （PyInit が無いので ImportError）、全 module を import する検査が Linux だけ落ちた。`.native.so` は module 名に
+# ならない（ドットを含む）ので、ctypes の共有 library としてだけ扱われる。
+LIB_NAME = "_vt_nvfp4_moe" + (".dylib" if sys.platform == "darwin" else ".native.so")
 
 
 LAYOUT_KEYS = ("gate", "gate.scale", "gate.global", "up", "up.scale", "up.global", "down", "down.scale", "down.global")
