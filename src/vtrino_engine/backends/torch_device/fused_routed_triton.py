@@ -34,29 +34,109 @@ _LUT_CACHE: dict[str, Tensor] = {}
 PREC_IEEE = 0
 PREC_TF32 = 1
 PREC_BF16 = 2
+FORM_AUTO = -1  # token 数が GEMV_MAX_TOKENS 以下なら GEMV 形、より多ければ tl.dot 形
+FORM_DOT = 0  # block（BM 行）の tl.dot 形（M が大きい時）
+FORM_GEMV = 1  # pair 単位の GEMV 形（tl.sum・FP32。M が小さい時の 1 launch）
+GEMV_MAX_TOKENS = 1  # FORM_AUTO の切替え点（token 数）。E-H4c の sweep（M=1・8）の結果で決める
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)  # E2M1 の大きさ（符号は nibble の 8 のビット）
 
 
 @dataclass(frozen=True)
 class Tiling:
-    """kernel の分割と精度。寸法の条件（BK の倍数）は共通。"""
+    """kernel の分割と精度。寸法の条件（BK の倍数）は共通。form は FORM_AUTO（既定）・FORM_DOT・FORM_GEMV。
+
+    tl.dot 形（bn・bk・warps）と GEMV 形（gemv_bk・gemv_warps）は別の分割を持つ（E-H4c の sweep で別々に決めた）。
+    GEMV 形は FP32 の tl.sum（精度は prec に依らない）。gemv_bk は BK=128 で M=1 の参照と bit 一致（BK=64 は相対 L2 1.3e-4）。
+    """
 
     bn: int = BN
     bk: int = BK
     warps: int = 4
     prec: int = PREC_IEEE  # tl.dot の精度: PREC_IEEE（FP32 の ieee、参照と一致）・PREC_TF32・PREC_BF16（比較用）
+    form: int = FORM_AUTO
+    gemv_bk: int = 128  # GEMV 形の K 方向の分割（E-H4c の sweep: M=1 で 0.456 ms の最良）
+    gemv_warps: int = 1  # GEMV 形の warps（sweep で 1 が最良）
 
 
 DEFAULT_TILING = Tiling()
 
 
-def _kernels() -> tuple[Any, Any, Any]:
-    """gate-up・down・combine の Triton kernel（初回の CUDA 呼出しで 1 回だけ定義してキャッシュする）。"""
-    cached: tuple[Any, Any, Any] | None = _KERNEL_CACHE.get("fused")
+def _kernels() -> tuple[Any, ...]:
+    """gate-up・down・combine と GEMV 形の gate-up・down の Triton kernel（初回の CUDA 呼出しで 1 回だけ定義してキャッシュする）。"""
+    cached: tuple[Any, ...] | None = _KERNEL_CACHE.get("fused")
     if cached is not None:
         return cached
     import triton  # type: ignore[import-not-found, unused-ignore]
     import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def _deq_join(  # type: ignore[no-untyped-def, unused-ignore]
+        data_ptr, scale_ptr, lut_ptr, glob_val, cols, k0, in_dim, BN_: tl.constexpr, BK_: tl.constexpr
+    ):
+        """GEMV 形の復元タイル（[BN, BK] の FP32）。byte をベクトルで読み、LUT で nibble を値へ写す。値は参照と同じ式（BF16 に丸めた後の値）。"""
+        half = tl.arange(0, BK_ // 2)
+        byte = tl.load(data_ptr + cols[:, None] * (in_dim // 2) + (k0 // 2 + half)[None, :]).to(tl.int32)
+        nib = tl.reshape(tl.join(byte & 15, (byte >> 4) & 15), (BN_, BK_))
+        val = tl.load(lut_ptr + nib)
+        ks = k0 + tl.arange(0, BK_)
+        scale_raw = tl.load(scale_ptr + cols[:, None] * (in_dim // 16) + (ks // 16)[None, :])
+        scale = scale_raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        return (val * (scale * glob_val)).to(tl.bfloat16).to(tl.float32)
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def _gemv_gate_up(  # type: ignore[no-untyped-def, unused-ignore]
+        x_ptr, pair_tok_ptr, pair_row_ptr, bytes_ptr, glob_ptr, lut_ptr, mid_ptr,
+        H: tl.constexpr, I: tl.constexpr, BN_: tl.constexpr, BK_: tl.constexpr,
+        GATE_D: tl.constexpr, GATE_S: tl.constexpr, UP_D: tl.constexpr, UP_S: tl.constexpr, ROW_BYTES: tl.constexpr,
+    ):
+        """pair（pid0）× 出力列タイル（pid1）。1 launch で全 pair の gate・up を積和し、SwiGLU の中間（BF16）を pair の行へ書く。"""
+        p = tl.program_id(0)
+        nb = tl.program_id(1)
+        tok = tl.load(pair_tok_ptr + p)
+        valid = tok >= 0
+        tok_s = tl.where(valid, tok, 0)
+        row = tl.load(pair_row_ptr + p).to(tl.int64)
+        base = bytes_ptr + row * ROW_BYTES
+        cols = nb * BN_ + tl.arange(0, BN_)
+        g_gate = tl.load(glob_ptr + row * 3)
+        g_up = tl.load(glob_ptr + row * 3 + 1)
+        acc_g = tl.zeros((BN_,), dtype=tl.float32)
+        acc_u = tl.zeros((BN_,), dtype=tl.float32)
+        for k0 in range(0, H, BK_):
+            ks = k0 + tl.arange(0, BK_)
+            xa = tl.load(x_ptr + tok_s.to(tl.int64) * H + ks).to(tl.float32)
+            wg = _deq_join(base + GATE_D, base + GATE_S, lut_ptr, g_gate, cols, k0, H, BN_, BK_)
+            wu = _deq_join(base + UP_D, base + UP_S, lut_ptr, g_up, cols, k0, H, BN_, BK_)
+            acc_g += tl.sum(wg * xa[None, :], axis=1)
+            acc_u += tl.sum(wu * xa[None, :], axis=1)
+        g_bf = acc_g.to(tl.bfloat16).to(tl.float32)
+        silu = (g_bf * tl.sigmoid(g_bf)).to(tl.bfloat16).to(tl.float32)
+        u_bf = acc_u.to(tl.bfloat16).to(tl.float32)
+        mixed = (silu * u_bf).to(tl.bfloat16)
+        tl.store(mid_ptr + p.to(tl.int64) * I + cols, mixed, mask=valid & (cols < I))
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def _gemv_down(  # type: ignore[no-untyped-def, unused-ignore]
+        mid_ptr, pair_tok_ptr, pair_row_ptr, bytes_ptr, glob_ptr, lut_ptr, out_ptr,
+        H: tl.constexpr, I: tl.constexpr, BN_: tl.constexpr, BK_: tl.constexpr,
+        DOWN_D: tl.constexpr, DOWN_S: tl.constexpr, ROW_BYTES: tl.constexpr,
+    ):
+        """pair（pid0）× 出力列タイル（pid1）。1 launch で全 pair の down を積和し、pair 番号の行（out）へ書く。"""
+        p = tl.program_id(0)
+        nb = tl.program_id(1)
+        tok = tl.load(pair_tok_ptr + p)
+        valid = tok >= 0
+        row = tl.load(pair_row_ptr + p).to(tl.int64)
+        base = bytes_ptr + row * ROW_BYTES
+        cols = nb * BN_ + tl.arange(0, BN_)
+        g_down = tl.load(glob_ptr + row * 3 + 2)
+        acc = tl.zeros((BN_,), dtype=tl.float32)
+        for k0 in range(0, I, BK_):
+            ks = k0 + tl.arange(0, BK_)
+            ma = tl.load(mid_ptr + p.to(tl.int64) * I + ks, mask=valid, other=0.0).to(tl.float32)
+            wd = _deq_join(base + DOWN_D, base + DOWN_S, lut_ptr, g_down, cols, k0, I, BN_, BK_)
+            acc += tl.sum(wd * ma[None, :], axis=1)
+        tl.store(out_ptr + p.to(tl.int64) * H + cols, acc.to(tl.bfloat16), mask=valid & (cols < H))
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _dequant_tile(  # type: ignore[no-untyped-def, unused-ignore]
@@ -203,7 +283,7 @@ def _kernels() -> tuple[Any, Any, Any]:
             acc = acc + v * w
         tl.store(y_ptr + t * H + cols, acc.to(tl.bfloat16), mask=mask)
 
-    kernels: tuple[Any, Any, Any] = (_gate_up_kernel, _down_kernel, _combine_kernel)
+    kernels: tuple[Any, ...] = (_gate_up_kernel, _down_kernel, _combine_kernel, _gemv_gate_up, _gemv_down)
     _KERNEL_CACHE["fused"] = kernels
     return kernels
 
@@ -234,19 +314,37 @@ class DeviceIndex:
     blk_tok: Tensor  # int32[blocks, BM]: block の行ごとの token（無効行は -1）
     blk_pair: Tensor  # int64[blocks*BM]: block の行ごとの pair 番号（無効行は -1）
     slot_index: Tensor  # int32[n, 10]: token ごとの slot の並び（expert ID 昇順）
+    pair_tok: Tensor  # int32[n*10]: pair ごとの token（計算に入らない pair は -1。GEMV 形）
+    pair_row: Tensor  # int64[n*10]: pair ごとの rows の行（計算に入らない pair は 0。GEMV 形）
 
 
 def make_device_index(plan: Plan, device: torch.device) -> DeviceIndex:
-    """計画から device の index 一式を作る（plan ごとに 1 回）。"""
+    """計画から device の index 一式を作る（plan ごとに 1 回）。計算に入らない pair（畳んだ lane）は pair_tok を -1 にする。"""
     n = len(plan.token_slots)
     pair_grid = torch.tensor(plan.row_pair, dtype=torch.int64, device=device)
     blk_tok = torch.where(pair_grid >= 0, pair_grid // TOP_K, torch.full_like(pair_grid, -1)).to(torch.int32)
+    pair_tok = [-1] * len(plan.pair_row)
+    pair_row = [0] * len(plan.pair_row)
+    block_row = plan.row_of_block()
+    for r, p in enumerate(plan.row_pair):
+        if p >= 0:
+            pair_tok[p] = p // TOP_K
+            pair_row[p] = block_row[r // BM]
     return DeviceIndex(
-        blk_row=torch.tensor(plan.row_of_block(), dtype=torch.int64, device=device),
+        blk_row=torch.tensor(block_row, dtype=torch.int64, device=device),
         blk_tok=blk_tok.reshape(plan.blocks, BM).contiguous(),
         blk_pair=pair_grid.contiguous(),
         slot_index=torch.tensor(plan.token_slots, dtype=torch.int32, device=device).reshape(n, TOP_K).contiguous(),
+        pair_tok=torch.tensor(pair_tok, dtype=torch.int32, device=device),
+        pair_row=torch.tensor(pair_row, dtype=torch.int64, device=device),
     )
+
+
+def uses_gemv(n_tokens: int, tiling: Tiling) -> bool:
+    """形の選択。FORM_AUTO は token 数が GEMV_MAX_TOKENS 以下の時 GEMV 形、それ以外は tl.dot 形。"""
+    if tiling.form == FORM_AUTO:
+        return n_tokens <= GEMV_MAX_TOKENS
+    return tiling.form == FORM_GEMV
 
 
 def fused_routed_cuda(
@@ -271,19 +369,37 @@ def fused_routed_cuda(
     if x.dtype != BF or x.device.type != "cuda":
         raise BlockError("BLOCK fused routed needs a CUDA BF16 input")
     check_cuda_dims(layout)
-    gate_up, down, combine = _kernels()
+    gate_up, down, combine, gemv_gate_kernel, gemv_down_kernel = _kernels()
     dev = x.device
     idx = make_device_index(plan, dev) if index is None else index
     blocks = plan.blocks
     n = len(plan.token_slots)
-    mid = torch.empty((blocks * BM, layout.inter), dtype=BF, device=dev)
-    out = torch.zeros((len(plan.pair_row), layout.hidden), dtype=BF, device=dev)  # 畳んだ lane の pair は書かれないため 0
     y = torch.empty((n, layout.hidden), dtype=BF, device=dev)
     w = torch.tensor(plan.folded_weights, dtype=torch.float32, device=dev) if plan.folded_weights else rw.float().contiguous()
     lut = _lut(dev)
     row_bytes = int(rows.shape[1])
     g, u, d = layout.gate, layout.up, layout.down
     bn, bk, warps = tiling.bn, tiling.bk, tiling.warps
+    if uses_gemv(n, tiling):
+        # GEMV 形: pair ごとに 1 program。全 expert の gate・up と down を、それぞれ 1 launch で計算する（分割は gemv_*）。
+        gbk, gw = tiling.gemv_bk, tiling.gemv_warps
+        pairs = len(plan.pair_row)
+        mid_p = torch.empty((pairs, layout.inter), dtype=BF, device=dev)
+        out_p = torch.zeros((pairs, layout.hidden), dtype=BF, device=dev)  # 計算に入らない pair は 0 のまま
+        gemv_gate_kernel[(pairs, triton.cdiv(layout.inter, bn))](
+            x.contiguous(), idx.pair_tok, idx.pair_row, rows.contiguous(), globals_.contiguous(), lut, mid_p,
+            H=layout.hidden, I=layout.inter, BN_=bn, BK_=gbk,
+            GATE_D=g.data, GATE_S=g.scale, UP_D=u.data, UP_S=u.scale, ROW_BYTES=row_bytes, num_warps=gw,
+        )
+        gemv_down_kernel[(pairs, triton.cdiv(layout.hidden, bn))](
+            mid_p, idx.pair_tok, idx.pair_row, rows.contiguous(), globals_.contiguous(), lut, out_p,
+            H=layout.hidden, I=layout.inter, BN_=bn, BK_=gbk, DOWN_D=d.data, DOWN_S=d.scale, ROW_BYTES=row_bytes,
+            num_warps=gw,
+        )
+        combine[(n, triton.cdiv(layout.hidden, 256))](out_p, idx.slot_index, w, y, H=layout.hidden, BN_=256, TOP_=TOP_K, num_warps=4)
+        return y
+    mid = torch.empty((blocks * BM, layout.inter), dtype=BF, device=dev)
+    out = torch.zeros((len(plan.pair_row), layout.hidden), dtype=BF, device=dev)  # 畳んだ lane の pair は書かれないため 0
     gate_up[(blocks, triton.cdiv(layout.inter, bn))](
         x.contiguous(),
         idx.blk_row,

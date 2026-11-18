@@ -34,6 +34,7 @@ from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
 from vtrino_engine.errors import BlockError
 from vtrino_engine.p2t import P2TParams, load_hf_d1, load_hf_p1s
 from vtrino_engine.routed.dynamic import DynamicResident, SourceDynamicResident
+from vtrino_engine.routed.procedural import PROCEDURAL_SOURCE, ProceduralExpertSource
 from vtrino_engine.routed.resident import ResidentPool
 from vtrino_engine.routed.shared_slot import SharedStore
 from vtrino_engine.routed.source import ExpertRecord, ExpertSource, parse_offsets
@@ -266,7 +267,8 @@ def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tens
 def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30,
                       resident_slots: int | None = None,
                       resident_factory: ResidentFactory | None = None, dynamic: bool = False,
-                      dynamic_factory: ResidentFactory | None = None, reserve_slots: int = 0) -> LoadedModel:
+                      dynamic_factory: ResidentFactory | None = None, reserve_slots: int = 0,
+                      procedural_routed: bool = False) -> LoadedModel:
     """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
 
     resident_slots を与えると pool を常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
@@ -322,7 +324,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     _ple(root, cfg, weights, checked, table_name, rows, width)
     table = parse_offsets(read_json(safe_path(root, "routed/expert-offsets.json")), layers=cfg.layers,
                           experts=cfg.experts, tensors_per_expert=9)
-    source = ExpertSource(root, table)
+    source = _routed_source(root, table, manifest, procedural_routed=procedural_routed, cfg=cfg)
     if dynamic_factory is not None:
         # 動的 cache の置き場は factory（MLX）が持つ。RAM の SourceDynamicResident と RoutedExperts は作らない（二重持ちを作らない）。
         def get_dynamic_expert(layer: int, expert: int) -> dict[str, Tensor]:
@@ -415,6 +417,25 @@ def _drafter_float(tensor: DistTensor, name: str) -> Tensor:
     if tensor.spec.dtype != "F32":
         raise BlockError(f"BLOCK drafter tensor must be F32: {name} {tensor.spec.dtype}")
     return _torch(tensor)
+
+
+def _routed_source(root: Path, table: dict[tuple[int, int], ExpertRecord], manifest: dict[str, Any], *,
+                   procedural_routed: bool, cfg: Geometry) -> Any:
+    """expert の読込み源を manifest の `routed_source` で決める（黙って切り替えない）。
+
+    既定（未記載・本番の配布）は file の `ExpertSource`。`synthetic-procedural` の配布は、呼出し側の明示の opt-in
+    （`procedural_routed=True`、検査用）の時だけ読む。opt-in なしの procedural、opt-in ありの本番配布、未知の値は BLOCK する。
+    """
+    declared = manifest.get("routed_source")
+    if declared is None:
+        if procedural_routed:
+            raise BlockError("BLOCK procedural_routed opt-in given for a production distribution (no synthetic-procedural source)")
+        return ExpertSource(root, table)
+    if declared != PROCEDURAL_SOURCE:
+        raise BlockError(f"BLOCK unknown routed_source in manifest: {declared!r}")
+    if not procedural_routed:
+        raise BlockError(f"BLOCK {PROCEDURAL_SOURCE} distribution is synthetic: pass procedural_routed=True for a check (never for production)")
+    return ProceduralExpertSource(root, table, hidden=cfg.hidden, intermediate=cfg.intermediate)
 
 
 def _ple(root: Path, cfg: Geometry, weights: dict[str, Tensor], checked: dict[str, Tensor], table_name: str,

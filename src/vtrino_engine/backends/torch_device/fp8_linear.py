@@ -116,7 +116,7 @@ def _w8a16_kernel() -> Any:
     import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
-    def _kernel(x_ptr, code_ptr, scale_ptr, out_ptr, M, N, K, scale_stride, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):  # type: ignore[no-untyped-def, unused-ignore]
+    def _kernel(x_ptr, code_ptr, scale_ptr, out_ptr, M, N, K, scale_stride, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr):  # type: ignore[no-untyped-def, unused-ignore]
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
         rm = pid_m * BM + tl.arange(0, BM)
@@ -129,18 +129,22 @@ def _w8a16_kernel() -> Any:
             w = codes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
             s = tl.load(scale_ptr + (rn[None, :] // 128) * scale_stride + (k0 // 128), mask=rn[None, :] < N, other=1.0).to(tl.float32)
             wb = (w * s).to(tl.bfloat16).to(tl.float32)
-            acc += tl.dot(xa.to(tl.float32), wb, input_precision="ieee")
+            if PREC == 1:
+                acc += tl.dot(xa.to(tl.float32), wb, input_precision="tf32")
+            else:
+                acc += tl.dot(xa.to(tl.float32), wb, input_precision="ieee")
         tl.store(out_ptr + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=(rm[:, None] < M) & (rn[None, :] < N))
 
     _KERNEL_CACHE["w8a16"] = _kernel
     return _kernel
 
 
-def linear_cuda(x: Tensor, weight: FP8Weight) -> Tensor:
+def linear_cuda(x: Tensor, weight: FP8Weight, prec: int = 0) -> Tensor:
     """CUDA の W8A16 kernel（Triton）。BF16[M,K] × FP8[N,K]（block128 の BF16 scale）→ BF16[M,N]。
 
     kernel 内で FP8 を FP32 へ復元し、scale を掛けて BF16 に丸める（復元値は BF16 に厳密。読込み時に検査済み）。
     BF16 の活性と FP32 で積和する。参照と違うのは K 方向の加算順だけ（block 単位の部分和）。
+    prec は tl.dot の精度: 0 = ieee（既定、FP32 の積和）、1 = tf32（比較用・dense の精度の切替え）。
     """
     import triton
 
@@ -150,7 +154,8 @@ def linear_cuda(x: Tensor, weight: FP8Weight) -> Tensor:
     out = torch.empty((m, n), dtype=BF, device=x.device)
     grid = (triton.cdiv(m, 16), triton.cdiv(n, 64))
     kernel[grid](
-        x.contiguous(), weight.codes.contiguous(), weight.scale.contiguous(), out, m, n, k, weight.scale.shape[1], BM=16, BN=64, BK=BLOCK
+        x.contiguous(), weight.codes.contiguous(), weight.scale.contiguous(), out, m, n, k, weight.scale.shape[1],
+        BM=16, BN=64, BK=BLOCK, PREC=prec,
     )
     return out
 

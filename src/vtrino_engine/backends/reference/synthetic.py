@@ -59,8 +59,13 @@ def _routed(rng: np.random.Generator, out: int, inp: int) -> tuple[Tensor, Tenso
     return data, block, global_
 
 
-def synthetic_model(cfg: Geometry | None = None, seed: int = SEED) -> SyntheticModel:
-    """toy（既定）の重み・routed・KV scale を作る。重みの作成順は固定（乱数列の互換性）。"""
+def synthetic_model(cfg: Geometry | None = None, seed: int = SEED, *, with_experts: bool = True) -> SyntheticModel:
+    """toy（既定）の重み・routed・KV scale を作る。重みの作成順は固定（乱数列の互換性）。
+
+    with_experts=False は routed の expert を作らず、その乱数も引かない（手続き生成の配布用。実寸法 48×512 の expert は
+    約 68GB で RAM に載らず、生成に約 2 時間かかる）。このとき後続の層の非 routed の値は with_experts=True と一致しない
+    （乱数の並びが変わる）。比較は同じ配布を読む reference と device の間で行うので、検査の公平さは保たれる。
+    """
     cfg = cfg or Geometry.toy()
     rng = np.random.default_rng(seed)
     h, c, width = cfg.hidden, cfg.streams, cfg.streams * cfg.hidden
@@ -130,7 +135,7 @@ def synthetic_model(cfg: Geometry | None = None, seed: int = SEED) -> SyntheticM
             w[e + "norm_conv"] = _normal(rng, (width,), 0.05) + 1.0
             w[e + "conv1d.weight"] = _normal(rng, (width, cfg.ple_conv), 0.2)
         layer_experts: dict[int, dict[str, Tensor]] = {}
-        for e_id in range(cfg.experts):
+        for e_id in range(cfg.experts if with_experts else 0):
             item: dict[str, Tensor] = {}
             for proj, shape in (("gate", (cfg.intermediate, h)), ("up", (cfg.intermediate, h)), ("down", (h, cfg.intermediate))):
                 data, block, global_ = _routed(rng, *shape)
