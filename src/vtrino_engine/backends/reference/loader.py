@@ -27,6 +27,8 @@ from vtrino_engine.backends.base import Geometry, geometry_from_hf
 from vtrino_engine.backends.ngram_math import ngram_multipliers, ngram_sizes
 from vtrino_engine.backends.reference.drafter import DrafterShape, DrafterWeights
 from vtrino_engine.dist.contract import ngram_geometry
+from vtrino_engine.dist.drafter_manifest import DRAFTER_BLOCKS as DRAFTER_BLOCKS_SHARED
+from vtrino_engine.dist.drafter_manifest import check_drafter_item, drafter_shape_doc
 from vtrino_engine.dist.io import Tensor as DistTensor
 from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
 from vtrino_engine.errors import BlockError
@@ -36,9 +38,7 @@ from vtrino_engine.routed.resident import ResidentPool
 from vtrino_engine.routed.shared_slot import SharedStore
 from vtrino_engine.routed.source import ExpertRecord, ExpertSource, parse_offsets
 
-DRAFTER_BLOCKS: tuple[int, ...] = (4, 8)  # drafter が対応する block（drafter/ の学習側の計測値）
-_HEX40 = re.compile(r"[0-9a-f]{40}")
-_DRAFTER_FILES = ("drafter/config.json", "drafter/model.safetensors")
+DRAFTER_BLOCKS: tuple[int, ...] = DRAFTER_BLOCKS_SHARED  # drafter が対応する block（dist.drafter_manifest の正本）
 
 PREFIX = "model.language_model."
 TORCH_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "F8_E4M3": torch.uint8, "U8": torch.uint8, "I64": torch.int64}
@@ -368,28 +368,12 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
 def _load_drafter(root: Path, manifest: dict[str, Any], files: dict[str, Any], cfg: Geometry) -> DrafterSpec | None:
     """配布の DFlash2 drafter を検査して読む。drafter の file も manifest の drafter 項目も無ければ None（投機は Engine が決める）。
 
-    片方だけ（file はあるが項目が無い・項目はあるが file が無い）は BLOCK（片方だけの配布を黙って使わない）。
-    項目は repo_id・revision（40 桁の commit SHA）・block（4 か 8）を持つ。file は pin（size・SHA）を manifest の files と照合する。
-    形状（学習側 config の寸法）は配布の hidden・層数と一致し、重みは学習側の名前・形状・dtype（F32）の集合と一致すること。
+    manifest・file の検査は `dist.drafter_manifest`（MLX と共有）。形状（学習側 config の寸法）は配布の hidden・層数と一致し、
+    重みは学習側の名前・形状・dtype（F32）の集合と一致すること。
     """
-    has_files = all(name in files for name in _DRAFTER_FILES)
-    item = manifest.get("drafter")
-    if item is None and not has_files:
+    checked = check_drafter_item(root, manifest, files)
+    if checked is None:
         return None
-    if item is None or not has_files:
-        raise BlockError("BLOCK drafter: manifest drafter item and the drafter files must both be present (one of them is missing)")
-    if not isinstance(item, dict) or set(item) != {"repo_id", "revision", "block"}:
-        raise BlockError("BLOCK drafter manifest item must hold repo_id, revision and block")
-    repo_id, revision, block = item["repo_id"], item["revision"], item["block"]
-    if not isinstance(repo_id, str) or not repo_id:
-        raise BlockError("BLOCK drafter repo_id must be a non-empty string")
-    if not isinstance(revision, str) or _HEX40.fullmatch(revision) is None:
-        raise BlockError("BLOCK drafter revision must be a 40-digit commit SHA")
-    if type(block) is not int or block not in DRAFTER_BLOCKS:
-        raise BlockError(f"BLOCK drafter block must be one of {DRAFTER_BLOCKS} (the manifest's drafter block)")
-    for name in _DRAFTER_FILES:
-        if file_pin(safe_path(root, name)) != files[name]:
-            raise BlockError(f"BLOCK drafter file SHA/size mismatch: {name}")
     shape_doc = read_json(safe_path(root, "drafter/config.json"))
     shape = _drafter_shape(shape_doc)
     if shape.hidden != cfg.hidden or shape.layers != len(shape.layer_ids):
@@ -399,28 +383,24 @@ def _load_drafter(root: Path, manifest: dict[str, Any], files: dict[str, Any], c
         weights = DrafterWeights.from_tensors(shape, tensors)
     except ValueError as exc:
         raise BlockError(str(exc)) from exc
-    return DrafterSpec(repo_id=repo_id, revision=revision, block=block, shape=shape, weights=weights)
-
-
-_DRAFTER_SHAPE_KEYS = ("hidden", "layers", "heads", "kv_heads", "head_dim", "intermediate", "layer_ids", "vocab", "mask_id",
-                       "rank", "top_k", "group", "taps", "window", "rope_theta", "eps")
+    return DrafterSpec(repo_id=checked["repo_id"], revision=checked["revision"], block=checked["block"], shape=shape, weights=weights)
 
 
 def _drafter_shape(doc: dict[str, Any]) -> DrafterShape:
     """drafter/config.json の形状を読む（キーの集合が一致しなければ BLOCK）。"""
-    if set(doc) != set(_DRAFTER_SHAPE_KEYS):
-        raise BlockError("BLOCK drafter config keys do not match the drafter shape")
-    layer_ids = doc["layer_ids"]
-    if not isinstance(layer_ids, list) or any(type(i) is not int for i in layer_ids):
-        raise BlockError("BLOCK drafter layer_ids must be a list of integers")
+    doc = drafter_shape_doc(doc)
     try:
         return DrafterShape(hidden=doc["hidden"], layers=doc["layers"], heads=doc["heads"], kv_heads=doc["kv_heads"],
-                            head_dim=doc["head_dim"], intermediate=doc["intermediate"], layer_ids=tuple(layer_ids),
+                            head_dim=doc["head_dim"], intermediate=doc["intermediate"], layer_ids=doc["layer_ids"],
                             vocab=doc["vocab"], mask_id=doc["mask_id"], rank=doc["rank"], top_k=doc["top_k"],
                             group=doc["group"], taps=doc["taps"], window=doc["window"],
                             rope_theta=float(doc["rope_theta"]), eps=float(doc["eps"]))
     except (TypeError, ValueError) as exc:
         raise BlockError(f"BLOCK drafter shape is invalid: {exc}") from exc
+
+
+_DRAFTER_SHAPE_KEYS = ("hidden", "layers", "heads", "kv_heads", "head_dim", "intermediate", "layer_ids", "vocab", "mask_id",
+                       "rank", "top_k", "group", "taps", "window", "rope_theta", "eps")
 
 
 def _drafter_float(tensor: DistTensor, name: str) -> Tensor:

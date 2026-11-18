@@ -137,8 +137,8 @@ def test_capacity_over_the_limit_is_a_reasoned_block() -> None:
 # ---- MLX・未解決の既定 --------------------------------------------------------------------------
 
 
-def test_speculation_on_mlx_is_a_block_that_names_the_off_switch() -> None:
-    """MLX で投機（既定の auto を含む）は明示 BLOCK。エラー文に `--speculative off` を示す（E-G 以降）。"""
+def test_speculation_on_mlx_without_verify_routing_is_a_block_that_names_the_off_switch() -> None:
+    """MLX で投機は、検証 block の routing（dynamic_block_route_fn）を持つ backend だけ（E-G）。持たなければ明示 BLOCK（--speculative off を示す）。"""
     from dataclasses import replace
 
     from vtrino_engine.backends.reference.ops import ReferenceBackend
@@ -148,9 +148,15 @@ def test_speculation_on_mlx_is_a_block_that_names_the_off_switch() -> None:
         def capabilities(self) -> Any:  # type: ignore[override]
             return replace(super().capabilities(), device="mlx-metal")
 
-    for config in (EngineConfig(p2t_budget_slots=480, speculative=SpeculativeConfig(block=4)),):
-        with pytest.raises(BlockError, match="--speculative off"):
-            _require_p2t_backend(_MLXLike(), config)
+        def dynamic_route_fn(self) -> Any:  # type: ignore[override]
+            return lambda *a, **k: None
+
+        def make_dynamic_store(self, *a: Any, **k: Any) -> Any:  # type: ignore[override]
+            return None
+
+    config = EngineConfig(p2t_budget_slots=480, speculative=SpeculativeConfig(block=4))
+    with pytest.raises(BlockError, match="--speculative off"):
+        _require_p2t_backend(_MLXLike(), config)
     # 明示の off は MLX でも経路の検査を通る（投機だけを止める。fixed の比較）。
     _require_p2t_backend(_MLXLike(), EngineConfig(p2t_budget_slots=480, speculative=None, p2t_mode="fixed"))
 

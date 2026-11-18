@@ -367,11 +367,14 @@ class Engine:
         if callable(place):
             # device 実行の backend: loader が CPU に読んだ non-routed を device へ（host 常駐の表は除く）。
             weights, _kept = place(loaded.weights)
-        speculative, draft_source = _resolve_speculation(config, loaded, weights)
+        if is_mlx_backend(chosen) and config.speculative is not None:
+            speculative, draft_source = _resolve_mlx_speculation(config, root, manifest_sha256, loaded, weights, chosen)
+        else:
+            speculative, draft_source = _resolve_speculation(config, loaded, weights)
         engine = cls(backend=chosen, cfg=loaded.cfg, weights=weights, experts=loaded.experts,
                      kv_scale=loaded.kv_scale, params=loaded.params, tokenizer=tokenizer, template=template,
                      config=replace(config, speculative=speculative), residency=loaded.resident, draft_source=draft_source)
-        engine.drafter_revision = loaded.drafter.revision if speculative is not None and loaded.drafter is not None else None
+        engine.drafter_revision = _drafter_revision(loaded, speculative, root, is_mlx_backend(chosen))
         return engine
 
     def cache_conversations(self) -> int:
@@ -969,15 +972,15 @@ def _require_p2t_backend(backend: Backend, config: EngineConfig) -> None:
     """動的 cache を実装していない MLX backend は、重みや置き場の構築前に拒否する（黙って固定 pool へ落とさない）。
 
     MLX の動的 cache は `dynamic_route_fn`（numpy の routing）を持つ backend だけが使える。
-    投機（既定の auto を含む）は MLX では E-G 以降の対象なので、明示の BLOCK にする（利用者は `--speculative off` を指定する）。
+    MLX の投機（DFlash2）は、検証 block の routing（`dynamic_block_route_fn`）と置き場を持つ MLX backend だけが使える（E-G）。
     """
     is_mlx = backend.capabilities().device.startswith("mlx")
-    if is_mlx and config.speculative is not None:
-        raise BlockError("BLOCK speculative decoding (DFlash2, default) is not supported on MLX yet (E-G). "
-                         "MLX users must pass --speculative off explicitly")
     if (config.p2t_mode == "dynamic" and is_mlx
             and not (callable(getattr(backend, "dynamic_route_fn", None)) and callable(getattr(backend, "make_dynamic_store", None)))):
         raise BlockError("BLOCK dynamic P2T routing is not supported by this MLX backend; use p2t_mode=fixed explicitly for comparison")
+    if config.speculative is not None and is_mlx and not callable(getattr(backend, "dynamic_block_route_fn", None)):
+        raise BlockError("BLOCK speculative decoding on MLX needs the MLX verify routing (dynamic_block_route_fn); "
+                         "use --speculative off explicitly")
 
 
 HISTORY_POOLS: tuple[str, ...] = ("a", "b", "c")
@@ -1018,6 +1021,49 @@ def _with_resolved_block(config: EngineConfig, root: Path, manifest_sha256: str)
     if not isinstance(item, dict) or type(item.get("block")) is not int:
         return config  # 後段（_load_drafter・_resolve_speculation）が理由付きで BLOCK する
     return replace(config, speculative=SpeculativeConfig(block=item["block"]))
+
+
+def is_mlx_backend(backend: Any) -> bool:
+    """MLX の backend か（capabilities の device が mlx で始まる）。"""
+    return bool(backend.capabilities().device.startswith("mlx"))
+
+
+def _drafter_revision(loaded: Any, speculative: SpeculativeConfig | None, root: Path, mlx: bool) -> str | None:
+    """観測に出す drafter の revision。投機なしは None。MLX は配布の manifest 項目から読む（reference は読込み済みの値）。"""
+    if speculative is None:
+        return None
+    if not mlx:
+        return loaded.drafter.revision if loaded.drafter is not None else None
+    from vtrino_engine.dist.io import read_json, safe_path
+
+    return str(read_json(safe_path(root, "vtrino-manifest.json"))["drafter"]["revision"])
+
+
+def _resolve_mlx_speculation(config: EngineConfig, root: Path, manifest_sha256: str, loaded: Any,
+                             weights: dict[str, Any], backend: Any) -> tuple[SpeculativeConfig | None, Any]:
+    """MLX の投機の設定と草案の出し手（E-G）。drafter は配布の MLX 版（torch を読まない）から作る。
+
+    規則は `_resolve_speculation` と同じ（auto は manifest の block・明示は一致・drafter 無しは BLOCK）。
+    embed・lm_head は target と同じ MLX の復元（`_dense_bf16`: BF16 はそのまま、E4M3 は厳密 BF16 へ復元できる時だけ）。
+    """
+    from vtrino_engine.backends.mlx.drafter_loader import load_mlx_drafter
+    from vtrino_engine.dist.io import read_json, safe_path
+
+    spec = config.speculative
+    manifest = read_json(safe_path(root, "vtrino-manifest.json"))
+    files = manifest.get("files", {})
+    # embed は行だけ引く表（host 常駐）なので、drafter の入力の BF16 行列は backend の復元で作る。
+    embed = backend.dense_matrix_bf16(weights, "embed.weight")
+    lm_head = backend.dense_matrix_bf16(weights, "lm_head.weight")
+    got = load_mlx_drafter(root, manifest, files, hidden=loaded.cfg.hidden, embed=embed, lm_head=lm_head)
+    if got is None:
+        raise BlockError("BLOCK the distribution has no DFlash2 drafter (drafter/ and manifest drafter item); "
+                         "use --speculative off explicitly for a comparison run without speculation")
+    checked, source = got
+    block = checked["block"]
+    if isinstance(spec, SpeculativeConfig) and spec.block != block:
+        raise BlockError(f"BLOCK speculative block {spec.block} does not match the distribution drafter block {block}")
+    return SpeculativeConfig(block=block), source
 
 
 def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, Any]) -> tuple[SpeculativeConfig | None, Any]:

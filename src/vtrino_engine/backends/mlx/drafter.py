@@ -1,0 +1,359 @@
+"""DFlash2 drafter の MLX 版（E-G）。reference（`backends/reference/drafter.py`・torch）の式を MLX で書き直す。
+
+torch を読まない（MLX 経路へ持ち込まない方針）。dtype の規則は reference と同じ:
+- 重み（fc・層・selector）は FP32。入力の tap と embed・lm_head は BF16。
+- `_rms` は FP32 で計算し、入力の dtype（BF16 または FP32）へ戻す。
+- 注意の score・softmax は FP32。RoPE は FP32 で計算し dtype へ戻す。
+- logits は `pred_hidden`（BF16 へ丸めた値）と lm_head（BF16）の matmul の FP32 結果。
+
+出典: `backends/reference/drafter.py`（学習側 Vtrino-V1-Flash の式を移植したもの）。
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import mlx.core as mx
+import numpy as np
+
+from vtrino_engine.errors import BlockError
+
+BF = mx.bfloat16
+F32 = mx.float32
+BLOCK_CHOICES: tuple[int, ...] = (4, 8)
+
+
+@dataclass(frozen=True)
+class MLXDrafterShape:
+    """drafter の形状（reference の DrafterShape と同じ項目・同じ検査）。"""
+
+    hidden: int
+    layers: int
+    heads: int
+    kv_heads: int
+    head_dim: int
+    intermediate: int
+    layer_ids: tuple[int, ...]
+    vocab: int
+    mask_id: int
+    rank: int
+    top_k: int
+    group: int
+    taps: int
+    window: int
+    rope_theta: float
+    eps: float
+
+    def __post_init__(self) -> None:
+        """形状の前提を検査する（外れたら BLOCK）。"""
+        if self.heads % self.kv_heads or self.head_dim % 2 or self.head_dim < 2:
+            raise BlockError("BLOCK drafter head geometry (heads % kv_heads, even head_dim)")
+        if self.hidden % self.group or self.taps != 2 or self.window < 2 or self.top_k < 1 or self.rank < 1:
+            raise BlockError("BLOCK drafter conv/window/selector geometry")
+        if len(self.layer_ids) != self.layers:
+            raise BlockError("BLOCK drafter layer_ids must match layer count")
+
+    @property
+    def context_features(self) -> int:
+        """target の tap 数 × hidden（文脈の fc 入力幅）。"""
+        return len(self.layer_ids) * self.hidden
+
+    def tensor_shapes(self) -> dict[str, tuple[int, ...]]:
+        """reference と同じ名前・形状の表（backbone. を外した名前）。"""
+        h, groups = self.hidden, self.hidden // self.group
+        q_out, kv_out = self.heads * self.head_dim, self.kv_heads * self.head_dim
+        shapes: dict[str, tuple[int, ...]] = {
+            "fc.weight": (h, self.context_features),
+            "hidden_norm.weight": (h,),
+            "norm.weight": (h,),
+            "candidate_selector.hidden_projection.weight": (self.rank, h),
+            "candidate_selector.predecessor_codebook": (self.vocab, self.rank),
+            "candidate_selector.successor_codebook": (self.vocab, self.rank),
+        }
+        for i in range(self.layers):
+            p = f"layers.{i}."
+            shapes.update({
+                p + "input_layernorm.weight": (h,),
+                p + "post_attention_layernorm.weight": (h,),
+                p + "self_attn.q_proj.weight": (q_out, h),
+                p + "self_attn.k_proj.weight": (kv_out, h),
+                p + "self_attn.v_proj.weight": (kv_out, h),
+                p + "self_attn.o_proj.weight": (h, q_out),
+                p + "self_attn.q_norm.weight": (self.head_dim,),
+                p + "self_attn.k_norm.weight": (self.head_dim,),
+                p + "mlp.gate_proj.weight": (self.intermediate, h),
+                p + "mlp.up_proj.weight": (self.intermediate, h),
+                p + "mlp.down_proj.weight": (h, self.intermediate),
+            })
+            for conv in ("attention_conv", "mlp_conv"):
+                shapes[p + conv + ".base_kernel"] = (2, self.taps, h)
+                shapes[p + conv + ".kernel_projection.weight"] = (2 * self.taps * groups, h)
+        return shapes
+
+
+MLXWeights = dict[str, mx.array]
+
+
+def mlx_weights(shape: MLXDrafterShape, tensors: Mapping[str, Any]) -> MLXWeights:
+    """名前と形状が 1 対 1 でなければ BLOCK（欠落・余剰・形状違い）。値は FP32 の mx 配列にする。"""
+    expected = shape.tensor_shapes()
+    missing = sorted(set(expected) - set(tensors))
+    extra = sorted(set(tensors) - set(expected))
+    if missing or extra:
+        raise BlockError(f"BLOCK drafter tensor names missing={missing[:3]} extra={extra[:3]}")
+    out: MLXWeights = {}
+    for name, want in expected.items():
+        value = mx.array(np.asarray(tensors[name], dtype=np.float32))
+        if tuple(value.shape) != want:
+            raise BlockError(f"BLOCK drafter tensor shape {name}={tuple(value.shape)} expected {want}")
+        out[name] = value
+    return out
+
+
+@dataclass(frozen=True)
+class MLXDraftResult:
+    """1 block の草案（reference の DraftResult と同じ項目）。hidden は位置 1..B-1、logits は [B-1, V]（FP32）。"""
+
+    draft_tokens: tuple[int, ...]
+    candidate_ids: np.ndarray
+    path_indices: tuple[int, ...]
+    logits: mx.array
+    hidden: mx.array
+
+
+def _rms(x: mx.array, weight: mx.array, eps: float) -> mx.array:
+    """RMSNorm（FP32 で正規化し weight を掛け、入力の dtype へ戻す）。reference の _rms と同じ。"""
+    x32 = x.astype(F32)
+    out = x32 * mx.rsqrt(mx.mean(x32 * x32, axis=-1, keepdims=True) + eps)
+    return (out * weight.astype(F32)).astype(x.dtype)
+
+
+def _rope_cos_sin(positions: np.ndarray, head_dim: int, theta: float) -> tuple[mx.array, mx.array]:
+    """neox 形式の cos/sin（FP32）。reference の _rope_cos_sin と同じ式。"""
+    half = head_dim // 2
+    inv = np.float32(1.0) / (np.float32(theta) ** (np.arange(0, half, dtype=np.float32) / np.float32(half)))
+    angles = positions.astype(np.float32)[:, None] * inv[None, :]
+    emb = np.concatenate([angles, angles], axis=-1)
+    return mx.cos(mx.array(emb)), mx.sin(mx.array(emb))
+
+
+def _apply_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    """x [N, heads, head_dim] に neox RoPE（FP32 計算・dtype 復元）。"""
+    half = x.shape[-1] // 2
+    x32 = x.astype(F32)
+    rotated = mx.concatenate([-x32[..., half:], x32[..., :half]], axis=-1)
+    return (x32 * cos[:, None, :] + rotated * sin[:, None, :]).astype(x.dtype)
+
+
+def _block_mask(n: int, block: int, window: int, ctx: int) -> mx.array:
+    """query の可視マスク（True が可視）。block 内は双方向。文脈は block 先頭より前の直近 (window-1) 位置だけ。"""
+    q = np.arange(n)
+    k = np.arange(ctx + n)
+    block_of_q = q // block
+    block_of_k = (k - ctx) // block
+    in_block = (k[None, :] >= ctx) & (block_of_k[None, :] == block_of_q[:, None])
+    block_start = ctx + block_of_q * block
+    lo = block_start[:, None] - (window - 1)
+    in_ctx = (k[None, :] < ctx) & (k[None, :] >= lo)
+    return mx.array(in_block | in_ctx)
+
+
+def _grouped_conv(hidden: mx.array, delta: mx.array, base: mx.array, block: int, groups: int, group: int,
+                  taps: int) -> mx.array:
+    """学習側 grouped_conv と同じ式。位置 i の tap t は同じ block 内の i−t だけを読む。"""
+    n, h = hidden.shape
+    if h != groups * group or delta.shape != (n, taps, groups) or base.shape != (taps, h):
+        raise BlockError("BLOCK grouped conv shape")
+    if n % block:
+        raise BlockError("BLOCK grouped conv length must be a multiple of block")
+    blocks = hidden.reshape(n, groups, group)
+    coefficients = base.reshape(1, taps, groups, group) + delta[..., None]
+    out = coefficients[:, 0] * blocks
+    position = np.arange(n) % block
+    for tap in range(1, taps):
+        shifted = mx.concatenate([mx.zeros((tap, groups, group), dtype=blocks.dtype), blocks[:-tap]], axis=0)
+        keep = mx.array((position >= tap).reshape(-1, 1, 1))
+        shifted = mx.where(keep, shifted, mx.zeros_like(shifted))
+        out = out + coefficients[:, tap] * shifted
+    return out.reshape(n, h)
+
+
+def mlx_project_context(weights: MLXWeights, shape: MLXDrafterShape, taps: Mapping[int, mx.array], *,
+                        anchor_pos: int) -> mx.array:
+    """target の tap（層ごとの HC 平均 [N, H]・BF16）を文脈 [anchor_pos+1, H] にする（anchor 自身を含む）。"""
+    if sorted(taps) != sorted(shape.layer_ids):
+        raise BlockError("BLOCK drafter context needs exactly the configured tap layers")
+    rows = [taps[k] for k in shape.layer_ids]
+    n = rows[0].shape[0]
+    if not 0 <= anchor_pos < n:
+        raise BlockError("BLOCK drafter anchor position outside the tap rows")
+    for r in rows:
+        if r.ndim != 2 or tuple(r.shape) != (n, shape.hidden):
+            raise BlockError("BLOCK drafter tap shape must be [N, H]")
+    stacked = mx.concatenate([r[: anchor_pos + 1].astype(F32) for r in rows], axis=1)
+    if stacked.shape[1] != shape.context_features:
+        raise BlockError("BLOCK drafter context feature dim")
+    fc = stacked @ weights["fc.weight"].T
+    return _rms(fc, weights["hidden_norm.weight"], shape.eps)
+
+
+def _attention(shape: MLXDrafterShape, weights: MLXWeights, layer: int, x: mx.array, ctx_kv: tuple[mx.array, mx.array],
+               positions: np.ndarray, ctx: int, block: int) -> mx.array:
+    """self_attn（block の query・文脈＋block の key/value）。reference の _attention と同じ順。"""
+    p = f"layers.{layer}.self_attn."
+    n = x.shape[0]
+    q = (x.astype(F32) @ weights[p + "q_proj.weight"].T).astype(x.dtype).reshape(n, shape.heads, shape.head_dim)
+    q = _rms(q, weights[p + "q_norm.weight"], shape.eps)
+    cos, sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta)
+    q = _apply_rope(q, cos, sin)
+    k_blk = (x.astype(F32) @ weights[p + "k_proj.weight"].T).astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
+    k_blk = _rms(k_blk, weights[p + "k_norm.weight"], shape.eps)
+    k_blk = _apply_rope(k_blk, cos, sin)
+    v_blk = (x.astype(F32) @ weights[p + "v_proj.weight"].T).astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
+    k = mx.concatenate([ctx_kv[0], k_blk], axis=0)
+    v = mx.concatenate([ctx_kv[1], v_blk], axis=0)
+    rep = shape.heads // shape.kv_heads
+    k = mx.repeat(k, rep, axis=1).astype(F32)
+    v = mx.repeat(v, rep, axis=1).astype(F32)
+    mask = _block_mask(n, block, shape.window, ctx)
+    scores = mx.einsum("qhd,khd->hqk", q.astype(F32), k) / math.sqrt(shape.head_dim)
+    scores = mx.where(mask[None], scores, mx.array(-np.inf, dtype=F32))
+    probs = mx.softmax(scores, axis=-1)
+    out = mx.einsum("hqk,khd->qhd", probs, v)
+    flat = out.reshape(n, shape.heads * shape.head_dim).astype(x.dtype)
+    return (flat.astype(F32) @ weights[p + "o_proj.weight"].T).astype(x.dtype)
+
+
+def _context_kv(shape: MLXDrafterShape, weights: MLXWeights, layer: int, context: mx.array,
+                positions: np.ndarray) -> tuple[mx.array, mx.array]:
+    """文脈の K/V（層ごと）。reference の _context_kv と同じ: k_proj → k_norm → RoPE、v_proj。"""
+    p = f"layers.{layer}.self_attn."
+    k = (context.astype(F32) @ weights[p + "k_proj.weight"].T).astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
+    k = _rms(k, weights[p + "k_norm.weight"], shape.eps)
+    v = (context.astype(F32) @ weights[p + "v_proj.weight"].T).astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
+    cos, sin = _rope_cos_sin(positions, shape.head_dim, shape.rope_theta)
+    return _apply_rope(k, cos, sin), v
+
+
+def _mlp(weights: MLXWeights, layer: int, x: mx.array) -> mx.array:
+    """SwiGLU（gate/up/down、bias なし）。"""
+    p = f"layers.{layer}.mlp."
+    xf = x.astype(F32)
+    gate = xf @ weights[p + "gate_proj.weight"].T
+    up = xf @ weights[p + "up_proj.weight"].T
+    mixed = (gate * mx.sigmoid(gate)) * up
+    return (mixed @ weights[p + "down_proj.weight"].T).astype(x.dtype)
+
+
+def _conv(shape: MLXDrafterShape, weights: MLXWeights, layer: int, name: str, x: mx.array,
+          block: int) -> tuple[mx.array, mx.array]:
+    """GroupedConv.prepare（係数の前半で畳み込み、後半の係数を返す）。"""
+    p = f"layers.{layer}.{name}."
+    groups = shape.hidden // shape.group
+    coef = (x.astype(F32) @ weights[p + "kernel_projection.weight"].T).reshape(x.shape[0], 2, shape.taps, groups)
+    base = weights[p + "base_kernel"]
+    return _grouped_conv(x, coef[:, 0], base[0], block, groups, shape.group, shape.taps), coef[:, 1]
+
+
+def _conv_finish(shape: MLXDrafterShape, weights: MLXWeights, layer: int, name: str, x: mx.array, coef: mx.array,
+                 block: int) -> mx.array:
+    """GroupedConv.finish（後半の基底で畳み込む）。"""
+    base = weights[f"layers.{layer}.{name}.base_kernel"]
+    groups = shape.hidden // shape.group
+    return _grouped_conv(x, coef, base[1], block, groups, shape.group, shape.taps)
+
+
+def _decoder_layer(shape: MLXDrafterShape, weights: MLXWeights, layer: int, positions: np.ndarray, x: mx.array,
+                   ctx_kv: tuple[mx.array, mx.array], ctx: int, block: int,
+                   residual: mx.array | None) -> tuple[mx.array, mx.array]:
+    """1 層。reference の _decoder_layer の残差融合の順序をそのまま書く。"""
+    p = f"layers.{layer}."
+    if residual is None:
+        residual = x
+        x = _rms(x, weights[p + "input_layernorm.weight"], shape.eps)
+    else:
+        residual = x + residual
+        x = _rms(residual, weights[p + "input_layernorm.weight"], shape.eps)
+    conv, coef = _conv(shape, weights, layer, "attention_conv", x, block)
+    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block)
+    attn = _conv_finish(shape, weights, layer, "attention_conv", attn_out, coef, block)
+    residual = attn + residual
+    x = _rms(residual, weights[p + "post_attention_layernorm.weight"], shape.eps)
+    conv_m, coef_m = _conv(shape, weights, layer, "mlp_conv", x, block)
+    mlp = _mlp(weights, layer, conv_m)
+    return _conv_finish(shape, weights, layer, "mlp_conv", mlp, coef_m, block), residual
+
+
+def mlx_backbone_forward(shape: MLXDrafterShape, weights: MLXWeights, block_embeds: mx.array, context: mx.array,
+                         positions: np.ndarray) -> mx.array:
+    """backbone の forward。block_embeds [B, H]、context [ctx, H]（project 済み）、positions [ctx+B]。戻り [B, H]。"""
+    ctx, block = context.shape[0], block_embeds.shape[0]
+    if block not in BLOCK_CHOICES or positions.shape != (ctx + block,):
+        raise BlockError("BLOCK drafter block size (4 or 8) / positions must cover context and block")
+    x = block_embeds
+    residual: mx.array | None = None
+    for layer in range(shape.layers):
+        ctx_kv = _context_kv(shape, weights, layer, context, positions[:ctx])
+        x, residual = _decoder_layer(shape, weights, layer, positions, x, ctx_kv, ctx, block, residual)
+    total = x + residual if residual is not None else x
+    return _rms(total, weights["norm.weight"], shape.eps)
+
+
+def _greedy_path(scores: np.ndarray) -> np.ndarray:
+    """greedy walk（reference の greedy_path と同じ）。形 [B,E,K,K] → [B,E]。スロット0 は p=0 行の argmax、以後は前スロットの候補の行の argmax。"""
+    b, e, _k, _ = scores.shape
+    first = scores[:, 0, 0].argmax(axis=-1)
+    path = [first]
+    current = first
+    for slot in range(1, e):
+        row = scores[np.arange(b), slot, current]
+        current = row.argmax(axis=-1)
+        path.append(current)
+    return np.stack(path, axis=1)
+
+
+def mlx_draft_block(weights: MLXWeights, shape: MLXDrafterShape, *, context: mx.array, anchor_id: int, embed: mx.array,
+                    lm_head: mx.array, block: int, context_start: int = 0) -> MLXDraftResult:
+    """1 block の草案（reference の draft_block と同じ式）。embed・lm_head は BF16 のまま掛ける。"""
+    if block not in BLOCK_CHOICES:
+        raise BlockError("BLOCK drafter block must be 4 or 8")
+    if type(context_start) is not int or context_start < 0:
+        raise BlockError("BLOCK drafter context_start must be a non-negative int")
+    if not 0 <= anchor_id < shape.vocab:
+        raise BlockError("BLOCK drafter anchor id outside vocabulary")
+    ids = mx.array(np.array((anchor_id,) + (shape.mask_id,) * (block - 1), dtype=np.int64))
+    block_embeds = mx.take(embed, ids, axis=0).astype(F32)
+    ctx = context.shape[0]
+    positions = np.arange(context_start, context_start + ctx + block, dtype=np.int64)
+    hidden = mlx_backbone_forward(shape, weights, block_embeds, context, positions)
+    pred_hidden = hidden[1:]
+    rank_hidden = pred_hidden.astype(F32) @ weights["candidate_selector.hidden_projection.weight"].T
+    logits = (pred_hidden.astype(lm_head.dtype) @ lm_head.T).astype(F32)
+    cand = np.argsort(-np.array(logits), axis=-1, kind="stable")[:, : shape.top_k]
+    unary = np.take_along_axis(np.array(logits), cand, axis=1)
+    scores = _selector_scores(anchor_id, cand, unary, np.array(rank_hidden),
+                              np.array(weights["candidate_selector.predecessor_codebook"]),
+                              np.array(weights["candidate_selector.successor_codebook"]))
+    idx = _greedy_path(scores[None])[0]
+    tokens = tuple(int(cand[j, idx[j]]) for j in range(block - 1))
+    return MLXDraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(int(v) for v in idx),
+                          logits=logits, hidden=pred_hidden)
+
+
+def _selector_scores(anchor: int, cand: np.ndarray, unary: np.ndarray, hidden: np.ndarray,
+                     pred_table: np.ndarray, succ_table: np.ndarray) -> np.ndarray:
+    """score[e,p,c] = unary[e,c] + <pred_table[pred[e,p]] ⊙ hidden[e], succ_table[cand[e,c]]>（reference と同じ）。"""
+    _e, k = cand.shape
+    pred_ids = np.concatenate([np.full((1, k), anchor, dtype=np.int64), cand[:-1]], axis=0)
+    predecessors = pred_table[pred_ids]  # [e, k(p), r]
+    successors = succ_table[cand]  # [e, k(c), r]
+    interaction: np.ndarray = np.einsum("epr,ecr->epc", predecessors * hidden[:, None, :], successors)
+    out: np.ndarray = unary[:, None, :] + interaction
+    return out
+
+
+__all__ = ["BLOCK_CHOICES", "MLXDraftResult", "MLXDrafterShape", "MLXWeights", "mlx_backbone_forward",
+           "mlx_draft_block", "mlx_project_context", "mlx_weights"]

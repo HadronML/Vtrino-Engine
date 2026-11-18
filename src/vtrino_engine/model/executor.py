@@ -63,16 +63,31 @@ class _RoundCheckpoint:
 
 
 def _host_rows(logits: TensorHandle) -> Any:
-    """検証 forward の logits（CPU 参照の torch tensor）を FP64 の numpy [B, V] にする。採否の入力（CPU 参照だけ）。"""
-    to_float = getattr(logits, "double", None)
-    if not callable(to_float):
-        raise BlockError("BLOCK speculative decoding needs CPU reference logits (torch tensor)")
-    arr = np.asarray(to_float().detach().cpu().numpy(), dtype=np.float64)
+    """検証 forward の logits を FP64 の numpy [B, V] にする（採否の入力）。CPU 参照（torch）と MLX（mx 配列）の両方。
+
+    torch の tensor は .double().cpu()、mx 配列は float32 へ広げてから numpy（値は変えない）。それ以外は BLOCK。
+    """
+    if type(logits).__module__.startswith("mlx."):
+        mlx_logits: Any = logits
+        arr = np.asarray(np.array(mlx_logits.astype(mx_float32())), dtype=np.float64)
+    else:
+        to_float = getattr(logits, "double", None)
+        if not callable(to_float):
+            raise BlockError("BLOCK speculative decoding needs reference (torch) or MLX logits")
+        arr = np.asarray(to_float().detach().cpu().numpy(), dtype=np.float64)
     if arr.ndim == 3:
         arr = arr[0]
     if arr.ndim != 2:
         raise BlockError("BLOCK verify logits must be [positions, vocab]")
     return arr
+
+
+def mx_float32() -> Any:
+    """MLX の float32 dtype（mlx は MLX backend の経路だけで import する。torch を読まない）。"""
+    import mlx.core as mx
+
+    return mx.float32
+
 
 
 @dataclass(frozen=True)

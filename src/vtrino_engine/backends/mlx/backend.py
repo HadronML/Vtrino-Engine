@@ -340,6 +340,10 @@ class MLXBackend:
             raise ValueError("embedding token out of range")
         return self.host_rows(weight, np.array(tokens, dtype=np.int64), "embedding")
 
+    def dense_matrix_bf16(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
+        """行列として読む重みの厳密 BF16（drafter の embed・lm_head が使う）。`_dense_bf16` の公開名。"""
+        return self._dense_bf16(weights, name)
+
     def _dense_bf16(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
         """行列として読む重みを BF16（厳密）で返す。BF16 はそのまま、E4M3 code は block128 scale で復元し、BF16 で厳密に表せる時だけ受理。"""
         w = as_mx(weights[name])
