@@ -22,10 +22,12 @@ import json
 import sys
 import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
 import torch
+from torch import Tensor
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -68,8 +70,23 @@ def _toy_root() -> tuple[Path, str]:
     return root, sha
 
 
+def _route_guard(logits_list: list[Any]) -> dict[str, Any]:
+    """mask 前の router logits（[N,512]）の上位 10 と、10 位・11 位の余裕（logit の差）の最小値を出す（E-H2 の route_guard）。
+
+    余裕が小さいほど routing が変わりやすい。余裕の最小値が参照と kernel の差（床）より大きければ、経路は変わらないと言える。
+    """
+    margins: list[float] = []
+    for lg in logits_list:
+        x = lg.float().reshape(-1, lg.shape[-1])
+        top = torch.topk(x, 11, dim=-1).values
+        margins.extend(float(v) for v in (top[:, 9] - top[:, 10]).reshape(-1).tolist())
+    return {"layers_observed": len(logits_list), "rows": len(margins),
+            "min_margin_10_11": min(margins) if margins else None,
+            "median_margin_10_11": sorted(margins)[len(margins) // 2] if margins else None}
+
+
 def stage_parity(device: str) -> None:
-    """reference と torch(device) の greedy token 列を比べる（全呼出しを device 経路にする）。"""
+    """reference と torch(device) の greedy token 列を比べる（全呼出しを device 経路にする）。route_guard も出す（E-H2）。"""
     from vtrino_engine.backends.base import Sampling
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
@@ -81,10 +98,35 @@ def stage_parity(device: str) -> None:
     backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
     dev = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
     msgs = [{"role": "user", "content": "hi"}]
-    a = ref.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="gpu-ref")
-    b = dev.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="gpu-dev")
+    ref_logits: list[Any] = []
+    dev_logits: list[Any] = []
+    from vtrino_engine import engine as engine_mod
+
+    original_observe = engine_mod._Observed.observe
+
+    def recording(store: list[Any]) -> Any:
+        """元の `_Observed.observe`（保存済み）を必ず呼ぶ wrapper。mask 前の logits を読取り専用で記録する（値・順序は変えない）。"""
+
+        def wrapped(self_: Any, layer: int, logits: Any) -> None:
+            store.append(logits.detach().float().cpu())
+            original_observe(self_, layer, logits)
+
+        return wrapped
+
+    try:
+        engine_mod._Observed.observe = recording(ref_logits)  # type: ignore[method-assign]
+        a = ref.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="gpu-ref")
+        engine_mod._Observed.observe = recording(dev_logits)  # type: ignore[method-assign]
+        b = dev.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="gpu-dev")
+    finally:
+        engine_mod._Observed.observe = original_observe  # type: ignore[method-assign]
     out("parity", device=device, tokens_equal=a.generated == b.generated, reference=list(a.generated), device_tokens=list(b.generated),
         route_counts=backend.route_counts, dynamic=b.p2t.dynamic and {k: b.p2t.dynamic[k] for k in ("loaded_experts", "evictions")})
+    same_top10 = all(torch.equal(torch.topk(r, 10, dim=-1).indices.sort(dim=-1).values, torch.topk(d, 10, dim=-1).indices.sort(dim=-1).values)
+                     for r, d in zip(ref_logits, dev_logits, strict=False)) if ref_logits else None
+    out("route_guard", device=device, top10_identical=same_top10, reference=_route_guard(ref_logits), device_path=_route_guard(dev_logits),
+        logit_max_abs_diff=max((float((r - d).abs().max()) for r, d in zip(ref_logits, dev_logits, strict=False)), default=None),
+        note="toy 配布（寸法は縮小）。routing が変わらないことは top10_identical と余裕（margin）で見る")
 
 
 def stage_overlap(device: str) -> None:
@@ -302,7 +344,179 @@ def stage_slot_compare(device: str) -> None:
         note="toy 配布の値。実寸法（10 expert・2,764,812 B）の層時間と実モデルの tok/s は実配布の GPU 実行で測る。CPU の値は効果ではない")
 
 
+def stage_dense_parity(device: str) -> None:
+    """実寸法の dense（10240×2560 など）で、W8A16 kernel と参照の差と、参照の FP32 加算順だけを変えた床を出す（E-H2）。
+
+    合成 FP8 重み（block128・2 冪 scale）と乱数 BF16 入力。参照は dense_matrix＋matmul_rows（正本）。
+    床は cuBLAS の GEMM（加算順だけ違う FP32）を BF16 へ丸めた値との差。許容は床を基準に別途決める（報告に書く）。
+    """
+    from vtrino_engine.backends.reference.ops import BF, block_dequant, dense_matrix, e4m3_encode, matmul_rows
+    from vtrino_engine.backends.torch_device.fp8_linear import check_fp8_exact_bf16, linear_cuda
+
+    dev = torch.device(device)
+    gen = torch.Generator(device="cpu").manual_seed(20261118)
+    shapes = {"gdn_in_qkv": (2 * 16 * 128 + 48 * 128, 2560), "gdn_out": (2560, 48 * 128), "qsa_q": (2 * 24 * 256, 2560),
+              "qsa_kv": (2 * 256, 2560), "shared_gate": (640, 2560), "shared_down": (2560, 640),
+              "hc_down": (320, 10240), "lm_head": (248320, 2560)}
+    rows: dict[str, dict[str, Any]] = {}
+    for name, (o, i) in shapes.items():
+        codes = e4m3_encode(torch.randn((o, i), generator=gen) * 0.5).to(dev)
+        exps = torch.randint(-6, -1, (-(-o // 128), -(-i // 128)), generator=gen).float()
+        scale = torch.pow(2.0, exps).to(BF).to(dev)
+        fw = check_fp8_exact_bf16(codes, scale, name)
+        if name == "lm_head":
+            # 参照（dense_matrix の全体展開）は 8GB に収まらないため、出力行をチャンクで参照と比べる（同じ式・同じ FP32 加算）。
+            rows_per = 16384
+            for m in (1, 8):
+                x = (torch.randn((m, i), generator=gen) * 0.3).to(BF).to(dev)
+                ker = linear_cuda(x, fw)
+                ref_parts, floor_parts = [], []
+                for r0 in range(0, o, rows_per):
+                    r1 = min(o, r0 + rows_per)
+                    wchunk = block_dequant(codes[r0:r1], scale[r0 // 128:-(-r1 // 128)])
+                    ref_parts.append(matmul_rows(x.float(), wchunk).to(BF))
+                    floor_parts.append((x.float() @ wchunk.T).to(BF))
+                    del wchunk
+                ref = torch.cat(ref_parts, dim=1)
+                floor = torch.cat(floor_parts, dim=1)
+                sync(device)
+                rows[f"{name}:M{m}"] = {
+                    "kernel_rel_l2": _rel(ker, ref), "kernel_max_abs": float((ker.float() - ref.float()).abs().max()),
+                    "floor_rel_l2": _rel(floor, ref), "bit_equal_frac": float((ker == ref).float().mean()), "chunked_reference": True,
+                }
+                del ref, floor, ref_parts, floor_parts
+                torch.cuda.empty_cache()
+            continue
+        weights = {name: codes, name + ".scale": scale}
+        wf = dense_matrix(weights, name, dev)
+        for m in (1, 8, 64):
+            x = (torch.randn((m, i), generator=gen) * 0.3).to(BF).to(dev)
+            ref = matmul_rows(x.float(), wf).to(BF)  # 参照（正本の加算順）
+            floor = (x.float() @ wf.T).to(BF)  # 床: 加算順だけ違う GEMM
+            ker = linear_cuda(x, fw)
+            sync(device)
+            rows[f"{name}:M{m}"] = {
+                "kernel_rel_l2": _rel(ker, ref), "kernel_max_abs": float((ker.float() - ref.float()).abs().max()),
+                "floor_rel_l2": _rel(floor, ref), "bit_equal_frac": float((ker == ref).float().mean()),
+            }
+        del wf
+        torch.cuda.empty_cache()
+    out("dense_parity", device=device, rows=rows,
+        note="合成 FP8 重み・乱数入力（実重みなし）。kernel は参照と bit 一致しない（加算順の違い）。許容は floor を基準に報告で決める")
+
+
+def _rel(a: Tensor, b: Tensor) -> float:
+    """相対 L2（FP32 で計算）。"""
+    return float((a.float() - b.float()).norm() / b.float().norm().clamp_min(1e-30))
+
+
+def stage_dense_speed(device: str) -> None:
+    """実寸法の dense 1 層と decode 1 token 相当の dense の時間（中央値）と GB/s、現行（参照）との比較（E-H2）。
+
+    現行は ReferenceBackend.linear（毎回の dense_matrix 展開・BF16 厳密性の検査を含む）。kernel は linear_cuda。
+    kernel の読込み時検査（check_fp8_exact_bf16）は計時の外で 1 回だけ行う。GB/s は FP8 の codes の bytes ÷ 時間。
+    メモリ: 参照は 1 項目ずつ FP32 に展開する（lm_head は単体で FP32 約 2.5 GB。8GB の GPU で同時に持たない）。
+    """
+    from vtrino_engine.backends.reference.ops import BF, ReferenceBackend, e4m3_encode
+    from vtrino_engine.backends.torch_device.fp8_linear import check_fp8_exact_bf16, linear_cuda
+
+    dev = torch.device(device)
+    gen = torch.Generator(device="cpu").manual_seed(20261118)
+    layers = {"gdn_layer_dense": [(2 * 16 * 128 + 48 * 128, 2560), (2560, 48 * 128)],
+              "qsa_layer_dense": [(2 * 24 * 256, 2560), (2 * 256, 2560), (2 * 256, 2560), (2560, 24 * 256)],
+              "lm_head": [(248320, 2560)]}
+    ref_b = ReferenceBackend(dev)
+    result: dict[str, dict[str, Any]] = {}
+    for label, shapes in layers.items():
+        items: list[tuple[str, Tensor, Tensor, int]] = []
+        for k, (o, i) in enumerate(shapes):
+            codes = e4m3_encode(torch.randn((o, i), generator=gen) * 0.5).to(dev)
+            exps = torch.randint(-6, -1, (-(-o // 128), -(-i // 128)), generator=gen).float()
+            scale = torch.pow(2.0, exps).to(BF).to(dev)
+            items.append((f"{label}.{k}", codes, scale, i))
+        xs = {i: (torch.randn((1, i), generator=gen) * 0.3).to(BF).to(dev) for _, _, _, i in items}
+        prepared = {nm: check_fp8_exact_bf16(c, s, nm) for nm, c, s, _ in items}  # 読込み時の検査（計時の外）
+        nbytes = sum(int(c.numel()) for _, c, _, _ in items)
+        for tag in ("kernel", "reference"):
+            if tag == "reference" and label == "lm_head":
+                # 参照は FP32 全体を作るため、8GB の GPU では lm_head 単体（約 2.4 GiB）が収まらない。
+                result.setdefault(label, {})[tag] = {"status": "skipped", "reason": "reference の FP32 全体展開が 8GB に収まらない（OOM）"}
+                continue
+            times: list[float] = []
+            for _ in range(5):
+                sync(device)
+                t0 = time.perf_counter()
+                for nm, codes, scale, i in items:
+                    if tag == "kernel":
+                        linear_cuda(xs[i], prepared[nm])
+                    else:
+                        ref_b.linear(xs[i], {nm: codes, nm + ".scale": scale}, nm)
+                sync(device)
+                times.append(time.perf_counter() - t0)
+            med = sorted(times)[len(times) // 2]
+            result.setdefault(label, {})[tag] = {"seconds_median": med, "gb_per_s_codes": nbytes / med / 1e9, "fp8_bytes": nbytes}
+            torch.cuda.empty_cache()
+    out("dense_speed", device=device, result=result,
+        note="実寸法の合成重み（M=1 の decode）。kernel は検査済み重みの linear_cuda（検査は計時の外）。reference は現行の dense_matrix 経路")
+
+
+
+
+def stage_sync_count(device: str) -> None:
+    """decode 1 token の host 同期の数。`torch.cuda.set_sync_debug_mode("error")` を掛けて、同期を起こした箇所を数える（E-H2）。
+
+    error モードは最初の同期で止まるため、1 回の forward で止まった箇所（先頭の同期）を取り、残りは
+    同期箇所を 1 つずつ外して再計測する（報告の表）。CPU では同期の概念がないため実行しない（BLOCK）。
+    """
+    if not device.startswith("cuda"):
+        out("sync_count", device=device, status="skipped", reason="CUDA でのみ意味を持つ（CPU に同期は無い）")
+        return
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    root, sha = _toy_root()
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
+    msgs = [{"role": "user", "content": "hi"}]
+    eng.generate(msgs, sampling=greedy, max_tokens=2, stop=(), request_id="sync-warm")  # 初回（確保）を外す
+    sync(device)
+    where = ""
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        eng.generate(msgs, sampling=greedy, max_tokens=1, stop=(), request_id="sync-count")
+        status = "no_sync_error"
+    except RuntimeError as exc:
+        status = "sync_found"
+        frames = [f for f in traceback.extract_tb(exc.__traceback__) if "vtrino_engine" in f.filename]
+        where = f"{frames[-1].filename.split('vtrino_engine/')[-1]}:{frames[-1].lineno}" if frames else str(exc)[:120]
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    out("sync_count", device=device, status=status, first_sync_site=where,
+        note="error モードは最初の同期で止まる。全箇所は報告の表（同期を外すごとに再計測）で追う")
+    _sync_warn_total(device, eng, msgs, greedy)
+
+
+def _sync_warn_total(device: str, eng: Any, msgs: list[dict[str, str]], greedy: Any) -> None:
+    """warn モードで decode 1 token の同期の警告の総数を数える（同期の前後比較の数）。位置は出ない（件数だけ）。"""
+    import warnings
+
+    torch.cuda.set_sync_debug_mode("warn")
+    try:
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            eng.generate(msgs, sampling=greedy, max_tokens=1, stop=(), request_id="sync-warn-total")
+        total = sum(1 for w in seen if "synchroniz" in str(w.message).lower())
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    out("sync_count_total", device=device, warn_sync_events_per_decode_token=total,
+        note="warn モードの件数（同期の総数の目安。検出できない同期がある旨は torch の警告文どおり）")
+
+
 STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "overlap_time": stage_overlap_time,
+          "dense_parity": stage_dense_parity, "dense_speed": stage_dense_speed, "sync_count": stage_sync_count,
           "pinned_bw": stage_pinned_bw, "w4a16": stage_w4a16, "wait": stage_wait, "toks": stage_toks, "vram": stage_vram,
           "slot_compare": stage_slot_compare}
 

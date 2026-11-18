@@ -234,7 +234,12 @@ def expert_pieces(layer: int, expert: int, record: ExpertRecord) -> list[ExpertP
 
 
 def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray) -> dict[str, Tensor]:
-    """expert の連続 bytes を 9 tensor に分ける。packed code と block scale はコピーしない（置き場の view）。"""
+    """expert の連続 bytes を 9 tensor に分ける。packed code と block scale はコピーしない（置き場の view）。
+
+    NVFP4 の global の正値検査は読込み時にここで 1 回だけ行う（計算の呼出しでは検査しない）。
+    """
+    from vtrino_engine.backends.reference.ops import nvfp4_global_checked
+
     out: dict[str, Tensor] = {}
     for p in expert_pieces(layer, expert, record):
         chunk = raw[p.begin:p.begin + p.size]
@@ -242,6 +247,8 @@ def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray
             out[p.key] = torch.from_numpy(chunk).reshape(p.shape)
         else:
             out[p.key] = torch.from_numpy(np.frombuffer(chunk.tobytes(), dtype="<f4").copy()).reshape(p.shape)
+    for proj in ("gate", "up", "down"):
+        nvfp4_global_checked(out[proj + ".global"])
     return out
 
 

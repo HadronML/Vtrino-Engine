@@ -54,7 +54,43 @@ def e4m3_decode(code: Tensor) -> Tensor:
     return code.view(torch.float8_e4m3fn).float()
 
 
+def e4m3_decode_unchecked(code: Tensor) -> Tensor:
+    """E4M3FN の復元（NaN の検査なし）。NaN の検査は読込み時（重みを準備する時）に 1 回だけ行う前提。
+
+    device 経路の計算専用。呼出し側が NaN code を含まないことを保証しなければならない（参照の e4m3_decode は拒否する）。
+    """
+    return code.view(torch.float8_e4m3fn).float()
+
+
+def nvfp4_global_checked(global_: Tensor) -> Tensor:
+    """NVFP4 の global（FP32 の正のスカラ）を検査して返す。読込み時に 1 回だけ呼ぶ（計算の呼出しでは検査しない）。"""
+    if global_.dtype != F32 or global_.numel() != 1 or float(global_) <= 0:
+        raise ValueError("NVFP4 global must be a positive FP32 scalar")
+    return global_
+
+
 E2M1_TABLE = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_E2M1_CACHE: dict[torch.device, Tensor] = {}
+_ROPE_CACHE: dict[tuple[float, int, torch.device], Tensor] = {}
+
+
+def _e2m1_table(device: torch.device) -> Tensor:
+    """E2M1 の table（device ごとに 1 回だけ作る）。"""
+    table = _E2M1_CACHE.get(device)
+    if table is None:
+        table = torch.tensor(E2M1_TABLE, dtype=F32, device=device)
+        _E2M1_CACHE[device] = table
+    return table
+
+
+def _rope_inv_freq(theta: float, rotary: int, device: torch.device) -> Tensor:
+    """RoPE の逆周波数（(theta, rotary, device) ごとに 1 回だけ作る。値は従来と同じ式）。"""
+    key = (theta, rotary, device)
+    inv = _ROPE_CACHE.get(key)
+    if inv is None:
+        inv = torch.tensor(theta, dtype=F32, device=device) ** (-torch.arange(0, rotary, 2, dtype=F32, device=device) / rotary)
+        _ROPE_CACHE[key] = inv
+    return inv
 
 
 def e2m1_encode(x: Tensor) -> Tensor:
@@ -70,8 +106,8 @@ def e2m1_encode(x: Tensor) -> Tensor:
 
 
 def e2m1_decode(code: Tensor) -> Tensor:
-    """E2M1 の 4bit code を FP32 へ復元する（符号は bit3）。"""
-    table = torch.tensor(E2M1_TABLE, dtype=F32, device=code.device)
+    """E2M1 の 4bit code を FP32 へ復元する（符号は bit3）。table は device ごとに 1 回だけ作る。"""
+    table = _e2m1_table(code.device)
     mag = table[(code & 7).long()]
     return torch.where((code & 8) != 0, -mag, mag)
 
@@ -126,7 +162,7 @@ def group_rms(x: Tensor, weight: Tensor, group: int, eps: float) -> Tensor:
 
 def neox_rope(x: Tensor, positions: tuple[int, ...], rotary: int, theta: float) -> Tensor:
     """x[N,H,D] の先頭 rotary 幅に NeoX partial RoPE を掛け BF16 へ丸める（text は3軸同位置）。"""
-    inv = torch.tensor(theta, dtype=F32, device=x.device) ** (-torch.arange(0, rotary, 2, dtype=F32, device=x.device) / rotary)
+    inv = _rope_inv_freq(theta, rotary, x.device)
     pos = torch.tensor(positions, dtype=F32, device=x.device)
     angles = pos[:, None] * inv[None, :]
     cos, sin = torch.cos(angles)[:, None, :], torch.sin(angles)[:, None, :]
@@ -648,12 +684,13 @@ def block_dequant(codes: Tensor, scale: Tensor) -> Tensor:
 
 
 def packed_linear(x: Tensor, w: Mapping[str, TensorHandle], proj: str) -> Tensor:
-    """canonical NVFP4 の1射影を復元して BF16 で積和する（復元は計算直前だけ）。"""
+    """canonical NVFP4 の1射影を復元して BF16 で積和する（復元は計算直前だけ）。
+
+    global の正値検査は読込み時（nvfp4_global_checked）へ移し、ここでは同期しない（float() を呼ばない）。
+    """
     data = check_tensor(w[proj], proj, x.device)
     block = check_tensor(w[proj + ".scale"], proj + ".scale", x.device)
-    global_ = check_tensor(w[proj + ".global"], proj + ".global", x.device)
-    if global_.dtype != F32 or global_.numel() != 1 or float(global_) <= 0:
-        raise ValueError("NVFP4 global must be a positive FP32 scalar")
+    global_ = check_tensor(w[proj + ".global"], proj + ".global", x.device)  # 正値の検査は読込み時（nvfp4_global_checked）
     weight = nvfp4_decode(data, block, global_)
     return bf(matmul_rows(x.float(), weight.float()))
 

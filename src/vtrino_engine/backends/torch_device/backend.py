@@ -22,11 +22,12 @@ from vtrino_engine.backends.base import Capabilities, Geometry, Route
 from vtrino_engine.backends.cpu.native import NativeMoE
 from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
-from vtrino_engine.backends.reference.ops import ReferenceBackend, bf, packed_linear
+from vtrino_engine.backends.reference.ops import BF, ReferenceBackend, bf, packed_linear
 from vtrino_engine.backends.reference.state import check_tensor
 from vtrino_engine.backends.torch_device.cpu_route import cpu_routed_moe
 from vtrino_engine.backends.torch_device.device import parse_device
 from vtrino_engine.backends.torch_device.device_slots import DeviceSlotMirror, open_device_slots, resolve_device_slots
+from vtrino_engine.backends.torch_device.fp8_linear import FP8Weight, linear_cuda, prepare_fp8_weights
 from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
 from vtrino_engine.backends.torch_device.hybrid import Route as RouteKind
@@ -84,6 +85,7 @@ class TorchDeviceBackend(ReferenceBackend):
         # host_staged_reads は host の bytes を staging し直して device へ送った件数、cpu_host_reads は CPU 経路が host を読んだ件数。
         self.read_counts: dict[str, int] = {"device_slot_reads": 0, "host_staged_reads": 0, "cpu_host_reads": 0}
         self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
+        self._fp8: dict[str, FP8Weight] = {}  # 読込み時に検査済みの FP8 重み（CUDA の W8A16 kernel が使う）
         if spec.kind == "cuda":
             # FP32 積和の定義を保つ（TF32 は仮数を削るため参照と違う数値になる）。
             torch.backends.cuda.matmul.allow_tf32 = False
@@ -95,10 +97,19 @@ class TorchDeviceBackend(ReferenceBackend):
         return Capabilities(str(self.device), base.formats, base.compute, base.max_tokens)
 
     def linear(self, x: TensorHandle, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
-        """dense 線形。登録済みの Marlin hook があれば使い、無ければ参照（super）を使う（式は参照の正本）。"""
+        """dense 線形。CUDA で読込み時に検査済みの FP8 重みは W8A16 kernel、それ以外は参照（super）を使う。
+
+        CPU は従来どおり参照（bit 一致を保つ）。登録済みの Marlin hook があれば最優先で使う。
+        """
         if self.hooks.resolve("linear_fp8_marlin") == "registered":
             out: Tensor = self.hooks.call("linear_fp8_marlin", x, weights, name)
             return out
+        prepared = self._fp8.get(name)
+        if prepared is not None and self.device.type == "cuda":
+            a = check_tensor(x, "linear input", self.device)
+            if a.dtype != BF or a.ndim != 2 or a.shape[1] != prepared.codes.shape[1]:
+                raise ValueError("linear input must be BF16[N,I] matching the weight")
+            return linear_cuda(a, prepared)
         return super().linear(x, weights, name)
 
     def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
@@ -131,6 +142,9 @@ class TorchDeviceBackend(ReferenceBackend):
                 kept.append(name)
             else:
                 placed[name] = value if value.device == self.device else value.to(self.device)
+        if self.device.type == "cuda":
+            # 読込み時の BF16 厳密性・NaN の検査を 1 回だけ行い、検査済みの FP8 重みを保持する（以後は検査しない）。
+            self._fp8 = prepare_fp8_weights(placed, device=self.device)
         return placed, kept
 
     def host_rows(self, table: TensorHandle, ids: Tensor, name: str) -> Tensor:
