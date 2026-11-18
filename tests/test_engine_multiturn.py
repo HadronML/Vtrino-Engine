@@ -44,7 +44,7 @@ def _engine(tokenizer: ChatTokenizer, template: ChatTemplate, turns: list[list[i
         seq = turns[state["turn"]]
         return seq[min(step, len(seq) - 1)]
 
-    cfg = EngineConfig(p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=8192, max_output_tokens=64)
+    cfg = EngineConfig(p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=8192, max_output_tokens=64, speculative=None)
     return Engine.toy(tokenizer=tokenizer, template=template, config=cfg, chooser=choose)
 
 

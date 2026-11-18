@@ -57,7 +57,7 @@ def test_32gb_8gb_default_budget_is_itemized_for_the_torch_device() -> None:
     from vtrino_engine.config.hardware import target_hardware
     from vtrino_engine.config.memory import compute_plan, target_geometry
 
-    s = load_settings(None, {"backend": "torch", "device": "cuda:0"})
+    s = load_settings(None, {"backend": "torch", "device": "cuda:0", "speculative_block": 0})  # 投機なしの既存の期待（既定の投機は別の検査）
     plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-8gb"))
     cpu_used = sum(i.bytes for i in plan.items if i.location == "cpu")
     gpu_used = sum(i.bytes for i in plan.items if i.location == "gpu")

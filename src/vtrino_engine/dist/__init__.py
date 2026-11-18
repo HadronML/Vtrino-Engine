@@ -65,6 +65,19 @@ PINS: dict[str, tuple[str, str | None]] = {
 FORMAT = "vtrino.dist.v2"
 
 
+def pinned_drafter_identity() -> tuple[str, str]:
+    """production の DFlash2 drafter の固定来歴（repo・revision）。revision が未確定なので、production の配布は BLOCK する（fail-closed）。
+
+    toy の配布は manifest に書いた revision をそのまま使う（検査用）。production の revision は学習側と合わせて固定するまで None。
+    """
+    if DRAFTER_PIN is None:
+        raise BlockError("BLOCK pinned DFlash2 drafter revision not fixed (production distribution cannot be verified)")
+    return DRAFTER_PIN
+
+
+DRAFTER_PIN: tuple[str, str] | None = None
+
+
 def pinned_identity(role: str) -> tuple[str, str]:
     """production の固定来歴を返す。revision が未確定の role は BLOCK（黙って古い値を使わない）。"""
     repo, revision = PINS[role]

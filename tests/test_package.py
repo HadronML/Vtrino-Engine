@@ -39,7 +39,7 @@ assert not {'torch', 'mlx', 'vllm'} & sys.modules.keys()
 
 @pytest.mark.parametrize("target", ["nvidia-32gb-8gb", "apple-32gb"])
 def test_real_engine_cli_capacity(target: str) -> None:
-    """実entryとmoduleの両方で262Kの理論検査が動き、runtimeはBLOCKする。"""
+    """実entryとmoduleの両方で262Kの理論検査が動き、runtimeはBLOCKする（既定の投機 block 8 の予備 slot・tap 窓を含む）。"""
     for prefix in ([sys.executable, "-m", "vtrino_engine"], [str(Path(sys.executable).parent / "vtrino")]):
         result = subprocess.run([*prefix, "check", "--target", target, "--json"], capture_output=True, text=True, check=False)
         out = json.loads(result.stdout)
@@ -52,6 +52,15 @@ def test_real_engine_cli_capacity(target: str) -> None:
         else:
             assert result.returncode == 0, result.stdout + result.stderr
             assert out["capacity_status"] == "PASS"
+
+
+def test_nvidia_capacity_with_default_speculation_counts_reserve_with_the_cache() -> None:
+    """既定の投機（block 8）の予備 slot と tap の窓を計上し、予備は cache と同じ置き場（8GB 構成では RAM）で容量 PASS。"""
+    result = subprocess.run([sys.executable, "-m", "vtrino_engine", "check", "--target", "nvidia-32gb-8gb", "--json"],
+                            capture_output=True, text=True, check=False)
+    out = json.loads(result.stdout)
+    assert out["capacity_status"] == "PASS"
+    assert "verify_reserve" in result.stdout and "drafter_tap_window" in result.stdout
 
 
 def test_serve_without_toy_is_refused_not_faked() -> None:

@@ -34,7 +34,7 @@ def test_mlx_dynamic_greedy_tokens_match_the_cpu_reference_dynamic_cache(tmp_pat
     from vtrino_engine.backends.mlx.backend import MLXBackend
 
     sha = _write_distribution(tmp_path, toy_geometry())[1]
-    cfg = EngineConfig(p2t_mode="dynamic", p2t_budget_slots=5500)
+    cfg = EngineConfig(p2t_mode="dynamic", p2t_budget_slots=5500, speculative=None)
     ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=cfg)
     mlx_eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=cfg, backend=MLXBackend())
     msgs = [{"role": "user", "content": "hi"}]

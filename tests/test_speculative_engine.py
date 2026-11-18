@@ -71,6 +71,7 @@ def _engine(byte_tokenizer: ChatTokenizer, *, chooser: Callable[[int, tuple[int,
 
     draft_source は草案の出し手（DraftSource）。投機を明示した時だけ使う。
     """
+    kwargs.setdefault("speculative", None)  # 投機の指定が無ければ明示の投機なし（既定 auto は toy の drafter 無しで BLOCK する）
     return Engine.toy(tokenizer=byte_tokenizer, template=ChatTemplate(TEMPLATE.read_text()),
                       config=EngineConfig(p2t_budget_slots=480, **kwargs), chooser=chooser, draft_source=draft_source)
 
@@ -80,9 +81,12 @@ def _msgs() -> list[dict[str, Any]]:
     return [{"role": "user", "content": "q"}]
 
 
-def test_engine_config_speculative_is_still_explicit_and_default_none() -> None:
-    """既定は投機なし（None）。明示された時だけ config に乗る（既存の既定を変えない）。"""
-    assert EngineConfig().speculative is None
+def test_engine_config_speculative_default_is_auto_and_explicit_none_is_off() -> None:
+    """既定は auto（配布の drafter で解決。E-F4）。None は投機なし（明示 off）。明示の SpeculativeConfig は config に乗る。"""
+    from vtrino_engine.engine import SPECULATIVE_AUTO
+
+    assert EngineConfig().speculative == SPECULATIVE_AUTO
+    assert EngineConfig(speculative=None).speculative is None
     assert EngineConfig(speculative=SpeculativeConfig(block=4)).max_verify_block == 4
 
 

@@ -50,7 +50,7 @@ def test_toy_serve_answers_health_and_models() -> None:
     """toy の合成モデルで起動し、/health と /v1/models が応答する（別 process・実 CLI）。"""
     port = _free_port()
     proc = subprocess.Popen(
-        [sys.executable, "-m", "vtrino_engine", "serve", "--toy", "--backend", "reference", "--host", "127.0.0.1", "--port", str(port)],
+        [sys.executable, "-m", "vtrino_engine", "serve", "--toy", "--backend", "reference", "--speculative", "off", "--host", "127.0.0.1", "--port", str(port)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -102,6 +102,8 @@ def test_serve_forwards_p2t_mode(
         arguments = ["serve", "--root", str(tmp_path), "--manifest-sha256", "0" * 64, "--backend", backend]
         if backend == "torch":
             arguments.extend(["--device", "cpu"])
+        if backend == "mlx":
+            arguments.extend(["--speculative", "off"])  # MLX の投機は E-G 以降（既定の auto は明示 BLOCK）
     if mode is not None:
         arguments.extend(["--p2t-mode", mode])
 
@@ -142,3 +144,33 @@ def test_known_commands_are_listed_in_help(command: str) -> None:
     """ヘルプに両コマンドが出る（serve を未実装のまま成功扱いしない）。"""
     result = subprocess.run([sys.executable, "-m", "vtrino_engine", "--help"], capture_output=True, text=True, check=False)
     assert command in result.stdout
+
+
+def test_toy_serve_default_speculation_is_a_reasoned_block(capsys: pytest.CaptureFixture[str]) -> None:
+    """既定の投機（auto）は toy の配布（drafter 無し）で理由付き BLOCK。投機なしは --speculative off の明示だけ（E-F4）。
+
+    toy は配布を持たないため、auto は drafter で解決できない。起動の前に BLOCK し、stderr に理由を出して非 0 で終わる。
+    """
+    rc = main(["serve", "--toy", "--backend", "reference", "--port", str(_free_port())])
+    assert rc != 0
+    assert "speculative=auto" in capsys.readouterr().err
+
+
+def test_mlx_serve_default_speculation_is_a_block_that_names_the_off_switch(capsys: pytest.CaptureFixture[str]) -> None:
+    """MLX で既定（auto）の投機は明示 BLOCK。エラー文に `--speculative off` を示す（E-G 以降）。"""
+    rc = main(["serve", "--root", "/nonexistent-root-for-check", "--backend", "mlx", "--manifest-sha256", "0" * 64])
+    assert rc != 0
+    assert "--speculative off" in capsys.readouterr().err
+
+
+def test_speculative_option_maps_auto_off_and_blocks() -> None:
+    """--speculative の値: auto は既定の語（auto）、off は None、4/8 は明示の block。語彙外は argparse が拒否する。"""
+    from vtrino_engine.cli import _speculative_option
+    from vtrino_engine.engine import SPECULATIVE_AUTO
+    from vtrino_engine.speculative import SpeculativeConfig
+
+    assert _speculative_option("auto") == SPECULATIVE_AUTO
+    assert _speculative_option("off") is None
+    assert _speculative_option("8") == SpeculativeConfig(block=8)
+    with pytest.raises(SystemExit):
+        main(["serve", "--toy", "--backend", "reference", "--speculative", "16"])

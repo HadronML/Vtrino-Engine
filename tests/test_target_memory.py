@@ -25,7 +25,7 @@ def test_target_cli_needs_neither_device_nor_model(
         raise AssertionError("実機検出は禁止")
 
     monkeypatch.setattr(check, "detect_hardware", forbidden)
-    assert check.main(["--target", target, "--json"]) == 0
+    assert check.main(["--target", target, "--json", "--vtrino-speculative-block", "0"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["status"] == out["capacity_status"] == "PASS"
     assert out["runtime_status"] == "BLOCK"
@@ -38,8 +38,8 @@ def test_target_cli_needs_neither_device_nor_model(
 
 
 def test_nvidia_dimensions_and_itemized_budgets() -> None:
-    """丸め合計ではなく実寸法bytesからRAM・VRAMの内訳を得る。"""
-    s = VtrinoSettings()
+    """丸め合計ではなく実寸法bytesからRAM・VRAMの内訳を得る。投機なし（speculative_block=0）の既存の期待（既定の投機は別の検査）。"""
+    s = VtrinoSettings(speculative_block=0)
     g = target_geometry()
     plan = compute_plan(s, g, target_hardware("nvidia-32gb-8gb"))
     items = {i.name: i for i in plan.items}
@@ -65,7 +65,7 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
 
 def test_apple_residency_does_not_shrink_logical_pool() -> None:
     """9GiBは物理cacheだけを制限し、未常駐expertも論理poolに残す。"""
-    s = VtrinoSettings(backend="mlx")
+    s = VtrinoSettings(backend="mlx", speculative_block=0)  # MLX は投機なし（既定の投機は MLX で E-G まで BLOCK）
     plan = compute_plan(s, target_geometry(), target_hardware("apple-32gb"))
     items = {i.name: i for i in plan.items}
     assert s.prompt_pool == "streamed" and s.token_active == "gpu"
@@ -141,7 +141,7 @@ def test_config_route_keeps_overrides_and_reports_both_statuses(
     hardware = tmp_path / "hardware.json"
     hardware.write_text(json.dumps(asdict(target_hardware("nvidia-32gb-8gb"))))
     assert check.main(["--config", str(config), "--model-config", str(model), "--hardware-json", str(hardware),
-                       "--vtrino-max-total-tokens", "8192", "--json"]) == 1
+                       "--vtrino-max-total-tokens", "8192", "--vtrino-speculative-block", "0", "--json"]) == 1
     out = json.loads(capsys.readouterr().out)
     assert out["settings"]["max_total_tokens"] == 8192
     assert out["settings"]["max_output_tokens"] == 512
@@ -192,4 +192,4 @@ def test_core_import_does_not_import_tensor_backends(monkeypatch: pytest.MonkeyP
         return original(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", guarded)
-    require_fits(compute_plan(VtrinoSettings(), target_geometry(), target_hardware("nvidia-32gb-8gb")))
+    require_fits(compute_plan(VtrinoSettings(speculative_block=0), target_geometry(), target_hardware("nvidia-32gb-8gb")))

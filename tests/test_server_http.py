@@ -36,7 +36,8 @@ def template() -> ChatTemplate:
 
 def _serve(tokenizer: ChatTokenizer, template: ChatTemplate, chooser: Callable[[int, tuple[int, ...]], int] | None, *,
            max_queue: int = 4, request_timeout: float = 60.0) -> tuple[Any, str]:
-    cfg = EngineConfig(p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=4096, max_output_tokens=512)
+    cfg = EngineConfig(p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=4096, max_output_tokens=512,
+                       speculative=None)
     engine = Engine.toy(tokenizer=tokenizer, template=template, config=cfg, chooser=chooser)
     server = make_server(engine, ServerConfig(host="127.0.0.1", port=0, max_queue=max_queue, request_timeout=request_timeout))
     threading.Thread(target=server.serve_forever, daemon=True).start()

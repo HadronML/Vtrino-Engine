@@ -22,6 +22,7 @@ IM_END = 248046
 
 
 def _toy_config(**kw: Any) -> EngineConfig:
+    kw.setdefault("speculative", None)  # 投機なし（既定は DFlash2 の明示 off の比較。E-F4）
     return EngineConfig(p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=4096, max_output_tokens=64, **kw)
 
 

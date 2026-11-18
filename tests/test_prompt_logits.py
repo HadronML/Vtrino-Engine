@@ -25,7 +25,7 @@ def dist(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
 def test_kept_rows_equal_a_single_full_prefill(dist: tuple[Path, str]) -> None:
     """chunk に分けて取り出した行は、1 回の prefill の同じ位置の行と一致する（chunk 境界で状態を引き継ぐ）。"""
     root, sha = dist
-    eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig())
+    eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None))
     tokens = tuple(range(3, 3 + 12))
     keep = (0, 5, 6, 11)
     chunked = prompt_logits(eng, tokens, keep, "xhigh", chunk=4)

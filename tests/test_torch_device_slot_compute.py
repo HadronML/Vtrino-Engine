@@ -70,7 +70,7 @@ def backend_for(*, device_slots: bool, lane: str, trace: Trace | None = None) ->
 
 def engine_for(root: Path, sha: str, backend: TorchDeviceBackend, *, mode: str = "sync", budget: int = 960) -> Engine:
     """配布物の engine（動的 cache）。turn の検査に必要な上限は既存の検査と同じ値にする。"""
-    config = EngineConfig(dynamic_overlap=mode, p2t_budget_slots=budget, **TURN_CONFIG)
+    config = EngineConfig(dynamic_overlap=mode, p2t_budget_slots=budget, speculative=None, **TURN_CONFIG)
     return Engine.from_distribution(root, manifest_sha256=sha, config=config, backend=backend)
 
 
@@ -192,7 +192,7 @@ def test_engine_turns_match_reference_tokens_and_host_staged_outputs(tmp_path: P
 
     def run(backend: Any, rid: str) -> tuple[list[tuple[int, ...]], list[Tensor], Engine]:
         eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(
-            dynamic_overlap=mode, p2t_budget_slots=480, **TURN_CONFIG), backend=backend)
+            dynamic_overlap=mode, p2t_budget_slots=480, speculative=None, **TURN_CONFIG), backend=backend)
         eng.chooser = lambda step, _history: (65, 66, 248046)[min(step, 2)]
         outs: list[Tensor] = []
         if isinstance(backend, TorchDeviceBackend):
@@ -271,7 +271,7 @@ def test_default_policy_reports_cpu_host_reads_and_no_slot_reads(tmp_path: Path)
     """既定の経路（device を使わない）は routed を CPU の host bytes から読み、slot 読みは 0（観測で分かる）。"""
     _, sha = _write_distribution(tmp_path, toy_geometry())
     backend = TorchDeviceBackend("cpu", device_slots=True, stage_factory=ordered_stage_factory(Trace()))
-    eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_budget_slots=480), backend=backend)
+    eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_budget_slots=480, speculative=None), backend=backend)
     result = eng.generate([{"role": "user", "content": "hi"}], sampling=GREEDY, max_tokens=2, stop=(), request_id="obs-cpu")
     doc = result.p2t.dynamic
     assert doc is not None
@@ -281,6 +281,6 @@ def test_default_policy_reports_cpu_host_reads_and_no_slot_reads(tmp_path: Path)
 def test_reference_backend_documents_no_read_counts(tmp_path: Path) -> None:
     """参照 backend は観測の口を持たない（黙って 0 を出さない。キーは出ない）。"""
     _, sha = _write_distribution(tmp_path, toy_geometry())
-    eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_budget_slots=480))
+    eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_budget_slots=480, speculative=None))
     result = eng.generate([{"role": "user", "content": "hi"}], sampling=GREEDY, max_tokens=1, stop=(), request_id="obs-ref")
     assert result.p2t.dynamic is not None and "device_slot_reads" not in result.p2t.dynamic

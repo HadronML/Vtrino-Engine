@@ -224,7 +224,7 @@ def test_engine_from_distribution_requires_p2t_geometry_and_assets(tmp_path: Pat
 
     _, sha = _write_distribution(tmp_path, Geometry.toy())
     with pytest.raises(BlockError, match="48"):
-        Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig())
+        Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
 
 
 def test_engine_from_distribution_checks_template_before_loading(tmp_path: Path) -> None:
@@ -235,7 +235,7 @@ def test_engine_from_distribution_checks_template_before_loading(tmp_path: Path)
     (tmp_path / "chat_template.jinja").write_text("{{ messages }}")
     (tmp_path / "tokenizer.json").write_text("{}")
     with pytest.raises(BlockError, match="chat.template"):
-        Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig())
+        Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
 
 
 def test_distribution_without_d1_is_blocked(tmp_path: Path) -> None:

@@ -40,8 +40,14 @@ def _block_reference(ref: Executor, tokens: tuple[int, ...]) -> torch.Tensor:
 
 
 def test_config_is_explicit_only_and_default_is_none() -> None:
-    """既定は投機なし（None）。投機は p2t_mode=dynamic の明示指定だけで、予備の物理 slot を block 長に合わせる。"""
-    assert EngineConfig().speculative is None
+    """既定は auto（配布の drafter で解決。E-F4）。明示の投機は p2t_mode=dynamic だけで、予備の物理 slot を block 長に合わせる。
+
+    None は投機なし（比較用の明示 off）。auto は EngineConfig の中では解決しない（配布の manifest の block が要る）。
+    """
+    from vtrino_engine.engine import SPECULATIVE_AUTO
+
+    assert EngineConfig().speculative == SPECULATIVE_AUTO
+    assert EngineConfig(speculative=None).speculative is None
     cfg = EngineConfig(speculative=SpeculativeConfig(block=4))
     assert cfg.speculative is not None and cfg.max_verify_block == 4
     assert cfg.reserve_slots == (16 + 48) * 4

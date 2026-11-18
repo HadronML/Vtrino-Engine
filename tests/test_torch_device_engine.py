@@ -40,8 +40,8 @@ def _greedy(engine: Engine) -> tuple[tuple[int, ...], int]:
 def test_torch_cpu_engine_generates_the_same_greedy_tokens_as_reference(tmp_path: Path) -> None:
     """toy 全体: reference と torch(cpu) の engine が同じ greedy token 列を返す（prefill は device、decode は CPU の経路）。"""
     sha = _toy_distribution(tmp_path)
-    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig())
-    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(),
+    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
+    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None),
                                    backend=TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=16)))
     assert type(ref.backend) is ReferenceBackend
     assert isinstance(dev.backend, TorchDeviceBackend)
@@ -58,5 +58,5 @@ def test_torch_cpu_engine_generates_the_same_greedy_tokens_as_reference(tmp_path
 def test_engine_without_backend_argument_stays_reference(tmp_path: Path) -> None:
     """backend を省略した既存の呼出しは従来どおり ReferenceBackend（既存挙動は変えない）。"""
     sha = _toy_distribution(tmp_path)
-    eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig())
+    eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
     assert type(eng.backend) is ReferenceBackend

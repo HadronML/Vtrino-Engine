@@ -78,6 +78,11 @@ class VtrinoSettings(BaseModel):
     router_reserve_bytes: StrictInt = Field(default=119_975_680 + 51_806_400, ge=0)
     # DFlash2 drafter（NVFP4）の予約。推定 0.32 GiB（後段で実測に置き換える）。
     drafter_reserve_bytes: StrictInt = Field(default=int(0.32 * 2**30), ge=0)
+    # 容量計算用の投機の block（検証 block の token 数）と drafter の tap 窓（直近の行数）。0 は投機なし。
+    # 実行時の block は配布の manifest の drafter 項目から取る（コードに既定値なし）。ここの 8 は許される最大の block で、
+    # 容量を保守的に見積もるための値（block 4 の配布でも 8 で計上すれば収まる側に倒れる）。
+    speculative_block: StrictInt = Field(default=8, ge=0)
+    drafter_window_rows: StrictInt = Field(default=2048, ge=1)
     io_staging_bytes: StrictInt = Field(default=2**29, ge=0)
     cpu_tile_bytes: StrictInt = Field(default=2**28, ge=0)
     checkpoint_reserve_bytes: StrictInt = Field(default=2**28, ge=0)

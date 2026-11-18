@@ -77,9 +77,9 @@ def stage_parity(device: str) -> None:
 
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
     root, sha = _toy_root()
-    ref = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig())
+    ref = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None))
     backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
-    dev = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(), backend=backend)
+    dev = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
     msgs = [{"role": "user", "content": "hi"}]
     a = ref.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="gpu-ref")
     b = dev.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="gpu-dev")
@@ -103,7 +103,7 @@ def stage_overlap(device: str) -> None:
     results = {}
     for mode in ("sync", "overlap"):
         backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
-        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode), backend=backend)
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode, speculative=None), backend=backend)
         results[mode] = eng.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id=f"gpu-{mode}")
     s, o = results["sync"], results["overlap"]
     assert s.p2t.dynamic is not None and o.p2t.dynamic is not None  # 動的 cache の既定（p2t_mode=dynamic）では常に有る
@@ -131,7 +131,7 @@ def stage_overlap_time(device: str) -> None:
         samples: list[float] = []
         for rep in range(5):
             backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
-            eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode), backend=backend)
+            eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode, speculative=None), backend=backend)
             sync(device)
             t0 = time.perf_counter()
             r = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=4, stop=(),
@@ -237,7 +237,7 @@ def stage_toks(device: str) -> None:
     rates: dict[str, float] = {}
     for mode in ("sync", "overlap"):
         backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
-        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode), backend=backend)
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode, speculative=None), backend=backend)
         t0 = time.perf_counter()
         r = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=8, stop=(), request_id=f"toks-{mode}")
         rates[mode] = len(r.generated) / (time.perf_counter() - t0)
@@ -271,7 +271,8 @@ def stage_slot_compare(device: str) -> None:
     counts: dict[str, dict[str, Any]] = {}
     for label, slots in (("slot", True), ("host", False)):
         backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), device_slots=slots)
-        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap="sync", p2t_budget_slots=480),
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap="sync", p2t_budget_slots=480,
+                                                                                     speculative=None),
                                        backend=backend)
         gen = torch.Generator(device="cpu").manual_seed(3)
         from vtrino_engine.engine import toy_geometry

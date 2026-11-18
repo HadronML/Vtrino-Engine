@@ -104,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(requests, list) or not requests:
             raise BlockError("BLOCK requests must be a non-empty list")
         t0 = time.perf_counter()
-        engine = Engine.from_distribution(a.root, manifest_sha256=a.manifest_sha256, config=EngineConfig(), backend=backend)
+        engine = Engine.from_distribution(a.root, manifest_sha256=a.manifest_sha256, config=EngineConfig(speculative=None), backend=backend)
         load_s = time.perf_counter() - t0
         checked = [_check_request(r, engine.cfg.vocab) for r in requests]
         if len({c[0] for c in checked}) != len(checked):

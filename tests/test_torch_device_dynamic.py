@@ -69,8 +69,8 @@ def test_engine_toy_dynamic_matches_reference_greedy_and_records_overlap_mode(tm
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
 
     _, sha = _write_distribution(tmp_path, toy_geometry())
-    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig())
-    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(),
+    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
+    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None),
                                    backend=TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=16)))
     assert type(ref.backend) is ReferenceBackend
     msgs = [{"role": "user", "content": "hi"}]
@@ -93,9 +93,9 @@ def test_dynamic_cache_device_path_matches_reference_on_every_token(tmp_path: Pa
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
 
     _, sha = _write_distribution(tmp_path, toy_geometry())
-    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig())
+    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
     dev_backend = TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=1))
-    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(), backend=dev_backend)
+    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=dev_backend)
     assert type(ref.backend) is ReferenceBackend
     msgs = [{"role": "user", "content": "hi"}]
     a = ref.generate(msgs, sampling=GREEDY, max_tokens=3, stop=(), request_id="ea-ref-all")
@@ -116,9 +116,9 @@ def test_device_routed_output_is_bit_identical_to_reference_for_a_dynamic_route(
     from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
     _, sha = _write_distribution(tmp_path, toy_geometry())
-    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig())
+    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
     dev_backend = TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=1))
-    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(), backend=dev_backend)
+    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=dev_backend)
     assert ref.residency is None or ref.dynamic is not None
     resident = dev.residency
     assert resident is not None

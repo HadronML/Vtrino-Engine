@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from typing import Any
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
@@ -43,7 +44,15 @@ def _serve(arguments: list[str]) -> int:
                         help="P2T selection mode (default: dynamic; fixed: comparison mode)")
     parser.add_argument("--history-pool", choices=["a", "b", "c"], default="c",
                         help="prefill pool for conversations without KV (a: reproduce own conversation; b: one pool for all; c: P pool per turn; default c)")
+    parser.add_argument("--speculative", default="auto", choices=["auto", "off", "4", "8"],
+                        help="speculative decoding (DFlash2). auto (default): the distribution's drafter block; "
+                             "off: no speculation (comparison; required for MLX); 4 or 8: explicit block (must match the drafter)")
     args = parser.parse_args(arguments)
+    speculative = _speculative_option(args.speculative)
+    if args.backend == "mlx" and args.speculative == "auto":
+        print("BLOCK --backend mlx: speculative decoding (DFlash2) is not supported on MLX yet (E-G). "
+              "Pass --speculative off explicitly.", file=sys.stderr)
+        return 2
     if args.root is not None and args.toy:
         print("BLOCK --root and --toy cannot be specified together (the start mode must not be ambiguous).", file=sys.stderr)
         return 2
@@ -77,8 +86,21 @@ def _serve(arguments: list[str]) -> int:
         return run_distribution_server(root=args.root, manifest_sha256=args.manifest_sha256, host=args.host, port=args.port,
                                        max_queue=args.max_queue, request_timeout=args.request_timeout,
                                        history_pool=args.history_pool, expert_cache_bytes=args.expert_cache_bytes,
-                                       backend=args.backend, device=args.device, p2t_mode=args.p2t_mode)
+                                       backend=args.backend, device=args.device, p2t_mode=args.p2t_mode,
+                                       speculative=speculative)
     from vtrino_engine.serve import run_toy_server
 
     return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=args.request_timeout,
-                          history_pool=args.history_pool, p2t_mode=args.p2t_mode)
+                          history_pool=args.history_pool, p2t_mode=args.p2t_mode, speculative=speculative)
+
+
+def _speculative_option(value: str) -> Any:
+    """--speculative の値を EngineConfig の値にする: auto（既定、配布の drafter）・off（None）・4/8（明示の block）。"""
+    from vtrino_engine.engine import SPECULATIVE_AUTO
+    from vtrino_engine.speculative import SpeculativeConfig
+
+    if value == "off":
+        return None
+    if value == "auto":
+        return SPECULATIVE_AUTO
+    return SpeculativeConfig(block=int(value))

@@ -34,7 +34,10 @@ SEED = 20261118
 
 
 class _Recorder:
-    """DFlashDraftSource を包む記録用の drafter。草案は変えない。呼出し時点の（anchor・位置・観測数）を残す。"""
+    """DFlashDraftSource を包む記録用の drafter。草案は変えない。呼出し時点の（anchor・位置・観測数）を残す。
+
+    tap 状態の保存・復元（snapshot・restore・reset）は内側へ転送する（KV 再利用の会話の検査に必要）。
+    """
 
     def __init__(self, inner: DFlashDraftSource) -> None:
         self.inner = inner
@@ -46,6 +49,15 @@ class _Recorder:
     def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
         self.calls.append((anchor, position, self.inner.observed))
         return self.inner.draft(anchor, block, position)
+
+    def snapshot(self) -> Any:
+        return self.inner.snapshot()
+
+    def restore(self, state: Any) -> None:
+        self.inner.restore(state)
+
+    def reset(self) -> None:
+        self.inner.reset()
 
 
 def _drafter_parts() -> tuple[DrafterShape, DrafterWeights, torch.Tensor, torch.Tensor]:

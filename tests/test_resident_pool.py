@@ -91,7 +91,8 @@ def test_engine_from_distribution_keeps_the_p2t_pool_resident(tmp_path: Path) ->
     _, sha = _write_distribution(tmp_path, toy_geometry())
     budget = 48 * 10 + 960
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(
-        p2t_budget_slots=budget, turn_store_max_records=8, max_total_tokens=8192, max_output_tokens=4, p2t_mode="fixed"))
+        p2t_budget_slots=budget, turn_store_max_records=8, max_total_tokens=8192, max_output_tokens=4, p2t_mode="fixed",
+        speculative=None))
     resident = eng.residency
     assert resident is not None and resident.store.slots == budget
     msgs = [{"role": "user", "content": "q"}]

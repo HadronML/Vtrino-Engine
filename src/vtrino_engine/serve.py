@@ -13,14 +13,18 @@ from typing import Any
 
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, build_byte_tokenizer
 from vtrino_engine.engine import Engine, EngineConfig
+from vtrino_engine.errors import BlockError
 from vtrino_engine.server.app import ServerConfig, make_server
 
 CHAT_TEMPLATE = Path(__file__).parent / "chat" / "assets" / "chat_template.jinja"
 
 
 def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float, history_pool: str = "c",
-                   p2t_mode: str = "dynamic") -> int:
-    """合成モデルで engine を作り、serve_forever を回す。Ctrl-C で終了する。"""
+                   p2t_mode: str = "dynamic", speculative: Any = None) -> int:
+    """合成モデルで engine を作り、serve_forever を回す。Ctrl-C で終了する。
+
+    toy の既定の投機は、検査用の drafter（DFlash2 の toy 配布）が無いため `--speculative off` だけを受ける（既定の auto は理由付き BLOCK）。
+    """
     print(
         "vtrino serve --toy: starts with a synthetic tokenizer (byte-level, for checks only) and synthetic weights."
         "Responses are not from a real model.",
@@ -31,7 +35,12 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
         build_byte_tokenizer(tok_path)
         tokenizer = ChatTokenizer(tok_path)
         template = ChatTemplate(CHAT_TEMPLATE.read_text(encoding="utf-8"))
-        engine = Engine.toy(tokenizer=tokenizer, template=template, config=EngineConfig(max_output_tokens=512, history_pool=history_pool, p2t_mode=p2t_mode))
+        try:
+            engine = Engine.toy(tokenizer=tokenizer, template=template,
+                                config=EngineConfig(max_output_tokens=512, history_pool=history_pool, p2t_mode=p2t_mode, speculative=speculative))
+        except BlockError as exc:
+            print(f"{exc}", file=sys.stderr)
+            return 2
         server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
         print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
         try:
@@ -80,10 +89,12 @@ def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None) -
 
 def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port: int, max_queue: int,
                             request_timeout: float, history_pool: str = "c", expert_cache_bytes: int = 2**30,
-                            backend: str = "reference", device: str | None = None, p2t_mode: str = "dynamic") -> int:
+                            backend: str = "reference", device: str | None = None, p2t_mode: str = "dynamic",
+                            speculative: Any = None) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
-    読込の失敗（pin・template・寸法・device の BLOCK）は起動しない。
+    speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
+    読込の失敗（pin・template・寸法・device・drafter の BLOCK）は起動しない。
     """
     from vtrino_engine.errors import BlockError
 
@@ -103,7 +114,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             print(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})",
                   file=sys.stderr)
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
-                                          config=EngineConfig(history_pool=history_pool, p2t_mode=p2t_mode),
+                                          config=EngineConfig(history_pool=history_pool, p2t_mode=p2t_mode, speculative=speculative),
                                           expert_cache_bytes=expert_cache_bytes, backend=chosen)
     except BlockError as exc:
         print(f"{exc}", file=sys.stderr)

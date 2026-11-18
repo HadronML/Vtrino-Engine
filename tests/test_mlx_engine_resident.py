@@ -100,7 +100,7 @@ def test_mlx_engine_holds_only_the_mlx_pool(tmp_path: Path, monkeypatch: pytest.
     g = toy_geometry()  # P2T は 48 層×512 expert 固定（from_distribution の前提）
     sha = _write_distribution(tmp_path, g)[1]
     _forbid_ram_pool(monkeypatch)
-    engine = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_mode="fixed"), backend=MLXBackend())
+    engine = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_mode="fixed", speculative=None), backend=MLXBackend())
     assert isinstance(engine.residency, MLXResidentPool)
     assert not hasattr(engine.residency, "buffer")
     assert all(isinstance(engine.experts[layer], ResidentLayer) for layer in range(g.layers))

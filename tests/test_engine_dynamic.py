@@ -19,7 +19,8 @@ TEMPLATE = Path(__file__).parent / "fixtures/chat/chat_template.jinja"
 
 
 def make_engine(byte_tokenizer: ChatTokenizer, **kwargs: Any) -> Engine:
-    """既存の合成モデルと tokenizer を再利用する。"""
+    """既存の合成モデルと tokenizer を再利用する。投機は明示 off（既定の DFlash2 は toy 配布に drafter が無いため BLOCK）。"""
+    kwargs.setdefault("speculative", None)
     return Engine.toy(tokenizer=byte_tokenizer, template=ChatTemplate(TEMPLATE.read_text()),
                       config=EngineConfig(p2t_budget_slots=480, **kwargs),
                       chooser=lambda step, _history: (65, 66, 248046)[min(step, 2)])
@@ -196,7 +197,7 @@ def test_distribution_engine_runs_dynamic_turns_with_byte_residency(tmp_path: Pa
 
     _, sha = _write_distribution(tmp_path, toy_geometry())
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(
-        p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=8192, max_output_tokens=4))
+        p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=8192, max_output_tokens=4, speculative=None))
     assert isinstance(eng.residency, SourceDynamicResident)
     eng.chooser = lambda step, _history: (65, 66, 248046)[min(step, 2)]  # 通常の turn は <|im_end|> で終わる（splice の前提）
     msgs = [{"role": "user", "content": "q"}]
@@ -220,7 +221,7 @@ def test_mlx_dynamic_blocks_before_load(tmp_path: Path, monkeypatch: pytest.Monk
     backend = ReferenceBackend()
     monkeypatch.setattr(backend, "capabilities", lambda: Capabilities("mlx", (), "bf16", 262144))
     with pytest.raises(BlockError, match="dynamic.*MLX"):
-        Engine.from_distribution(tmp_path, manifest_sha256="0" * 64, config=EngineConfig(), backend=backend)
+        Engine.from_distribution(tmp_path, manifest_sha256="0" * 64, config=EngineConfig(speculative=None), backend=backend)
 
 
 def test_overlap_mode_is_bit_identical_to_sync_and_records_the_window(byte_tokenizer: ChatTokenizer) -> None:

@@ -277,7 +277,7 @@ def _device_engine(root: Path, trace: Trace, *, mode: str, sha: str | None = Non
         _, sha = _write_distribution(root, toy_geometry())
     backend = TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=1), device_slots=True,
                                  stage_factory=stage_factory(trace))
-    eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode,
+    eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode, speculative=None,
                                    p2t_budget_slots=960), backend=backend)
     return eng, backend, sha
 
@@ -384,7 +384,7 @@ def test_device_slots_stay_consistent_with_host_bytes_across_turns(tmp_path: Pat
                                  stage_factory=stage_factory(trace))
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(
         p2t_budget_slots=48 * 10 + 960, dynamic_overlap="overlap", turn_store_max_records=8,
-        max_total_tokens=8192, max_output_tokens=4), backend=backend)
+        max_total_tokens=8192, max_output_tokens=4, speculative=None), backend=backend)
     eng.chooser = lambda step, _history: (65, 66, 248046)[min(step, 2)]  # 通常の turn は <|im_end|> で終わる
     msgs: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
     first = eng.generate(msgs, sampling=None, max_tokens=3, stop=(), request_id="dev1", seed=1,

@@ -48,6 +48,7 @@ from vtrino_engine.speculative import SpecStats, SpeculativeConfig, stop_index
 
 EOS_TOKENS: tuple[int, ...] = (248044, 248046)
 IM_END = 248046
+SPECULATIVE_AUTO = "auto"  # 既定の投機: 配布の drafter の block（manifest）で解決する。drafter が無ければ BLOCK（`--speculative off` の明示だけ投機なし）
 DEFAULT_MAX_TOTAL_TOKENS = 262_144
 DEFAULT_MAX_OUTPUT_TOKENS = 65_536
 DEFAULT_EFFORT = "xhigh"
@@ -66,17 +67,25 @@ class EngineConfig:
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     history_pool: str = "c"  # KV の無い会話の prefill の pool（決定 2026-11-11、既定 c）
-    speculative: SpeculativeConfig | None = None  # 投機的デコード（明示指定のみ。既定は None＝投機なし。F4 で既定化）
+    # 投機的デコード（E-F4 で既定化）。"auto" は配布の drafter の block（manifest の必須項目）で解決する（from_distribution だけ）。
+    # SpeculativeConfig は明示の block、None は投機なし（比較用・`--speculative off`）。
+    speculative: SpeculativeConfig | None | str = SPECULATIVE_AUTO
 
     @property
     def reserve_slots(self) -> int:
         """検証 block の予備の物理 slot 数（最悪 1 block の読込み = 16×B ＋ 救済 48×B）。E-F2c の決定（物理 slot ＝ 容量 C ＋ 予備 R）。"""
         return (self.dynamic_policy.token_cap + LAYERS) * self.max_verify_block
 
+    @property
+    def speculation_block(self) -> int | None:
+        """明示の投機の block（auto・None は None）。"""
+        return self.speculative.block if isinstance(self.speculative, SpeculativeConfig) else None
+
     def __post_init__(self) -> None:
         """上限と方式を検査する（正の整数・出力 ≤ 合計・方式の語彙）。黙って縮めない。
 
         投機は動的 cache の検証 block を使う。投機の block 長で予備の物理 slot を決める（max_verify_block を上書きする）。
+        auto はここでは解決しない（配布の manifest の block が要るため from_distribution が解決する）。
         """
         _check_history_pool(self.history_pool)
         if self.p2t_mode not in ("dynamic", "fixed"):
@@ -91,9 +100,15 @@ class EngineConfig:
                 raise BlockError(f"BLOCK {name} must be a positive integer")
         if self.max_output_tokens > self.max_total_tokens:
             raise BlockError("BLOCK max_output_tokens must be ≤ max_total_tokens")
+        if isinstance(self.speculative, str):
+            if self.speculative != SPECULATIVE_AUTO:
+                raise BlockError("BLOCK speculative must be a SpeculativeConfig, None (off), or \"auto\"")
+            if self.p2t_mode != "dynamic":
+                raise BlockError("BLOCK speculative=auto needs p2t_mode=dynamic; use --speculative off (comparison) for fixed mode")
+            return
         if self.speculative is not None:
             if not isinstance(self.speculative, SpeculativeConfig):
-                raise BlockError("BLOCK speculative must be a SpeculativeConfig or None")
+                raise BlockError("BLOCK speculative must be a SpeculativeConfig, None (off), or \"auto\"")
             if self.p2t_mode != "dynamic":
                 raise BlockError("BLOCK speculative decoding needs p2t_mode=dynamic (the verify block is a dynamic-cache block)")
             if self.speculative.block > 1 and self.max_verify_block < self.speculative.block:
@@ -191,6 +206,9 @@ class _Conversation:
     terminal: Any = None
     generated: tuple[int, ...] = ()
     stop_token: int | None = None
+    # 投機の drafter の tap 保持（境界 checkpoint と同じ位置。投機なしの会話は None）。E-F4。
+    draft_boundary: Any = None
+    draft_terminal: Any = None
     messages: list[dict[str, Any]] | None = None
     tools: list[dict[str, Any]] | None = None
     kwargs: dict[str, Any] | None = None
@@ -229,9 +247,13 @@ class Engine:
         draft_source は投機の草案の出し手（`speculative.DraftSource`）。config.speculative を明示した時だけ必須。
         """
         _require_p2t_backend(backend, config)
+        if isinstance(config.speculative, str):
+            raise BlockError("BLOCK speculative=auto must be resolved from the distribution drafter (Engine.from_distribution); "
+                             "pass a SpeculativeConfig, or None with --speculative off for the comparison run")
         if config.speculative is not None and draft_source is None:
             raise BlockError("BLOCK speculative decoding needs a draft source (DraftSource)")
         self.draft_source = draft_source
+        self.drafter_revision: str | None = None  # 配布の drafter の revision（観測 x_vtrino.speculative に出す。from_distribution が入れる）
         self._spec_stats: SpecStats | None = None
 
         self.backend = backend
@@ -320,6 +342,8 @@ class Engine:
         check_chat_template(root / "chat_template.jinja")
         tokenizer = ChatTokenizer(root / "tokenizer.json")
         template = ChatTemplate((root / "chat_template.jinja").read_text(encoding="utf-8"))
+        # auto の投機は配布の drafter の block で決まり、その block で予備の物理 slot を作る（先に解決しないと予備が 1 block 分になる）。
+        config = _with_resolved_block(config, root, manifest_sha256)
         # backend が常駐の置き場を持つ（MLX）なら、RAM の numpy 置き場（ResidentPool）を作らず backend の置き場だけを持つ。
         # 動的 cache は dynamic_factory（MLX の動的置き場）、固定 pool は resident_factory を使う。
         factory = getattr(chosen, "make_resident_pool", None)
@@ -343,9 +367,12 @@ class Engine:
         if callable(place):
             # device 実行の backend: loader が CPU に読んだ non-routed を device へ（host 常駐の表は除く）。
             weights, _kept = place(loaded.weights)
-        return cls(backend=chosen, cfg=loaded.cfg, weights=weights, experts=loaded.experts,
-                   kv_scale=loaded.kv_scale, params=loaded.params, tokenizer=tokenizer, template=template, config=config,
-                   residency=loaded.resident)
+        speculative, draft_source = _resolve_speculation(config, loaded, weights)
+        engine = cls(backend=chosen, cfg=loaded.cfg, weights=weights, experts=loaded.experts,
+                     kv_scale=loaded.kv_scale, params=loaded.params, tokenizer=tokenizer, template=template,
+                     config=replace(config, speculative=speculative), residency=loaded.resident, draft_source=draft_source)
+        engine.drafter_revision = loaded.drafter.revision if speculative is not None and loaded.drafter is not None else None
+        return engine
 
     def cache_conversations(self) -> int:
         """保持している会話数（同時実行 1 のため 0 か 1）。"""
@@ -424,6 +451,8 @@ class Engine:
         held = ""
         finish = "length"
         stop_token: int | None = None
+        boundary: Any = None
+        draft_boundary: Any = None
         try:
             # 再利用した分を除く新しい区間だけを prefill。最後の位置の logits で最初の token を決める。
             segments: list[Segment] = []
@@ -445,10 +474,18 @@ class Engine:
             if self.config.speculative is not None:
                 if self.draft_source is None:
                     raise BlockError("BLOCK speculative decoding needs a draft source (DraftSource)")
-                if cache.reused_tokens > 0 or len(prefill_taps) != len(prompt):
-                    raise BlockError("BLOCK speculative decoding needs the prefill taps of every prompt position "
-                                     "(the prompt's KV was reused, so the drafter has no tap for the reused span)")
+                # KV を再利用した区間の tap は会話の保持（直近 window 行）から、新しい区間は prefill の tap から渡す。
+                reused = cache.reused_tokens
+                if len(prefill_taps) != len(prompt) - reused:
+                    raise BlockError("BLOCK speculative decoding needs the prefill taps of every newly forwarded prompt position")
+                if reused > 0:
+                    self._restore_draft_for_reuse(cache)
+                else:
+                    reset = getattr(self.draft_source, "reset", None)
+                    if callable(reset):
+                        reset()
                 self.draft_source.observe_inputs(tuple(prefill_taps))
+                draft_boundary = self._draft_snapshot()
                 finish, stop_token = self._speculative_decode(
                     logits=logits, limit=limit, executor=executor, forward_flow=forward_flow, sampling=sampling,
                     rng=rng, generated=generated, decoder=decoder, parser=parser, acc=acc, stop=stop,
@@ -491,7 +528,7 @@ class Engine:
         calls = acc.calls
         if finish == "stop" and calls:
             finish = "tool_calls"
-        self._commit(prompt, generated, executor, p2t, finish, request_id, stop_token, boundary)
+        self._commit(prompt, generated, executor, p2t, finish, request_id, stop_token, boundary, draft_boundary)
         if self._conversation is not None:
             conv = self._conversation
             conv.messages = [dict(m) for m in messages]
@@ -503,6 +540,8 @@ class Engine:
         if dynamic_doc is not None:
             logging.getLogger(__name__).info("Dynamic cache request=%s stats=%s", request_id, json.dumps(dynamic_doc))
         spec_doc = self._spec_stats.document() if self.config.speculative is not None and self._spec_stats is not None else None
+        if spec_doc is not None:
+            spec_doc["drafter_revision"] = self.drafter_revision
         return GenerationResult(
             request_id=request_id,
             prompt_ids=prompt,
@@ -522,6 +561,30 @@ class Engine:
 
     # --- 内部 -----------------------------------------------------------------------------------
 
+    def _restore_draft_for_reuse(self, cache: CacheReport) -> None:
+        """KV を再利用した会話の drafter の tap を、境界 checkpoint と同じ位置の保持から戻す（E-F4）。
+
+        戻す位置は、再利用した区間の末尾（cache の経路 splice は生成の終わり、prompt-prefix は prompt 境界）。
+        保持が無い・位置が違う・drafter が状態を持たない（snapshot を持たない）なら BLOCK（投機なしに落とさない）。
+        """
+        conv = self._conversation
+        if conv is None or conv.draft_boundary is None and conv.draft_terminal is None:
+            raise BlockError("BLOCK speculative decoding of a KV-reused turn needs the drafter tap state saved at the boundary")
+        restore = getattr(self.draft_source, "restore", None)
+        if not callable(restore):
+            raise BlockError("BLOCK the draft source cannot restore its tap state (KV-reused speculative turn)")
+        state = conv.draft_terminal if cache.path == "splice" else conv.draft_boundary
+        if state is None:
+            raise BlockError("BLOCK drafter tap state is missing at the reuse position")
+        restore(state)
+
+    def _draft_snapshot(self) -> Any:
+        """投機の drafter の tap 状態（snapshot を持つ drafter だけ）。投機なし・snapshot が無い drafter は None。"""
+        snapshot = getattr(self.draft_source, "snapshot", None)
+        if self.config.speculative is None or not callable(snapshot):
+            return None
+        return snapshot()
+
     def _speculative_decode(self, *, logits: Any, limit: int, executor: Executor, forward_flow: _Observed,
                             sampling: Sampling, rng: np.random.Generator, generated: list[int],
                             decoder: IncrementalDecoder, parser: StreamParser, acc: _Accumulator,
@@ -537,6 +600,8 @@ class Engine:
         spec = self.config.speculative
         if spec is None:
             raise BlockError("BLOCK speculative decode needs config.speculative")
+        if not isinstance(spec, SpeculativeConfig):
+            raise BlockError("BLOCK speculative=auto must be resolved before the decode (the distribution drafter block)")
         if limit < 1:
             return "length", None
         self._spec_stats = SpecStats(block=spec.block)
@@ -800,18 +865,20 @@ class Engine:
         return _P2T(flow, report)
 
     def _commit(self, prompt: tuple[int, ...], generated: list[int], executor: Executor, p2t: _P2T, finish: str,
-                request_id: str, stop_token: int | None, boundary: Any) -> None:
+                request_id: str, stop_token: int | None, boundary: Any, draft_boundary: Any = None) -> None:
         """完了時に会話の prefix を保持し、P2T の記録を登録する。
 
         次 turn の template 描画は、この turn の assistant を再描画する（生成の `<think>` 形とは一致しない場合がある）。
         よって KV の再利用は prompt の verbatim 一致だけで行う。P2T の記録も同じ prompt を prefix として登録する。
         生成列（stop_token を含む）は RequestFlow.complete の契約に合わせて記録する。
+        drafter の tap 状態は、prompt 境界（draft_boundary）と生成の終わり（drafter の現在の状態）で保存する（E-F4）。
         """
         del request_id, finish
         # 実行器は生成の終わりの状態のまま保持する（splice で再利用）。prompt 境界は boundary で戻せる。
         forwarded = tuple(generated) if stop_token is not None else ()
         self._conversation = _Conversation(prefix=tuple(prompt), executor=executor, boundary=boundary,
-                                           terminal=executor.snapshot(), generated=forwarded, stop_token=stop_token)
+                                           terminal=executor.snapshot(), generated=forwarded, stop_token=stop_token,
+                                           draft_boundary=draft_boundary, draft_terminal=self._draft_snapshot())
         if not generated:
             p2t.flow.fail("empty generation")
             return
@@ -902,8 +969,13 @@ def _require_p2t_backend(backend: Backend, config: EngineConfig) -> None:
     """動的 cache を実装していない MLX backend は、重みや置き場の構築前に拒否する（黙って固定 pool へ落とさない）。
 
     MLX の動的 cache は `dynamic_route_fn`（numpy の routing）を持つ backend だけが使える。
+    投機（既定の auto を含む）は MLX では E-G 以降の対象なので、明示の BLOCK にする（利用者は `--speculative off` を指定する）。
     """
-    if (config.p2t_mode == "dynamic" and backend.capabilities().device.startswith("mlx")
+    is_mlx = backend.capabilities().device.startswith("mlx")
+    if is_mlx and config.speculative is not None:
+        raise BlockError("BLOCK speculative decoding (DFlash2, default) is not supported on MLX yet (E-G). "
+                         "MLX users must pass --speculative off explicitly")
+    if (config.p2t_mode == "dynamic" and is_mlx
             and not (callable(getattr(backend, "dynamic_route_fn", None)) and callable(getattr(backend, "make_dynamic_store", None)))):
         raise BlockError("BLOCK dynamic P2T routing is not supported by this MLX backend; use p2t_mode=fixed explicitly for comparison")
 
@@ -928,6 +1000,49 @@ def _check_history_pool(value: object) -> str:
     if value not in HISTORY_POOLS:
         raise BlockError(f"BLOCK history_pool must be {HISTORY_POOLS} one of: {value!r}")
     return str(value)
+
+
+def _with_resolved_block(config: EngineConfig, root: Path, manifest_sha256: str) -> EngineConfig:
+    """auto の投機を、配布 manifest の drafter block で解決した config を返す（予備の物理 slot を合わせるため、配布を読む前に行う）。
+
+    pin（manifest の SHA）を先に照合する。drafter 項目が無い・block が不正なら、ここでは解決せず（auto のまま）後段の検査が理由付きで BLOCK する。
+    明示の投機・None（off）は変えない。
+    """
+    from vtrino_engine.dist.io import file_pin, read_json, safe_path
+
+    if not (isinstance(config.speculative, str) and config.speculative == SPECULATIVE_AUTO):
+        return config
+    if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
+        raise BlockError("BLOCK distribution manifest SHA does not match external pin")
+    item = read_json(safe_path(root, "vtrino-manifest.json")).get("drafter")
+    if not isinstance(item, dict) or type(item.get("block")) is not int:
+        return config  # 後段（_load_drafter・_resolve_speculation）が理由付きで BLOCK する
+    return replace(config, speculative=SpeculativeConfig(block=item["block"]))
+
+
+def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, Any]) -> tuple[SpeculativeConfig | None, Any]:
+    """配布の drafter から投機の設定と草案の出し手を決める（E-F4）。
+
+    - auto（既定）: drafter が無い配布は理由付き BLOCK（黙って投機なしにしない）。block は manifest の値を使う。
+    - 明示の SpeculativeConfig: drafter の block と一致しなければ BLOCK（黙って直さない）。drafter が無ければ BLOCK。
+    - None（off・比較用）: 投機なし。drafter の有無は問わない。
+    weights は実行器が使う重み（device へ置いた後の値）。drafter の embed・lm_head は同じ値を使う。
+    MLX の投機は E-G 以降（`_require_p2t_backend` で別途 BLOCK）。
+    """
+    from vtrino_engine.backends.reference.draft_source import DFlashDraftSource
+
+    spec = config.speculative
+    if spec is None:
+        return None, None
+    drafter = getattr(loaded, "drafter", None)
+    if drafter is None:
+        raise BlockError("BLOCK the distribution has no DFlash2 drafter (drafter/ and manifest drafter item); "
+                         "use --speculative off explicitly for a comparison run without speculation")
+    if isinstance(spec, SpeculativeConfig) and spec.block != drafter.block:
+        raise BlockError(f"BLOCK speculative block {spec.block} does not match the distribution drafter block {drafter.block}")
+    source = DFlashDraftSource(weights=drafter.weights, shape=drafter.shape,
+                               embed=weights["embed.weight"], lm_head=weights["lm_head.weight"])
+    return SpeculativeConfig(block=drafter.block), source
 
 
 def _p2t_effort(kwargs: dict[str, Any]) -> str:

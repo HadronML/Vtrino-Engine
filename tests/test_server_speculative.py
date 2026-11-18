@@ -79,7 +79,7 @@ def test_server_speculative_document_present_only_when_speculating(byte_tokenize
 
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
     plain_eng = Engine.toy(tokenizer=byte_tokenizer, template=tmpl,
-                           config=EngineConfig(p2t_budget_slots=FULL), draft_source=None)
+                           config=EngineConfig(p2t_budget_slots=FULL, speculative=None), draft_source=None)
     plain_eng.residency.fill([(layer, e) for layer in range(48) for e in range(512)])
     truth = list(plain_eng.generate([{"role": "user", "content": "q"}], sampling=greedy, max_tokens=6, stop=(),
                                     request_id="truth", template_kwargs={"enable_thinking": False}).generated)

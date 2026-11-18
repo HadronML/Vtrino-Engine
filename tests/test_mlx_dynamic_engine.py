@@ -27,7 +27,7 @@ def test_unimplemented_mlx_dynamic_is_still_blocked(tmp_path: Path, monkeypatch:
     backend = ReferenceBackend()
     monkeypatch.setattr(backend, "capabilities", lambda: Capabilities("mlx", (), "bf16", 262144))
     with pytest.raises(BlockError, match="dynamic.*MLX"):
-        Engine.from_distribution(tmp_path, manifest_sha256="0" * 64, config=EngineConfig(), backend=backend)
+        Engine.from_distribution(tmp_path, manifest_sha256="0" * 64, config=EngineConfig(speculative=None), backend=backend)
 
 
 @metal_only

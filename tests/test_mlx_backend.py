@@ -224,8 +224,8 @@ def _greedy(engine: Engine) -> tuple[tuple[int, ...], int]:
 def test_mlx_engine_generates_the_same_greedy_tokens_as_reference(tmp_path: Path) -> None:
     """toy 配布: reference と MLX の engine が同じ greedy token 列を返す（prefill・decode とも MLX）。"""
     sha = _toy_distribution(tmp_path)
-    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_mode="fixed"))
-    mlx_engine = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_mode="fixed"), backend=MLXBackend())
+    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_mode="fixed", speculative=None))
+    mlx_engine = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_mode="fixed", speculative=None), backend=MLXBackend())
     assert type(ref.backend) is ReferenceBackend
     assert isinstance(mlx_engine.backend, MLXBackend)
     ref_tokens, ref_prompt = _greedy(ref)
