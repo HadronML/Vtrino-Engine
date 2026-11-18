@@ -5,10 +5,13 @@ toy 合成重みで検査する（実寸法の計測は probe）。参照（torc
 
 from __future__ import annotations
 
-import mlx.core as mx
 import numpy as np
 import pytest
-import torch
+
+# MLX が無い環境（Linux・CUDA host、CPU-only CI）では収集で落とさず skip する。
+mx = pytest.importorskip("mlx.core")
+torch = pytest.importorskip("torch")
+
 
 from vtrino_engine.backends.base import Geometry, Route
 from vtrino_engine.backends.mlx import backend as backend_mod

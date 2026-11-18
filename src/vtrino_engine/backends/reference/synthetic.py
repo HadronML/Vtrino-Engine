@@ -103,7 +103,10 @@ def synthetic_model(cfg: Geometry | None = None, seed: int = SEED) -> SyntheticM
             w[g + "out_proj.weight"] = _normal(rng, (h, head_width), 0.1)
             w[g + "conv1d.weight"] = _normal(rng, (channels, cfg.conv_width), 0.5)
             w[g + "norm.weight"] = _normal(rng, (cfg.value_dim,), 0.1)
-            w[g + "A_log"] = torch.from_numpy(np.log(0.5 + rng.random(cfg.value_heads, dtype=np.float32)))
+            # log は float64 で計算して float32 へ丸める（float32 の np.log は SIMD 実装で環境ごとに末尾 bit が違い、
+            # Linux x86 と macOS arm で toy 重みの SHA が割れた。float64 の結果を丸めた値は両環境で一致する）。
+            w[g + "A_log"] = torch.from_numpy(
+                np.log((0.5 + rng.random(cfg.value_heads, dtype=np.float32)).astype(np.float64)).astype(np.float32))
             w[g + "dt_bias"] = _normal(rng, (cfg.value_heads,), 0.1, torch.float32)
         m = p + "mlp."
         w[m + "gate.weight"] = _normal(rng, (cfg.experts, h), 0.5)
