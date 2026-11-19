@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import struct
 from pathlib import Path
 from typing import Any
@@ -21,7 +22,30 @@ from vtrino_engine.routed.source import ExpertRecord, ExpertSource
 
 PROCEDURAL_SOURCE = "synthetic-procedural"
 _GROUP = 16  # NVFP4 の block（16 要素ごとに 1 つの E4M3 scale）
-_E4M3_SAFE_MAX = 0x76  # 0x7F（NaN）と 0x77 以上（大きい値）を避けた E4M3 の正の範囲（0x00〜0x76）
+# 実寸法の尺度（E-H8b）: E2M1 の値の RMS（一様な 8 値の二乗平均の平方根）と、scale 窓 0x18〜0x1F の RMS。
+# 重み RMS が 1/sqrt(fan_in) に揃うよう global を取る（現行の 0x30〜0x76 は重み RMS 約 100 で、残差が発散した）。
+_SCALE_LO, _SCALE_HI = 0x18, 0x1F
+_E2M1_VALUES = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float64)
+_GLOBAL_JITTER = (0.75, 1.25)  # 基準 global に掛ける一様な揺れ（射影ごとに別の値）
+
+
+def _e4m3_positive(code: np.ndarray) -> np.ndarray:
+    """E4M3（符号なし、0x00〜0x7E）の値を float64 にする（指数 bias 7、指数 0 は非正規）。"""
+    exp = (code.astype(np.int64) >> 3) & 15
+    man = (code.astype(np.int64) & 7).astype(np.float64)
+    return np.where(exp == 0, (man / 8.0) * 2.0 ** -6, (1.0 + man / 8.0) * 2.0 ** (exp - 7))
+
+
+def _unit_weight_rms() -> float:
+    """E2M1 の値と E4M3 scale 窓の積の RMS（global を 1 にした時の重みの RMS）。"""
+    e2m1_rms = float(np.sqrt(np.mean(_E2M1_VALUES ** 2)))
+    scale_rms = float(np.sqrt(np.mean(_e4m3_positive(np.arange(_SCALE_LO, _SCALE_HI + 1)) ** 2)))
+    return e2m1_rms * scale_rms
+
+
+def procedural_global(fan_in: int, factor: float) -> float:
+    """射影の global（重み RMS を 1/sqrt(fan_in) に揃える基準 × factor）。factor は揺れの係数。"""
+    return (1.0 / math.sqrt(fan_in)) / _unit_weight_rms() * factor
 
 
 def _seed(layer: int, expert: int) -> int:
@@ -31,10 +55,14 @@ def _seed(layer: int, expert: int) -> int:
 
 
 def _proj_bytes(rng: np.random.Generator, out_dim: int, in_dim: int) -> bytes:
-    """1 射影の bytes（code・scale・global）。形は配布の契約（U8[out,in/2]・F8[out,in/16]・F32 の 1 値）。"""
+    """1 射影の bytes（code・scale・global）。形は配布の契約（U8[out,in/2]・F8[out,in/16]・F32 の 1 値）。
+
+    scale は窓 0x18〜0x1F（E4M3 の正の範囲内）、global は fan_in の 1/sqrt を基準に揺らす（E-H8b の尺度）。
+    """
     codes = rng.integers(0, 256, size=(out_dim, in_dim // 2), dtype=np.uint8)
-    scale = rng.integers(0x30, _E4M3_SAFE_MAX + 1, size=(out_dim, in_dim // _GROUP), dtype=np.uint8)
-    glob = np.float32(0.25 + 0.5 * rng.random())
+    scale = rng.integers(_SCALE_LO, _SCALE_HI + 1, size=(out_dim, in_dim // _GROUP), dtype=np.uint8)
+    jitter = _GLOBAL_JITTER[0] + (_GLOBAL_JITTER[1] - _GLOBAL_JITTER[0]) * rng.random()
+    glob = procedural_global(in_dim, float(jitter))
     return codes.tobytes() + scale.tobytes() + struct.pack("<f", float(glob))
 
 

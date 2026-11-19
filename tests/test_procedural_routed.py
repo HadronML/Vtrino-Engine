@@ -33,6 +33,7 @@ from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.procedural import (
     PROCEDURAL_SOURCE,
     procedural_expert_bytes,
+    procedural_global,
     procedural_offsets,
 )
 from vtrino_engine.routed.source import parse_offsets
@@ -50,7 +51,7 @@ def _write_procedural(root: Path, g: Geometry) -> str:
     `_write_distribution` は 48×512 の expert を全部 RAM に作る（約 68GB）ため、expert の loop だけを外した。
     manifest に `routed_source` を明記する。戻り値は manifest の SHA（外部 pin 用）。
     """
-    model = synthetic_model(g, with_experts=False)  # routed は手続き生成（procedural_expert_bytes）で読まれる。実 expert は作らない
+    model = synthetic_model(g, with_experts=False, fan_in_scaled=True)  # routed は手続き生成（procedural_expert_bytes）で読まれる。実 expert は作らない。非 routed は E-H8b の尺度（1/sqrt(fan_in)）
     config = hf_config(g)
     specs = output_specs(config, DENSE_FP8_COMPONENTS)
     table_name, _rows, _width, _ = ngram_geometry(config)
@@ -144,6 +145,57 @@ def test_procedural_globals_are_positive_and_scales_are_finite_e4m3() -> None:
         assert np.isfinite(glob) and glob > 0
         off += 4
     assert off == len(raw)
+
+
+def test_procedural_weight_rms_matches_inverse_sqrt_fan_in() -> None:
+    """E-H8b の尺度: 重み RMS が 1/sqrt(fan_in) の 0.5〜2 倍に入る（実寸法 2560・640 の両方）。"""
+    from vtrino_engine.routed.procedural import _E2M1_VALUES, _SCALE_HI, _SCALE_LO, _e4m3_positive
+
+    rng = np.random.default_rng(3)
+    for fan_in in (2560, 640):
+        ratios = []
+        for _ in range(12):
+            codes = rng.integers(0, 256, size=(256, fan_in // 2), dtype=np.uint8)
+            scale = rng.integers(_SCALE_LO, _SCALE_HI + 1, size=(256, fan_in // 16), dtype=np.uint8)
+            lo_n, hi_n = codes & 15, codes >> 4
+            sign = lambda n: np.where(n & 8, -1.0, 1.0)
+            vals = np.concatenate([_E2M1_VALUES[lo_n & 7] * sign(lo_n), _E2M1_VALUES[hi_n & 7] * sign(hi_n)], axis=1)
+            glob = procedural_global(fan_in, 0.75 + 0.5 * rng.random())
+            w = vals.reshape(256, -1, 16) * _e4m3_positive(scale)[..., None] * glob
+            ratios.append(float(np.sqrt(np.mean(w**2)) * np.sqrt(fan_in)))
+        assert all(0.5 <= r <= 2.0 for r in ratios), (fan_in, ratios)
+
+
+def test_procedural_residual_scale_is_bounded_in_a_real_size_layer() -> None:
+    """E-H8b: 実寸法の hidden 2560・intermediate 640 の 1 expert を通した出力 RMS が入力の O(1) に収まる（発散しない）。"""
+    from vtrino_engine.routed.procedural import _E2M1_VALUES, _e4m3_positive
+
+    g_hidden, g_inter = 2560, 640
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((4, g_hidden))
+    raw = procedural_expert_bytes(layer=0, expert=0, hidden=g_hidden, intermediate=g_inter)
+
+    def proj(off: int, out: int, inp: int) -> tuple[np.ndarray, int]:
+        """1 射影を重み行列へ戻す（code・scale・global の順）。"""
+        code = np.frombuffer(raw[off:off + out * inp // 2], dtype=np.uint8).reshape(out, inp // 2)
+        off += out * inp // 2
+        scale = np.frombuffer(raw[off:off + out * inp // 16], dtype=np.uint8).reshape(out, inp // 16)
+        off += out * inp // 16
+        (glob,) = struct.unpack("<f", raw[off:off + 4])
+        off += 4
+        lo_n, hi_n = code & 15, code >> 4
+        sign = lambda n: np.where(n & 8, -1.0, 1.0)
+        vals = np.concatenate([_E2M1_VALUES[lo_n & 7] * sign(lo_n), _E2M1_VALUES[hi_n & 7] * sign(hi_n)], axis=1)
+        w = vals.reshape(out, -1, 16) * _e4m3_positive(scale)[..., None] * float(glob)
+        return w.reshape(out, inp), off
+
+    gate, off = proj(0, g_inter, g_hidden)
+    up, off = proj(off, g_inter, g_hidden)
+    down, off = proj(off, g_hidden, g_inter)
+    assert off == len(raw)
+    h = (x @ gate.T) * (x @ up.T) / (1.0 + np.exp(-(x @ gate.T)))  # SwiGLU の形（尺度の検査用）
+    out = h @ down.T
+    assert 0.1 < float(np.sqrt(np.mean(out**2))) < 10.0
 
 
 def test_procedural_offsets_parse_with_the_routed_source_contract() -> None:

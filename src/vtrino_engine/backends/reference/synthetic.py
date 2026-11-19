@@ -59,24 +59,32 @@ def _routed(rng: np.random.Generator, out: int, inp: int) -> tuple[Tensor, Tenso
     return data, block, global_
 
 
-def synthetic_model(cfg: Geometry | None = None, seed: int = SEED, *, with_experts: bool = True) -> SyntheticModel:
+def synthetic_model(cfg: Geometry | None = None, seed: int = SEED, *, with_experts: bool = True,
+                    fan_in_scaled: bool = False) -> SyntheticModel:
     """toy（既定）の重み・routed・KV scale を作る。重みの作成順は固定（乱数列の互換性）。
 
     with_experts=False は routed の expert を作らず、その乱数も引かない（手続き生成の配布用。実寸法 48×512 の expert は
     約 68GB で RAM に載らず、生成に約 2 時間かかる）。このとき後続の層の非 routed の値は with_experts=True と一致しない
     （乱数の並びが変わる）。比較は同じ配布を読む reference と device の間で行うので、検査の公平さは保たれる。
+    fan_in_scaled=True（E-H8b の実寸法の検査用）は、非 routed の線形の std を 1/sqrt(fan_in) にする。既定の 0.1 固定は
+    hidden 2560 で層ごとに約 5 倍に膨らみ、残差が発散するため。乱数列は変えず、掛ける係数だけを変える。
     """
     cfg = cfg or Geometry.toy()
     rng = np.random.default_rng(seed)
     h, c, width = cfg.hidden, cfg.streams, cfg.streams * cfg.hidden
     head_width = cfg.value_heads * cfg.value_dim
     channels = 2 * cfg.key_heads * cfg.key_dim + head_width
+
+    def lin(shape: tuple[int, ...], base: float) -> Tensor:
+        """線形の重み（[out, in]）。fan_in_scaled の時は std を 1/sqrt(in)（最後の軸）にする。既定は従来の base のまま。"""
+        std = base if not fan_in_scaled else 1.0 / math.sqrt(shape[-1])
+        return _normal(rng, shape, std)
     w: dict[str, Tensor] = {
         "embed.weight": _normal(rng, (cfg.vocab, h), 0.5),
-        "lm_head.weight": _normal(rng, (cfg.vocab, h), 0.1),
+        "lm_head.weight": lin((cfg.vocab, h), 0.1),
         "final_hc.norm": _normal(rng, (width,), 0.1),
-        "final_hc.down": _normal(rng, (cfg.lowrank, width), 0.05),
-        "final_hc.up": _normal(rng, (width, cfg.lowrank), 0.05),
+        "final_hc.down": lin((cfg.lowrank, width), 0.05),
+        "final_hc.up": lin((width, cfg.lowrank), 0.05),
     }
     experts: dict[int, dict[int, dict[str, Tensor]]] = {}
     kv_scale: dict[int, float] = {}
@@ -84,28 +92,28 @@ def synthetic_model(cfg: Geometry | None = None, seed: int = SEED, *, with_exper
         p = f"layers.{layer}."
         for hc in ("attn_hc.", "mlp_hc."):
             w[p + hc + "norm"] = _normal(rng, (width,), 0.1)
-            w[p + hc + "down"] = _normal(rng, (cfg.lowrank, width), 0.05)
-            w[p + hc + "up"] = _normal(rng, (width, cfg.lowrank), 0.05)
-            w[p + hc + "inject"] = _normal(rng, (c, width), 0.05)
+            w[p + hc + "down"] = lin((cfg.lowrank, width), 0.05)
+            w[p + hc + "up"] = lin((width, cfg.lowrank), 0.05)
+            w[p + hc + "inject"] = lin((c, width), 0.05)
         if cfg.is_qsa(layer):
             q = p + "self_attn."
-            w[q + "q_proj.weight"] = _normal(rng, (2 * cfg.query_heads * cfg.head_dim, h), 0.1)
-            w[q + "k_proj.weight"] = _normal(rng, (cfg.kv_heads * cfg.head_dim, h), 0.1)
-            w[q + "v_proj.weight"] = _normal(rng, (cfg.kv_heads * cfg.head_dim, h), 0.1)
-            w[q + "o_proj.weight"] = _normal(rng, (h, cfg.query_heads * cfg.head_dim), 0.1)
+            w[q + "q_proj.weight"] = lin((2 * cfg.query_heads * cfg.head_dim, h), 0.1)
+            w[q + "k_proj.weight"] = lin((cfg.kv_heads * cfg.head_dim, h), 0.1)
+            w[q + "v_proj.weight"] = lin((cfg.kv_heads * cfg.head_dim, h), 0.1)
+            w[q + "o_proj.weight"] = lin((h, cfg.query_heads * cfg.head_dim), 0.1)
             w[q + "q_norm.weight"] = _normal(rng, (cfg.head_dim,), 0.1)
             w[q + "k_norm.weight"] = _normal(rng, (cfg.head_dim,), 0.1)
-            w[q + "indexer.index_qk_proj.weight"] = _normal(rng, ((cfg.index_heads + 1) * cfg.index_dim, h), 0.1)
+            w[q + "indexer.index_qk_proj.weight"] = lin(((cfg.index_heads + 1) * cfg.index_dim, h), 0.1)
             w[q + "indexer.q_layernorm.weight"] = _normal(rng, (cfg.index_dim,), 0.1)
             w[q + "indexer.k_layernorm.weight"] = _normal(rng, (cfg.index_dim,), 0.1)
             kv_scale[layer] = 0.0625
         else:
             g = p + "linear_attn."
-            w[g + "in_proj_qkv.weight"] = _normal(rng, (channels, h), 0.1)
-            w[g + "in_proj_z.weight"] = _normal(rng, (head_width, h), 0.1)
-            w[g + "in_proj_a.weight"] = _normal(rng, (cfg.value_heads, h), 0.1)
-            w[g + "in_proj_b.weight"] = _normal(rng, (cfg.value_heads, h), 0.1)
-            w[g + "out_proj.weight"] = _normal(rng, (h, head_width), 0.1)
+            w[g + "in_proj_qkv.weight"] = lin((channels, h), 0.1)
+            w[g + "in_proj_z.weight"] = lin((head_width, h), 0.1)
+            w[g + "in_proj_a.weight"] = lin((cfg.value_heads, h), 0.1)
+            w[g + "in_proj_b.weight"] = lin((cfg.value_heads, h), 0.1)
+            w[g + "out_proj.weight"] = lin((h, head_width), 0.1)
             w[g + "conv1d.weight"] = _normal(rng, (channels, cfg.conv_width), 0.5)
             w[g + "norm.weight"] = _normal(rng, (cfg.value_dim,), 0.1)
             # log は float64 で計算して float32 へ丸める（float32 の np.log は SIMD 実装で環境ごとに末尾 bit が違い、
@@ -114,13 +122,13 @@ def synthetic_model(cfg: Geometry | None = None, seed: int = SEED, *, with_exper
                 np.log((0.5 + rng.random(cfg.value_heads, dtype=np.float32)).astype(np.float64)).astype(np.float32))
             w[g + "dt_bias"] = _normal(rng, (cfg.value_heads,), 0.1, torch.float32)
         m = p + "mlp."
-        w[m + "gate.weight"] = _normal(rng, (cfg.experts, h), 0.5)
+        w[m + "gate.weight"] = lin((cfg.experts, h), 0.5)
         codes, scales = _fp8_block(rng, (cfg.shared_intermediate, h), 0.1)
         w[m + "shared_expert.gate_proj.weight"] = codes
         w[m + "shared_expert.gate_proj.weight.scale"] = scales
-        w[m + "shared_expert.up_proj.weight"] = _normal(rng, (cfg.shared_intermediate, h), 0.1)
-        w[m + "shared_expert.down_proj.weight"] = _normal(rng, (h, cfg.shared_intermediate), 0.1)
-        w[m + "shared_expert_gate.weight"] = _normal(rng, (1, h), 0.1)
+        w[m + "shared_expert.up_proj.weight"] = lin((cfg.shared_intermediate, h), 0.1)
+        w[m + "shared_expert.down_proj.weight"] = lin((h, cfg.shared_intermediate), 0.1)
+        w[m + "shared_expert_gate.weight"] = lin((1, h), 0.1)
         if layer in cfg.ple_layers:
             heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
             total = sum(ngram_sizes(cfg.ngram_base, heads))
@@ -128,8 +136,8 @@ def synthetic_model(cfg: Geometry | None = None, seed: int = SEED, *, with_exper
             e = p + "ple."
             w[e + "table"] = e4m3_encode(torch.from_numpy(rng.standard_normal((rows, cfg.ple_dim // heads), dtype=np.float32) * np.float32(0.5)))
             w[e + "table.global"] = torch.tensor(0.25, dtype=torch.float32)
-            w[e + "key_proj"] = _normal(rng, (width, cfg.ple_dim), 0.1)
-            w[e + "value_proj"] = _normal(rng, (h, cfg.ple_dim), 0.1)
+            w[e + "key_proj"] = lin((width, cfg.ple_dim), 0.1)
+            w[e + "value_proj"] = lin((h, cfg.ple_dim), 0.1)
             w[e + "norm_key"] = _normal(rng, (width,), 0.05) + 1.0
             w[e + "norm_query"] = _normal(rng, (width,), 0.05) + 1.0
             w[e + "norm_conv"] = _normal(rng, (width,), 0.05) + 1.0

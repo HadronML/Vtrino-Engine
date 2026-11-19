@@ -1,0 +1,85 @@
+"""E-H8b 段 4: 2 段 cache の GPU 段の選び方（差し替え可能な口）。torch 非依存。
+
+- GPU 段に置く (層, expert) は、turn の始まりに 1 回だけ方針（Policy）で選ぶ。途中の入れ替えは BLOCK する。
+- 既定の方針 TopUtilityPolicy は D1 の有用度（層×expert の行列）の上位 capacity 件を選ぶ。同点は (層, expert) の小さい順。
+- 方針は choose(utility, capacity) を持つ口。LRU・使用回数・D1 の比較は、同じ口に別の方針を渡して行う。
+- 方針の戻りは件数（capacity 以下）と範囲（層・expert の範囲内）を検査し、外れたら BLOCK する（黙って段を広げない）。
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+import numpy as np
+
+from vtrino_engine.errors import BlockError
+
+Key = tuple[int, int]
+
+
+class SegmentPolicy(Protocol):
+    """GPU 段の選び方の口。utility は層×expert の有用度、戻りは選んだ (層, expert) の集合。"""
+
+    def choose(self, utility: np.ndarray, capacity: int) -> frozenset[Key]:
+        """capacity 件以下の (層, expert) を返す。"""
+        ...
+
+
+class TopUtilityPolicy:
+    """既定: 有用度（D1）の高い順に capacity 件。同点は (層, expert) の小さい順（決定的）。"""
+
+    def choose(self, utility: np.ndarray, capacity: int) -> frozenset[Key]:
+        """有用度の上位 capacity 件の (層, expert) の集合。capacity が 0 なら空。"""
+        if capacity == 0:
+            return frozenset()
+        flat = utility.reshape(-1)
+        # 有用度の降順、同点は添字（層×expert の行優先）の昇順。lexsort は最後のキーが主。
+        order = np.lexsort((np.arange(flat.size), -flat))[:capacity]
+        experts = utility.shape[1]
+        return frozenset((int(i // experts), int(i % experts)) for i in order)
+
+
+class GpuSegment:
+    """2 段 cache の GPU 段の集合。turn の始まりに 1 回だけ選び、途中は固定する。"""
+
+    def __init__(self, *, layers: int, experts: int, capacity: int, policy: SegmentPolicy) -> None:
+        """寸法・GPU 段の件数・方針を受け取る。capacity は 0 以上（負は BLOCK）。"""
+        if type(capacity) is not int or capacity < 0:
+            raise BlockError("BLOCK GPU segment capacity must be a non-negative integer")
+        self._layers = layers
+        self._experts = experts
+        self._capacity = capacity
+        self._policy = policy
+        self._keys: frozenset[Key] = frozenset()
+        self._in_turn = False
+
+    @property
+    def gpu_keys(self) -> frozenset[Key]:
+        """GPU 段の (層, expert) の集合（turn の始まりの選択）。"""
+        return self._keys
+
+    def begin_turn(self, utility: np.ndarray) -> None:
+        """turn の始まりに GPU 段を選ぶ。同じ turn の中での再選択は BLOCK する（途中で入れ替えない）。"""
+        if self._in_turn:
+            raise BlockError("BLOCK GPU segment is fixed for the whole turn (no re-selection inside a turn)")
+        if utility.shape != (self._layers, self._experts):
+            raise BlockError("BLOCK utility shape must be [layers, experts]")
+        chosen = self._policy.choose(utility, self._capacity)
+        if len(chosen) > self._capacity:
+            raise BlockError("BLOCK policy chose more keys than the GPU segment capacity")
+        for layer, expert in chosen:
+            if not (0 <= layer < self._layers and 0 <= expert < self._experts):
+                raise BlockError("BLOCK policy chose a key outside the layer/expert range")
+        self._keys = frozenset(chosen)
+        self._in_turn = True
+
+    def end_turn(self) -> None:
+        """turn の終わり。次の turn の始まりで再選択できるようにする。"""
+        self._in_turn = False
+
+    def tier_of(self, key: Key) -> str:
+        """(層, expert) の段。GPU 段なら "gpu"、それ以外は "ram"。"""
+        return "gpu" if key in self._keys else "ram"
+
+
+__all__ = ["GpuSegment", "SegmentPolicy", "TopUtilityPolicy"]
