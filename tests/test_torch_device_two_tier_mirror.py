@@ -41,13 +41,13 @@ class _Lane:
     def __init__(self) -> None:
         self.waits = 0
 
-    def is_done(self, event: object) -> bool:  # noqa: ARG002
+    def is_done(self, event: object) -> bool:
         return bool(self.done)
 
-    def wait(self, event: object) -> None:  # noqa: ARG002
+    def wait(self, event: object) -> None:
         self.waits += 1
 
-    def wait_for_copy(self, event: object) -> None:  # noqa: ARG002
+    def wait_for_copy(self, event: object) -> None:
         self.waits += 1
 
     def mark_compute(self) -> object:
