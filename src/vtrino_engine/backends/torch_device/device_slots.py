@@ -75,6 +75,7 @@ class DeviceSlotMirror:
         self.stage = stage
         self.buffer: torch.Tensor = stage.buffer
         self._pending: dict[int, Any] = {}  # slot → 完了 event（未完了の発行）
+        self._issued: set[int] = set()  # 1 回でも発行された slot（未発行の slot の読みを BLOCK するため）
         self._guards: dict[int, Any] = {}  # slot → 直前の計算の完了 event（次の copy の guard）
         self.issued = 0
         self.issued_async = 0
@@ -106,6 +107,7 @@ class DeviceSlotMirror:
         del key
         event = self.stage.ring.submit(slot, self._payload(slot), after=self._guards.get(slot))
         self._pending[slot] = event
+        self._issued.add(slot)
         self.issued += 1
         if getattr(self.stage.lane, "is_async", False):
             self.issued_async += 1
@@ -146,7 +148,16 @@ class DeviceSlotMirror:
             del self._pending[slot]
 
     def read(self, slot: int) -> torch.Tensor:
-        """完了した slot の bytes を返す。未完了なら BLOCK（待たずに読まない）。"""
+        """完了した GPU 段の slot の bytes を返す。黙ってゼロを返さない（E-H8 の不具合の再発防止）。
+
+        - RAM 段の slot は device に載らないので BLOCK（host の bytes を CPU 経路が読む）。
+        - 発行されていない slot（初期値のゼロ）は BLOCK。
+        - 発行済みで未完了（待ちの前）の slot は BLOCK。完了の後だけ、_pending を外して読む。
+        """
+        if self.resident.tier_of(slot) != "gpu":
+            raise BlockError(f"BLOCK slot {slot} is in the RAM tier (not on the device); the device path must not read it")
+        if slot not in self._issued:
+            raise BlockError(f"BLOCK slot {slot} was never issued (its value would be the uninitialized zero)")
         if slot in self._pending:
             if not self.stage.lane.is_done(self._pending[slot]):
                 raise BlockError(f"BLOCK slot {slot} is not awaited (its copy may still be running)")

@@ -10,6 +10,8 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from vtrino_engine.errors import BlockError
+
 torch = pytest.importorskip("torch")
 
 from vtrino_engine.backends.torch_device.device_slots import DeviceSlotMirror
@@ -31,17 +33,21 @@ class _Ring:
 
 
 class _Lane:
-    """偽の lane（待ちを数えるだけ）。"""
+    """偽の lane（待ちを数えるだけ）。done=False にすると未完了として扱う。"""
 
     is_async = False
+    done = True
 
     def __init__(self) -> None:
         self.waits = 0
 
-    def wait(self, event: object) -> None:
+    def is_done(self, event: object) -> bool:  # noqa: ARG002
+        return bool(self.done)
+
+    def wait(self, event: object) -> None:  # noqa: ARG002
         self.waits += 1
 
-    def wait_for_copy(self, event: object) -> None:
+    def wait_for_copy(self, event: object) -> None:  # noqa: ARG002
         self.waits += 1
 
     def mark_compute(self) -> object:
@@ -96,3 +102,37 @@ def test_unset_gpu_slots_issues_for_every_slot_as_before() -> None:
     for key in [(0, 0), (0, 1), (0, 2)]:
         r.admit(key)
     assert len(stage.ring.submitted) == 3
+
+
+def test_read_refuses_a_slot_that_was_never_issued() -> None:
+    """未発行の slot を読むと BLOCK（黙ってゼロの初期値を計算に渡さない）。E-H8 の不具合の再発防止。"""
+    r = _resident(gpu_slots=None)
+    stage = _Stage(r.physical_slots, r.expert_bytes)
+    mirror = DeviceSlotMirror(r, stage)
+    with pytest.raises(BlockError, match="never issued"):
+        mirror.read(0)
+
+
+def test_read_refuses_a_ram_tier_slot() -> None:
+    """RAM 段の slot は device に載らないので、device の読みは BLOCK（黙ってゼロを読まない）。"""
+    r = _resident(gpu_slots=1)
+    stage = _Stage(r.physical_slots, r.expert_bytes)
+    mirror = DeviceSlotMirror(r, stage)
+    r.admit((0, 0))  # GPU 段（slot 0）に入る
+    r.admit((0, 1))  # RAM 段（slot 1 以降）に入る
+    ram_slot = r.slot_of((0, 1))
+    assert r.tier_of(ram_slot) == "ram"
+    with pytest.raises(BlockError, match="RAM tier"):
+        mirror.read(ram_slot)
+
+
+def test_read_refuses_a_slot_whose_copy_is_not_awaited() -> None:
+    """発行済みで未完了（待ちの前）の slot は BLOCK。完了の判定が false の時、読まない。"""
+    r = _resident(gpu_slots=None)
+    stage = _Stage(r.physical_slots, r.expert_bytes)
+    mirror = DeviceSlotMirror(r, stage)
+    r.admit((0, 0))
+    slot = r.slot_of((0, 0))
+    stage.lane.done = False  # 偽 lane: 未完了
+    with pytest.raises(BlockError, match="not awaited"):
+        mirror.read(slot)
