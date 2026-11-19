@@ -28,6 +28,7 @@ import traceback
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -1328,6 +1329,7 @@ def stage_tf_parity_real(device: str) -> None:
         state.update(mode="dev", fwd=-1, kind="prefill")
         backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_h9_backend_kwargs())
         dev = Engine.from_distribution(root, manifest_sha256=sha, config=config, backend=backend, procedural_routed=True)
+        _SEGMENT_POLICY.residency = dev.residency  # EA_SEGMENT=resident_half の時だけ使われる
         if n_decode:
             dev.chooser = lambda step, _history: ref_tok[step]  # token を reference に強制（PLE の履歴を揃える）
         dev_tok = list(dev.generate(msgs, sampling=greedy, max_tokens=1 + n_decode, stop=(), request_id="tf-dev").generated)
@@ -1364,14 +1366,22 @@ def stage_tf_parity_real(device: str) -> None:
     for cur in by_kind.values():
         cur["forwards"] = sorted(cur["forwards"])
     route_recorded = all(r["route_changed_rows"] is not None for r in rows)
+    worst_same_route = max(float(r["rel_out_same_route"] or 0.0) for r in rows)
+    route_changed = sum(int(r["route_changed_rows"] or 0) for r in rows)
     out(
-        "tf_parity_real", device=device, distribution=str(root), options=_h9_options(), layers=len(rows),
+        "tf_parity_real", device=device, distribution=str(root), options=_h9_options(backend), layers=len(rows),
         tokens_reference_free=ref_tok, tokens_device_teacher_forced=dev_tok,
-        worst_rel_out_unchanged=worst_out, worst_rel_logits=worst_logit, two_delta_violations=violations,
-        verdict_a_prime_out_le_3e2=worst_out <= 3e-2, verdict_a_prime_logits_le_5e3=worst_logit <= 5e-3,
-        verdict_b_two_delta=violations == 0, decode_covered=n_decode > 0, verify_blocks=blocks, prefill2=prefill2,
-        route_recorded=route_recorded, route_changed_rows=sum(int(r["route_changed_rows"] or 0) for r in rows),
-        worst_rel_out_same_route=max(float(r["rel_out_same_route"] or 0.0) for r in rows), by_kind=by_kind,
+        # 判定（E-H10、親の決定）: a' は「実際に使った routing（mask・動的 cache の保持の後）が同じ行」の出力の相対 L2 ≤ 3e-2
+        # かつ router logits ≤ 5e-3。使った routing が違う行は、b で許した上流の入替えから動的 cache の中身が分かれた結果の
+        # 離散の差として数値の許容に入れない（行数は route_changed_rows に記録する）。b（2δ）は従来どおり。
+        worst_rel_out_same_route=worst_same_route, worst_rel_logits=worst_logit, two_delta_violations=violations,
+        route_recorded=route_recorded, route_changed_rows=route_changed,
+        verdict_a_prime_out_le_3e2=route_recorded and worst_same_route <= 3e-2, verdict_a_prime_logits_le_5e3=worst_logit <= 5e-3,
+        verdict_b_two_delta=violations == 0,
+        # 旧定義（E-H8b〜H9）: mask 前の top-10 が入れ替わらない行の出力の相対 L2（参考に併記。判定には使わない）。
+        old_definition={"worst_rel_out_unchanged": worst_out, "verdict_a_prime_out_le_3e2": worst_out <= 3e-2},
+        decode_covered=n_decode > 0, verify_blocks=blocks, prefill2=prefill2,
+        tier=_tier_stats(backend), memory=_memory_peaks(device), by_kind=by_kind,
         rows=rows,
     )
 
@@ -1656,6 +1666,10 @@ def _install_annotations(ann: _Annotator, eng: Any) -> None:
                  "qsa_attention", "shared_expert", "add", "routed_moe", "ple", "rows", "observe_mass", "observe_stack_host",
                  "sample"):
         ann.wrap(type(b), name, f"backend.{name}")
+    if getattr(b, "gpu_segment", None) is not None and b.gpu_segment() is not None:
+        # E-H10: 2 段 cache の内訳（GPU 段の融合 pair・RAM 段の C kernel pair・prefill の staged）
+        for name in ("_two_tier_routed", "_pairs_into", "_cpu_ram_pairs", "_staged_ram_pairs"):
+            ann.wrap(type(b), name, f"tt.{name.lstrip('_')}")
     dyn = eng.dynamic
     ann.wrap(dyn, "_block_route_fn", "p2t.block_route")
     ann.wrap(dyn, "route_block_layer", "p2t.route_block_layer")
@@ -1669,14 +1683,17 @@ def _install_annotations(ann: _Annotator, eng: Any) -> None:
         ann.wrap(res, "_place", "slot.issue")
 
 
-def _real_engine(device: str, *, fused: bool, budget: int = 480, reserve: int | None = None) -> Any:
-    """実寸法の配布で device の Engine を作る（procedural routed、greedy の検査用）。"""
+def _real_engine(device: str, *, fused: bool | None = None, budget: int = 480, reserve: int | None = None) -> Any:
+    """実寸法の配布で device の Engine を作る（procedural routed、greedy の検査用）。fused=None は backend の既定。"""
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
     from vtrino_engine.engine import Engine, EngineConfig
 
     root, sha = _real_root()
-    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), fused_routed=fused, **_h9_backend_kwargs())
+    kwargs = _h9_backend_kwargs()
+    if fused is not None:
+        kwargs["fused_routed"] = fused
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **kwargs)
     kw: dict[str, Any] = {"speculative": None, "p2t_budget_slots": budget}
     if reserve is not None:
         kw["reserve_slots"] = reserve
@@ -1692,21 +1709,130 @@ def _env_flag(name: str, default: str) -> bool:
     return raw == "1"
 
 
-def _h9_options() -> dict[str, Any]:
-    """E-H9 の経路の選択（環境変数）。EA_GDN（reference/fla）、EA_HC（torch/triton）、EA_GRAPH（0/1）。既定は全て従来の経路。"""
-    gdn = os.environ.get("EA_GDN", "reference")
-    hc = os.environ.get("EA_HC", "torch")
-    if gdn not in ("reference", "fla") or hc not in ("torch", "triton"):
-        raise SystemExit(f"BLOCK EA_GDN must be reference|fla and EA_HC must be torch|triton: {gdn!r} {hc!r}")
-    return {"gdn_kernel": gdn, "hc_kernel": hc, "cuda_graphs": _env_flag("EA_GRAPH", "0")}
-
-
 def _h9_backend_kwargs() -> dict[str, Any]:
-    """TorchDeviceBackend へ渡す E-H9 の引数（既定の経路なら空。既定の引数を持たない版の backend とも動く）。"""
-    opts = _h9_options()
-    if opts == {"gdn_kernel": "reference", "hc_kernel": "torch", "cuda_graphs": False}:
-        return {}
+    """TorchDeviceBackend へ渡す経路の引数（環境変数で明示したものだけ。無ければ backend の既定）。
+
+    E-H10 で CUDA の既定は FLA・融合 HC・graph・融合 routed になった。EA_GDN（reference/fla）・EA_HC（torch/triton）・
+    EA_GRAPH（0/1）・EA_FUSED（0/1）は既定から外す比較用。EA_GPU_SLOTS（整数）は 2 段 cache の GPU 段の容量、
+    EA_RAM_KERNEL（native/torch）は RAM 段の計算。
+    """
+    kw: dict[str, Any] = {}
+    gdn, hc = os.environ.get("EA_GDN"), os.environ.get("EA_HC")
+    if gdn is not None:
+        if gdn not in ("reference", "fla"):
+            raise SystemExit(f"BLOCK EA_GDN must be reference|fla: {gdn!r}")
+        kw["gdn_kernel"] = gdn
+    if hc is not None:
+        if hc not in ("torch", "triton"):
+            raise SystemExit(f"BLOCK EA_HC must be torch|triton: {hc!r}")
+        kw["hc_kernel"] = hc
+    for env, key in (("EA_GRAPH", "cuda_graphs"), ("EA_FUSED", "fused_routed")):
+        if os.environ.get(env) is not None:
+            kw[key] = _env_flag(env, "0")
+    if os.environ.get("EA_GPU_SLOTS") is not None:
+        kw["gpu_slots"] = int(os.environ["EA_GPU_SLOTS"])
+    if os.environ.get("EA_RAM_KERNEL") is not None:
+        kw["ram_tier_kernel"] = os.environ["EA_RAM_KERNEL"]
+    segment = os.environ.get("EA_SEGMENT")
+    if segment is not None:
+        if segment not in ("resident_half", "utility_alternate"):
+            raise SystemExit(f"BLOCK EA_SEGMENT must be resident_half|utility_alternate: {segment!r}")
+        kw["segment_policy"] = _SEGMENT_POLICY if segment == "resident_half" else _UtilityAlternatePolicy()
+    return kw
+
+
+class _UtilityAlternatePolicy:
+    """配置の検査用の GPU 段の選び方（EA_SEGMENT=utility_alternate）: D1 の有用度の順位で偶数番目（0, 2, 4, …）を
+    capacity 件まで GPU 段にする。動的 cache は D1 の順で常駐を決めるので、decode の常駐の約半分が GPU 段、残りが RAM 段になる。
+    """
+
+    def choose(self, utility: Any, capacity: int) -> frozenset[tuple[int, int]]:
+        """有用度の降順（同点は添字の昇順）で偶数番目を capacity 件まで。"""
+        flat = np.asarray(utility, dtype=np.float64).reshape(-1)
+        order = np.lexsort((np.arange(flat.size), -flat))[: 2 * capacity : 2]
+        experts = int(np.asarray(utility).shape[1])
+        return frozenset((int(i // experts), int(i % experts)) for i in order)
+
+
+class _ResidentHalfPolicy:
+    """配置の検査用の GPU 段の選び方（EA_SEGMENT=resident_half）: turn の始まりに常駐の (層, expert) のうち expert ID が
+    偶数のものを、(層, expert) の昇順に capacity 件まで GPU 段にする（D1 と無関係に、GPU 段と RAM 段を両方とも使わせる）。
+
+    合成配布では D1 の上位と実際の routing の重なりが小さく（GPU 段の hit が 1% 前後）、配置で出力が変わらないことの
+    CUDA の検査にならないため。residency は Engine の生成後に入れる（無ければ BLOCK）。
+    """
+
+    def __init__(self) -> None:
+        """residency は後で入れる。"""
+        self.residency: Any = None
+
+    def choose(self, utility: Any, capacity: int) -> frozenset[tuple[int, int]]:
+        """常駐の偶数 ID の (層, expert) を capacity 件まで。"""
+        if self.residency is None:
+            raise SystemExit("BLOCK EA_SEGMENT=resident_half needs the engine residency (set after Engine creation)")
+        keys = sorted((int(layer), int(e)) for layer, e in self.residency.order() if int(e) % 2 == 0)
+        return frozenset(keys[:capacity])
+
+
+_SEGMENT_POLICY = _ResidentHalfPolicy()
+
+
+def _h9_options(backend: Any = None) -> dict[str, Any]:
+    """経路の記録（環境変数の明示と、backend が実際に使う値）。"""
+    opts: dict[str, Any] = {"env": {k: os.environ[k] for k in ("EA_GDN", "EA_HC", "EA_GRAPH", "EA_FUSED", "EA_GPU_SLOTS", "EA_RAM_KERNEL",
+                                                               "EA_SEGMENT") if k in os.environ}}
+    if backend is not None:
+        opts.update(gdn_kernel=backend.gdn_kernel, hc_kernel=backend.hc_kernel, cuda_graphs=backend.cuda_graphs,
+                    fused_routed=backend.fused_routed, gpu_slots=getattr(backend, "gpu_slots", None),
+                    ram_tier_kernel=getattr(backend, "ram_tier_kernel", None),
+                    device_min_tokens=backend.policy.device_min_tokens)
     return opts
+
+
+def _reset_peaks(device: str) -> None:
+    """VRAM の peak の集計を始める（CUDA の context を先に作る。未初期化の reset は torch が拒む）。"""
+    dev = torch.device(device)
+    torch.zeros(1, device=dev)
+    torch.cuda.reset_peak_memory_stats(dev)
+
+
+def _memory_peaks(device: str) -> dict[str, Any]:
+    """VRAM（torch の確保の peak・nvidia-smi の使用量）と RAM（process の最大 RSS・今の RSS）、手続き生成の memo の bytes。"""
+    import resource
+    import subprocess
+
+    from vtrino_engine.routed import procedural as proc_mod
+
+    dev = torch.device(device)
+    smi = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+                         capture_output=True, text=True, check=False)
+    rss_now = 0
+    try:
+        with open("/proc/self/status", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    rss_now = int(line.split()[1]) * 1024
+    except OSError:
+        rss_now = -1
+    gib = float(1 << 30)
+    return {
+        "vram_max_allocated_gib": round(torch.cuda.max_memory_allocated(dev) / gib, 3),
+        "vram_max_reserved_gib": round(torch.cuda.max_memory_reserved(dev) / gib, 3),
+        "vram_allocated_now_gib": round(torch.cuda.memory_allocated(dev) / gib, 3),
+        "nvidia_smi_used_total_mib": smi.stdout.strip(),
+        "ram_max_rss_gib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024 / gib, 3),
+        "ram_rss_now_gib": round(rss_now / gib, 3),
+        "procedural_memo_gib": round(float(proc_mod.procedural_stats()["memo_bytes"]) / gib, 3),
+    }
+
+
+def _tier_stats(backend: Any) -> dict[str, Any]:
+    """2 段 cache の観測（経路・段ごとの expert 数・選び直し・device の row の使用）。"""
+    mirror = backend.dynamic_transfers()
+    return {"route_counts": dict(backend.route_counts), "tier_counts": dict(backend.tier_counts),
+            "tier_moves": dict(backend.tier_moves), "read_counts": dict(backend.read_counts),
+            "device_rows": None if mirror is None else int(mirror.rows),
+            "rows_in_use": None if mirror is None else int(mirror.rows_in_use())}
 
 
 _LAUNCH_NAMES = ("cudaLaunchKernel", "cuLaunchKernel", "cuLaunchKernelEx", "cudaLaunchKernelExC", "cudaGraphLaunch",
@@ -1735,7 +1861,8 @@ def stage_decode_steady(device: str) -> None:
     - STEPS+2 番: torch.profiler（CPU と CUDA）と注釈（record_function）で 1 周期を囲む（同期は足さない）。
     - STEPS+4 番: 注釈の前後で同期した 1 周期（GPU の完了を含めて label に帰属させる）。
     procedural の生成時間は周期ごとに別に出し、差し引いた値も出す。包みは値・呼出し順を変えない（token 列も出す）。
-    環境変数: EA_REAL_ROOT（配布）、EA_FUSED（0/1、既定 0＝融合 off）、EA_STEPS（既定 5）。
+    環境変数: EA_REAL_ROOT（配布）、EA_FUSED（0/1、無指定は backend の既定＝CUDA は融合 on）、EA_STEPS（既定 5）、
+    EA_BUDGET（動的 cache の slot 数、既定 480）、EA_GPU_SLOTS（2 段 cache の GPU 段、無指定は全 slot を device）。
     """
     if not device.startswith("cuda"):
         raise SystemExit("BLOCK decode_steady needs a cuda device")
@@ -1745,12 +1872,14 @@ def stage_decode_steady(device: str) -> None:
     from vtrino_engine.model import executor as executor_mod
     from vtrino_engine.routed import procedural as proc_mod
 
-    fused = _env_flag("EA_FUSED", "0")
+    fused = _env_flag("EA_FUSED", "1") if "EA_FUSED" in os.environ else None
     steps = int(os.environ.get("EA_STEPS", "5"))
+    budget = int(os.environ.get("EA_BUDGET", "480"))
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
     msgs = [{"role": "user", "content": "hi"}]
+    _reset_peaks(device)
     t0 = time.perf_counter()
-    eng = _real_engine(device, fused=fused)
+    eng = _real_engine(device, fused=fused, budget=budget)
     created = time.perf_counter() - t0
     real_forward = executor_mod.Executor.forward
     marks: list[tuple[float, dict[str, float]]] = []  # decode の開始時刻・生成の累計
@@ -1825,8 +1954,8 @@ def stage_decode_steady(device: str) -> None:
     top_dev = [{"name": r.key, "count": int(r.count),
                 "self_device_ms": round(float(getattr(r, "self_device_time_total", 0.0)) / 1e3, 3)} for r in by_dev]
     out(
-        "decode_steady", device=device, fused_routed=fused, budget=480, engine_create_s=round(created, 2),
-        options=_h9_options(), launches=_launch_counts(ka),
+        "decode_steady", device=device, fused_routed=eng.backend.fused_routed, budget=budget, engine_create_s=round(created, 2),
+        options=_h9_options(eng.backend), launches=_launch_counts(ka), tier=_tier_stats(eng.backend), memory=_memory_peaks(device),
         generate_s=round(gen_s, 2), prefill_s=round(float(box.get("prefill_s", 0.0)), 2), tokens=list(result.generated),
         steps=rows, steady_steps=[2, steps + 1], steady_period_minus_gen_s_sorted=per,
         steady_period_median_s=per[len(per) // 2], steady_forward_median_s=round(fwd[len(fwd) // 2], 4),
@@ -2012,13 +2141,171 @@ def stage_verify_block(device: str) -> None:
         ex.restore(snap)
     finally:
         slots_mod.DeviceSlotMirror._place = orig_place  # type: ignore[method-assign]
-    out("verify_block", device=device, fused_routed=fused, options=_h9_options(), budget=48 * dmax, alias_rows=rows, reps=reps,
+    out("verify_block", device=device, fused_routed=fused, options=_h9_options(backend), budget=48 * dmax, alias_rows=rows, reps=reps,
         engine_create_s=round(created, 2), generate_s=round(gen_s, 2), fill_loaded=loaded, fill_s=round(fill_s, 2),
         tokens=list(res.generated), table=table,
         note="device slot は expert ID % 128 の実 row へ別名（計測専用、値は無意味）。全 hit・読込み 0。1 step = forward_verify＋logits の host 取出し＋commit。")
 
 
 STAGES["verify_block"] = stage_verify_block
+
+
+# --- E-H10: 12GB 構成の 2 段 cache の end-to-end（GPU 段 1,040、合成配布） -------------------------------------------
+
+
+def _segment_utility(layers: int, experts: int, *, used: int, frac: float, resident: int) -> np.ndarray:
+    """GPU 段の選択の有用度（計測用）。各層の使う expert 0..used-1 のうち、ID の 1 の位 < round(10·frac) を最上位にする。
+
+    使う expert の窓（連続 10 個）は、どの窓も 1 の位が 0..9 を 1 個ずつ含むので、token の routed の hit 率は frac になる
+    （容量が足りる限り）。残りの容量は、使わない常駐 expert（used..resident-1）で埋める（実際の turn と同じく段は満杯）。
+    """
+    util = np.zeros((layers, experts), dtype=np.float64)
+    k = round(10 * frac)
+    for e in range(resident):
+        hot = e < used and (e % 10) < k
+        util[:, e] = 2.0 if hot else (1.0 if e >= used else 0.0)
+    return util
+
+
+def stage_two_tier_12gb(device: str) -> None:
+    """12GB 構成（nvidia-24gb-12gb）の 2 段 cache の end-to-end（E-H10）。
+
+    - backend は CUDA の既定（FLA・融合 HC・graph・融合 routed）＋ gpu_slots（EA_TT_GPU_SLOTS、既定 1,040）。動的 cache は
+      既定の 5,500 slot、予備は max_verify_block=8。RAM 段は C kernel（ram_tier_kernel=native）。
+    - 1) 実 generate（prompt "hi"、greedy、3 token）: prefill は two_tier_staged、decode は two_tier。D1 による GPU 段の選択の
+      実際の hit 率を出す。
+    - 2) 全層で expert 0..74 を常駐にし、routing の入力を合成（verify_block と同じ窓）して、GPU 段を割合 frac で選ぶ
+      （`_segment_utility`）。decode 相当（B=1・D=10）と検証 block（B=4・8 × D=10・25・40）の 1 step の時間（warm 2・計測 5 の
+      中央値）と、同期つき注釈の内訳（GPU 段の融合・RAM 段の C kernel・combine 等。同期で CPU と GPU の重なりは消える）。
+    - VRAM（torch の peak・nvidia-smi）・RAM（最大 RSS）の peak を出す。
+    環境変数: EA_REAL_ROOT、EA_TT_GPU_SLOTS（既定 1040）、EA_TT_FRACS（既定 "0,0.2,0.5,1"）、EA_VB_REPS（既定 5）、
+    EA_TT_CASES（既定 "1x10,4x10,4x25,4x40,8x10,8x25,8x40"）。
+    """
+    if not device.startswith("cuda"):
+        raise SystemExit("BLOCK two_tier_12gb needs a cuda device")
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.engine import Engine, EngineConfig, _to_numpy_fp32
+
+    gpu_slots = int(os.environ.get("EA_TT_GPU_SLOTS", "1040"))
+    fracs = [float(v) for v in os.environ.get("EA_TT_FRACS", "0,0.2,0.5,1").split(",")]
+    reps = int(os.environ.get("EA_VB_REPS", "5"))
+    cases = [tuple(int(p) for p in c.split("x")) for c in os.environ.get("EA_TT_CASES", "1x10,4x10,4x25,4x40,8x10,8x25,8x40").split(",")]
+    dmax = 75
+    root, sha = _real_root()
+    _reset_peaks(device)
+    t0 = time.perf_counter()
+    backend = TorchDeviceBackend(device, gpu_slots=gpu_slots)
+    config = EngineConfig(speculative=None, max_verify_block=8)
+    eng = Engine.from_distribution(root, manifest_sha256=sha, config=config, backend=backend, procedural_routed=True)
+    created = time.perf_counter() - t0
+    mem_created = _memory_peaks(device)
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    t0 = time.perf_counter()
+    res = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=3, stop=(), request_id="tt")
+    gen_s = time.perf_counter() - t0
+    natural = _tier_stats(backend)
+    mem_generate = _memory_peaks(device)
+    print(json.dumps({"progress": {"generate_s": round(gen_s, 2), "tier": natural, "memory": mem_generate}}), file=sys.stderr, flush=True)
+    conv = eng._conversation
+    if conv is None:
+        raise SystemExit("BLOCK two_tier_12gb: no conversation executor after generate")
+    ex = conv.executor
+    resident = eng.residency
+    t0 = time.perf_counter()
+    loaded = resident.pool_loader(None, tuple(tuple(range(dmax)) for _ in range(48)))
+    fill_s = time.perf_counter() - t0
+    for layer in (0, 23, 47):
+        if not set(range(dmax)) <= set(resident.resident_ids(layer)):
+            raise SystemExit(f"BLOCK layer {layer} resident set does not contain 0..{dmax - 1}")
+    dyn = eng.dynamic
+    real_fn = dyn._block_route_fn
+    synth: dict[str, Any] = {}
+
+    def route_fn(inputs: Any, resident_ids: Any, used: Any, policy: Any, **kw: Any) -> Any:
+        """router の logits を、その層の合成 logits に差し替えて本物の block_route へ渡す。"""
+        layer = int(dyn._block.layers_done)
+        return real_fn(synth["logits"][layer].to(inputs.device), resident_ids, used, policy, **kw)
+
+    dyn._block_route_fn = route_fn
+    ex.observer = lambda _layer, logits: _to_numpy_fp32(logits)
+    snap = ex.snapshot()
+    token = int(res.generated[-1])
+    ann = _Annotator(device)
+    table: list[dict[str, Any]] = []
+    breakdown: list[dict[str, Any]] = []
+    try:
+        for frac in fracs:
+            for b, d in cases:
+                if d > 10 * b:
+                    table.append({"frac": frac, "block": b, "distinct_target": d, "constructible": False})
+                    continue
+                wins = _windows(d, b)
+                base = torch.full((b, 512), -4.0)
+                for j, w in enumerate(wins):
+                    for rank, idx in enumerate(w):
+                        base[j, idx] = 6.0 - 0.05 * rank
+                synth["logits"] = [base.clone() for _ in range(48)]
+                backend.end_gpu_turn()
+                sync(device)
+                t0 = time.perf_counter()
+                moved = backend.begin_gpu_turn(_segment_utility(48, 512, used=d, frac=frac, resident=dmax))
+                sync(device)
+                retier_s = time.perf_counter() - t0
+                seg = backend.gpu_segment()
+                assert seg is not None
+                used_keys = {(layer, e) for layer in range(48) for e in range(d)}
+                gpu_used = len(used_keys & seg.gpu_keys)
+                times: list[float] = []
+                tiers: list[dict[str, int]] = []
+                for rep in range(2 + reps + 1):
+                    ex.restore(snap)
+                    sync(device)
+                    if rep == 2 + reps:  # 最後の 1 回は同期つきの注釈（内訳）。時間の中央値には入れない
+                        ann.reset()
+                        _install_annotations(ann, eng)
+                        ann.mode = "sync"
+                    before = dict(backend.tier_counts)
+                    t0 = time.perf_counter()
+                    step = ex.forward_verify((token,) * b)
+                    sync(device)
+                    _ = cast(Any, step.logits).double().cpu()
+                    ex.commit_verify(b)
+                    sync(device)
+                    dt = time.perf_counter() - t0
+                    if rep == 2 + reps:
+                        ann.mode = "off"
+                        breakdown = ann.table()
+                        ann.unwrap_all()
+                    elif rep >= 2:
+                        times.append(dt)
+                    tiers.append({k: backend.tier_counts[k] - before[k] for k in before})
+                times.sort()
+                last = tiers[-1]
+                hit = last["gpu"] / max(1, last["gpu"] + last["ram"])
+                row = {"frac": frac, "block": b, "distinct_target": d, "gpu_slots": gpu_slots,
+                       "used_keys": len(used_keys), "used_keys_on_gpu": gpu_used, "rows_in_use": _tier_stats(backend)["rows_in_use"],
+                       "expert_calls_gpu": last["gpu"], "expert_calls_ram": last["ram"], "hit_rate_calls": round(hit, 4),
+                       "retier": moved, "retier_s": round(retier_s, 3),
+                       "step_median_s": round(times[len(times) // 2], 4), "step_sorted_s": [round(v, 4) for v in times],
+                       "sync_breakdown": breakdown[:14]}
+                table.append(row)
+                print(json.dumps({"progress": {k: v for k, v in row.items() if k != "sync_breakdown"}}), file=sys.stderr, flush=True)
+    finally:
+        dyn._block_route_fn = real_fn
+        ann.mode = "off"
+        ann.unwrap_all()
+    ex.restore(snap)
+    out("two_tier_12gb", device=device, options=_h9_options(backend), budget=config.p2t_budget_slots, gpu_slots=gpu_slots,
+        reserve_slots=config.reserve_slots, expert_bytes=int(resident.expert_bytes), engine_create_s=round(created, 2),
+        memory_after_create=mem_created, memory_after_generate=mem_generate, memory_end=_memory_peaks(device),
+        generate_s=round(gen_s, 2), tokens=list(res.generated), natural_turn=natural, fill_loaded=loaded, fill_s=round(fill_s, 2),
+        reps=reps, table=table,
+        note="frac は GPU 段の選択（使う expert のうち ID の 1 の位 < 10·frac を最上位）。hit_rate_calls は最後の 1 step の段ごとの "
+             "expert 計算件数の比。sync_breakdown は同期つき（CPU と GPU の重なりが消える）。")
+
+
+STAGES["two_tier_12gb"] = stage_two_tier_12gb
 
 
 def main(argv: list[str]) -> int:

@@ -16,12 +16,14 @@ CUDA の kernel（`_fused_kernel`）は同じ計画・同じ layout を使う。
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 from torch import Tensor
 
+from vtrino_engine.backends.cpu.native import ExpertLayout
 from vtrino_engine.backends.reference.loader import ExpertPiece
 from vtrino_engine.backends.reference.ops import BF, GROUP_FP4, bf, e2m1_decode, e4m3_decode, unpack_nibbles
 from vtrino_engine.errors import BlockError
@@ -292,19 +294,101 @@ class FusedRouted:
         """
         if self._mid is None:
             raise BlockError("BLOCK run_blocks must run before combine")
-        n = self._mid.shape[0] // TOP_K
-        if self.plan.folded_weights:
-            weights = torch.tensor(self.plan.folded_weights, dtype=F32, device=self.device)  # 畳んだ重み（動的 route）
-        w = weights.reshape(n, TOP_K).float()
-        if slot_index is None:
-            slot_index = torch.tensor(self.plan.token_slots, dtype=torch.int64, device=self.device)
-        rows = torch.arange(n, device=self.device)
-        mid = self._mid.reshape(n, TOP_K, self.layout.hidden)
-        acc = torch.zeros((n, self.layout.hidden), dtype=F32, device=self.device)
-        for slot_rank in range(TOP_K):
-            slots = slot_index[:, slot_rank]
-            acc = acc + mid[rows, slots].float() * w[rows, slots][:, None]
-        return bf(acc)
+        return combine_pairs(self.plan, self._mid, weights, slot_index=slot_index)
+
+
+def combine_pairs(plan: Plan, pairs: Tensor, weights: Tensor, *, slot_index: Tensor | None = None) -> Tensor:
+    """1 つの加算器（CPU の模倣・E-H10）: pair 表（BF16[n*10, hidden]）を token ごとに expert ID 昇順で、FP32 の
+    acc + v·w として足し、BF16 へ 1 回だけ丸める。参照の routed_moe・融合 kernel の combine と同じ式・同じ順。
+
+    2 段 cache では、GPU 段と RAM 段の pair の down 出力を同じ pair 表に書いてからここへ渡す（段ごとの部分和は作らない）。
+    重みは畳んだ計画なら畳んだ重み、そうでなければ呼出し側の重み（[n, 10] FP32）。
+    """
+    device = pairs.device
+    n = len(plan.token_slots)
+    if pairs.dtype != BF or pairs.dim() != 2 or pairs.shape[0] != n * TOP_K:
+        raise BlockError("BLOCK pair table must be BF16 [tokens*10, hidden]")
+    if plan.folded_weights:
+        weights = torch.tensor(plan.folded_weights, dtype=F32, device=device)  # 畳んだ重み（動的 route）
+    w = weights.reshape(n, TOP_K).float()
+    if slot_index is None:
+        slot_index = torch.tensor(plan.token_slots, dtype=torch.int64, device=device)
+    rows = torch.arange(n, device=device)
+    mid = pairs.reshape(n, TOP_K, pairs.shape[1])
+    acc = torch.zeros((n, pairs.shape[1]), dtype=F32, device=device)
+    for slot_rank in range(TOP_K):
+        slots = slot_index[:, slot_rank]
+        acc = acc + mid[rows, slots].float() * w[rows, slots][:, None]
+    return bf(acc)
+
+
+def subset_plan(plan: Plan, keep: Collection[int]) -> Plan:
+    """計画を expert の部分集合（2 段 cache の一方の段）に絞る（E-H10）。
+
+    残した expert の block だけを持つ。pair 番号（token×10＋slot）・token の slot の並び・畳んだ重みは元の計画のまま
+    （combine は元の計画の並びで全 pair を足す）。experts（rows の行の並び）は残した expert の昇順。
+    計画に無い expert を keep に含めても無視する。空の keep は block 0 の計画を返す。
+    """
+    chosen = {int(e) for e in keep}
+    row_pair: list[int] = []
+    block_expert: list[int] = []
+    for b, expert in enumerate(plan.block_expert):
+        if expert in chosen:
+            row_pair.extend(plan.row_pair[b * BM:(b + 1) * BM])
+            block_expert.append(expert)
+    pair_row = [0] * len(plan.pair_row)
+    for r, p in enumerate(row_pair):
+        if p >= 0:
+            pair_row[p] = r
+    return Plan(blocks=len(block_expert), block_expert=tuple(block_expert), row_pair=tuple(row_pair), pair_row=tuple(pair_row),
+                experts=tuple(sorted(set(block_expert))), token_slots=plan.token_slots, folded_weights=plan.folded_weights)
+
+
+def assignments_of(plan: Plan, experts: Sequence[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """C kernel（`routed_pairs_raw`）の割当て（E-H10、RAM 段）: experts（昇順）ごとに、計画で計算に入る lane の pair を連続に並べる。
+
+    戻りは (start int32[k+1], tok int32[a], pair int32[a])。tok は pair // 10。畳んだ重複 lane は計画に無いので入らない。
+    experts が昇順でない・計画に無い expert を含むなら BLOCK（加算順の前提を崩さない）。
+    """
+    order = [int(e) for e in experts]
+    if order != sorted(set(order)):
+        raise BlockError("BLOCK RAM-tier experts must be distinct and in ascending ID order")
+    by_expert: dict[int, list[int]] = {}
+    for b, expert in enumerate(plan.block_expert):
+        by_expert.setdefault(expert, []).extend(p for p in plan.row_pair[b * BM:(b + 1) * BM] if p >= 0)
+    start = [0]
+    pairs: list[int] = []
+    for e in order:
+        lanes = by_expert.get(e)
+        if lanes is None:
+            raise BlockError(f"BLOCK expert {e} is not in the routed plan")
+        pairs.extend(sorted(lanes))
+        start.append(len(pairs))
+    pair = np.asarray(pairs, dtype=np.int32)
+    return np.asarray(start, dtype=np.int32), (pair // TOP_K).astype(np.int32), pair
+
+
+def emulate_pairs(x: Tensor, plan: Plan, layout: Layout, rows: Tensor, device: torch.device) -> Tensor:
+    """融合 kernel の pair 出力（gate・up・SwiGLU・down、combine の前）の CPU 模倣（E-H10）。
+
+    rows は plan.experts の順の bytes 行。戻りは BF16[n*10, hidden]（計画に無い pair の行は 0）。
+    """
+    work = FusedRouted(plan, layout, device)
+    work.run_blocks(x, rows, plan.row_of_block())
+    assert work._mid is not None
+    return work._mid
+
+
+def native_layout(layout: Layout) -> ExpertLayout:
+    """融合の layout（9 tensor の byte 位置）を C kernel の `ExpertLayout` に写す（同じ bytes を両段で読む）。"""
+    offsets = {}
+    for name in ("gate", "up", "down"):
+        proj: Proj = getattr(layout, name)
+        offsets[name], offsets[name + ".scale"], offsets[name + ".global"] = proj.data, proj.scale, proj.glob
+    try:
+        return ExpertLayout.from_offsets(offsets, hidden=layout.hidden, inter=layout.inter)
+    except ValueError as exc:
+        raise BlockError(f"BLOCK routed layout does not fit the CPU kernel: {exc}") from exc
 
 
 __all__ = [
@@ -314,9 +398,14 @@ __all__ = [
     "Layout",
     "Plan",
     "Proj",
+    "assignments_of",
+    "combine_pairs",
     "dequant_matrix_torch",
+    "emulate_pairs",
     "layout_from_pieces",
     "layout_sequential",
+    "native_layout",
     "pack_expert_bytes",
     "plan_routed",
+    "subset_plan",
 ]

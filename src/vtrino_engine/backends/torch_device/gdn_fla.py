@@ -129,6 +129,18 @@ def validate_environment() -> None:
             raise BlockError(f"BLOCK set {name}={expected} before importing FLA (the FLA binding reads it at import)")
 
 
+def pin_environment() -> None:
+    """FLA を import する前なら、未設定の REQUIRED_ENV を固定値で入れる（E-H10、CUDA の既定の経路で FLA を使うため）。
+
+    既に別の値が設定されていれば変えない（`validate_environment` が BLOCK する）。FLA が既に import 済みなら何もしない
+    （import 時の flags は変えられない。`load_runtime` の検査に任せる）。flags は非秘密の動作指定だけ。
+    """
+    if any(n == "fla" or n.startswith("fla.") for n in sys.modules):
+        return
+    for name, expected in REQUIRED_ENV.items():
+        os.environ.setdefault(name, expected)
+
+
 def _loaded_sources(root: Path, expected: Mapping[str, str]) -> None:
     """実際に import された FLA の module の path・hash を照合する（固定の root の外・未固定の source は BLOCK）。"""
     for name, module in tuple(sys.modules.items()):
@@ -309,4 +321,5 @@ def gdn_forward(backend: Any, kernels: GDNKernels, x: TensorHandle, weights: Map
 
 
 __all__ = ["BINDING_ID", "CHUNK_SIZE", "REQUIRED_ENV", "SDIST_SHA256", "SOURCE_MANIFEST_SHA256", "FLAKernels", "FLARuntime",
-           "GDNKernels", "gdn_core", "gdn_forward", "load_runtime", "source_manifest", "validate_environment", "verify_source_files"]
+           "GDNKernels", "gdn_core", "gdn_forward", "load_runtime", "pin_environment", "source_manifest", "validate_environment",
+           "verify_source_files"]

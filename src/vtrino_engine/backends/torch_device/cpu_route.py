@@ -55,6 +55,9 @@ def bases_from_resident(resident: ResidentPool | SourceDynamicResident, *, layer
             raw = resident.raw(layer, expert_id)
         if raw is None:
             raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert_id}). The CPU path does not read from a file")
+        if not isinstance(raw, np.ndarray):
+            raise BlockError(f"BLOCK expert bytes live on the device (GPU tier) and not on the host (layer={layer} expert={expert_id}); "
+                             "the CPU path must not read them")
         bases[expert_id] = raw.ctypes.data
     return bases
 

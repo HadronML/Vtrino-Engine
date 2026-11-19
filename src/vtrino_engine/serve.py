@@ -90,22 +90,25 @@ def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None) -
 def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port: int, max_queue: int,
                             request_timeout: float, history_pool: str = "c", expert_cache_bytes: int = 2**30,
                             backend: str = "reference", device: str | None = None, p2t_mode: str = "dynamic",
-                            speculative: Any = None) -> int:
+                            speculative: Any = None, gpu_slots: int | None = None) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
+    gpu_slots（E-H10）は backend=torch の 2 段 cache の GPU 段の容量（None は従来の全 slot を device）。
     読込の失敗（pin・template・寸法・device・drafter の BLOCK）は起動しない。
     """
     from vtrino_engine.errors import BlockError
 
     try:
         chosen: Any = None
+        if gpu_slots is not None and backend != "torch":
+            raise BlockError("BLOCK gpu_slots (two-tier cache) is only for backend=torch")
         if backend == "torch":
             from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
 
             if device is None:
                 raise BlockError("BLOCK backend=torch requires device")
-            chosen = TorchDeviceBackend(device)
+            chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots)
         elif backend == "mlx":
             if p2t_mode == "dynamic":
                 raise BlockError("BLOCK dynamic P2T routing is not supported by MLX; specify --p2t-mode fixed for comparison")

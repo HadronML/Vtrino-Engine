@@ -48,3 +48,11 @@ preadv reader・FP8変換・TP4 launcherは流用していない。共通mmap/LR
 Copyright contributors to the vLLM project
 対象: src/vtrino_engine/chat/parse.py の reasoning の分離規則（`</think>` までを reasoning、以降を本文）。
       コードは写していない（規則のみ）。区切りの改行の扱いは配布 chat template の出力形に合わせて独立に実装した。
+
+4. flash-linear-attention の fla-core 0.5.2（実行時の依存。コードの転載なし）
+
+出典: https://pypi.org/project/fla-core/0.5.2/ （sdist fla_core-0.5.2.tar.gz、SHA-256 9360fc412f784c1c8f05c320ec2902d5d968764178c9b8a92efc919e17a39680）
+ライセンス: MIT License（Copyright (c) 2023-2026 Songlin Yang, Yu Zhang, Zhiyuan Li。全文は配布物の LICENSE）
+使い方: CUDA の既定の GDN（src/vtrino_engine/backends/torch_device/gdn_fla.py）が import して呼ぶ（cuda extra の依存。
+        sdist から入れる）。src/vtrino_engine/backends/torch_device/gdn_fla_source_manifest.json は FLA の source の
+        file 名と SHA-256 の一覧（Vtrino-V1-Flash の binding の写し）で、FLA のコードは含まない。

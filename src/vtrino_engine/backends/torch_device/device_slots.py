@@ -1,14 +1,21 @@
-"""動的 cache の device slot（E-A2）。動的 cache の slot ごとに、device 上の expert bytes を持つ。
+"""動的 cache の device slot（E-A2）と、2 段 cache の GPU 段（E-H8・E-H10）。
 
 - 読込みは `DeviceSlotMirror.issue` で発行する。host の bytes は既存の `StagingRing`（常駐 pinned 行）を経由し、
-  lane の stream で device の slot へ copy する。発行は `route_layer` の中で、`DynamicResident.admit_many` の直後に行う。
+  lane の stream で device の row へ copy する。発行は `route_layer` の中で、`DynamicResident.admit_many` の直後に行う。
 - 完了は `await_all` で待つ。`DynamicRouting` は sync では発行直後に、overlap では routed 計算の直前に待つ。
-- 未完了の slot は `read` で読めない（BLOCK）。読めるのは完了を待った後だけ（内容が化ける前の読みを防ぐ）。
-- 再利用: slot を追い出して別の expert を入れる時は、その slot を最後に読んだ計算の event（guard）の後に copy する。
+- 未完了の row は `read` で読めない（BLOCK）。読めるのは完了を待った後だけ（内容が化ける前の読みを防ぐ）。
+- 再利用: row を空けて別の expert を入れる時は、その row を最後に読んだ計算の event（guard）の後に copy する。
   guard は `mark_guard`（計算 stream の現在位置）で記録し、次の発行が `after` として渡す。
-- 置き場の hook は `DynamicResident` の `place`・`vacate` を使う（既存の口。値は host の bytes のまま）。
+- 置き場の hook は `DynamicResident` の `place`・`vacate` を使う（既存の口）。
 
-CPU の代用（`CpuLane`）と偽 lane（テスト）は同じ規則で動く。実 CUDA の帯域・重なりは gpu-pending。
+段の決め方は 2 通り（どちらも動的 cache の状態機械＝LRU・対応表・追い出しは変えない。routing は配置に依らない）:
+- 従来（segment なし）: 物理 slot の番号で決める（`DynamicResident.tier_of`、先頭 gpu_slots 個が GPU 段）。row = slot。
+- 2 段 cache（segment あり、E-H10）: `GpuSegment`（turn の始まりに D1 上位を選び、turn 内は固定）の (層, expert) の集合で決める。
+  device の row は GPU 段の容量だけ確保し（VRAM は GPU 段だけ）、GPU 段の expert を置いた時に空き row を割り当てる。
+  release_host のとき、発行した GPU 段の expert の host の bytes は手放す（`OnDevice` の印。RAM は RAM 段だけを持つ）。
+  turn の始まりの選び直しは `retier`（外れた expert は device から host へ読み戻し、入った常駐の expert は発行する）。
+
+CPU の代用（`CpuLane`）と偽 lane（テスト）は同じ規則で動く。
 """
 
 from __future__ import annotations
@@ -21,8 +28,22 @@ import torch
 from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic import DynamicResident, Key
+from vtrino_engine.routed.gpu_segment import GpuSegment
 
-# VRAM に載るのは slot（expert bytes × 容量）だけ。staging の行は pinned RAM に載る（別計上）。
+# VRAM に載るのは device の row（expert bytes × row 数）だけ。staging の行は pinned RAM に載る（別計上）。
+
+
+class OnDevice:
+    """GPU 段の expert の host 側の印（bytes は device の row にだけある）。CPU 経路は読まない（BLOCK）。"""
+
+    __slots__ = ("row",)
+
+    def __init__(self, row: int) -> None:
+        """row は device の row の番号（観測用）。"""
+        self.row = row
+
+    def __repr__(self) -> str:
+        return f"OnDevice(row={self.row})"
 
 
 def vram_need_bytes(capacity: int, expert_bytes: int) -> int:
@@ -44,41 +65,65 @@ def resolve_device_slots(*, cuda: bool, explicit: bool | None) -> bool:
     return explicit
 
 
-def open_device_slots(device: torch.device, resident: DynamicResident) -> Stage:
-    """device の slot（容量 × expert bytes）と常駐 staging を確保する。VRAM が足りなければ確保より前に BLOCK する。
+def open_device_slots(device: torch.device, resident: DynamicResident, *, rows: int | None = None) -> Stage:
+    """device の row（rows × expert bytes）と常駐 staging を確保する。VRAM が足りなければ確保より前に BLOCK する。
 
+    rows は既定で GPU 段の slot 数（`resident.gpu_slots`。未指定の cache は物理 slot の全部＝従来の構成）。2 段 cache
+    （E-H10）は GPU 段の容量を渡す。0 の段も row 1 個は確保する（staging の lane が要る。値は使わない）。
     CUDA の空きは `torch.cuda.mem_get_info` で見る（CPU の代用は検査しない）。
     """
-    need = vram_need_bytes(resident.physical_slots, resident.expert_bytes)
+    count = resident.gpu_slots if rows is None else rows
+    if type(count) is not int or count < 0:
+        raise BlockError("BLOCK device rows must be a non-negative integer")
+    count = max(1, count)
+    need = vram_need_bytes(count, resident.expert_bytes)
     if device.type == "cuda" and torch.cuda.is_available():
         free, _total = torch.cuda.mem_get_info(device.index or 0)
         if need > int(free):
             raise BlockError(f"BLOCK VRAM is short for the device slots: need {need} bytes, free {int(free)} bytes")
-    return open_stage(device, slots=resident.physical_slots, payload_bytes=resident.expert_bytes)
+    return open_stage(device, slots=count, payload_bytes=resident.expert_bytes)
 
 
 class DeviceSlotMirror:
-    """動的 cache の slot（device）と host の bytes の対応。発行・完了待ち・読み（完了後だけ）を持つ。
+    """動的 cache の slot と device の row の対応。発行・完了待ち・読み（完了後だけ）・段の選び直しを持つ。
 
     `DynamicResident` の place・vacate の hook に繋ぐ。hook は空の cache に付けた時だけ正しい（読込み後に付けると漏れる）。
     """
 
-    def __init__(self, resident: DynamicResident, stage: Stage) -> None:
-        """置き場と staging を受ける。cache に読込みが既にあれば BLOCK（hook は空の cache に付ける）。"""
+    def __init__(self, resident: DynamicResident, stage: Stage, *, segment: GpuSegment | None = None,
+                 release_host: bool = False) -> None:
+        """置き場と staging を受ける。cache に読込みが既にあれば BLOCK（hook は空の cache に付ける）。
+
+        segment を与えると 2 段 cache（段は GpuSegment の集合、row は空きから割り当てる）。release_host は段の構成だけ。
+        """
         if resident.loads != 0 or resident.snapshot():
             raise BlockError("BLOCK device slot mirror must be attached before the first load")
-        if stage.buffer.shape[0] != resident.physical_slots:
-            raise BlockError("BLOCK staging slot count does not match the physical slots (capacity + reserve)")
+        rows = int(stage.buffer.shape[0])
+        if segment is None:
+            if release_host:
+                raise BlockError("BLOCK release_host is for the GPU segment (two-tier cache) only")
+            if rows < resident.gpu_slots:
+                raise BlockError("BLOCK staging rows are fewer than the GPU-tier slots")
+        elif rows < max(1, segment.capacity):
+            raise BlockError(f"BLOCK staging rows ({rows}) are fewer than the GPU segment capacity ({segment.capacity})")
         if stage.buffer.shape[1] != resident.expert_bytes:
             raise BlockError("BLOCK staging payload bytes do not match the expert bytes")
         self.resident = resident
         self.stage = stage
+        self.segment = segment
+        self.release_host = release_host
         self.buffer: torch.Tensor = stage.buffer
-        self._pending: dict[int, Any] = {}  # slot → 完了 event（未完了の発行）
-        self._issued: set[int] = set()  # 1 回でも発行された slot（未発行の slot の読みを BLOCK するため）
-        self._guards: dict[int, Any] = {}  # slot → 直前の計算の完了 event（次の copy の guard）
+        self.rows = rows
+        self._row_of: dict[int, int] = {}  # GPU 段の slot → device の row
+        self._key_of: dict[int, Key] = {}  # 置いた slot → (層, expert)
+        self._free_rows: list[int] = list(range(rows)) if segment is not None else []
+        self._pending: dict[int, Any] = {}  # row → 完了 event（未完了の発行）
+        self._issued: set[int] = set()  # 発行済みの row（未発行の row の読みを BLOCK するため）
+        self._guards: dict[int, Any] = {}  # row → 直前の計算の完了 event（次の copy の guard）
         self.issued = 0
         self.issued_async = 0
+        self.promoted = 0  # 選び直しで GPU 段へ入れた件数（累計）
+        self.demoted = 0  # 選び直しで RAM 段へ戻した件数（累計、device から host へ読み戻した bytes）
         resident._place = self._place  # 既存の口（DynamicResident の hook）
         resident._vacate = self._vacate
         resident._settle = self.settle  # 入替えの終わりに、置き場の copy を host で完了させる
@@ -88,81 +133,164 @@ class DeviceSlotMirror:
         """未完了の発行があるか。"""
         return bool(self._pending)
 
-    def _payload(self, slot: int) -> bytes:
-        """slot へ送る bytes（置き場に入った値＝配布の bytes）。値が無ければ BLOCK（黙って 0 を送らない）。
+    def rows_in_use(self) -> int:
+        """GPU 段の expert が使っている row の数。"""
+        return len(self._row_of)
+
+    def is_gpu(self, slot: int) -> bool:
+        """slot が GPU 段か（device の row を持つか）。"""
+        return slot in self._row_of
+
+    def _tier(self, slot: int, key: Key) -> str:
+        """置く時の段（segment があれば (層, expert) の集合、無ければ slot の番号）。"""
+        if self.segment is not None:
+            return self.segment.tier_of(key)
+        return self.resident.tier_of(slot)
+
+    def _take_row(self, slot: int) -> int:
+        """GPU 段の slot に row を割り当てる（従来は row = slot、2 段 cache は空きの最小）。空きが無ければ BLOCK。"""
+        if self.segment is None:
+            return slot
+        if not self._free_rows:
+            raise BlockError("BLOCK the GPU segment has no free device row (more GPU-tier experts than its capacity)")
+        self._free_rows.sort()
+        return self._free_rows.pop(0)
+
+    def _release_row(self, slot: int) -> int | None:
+        """slot の row を外す（未完了の copy は待つ）。row を空きへ戻す。row が無ければ None。"""
+        row = self._row_of.pop(slot, None)
+        if row is None:
+            return None
+        event = self._pending.pop(row, None)
+        if event is not None:
+            self.stage.lane.wait(event)
+        self._issued.discard(row)
+        if self.segment is not None:
+            self._free_rows.append(row)
+        return row
+
+    def _payload(self, slot: int) -> np.ndarray:
+        """slot へ送る bytes（置き場に入った値＝配布の bytes）。値が無い・host に無いなら BLOCK（黙って 0 を送らない）。
 
         `place` の時点では対応表（_lru）に未登録だが、値（_values）は既に書かれている（DynamicResident._load の順序）。
         """
         value = self.resident._values[slot]
-        if value is None:
-            raise BlockError(f"BLOCK device slot payload missing for slot {slot}")
-        return bytes(np.asarray(value, dtype=np.uint8).tobytes())
+        if value is None or isinstance(value, OnDevice):
+            raise BlockError(f"BLOCK device slot payload missing on the host for slot {slot}")
+        return np.ascontiguousarray(np.asarray(value, dtype=np.uint8).reshape(-1))
 
     def issue(self, key: Key, slot: int) -> None:
-        """key の bytes を staging の行へ詰め、lane で slot へ copy を発行する（完了は await_all で待つ）。
+        """key の bytes を staging の行へ詰め、lane で slot の row へ copy を発行する（完了は await_all で待つ）。
 
-        `place` hook から呼ばれる（slot は置き場が決めた番号。対応表への登録はその後）。
-        slot の guard（直前の計算の完了）は発行時に渡す。
+        `place` hook から呼ばれる（slot は置き場が決めた番号。対応表への登録はその後）。row の guard（直前の計算の完了）は
+        発行時に渡す。release_host なら発行の後に host の bytes を手放す（staging の行へ写し終えているので copy は化けない）。
         """
         del key
-        event = self.stage.ring.submit(slot, self._payload(slot), after=self._guards.get(slot))
-        self._pending[slot] = event
-        self._issued.add(slot)
+        row = self._row_of[slot]
+        event = self.stage.ring.submit(row, self._payload(slot), after=self._guards.get(row))
+        self._pending[row] = event
+        self._issued.add(row)
         self.issued += 1
         if getattr(self.stage.lane, "is_async", False):
             self.issued_async += 1
+        if self.release_host:
+            self.resident._values[slot] = OnDevice(row)
 
     def _place(self, slot: int, layer: int, expert: int) -> None:
-        """置き場が expert を slot に入れた時の hook（発行のみ。完了は await_all）。RAM 段の slot は発行しない（2 段 cache・E-H8）。"""
-        if self.resident.tier_of(slot) != "gpu":
+        """置き場が expert を slot に入れた時の hook（発行のみ。完了は await_all）。RAM 段は発行しない（host の bytes を CPU が読む）。"""
+        key = (layer, expert)
+        self._key_of[slot] = key
+        if self._tier(slot, key) != "gpu":
             return
-        self.issue((layer, expert), slot)
+        self._row_of[slot] = self._take_row(slot)
+        self.issue(key, slot)
 
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
-        """追い出しの hook。未完了の copy が残る slot は、先に完了を待つ（内容の入替えの順序を守る）。RAM 段の slot は何もしない。"""
+        """追い出しの hook。未完了の copy が残る row は先に完了を待ち、row を空きへ戻す。RAM 段の slot は何もしない。"""
         del layer, expert
-        event = self._pending.pop(slot, None)
-        if event is not None:
-            self.stage.lane.wait(event)
+        self._key_of.pop(slot, None)
+        self._release_row(slot)
 
     def mark_guard(self, slot: int) -> None:
-        """slot を計算（読む側）の stream で読んだ後の印。次にこの slot を copy する時の guard にする。"""
-        self._guards[slot] = self.stage.lane.mark_compute()
+        """slot の row を計算（読む側）の stream で読んだ後の印。次にこの row へ copy する時の guard にする。"""
+        row = self._row_of.get(slot)
+        if row is None:
+            raise BlockError(f"BLOCK slot {slot} has no device row (RAM tier)")
+        self._guards[row] = self.stage.lane.mark_compute()
 
     def await_all(self, *, host: bool) -> None:
         """未完了の copy を全て待つ。host=True は host が止まる（sync の経路）、False は計算 stream だけが待つ（overlap）。"""
-        for slot, event in list(self._pending.items()):
+        for row, event in list(self._pending.items()):
             if host:
                 self.stage.lane.wait(event)
             else:
                 self.stage.lane.wait_for_copy(event)
-            del self._pending[slot]
+            del self._pending[row]
 
     def settle(self) -> None:
         """置き場の入替え（初期配置・pool 切替え・checkpoint 復元）の後に呼ぶ。未完了の copy を host で全て待つ。
 
-        入替えは計算より前に確定させる（入替え途中の slot を計算に使わない）。route 中の読込みは await_loads が待つ。
+        入替えは計算より前に確定させる（入替え途中の row を計算に使わない）。route 中の読込みは await_loads が待つ。
         """
-        for slot, event in list(self._pending.items()):
+        for row, event in list(self._pending.items()):
             self.stage.lane.wait(event)
-            del self._pending[slot]
+            del self._pending[row]
 
     def read(self, slot: int) -> torch.Tensor:
-        """完了した GPU 段の slot の bytes を返す。黙ってゼロを返さない（E-H8 の不具合の再発防止）。
+        """完了した GPU 段の slot の bytes（device の row）を返す。黙ってゼロを返さない（E-H8 の不具合の再発防止）。
 
         - RAM 段の slot は device に載らないので BLOCK（host の bytes を CPU 経路が読む）。
-        - 発行されていない slot（初期値のゼロ）は BLOCK。
-        - 発行済みで未完了（待ちの前）の slot は BLOCK。完了の後だけ、_pending を外して読む。
+        - 発行されていない row（初期値のゼロ）は BLOCK。
+        - 発行済みで未完了（待ちの前）の row は BLOCK。完了の後だけ、_pending を外して読む。
         """
-        if self.resident.tier_of(slot) != "gpu":
+        if self.segment is None:
+            row: int | None = slot if self.resident.tier_of(slot) == "gpu" else None
+        else:
+            row = self._row_of.get(slot)
+        if row is None:
             raise BlockError(f"BLOCK slot {slot} is in the RAM tier (not on the device); the device path must not read it")
-        if slot not in self._issued:
+        if row not in self._issued:
             raise BlockError(f"BLOCK slot {slot} was never issued (its value would be the uninitialized zero)")
-        if slot in self._pending:
-            if not self.stage.lane.is_done(self._pending[slot]):
+        if row in self._pending:
+            if not self.stage.lane.is_done(self._pending[row]):
                 raise BlockError(f"BLOCK slot {slot} is not awaited (its copy may still be running)")
-            del self._pending[slot]
-        return self.buffer[slot]
+            del self._pending[row]
+        return self.buffer[row]
+
+    def _read_back(self, row: int) -> np.ndarray:
+        """row の bytes を host へ読み戻す（同期。RAM 段へ戻す expert の bytes。値は発行した bytes と同じ）。"""
+        return np.array(self.buffer[row].to("cpu").numpy(), dtype=np.uint8, copy=True)
+
+    def retier(self) -> dict[str, int]:
+        """turn の始まりの段の選び直し（`GpuSegment.begin_turn` の後に呼ぶ）。動的 cache の状態機械は変えない。
+
+        GPU 段から外れた常駐の expert は、row から host へ bytes を読み戻して RAM 段へ（row は空きへ）。
+        新たに GPU 段に入った常駐の expert は、空き row へ発行して host の bytes を手放す（release_host の時）。
+        外す方を先に行う（入れる方の row を空ける）。最後に copy を host で全て待つ。戻りは件数。検証 block の最中は BLOCK。
+        """
+        segment = self.segment
+        if segment is None:
+            raise BlockError("BLOCK retier needs the GPU segment (two-tier cache)")
+        if self.resident.reserve_open():
+            raise BlockError("BLOCK the GPU segment cannot be re-chosen while a verify block is open")
+        occupied = sorted(self.resident.occupied_slots())
+        demote = [s for s in occupied if s in self._row_of and segment.tier_of(self._key_of[s]) != "gpu"]
+        promote = [s for s in occupied if s not in self._row_of and segment.tier_of(self._key_of[s]) == "gpu"]
+        for slot in demote:
+            row = self._row_of[slot]
+            event = self._pending.pop(row, None)
+            if event is not None:
+                self.stage.lane.wait(event)
+            if isinstance(self.resident._values[slot], OnDevice):
+                self.resident._values[slot] = self._read_back(row)
+            self._release_row(slot)
+        for slot in promote:
+            self._row_of[slot] = self._take_row(slot)
+            self.issue(self._key_of[slot], slot)
+        self.settle()
+        self.promoted += len(promote)
+        self.demoted += len(demote)
+        return {"promoted": len(promote), "demoted": len(demote)}
 
 
-__all__ = ["DeviceSlotMirror", "open_device_slots", "resolve_device_slots", "vram_need_bytes"]
+__all__ = ["DeviceSlotMirror", "OnDevice", "open_device_slots", "resolve_device_slots", "vram_need_bytes"]

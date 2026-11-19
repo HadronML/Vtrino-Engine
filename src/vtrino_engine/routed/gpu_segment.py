@@ -58,6 +58,16 @@ class GpuSegment:
         """GPU 段の (層, expert) の集合（turn の始まりの選択）。"""
         return self._keys
 
+    @property
+    def capacity(self) -> int:
+        """GPU 段の件数の上限（device の row の数）。"""
+        return self._capacity
+
+    @property
+    def in_turn(self) -> bool:
+        """turn の中（選択が固定されている）か。"""
+        return self._in_turn
+
     def begin_turn(self, utility: np.ndarray) -> None:
         """turn の始まりに GPU 段を選ぶ。同じ turn の中での再選択は BLOCK する（途中で入れ替えない）。"""
         if self._in_turn:

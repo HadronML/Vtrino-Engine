@@ -384,6 +384,18 @@ class Engine:
         """保持している会話数（同時実行 1 のため 0 か 1）。"""
         return 0 if self._conversation is None else 1
 
+    def _begin_gpu_turn(self, utility: np.ndarray) -> None:
+        """2 段 cache の GPU 段を turn の始まり（D1 で decode pool を決めた時）に選ぶ（E-H10）。口の無い backend は何もしない。"""
+        hook = getattr(self.backend, "begin_gpu_turn", None)
+        if callable(hook):
+            hook(utility)
+
+    def _end_gpu_turn(self) -> None:
+        """次の turn を始める前に、前の turn の GPU 段の固定を解く（E-H10）。口の無い backend は何もしない。"""
+        hook = getattr(self.backend, "end_gpu_turn", None)
+        if callable(hook):
+            hook()
+
     def generate(
         self,
         messages: list[dict[str, Any]],
@@ -437,13 +449,16 @@ class Engine:
             if flow.decode_pool is None:
                 raise BlockError("BLOCK RequestFlow's decode pool is not decided before decode")
             if self.dynamic is not None:
-                self.residency.set_order(d1_utility(flow.prefill_mass, flow.effort, self.params))
+                utility = d1_utility(flow.prefill_mass, flow.effort, self.params)
+                self.residency.set_order(utility)
+                self._begin_gpu_turn(utility)
             return _allowed(flow.decode_pool)
 
         if self.dynamic is not None:
             self.residency.set_order(p1s_utility(prompt[-flow.p1s_input_tokens:], flow.effort, self.params))
         loaded_before = executor.pool.loaded
         initial, self._initial_loaded = self._initial_loaded, 0  # 新しい会話の最初の pool（_new_pool で読んだ分）
+        self._end_gpu_turn()
         loaded = initial + executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
         loaded_before += loaded - initial
         forward_flow = _Observed(self, p2t.flow)
@@ -832,11 +847,14 @@ class Engine:
                 if flow.decode_pool is None:
                     raise BlockError("BLOCK history decode pool is not decided")
                 if self.dynamic is not None:
-                    self.residency.set_order(d1_utility(flow.prefill_mass, flow.effort, self.params))
+                    utility = d1_utility(flow.prefill_mass, flow.effort, self.params)
+                    self.residency.set_order(utility)
+                    self._begin_gpu_turn(utility)
                 return _allowed(flow.decode_pool)
 
             if self.dynamic is not None:
                 self.residency.set_order(p1s_utility(prompt[:end][-flow.p1s_input_tokens:], effort, self.params))
+            self._end_gpu_turn()
             executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
             observed = _Observed(self, flow)
             executor.observer = observed.observe

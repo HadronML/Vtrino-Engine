@@ -226,7 +226,9 @@ def test_fla_gdn_verify_block_equals_token_by_token_decode_on_cuda(block: int) -
             pytest.skip("REQUIRED_ENV は import 前に固定する（run_h9.sh が設定する）")
     cfg = dataclasses.replace(Geometry(), hidden=256)
     w = _gdn_weights(cfg, 0, seed=8, device="cuda:0")
-    b = TorchDeviceBackend("cuda:0", gdn_kernel="fla")
+    # E-H10 で CUDA の既定は cuda_graphs on。graph の出力は次の同じ shape の再生で上書きされる（op_graphs の約束）ため、
+    # 1 token ずつの出力を並べるこの検査は eager（graph off）で行う（graph の再生と eager の一致は h9_graphs が見る）。
+    b = TorchDeviceBackend("cuda:0", gdn_kernel="fla", cuda_graphs=False)
     st_block, st_step = b.new_state(cfg, "blk"), b.new_state(cfg, "step")
     warm = (torch.randn(20, cfg.hidden, generator=torch.Generator().manual_seed(1)) * 0.8).to(BF).cuda()
     b.gdn(warm, w, st_block, 0, cfg)

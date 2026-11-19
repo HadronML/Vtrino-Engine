@@ -37,7 +37,7 @@
 #endif
 
 #define VT_API __attribute__((visibility("default")))
-#define VT_ABI_VERSION 3
+#define VT_ABI_VERSION 4 /* 4: vt_moe_raw_pairs（pair ごとの down 出力、E-H10） */
 #define MAXG 512 /* 1 行の group 数の上限（K ≤ 8192） */
 #define TAB_BYTES 32
 #define MAT_TAB (256 * TAB_BYTES)
@@ -288,7 +288,9 @@ typedef struct {
     const void *x;            /* [R,H] 経路の形式の入力（scalar: FP32 自然順、AVX2: FP32 並べ替え、NEON: BF16 並べ替え） */
     void *mixed;              /* [A,I] 経路の形式の mixed */
     const uint8_t *tabs;      /* [n_exp,3] 行列ごとの表（gate・up・down） */
-    float *out;               /* [R,H] */
+    float *out;               /* [R,H]（pairs が NULL の時の出力: expert ID 昇順の FP32 加算） */
+    const int32_t *pair;      /* [A] 割当ての pair 番号（pairs 出力の行。pairs が NULL なら未使用） */
+    float *pairs;             /* [P,H] pair ごとの down 出力（BF16 の値を FP32 で持つ。重みは掛けず、加算もしない。E-H10） */
 } moe_ctx;
 
 static inline size_t elem_bytes(int path) { return path == PATH_NEON_BF16 ? 2 : 4; }
@@ -359,6 +361,10 @@ static void stage_down(void *p, int h) {
         for (int a = c->start[e]; a < c->start[e + 1]; a += TOK_CHUNK) {
             int nt = c->start[e + 1] - a < TOK_CHUNK ? c->start[e + 1] - a : TOK_CHUNK;
             dot_rows(c->path, dc, ds, I, td, c->mixed, NULL, a, nt, da);
+            if (c->pairs) { /* pair 出力: 割当てごとの bf16(down) をその pair の行へ書く（行は割当てごとに相異なる） */
+                for (int t = 0; t < nt; t++) c->pairs[(long)c->pair[a + t] * H + h] = bf16r(da[t]);
+                continue;
+            }
             for (int t = 0; t < nt; t++) {
                 float *o = &c->out[(long)c->tok[a + t] * H + h];
                 volatile float prod = bf16r(da[t]) * c->wgt[a + t]; /* fma にしない（参照は乗算→加算） */
@@ -442,17 +448,23 @@ VT_API long vt_scratch_bytes(int R, int H, int I, int n_exp, int assignments) {
  * xb: [R,H] BF16、out: [R,H] FP32（0 で初期化して渡す）、scratch: vt_scratch_bytes 以上（16 byte 境界）。
  * 戻り値 0 が成功。寸法の前提（H・I が 16 の倍数、group 数 ≤ MAXG）が崩れたら負。
  */
-VT_API int vt_moe(int R, int H, int I, int n_exp, const vt_expert *ex, const int32_t *start, const int32_t *tok,
-                  const float *wgt, const uint16_t *xb, float *out, uint8_t *scratch) {
+/* 層 1 回の本体。pairs が NULL なら out へ expert ID 昇順の FP32 加算、そうでなければ pair ごとの down 出力を pairs へ書く。 */
+static int moe_run(int R, int H, int I, int n_exp, const vt_expert *ex, const int32_t *start, const int32_t *tok,
+                   const float *wgt, const int32_t *pair, const uint16_t *xb, float *out, float *pairs, uint8_t *scratch) {
     if (!POOL_READY || H % 16 || I % 16 || n_exp < 0 || H / 16 > MAXG || I / 16 > MAXG) return -1;
     int A = start[n_exp];
     uint8_t *xbuf = scratch, *mbuf = xbuf + (size_t)R * H * 4, *tabs = mbuf + (size_t)A * I * 4;
-    moe_ctx c = {PATH, H, I, n_exp, ex, start, tok, wgt, xbuf, mbuf, tabs, out};
+    moe_ctx c = {PATH, H, I, n_exp, ex, start, tok, wgt, xbuf, mbuf, tabs, out, pair, pairs};
     prepare_x(PATH, xb, R, H, xbuf);
     parallel_for(stage_tables, &c, n_exp * 3, 1);
     parallel_for(stage_gate_up, &c, n_exp * I, 8);
     parallel_for(stage_down, &c, H, 16);
     return 0;
+}
+
+VT_API int vt_moe(int R, int H, int I, int n_exp, const vt_expert *ex, const int32_t *start, const int32_t *tok,
+                  const float *wgt, const uint16_t *xb, float *out, uint8_t *scratch) {
+    return moe_run(R, H, I, n_exp, ex, start, tok, wgt, NULL, xb, out, NULL, scratch);
 }
 
 /*
@@ -481,9 +493,26 @@ VT_API int vt_dot_rows(const uint8_t *codes, const uint8_t *scales, int O, int K
  * 常駐 pool の置き場から直接計算する口。base[e] は expert（logical ID 昇順）の連続 byte 列の先頭、off は全 expert で
  * 共通の位置（gate・gate.scale・gate.global・up・…・down.global の 9 個）。global（FP32）は置き場から読む。
  */
+VT_API int vt_moe_raw_pairs(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
+                            const int32_t *tok, const float *wgt, const int32_t *pair, const uint16_t *xb, float *out,
+                            float *pairs, uint8_t *scratch);
+
 VT_API int vt_moe_raw(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
                       const int32_t *tok, const float *wgt, const uint16_t *xb, float *out, uint8_t *scratch) {
+    return vt_moe_raw_pairs(R, H, I, n_exp, base, off, start, tok, wgt, NULL, xb, out, NULL, scratch);
+}
+
+/*
+ * 置き場から直接、pair ごとの down 出力を返す口（E-H10、2 段 cache の RAM 段）。pair[a] は割当て a の書き先の行
+ * （割当てごとに相異なる）。pairs[pair[a], :] = bf16(down) を FP32 で書く（重みは掛けない・加算しない。書かない行は触らない）。
+ * pairs が NULL の時は vt_moe_raw と同じ（out へ FP32 の加算、wgt を使う）。
+ */
+VT_API int vt_moe_raw_pairs(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
+                            const int32_t *tok, const float *wgt, const int32_t *pair, const uint16_t *xb, float *out,
+                            float *pairs, uint8_t *scratch) {
     if (n_exp < 0 || n_exp > 1 << 16) return -1;
+    if (pairs && !pair) return -6;
+    if (!pairs && (!out || !wgt)) return -6;
     vt_expert *ex = malloc(sizeof(vt_expert) * (size_t)(n_exp > 0 ? n_exp : 1));
     if (!ex) return -4;
     for (int e = 0; e < n_exp; e++) {
@@ -493,7 +522,7 @@ VT_API int vt_moe_raw(int R, int H, int I, int n_exp, const uint64_t *base, cons
         ex[e].up = b + off[3]; ex[e].up_s = b + off[4]; memcpy(&ex[e].g_up, b + off[5], 4);
         ex[e].down = b + off[6]; ex[e].down_s = b + off[7]; memcpy(&ex[e].g_down, b + off[8], 4);
     }
-    int rc = vt_moe(R, H, I, n_exp, ex, start, tok, wgt, xb, out, scratch);
+    int rc = moe_run(R, H, I, n_exp, ex, start, tok, wgt, pair, xb, out, pairs, scratch);
     free(ex);
     return rc;
 }

@@ -47,8 +47,15 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--speculative", default="auto", choices=["auto", "off", "4", "8"],
                         help="speculative decoding (DFlash2). auto (default): the distribution's drafter block; "
                              "off: no speculation (comparison; required for MLX); 4 or 8: explicit block (must match the drafter)")
+    parser.add_argument("--gpu-slots", type=int, default=None,
+                        help="two-tier expert cache for backend=torch on CUDA: number of GPU-tier experts kept in VRAM "
+                             "(e.g. 1040 for the 12GB target); the rest of the dynamic cache is the RAM tier computed on the CPU. "
+                             "Default: every cache slot on the device")
     args = parser.parse_args(arguments)
     speculative = _speculative_option(args.speculative)
+    if args.gpu_slots is not None and args.backend != "torch":
+        print("BLOCK --gpu-slots can only be specified with --backend torch.", file=sys.stderr)
+        return 2
     if args.backend == "mlx" and args.speculative == "auto":
         print("BLOCK --backend mlx: speculative decoding (DFlash2) is not supported on MLX yet (E-G). "
               "Pass --speculative off explicitly.", file=sys.stderr)
@@ -87,7 +94,7 @@ def _serve(arguments: list[str]) -> int:
                                        max_queue=args.max_queue, request_timeout=args.request_timeout,
                                        history_pool=args.history_pool, expert_cache_bytes=args.expert_cache_bytes,
                                        backend=args.backend, device=args.device, p2t_mode=args.p2t_mode,
-                                       speculative=speculative)
+                                       speculative=speculative, gpu_slots=args.gpu_slots)
     from vtrino_engine.serve import run_toy_server
 
     return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=args.request_timeout,

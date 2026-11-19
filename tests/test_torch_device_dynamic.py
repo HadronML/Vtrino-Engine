@@ -135,6 +135,7 @@ def test_device_routed_output_is_bit_identical_to_reference_for_a_dynamic_route(
     chosen = sorted({int(v) for v in route.ids.reshape(-1).tolist()})
     experts_ref = {e: _split_expert(0, e, resident.source.record(0, e), resident.raw(0, e)) for e in chosen}
     out_dev = dev_backend.routed_moe(x, Route(route.ids, route.weights), experts_dev, {e: e for e in experts_dev})
-    assert dev_backend.route_counts == {"cpu": 0, "device": 1}  # 本当に device 経路を通ったことを確かめる
+    # 本当に device 経路を通ったことを確かめる（E-H10 で 2 段 cache の経路の計数が増えた。それらは 0 のまま）
+    assert dev_backend.route_counts == {"cpu": 0, "device": 1, "two_tier": 0, "two_tier_staged": 0}
     out_ref = ReferenceBackend().routed_moe(x, Route(route.ids, route.weights), experts_ref, {e: e for e in experts_ref})
     assert torch.equal(out_dev.view(torch.int16).cpu(), out_ref.view(torch.int16).cpu())

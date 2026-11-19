@@ -367,19 +367,46 @@ def fused_routed_cuda(
     globals_ は FP32[experts, 3]（gate・up・down の global。行は rows と同じ）。rw は FP32[N, 10]。
     index は plan ごとの device index（省略時は作る。同じ plan を繰り返す時は呼出し側が make_device_index で作って渡す）。
     戻り値は BF16[N, hidden]。参照と違うのは K 方向の加算順だけ（床は報告で測る）。
+    E-H10: 本体は `fused_pairs_cuda`（pair の down 出力）と `combine_cuda`（1 つの加算器）の 2 段。値は従来と同じ。
+    """
+    idx = make_device_index(plan, x.device) if index is None else index
+    pairs = fused_pairs_cuda(x, plan, layout, rows, globals_, idx, tiling)
+    return combine_cuda(pairs, plan, idx, rw)
+
+
+def fused_pairs_cuda(
+    x: Tensor,
+    plan: Plan,
+    layout: Layout,
+    rows: Tensor,
+    globals_: Tensor,
+    index: DeviceIndex,
+    tiling: Tiling = DEFAULT_TILING,
+    out: Tensor | None = None,
+) -> Tensor:
+    """融合 kernel の pair 出力の口（E-H10）: gate・up・SwiGLU・down を計算し、pair（token×10＋slot）の行へ down の出力
+    （BF16）を書く。重みは掛けず、加算もしない（combine の前で止める）。
+
+    plan は部分計画（`subset_plan`、2 段 cache の GPU 段）でもよい。計画に無い pair の行は書かない（out の値のまま）。
+    out は書き先（BF16[N*10, hidden]）。省略時は 0 で作る。戻りは out。
     """
     import triton
 
     if x.dtype != BF or x.device.type != "cuda":
         raise BlockError("BLOCK fused routed needs a CUDA BF16 input")
     check_cuda_dims(layout)
-    gate_up, down, combine, gemv_gate_kernel, gemv_down_kernel = _kernels()
+    gate_up, down, _combine, gemv_gate_kernel, gemv_down_kernel = _kernels()
     dev = x.device
-    idx = make_device_index(plan, dev) if index is None else index
+    idx = index
     blocks = plan.blocks
     n = len(plan.token_slots)
-    y = torch.empty((n, layout.hidden), dtype=BF, device=dev)
-    w = torch.tensor(plan.folded_weights, dtype=torch.float32, device=dev) if plan.folded_weights else rw.float().contiguous()
+    pairs = n * TOP_K
+    if out is None:
+        out = torch.zeros((pairs, layout.hidden), dtype=BF, device=dev)
+    elif out.dtype != BF or tuple(out.shape) != (pairs, layout.hidden) or out.device != dev or not out.is_contiguous():
+        raise BlockError("BLOCK fused pair output must be a contiguous CUDA BF16 [tokens*10, hidden]")
+    if blocks == 0:
+        return out
     lut = _lut(dev)
     row_bytes = int(rows.shape[1])
     g, u, d = layout.gate, layout.up, layout.down
@@ -387,23 +414,19 @@ def fused_routed_cuda(
     if uses_gemv(n, tiling):
         # GEMV 形: pair ごとに 1 program。全 expert の gate・up と down を、それぞれ 1 launch で計算する（分割は gemv_*）。
         gbk, gw = tiling.gemv_bk, tiling.gemv_warps
-        pairs = len(plan.pair_row)
         mid_p = torch.empty((pairs, layout.inter), dtype=BF, device=dev)
-        out_p = torch.zeros((pairs, layout.hidden), dtype=BF, device=dev)  # 計算に入らない pair は 0 のまま
         gemv_gate_kernel[(pairs, triton.cdiv(layout.inter, bn))](
             x.contiguous(), idx.pair_tok, idx.pair_row, rows.contiguous(), globals_.contiguous(), lut, mid_p,
             H=layout.hidden, I=layout.inter, BN_=bn, BK_=gbk,
             GATE_D=g.data, GATE_S=g.scale, UP_D=u.data, UP_S=u.scale, ROW_BYTES=row_bytes, num_warps=gw,
         )
         gemv_down_kernel[(pairs, triton.cdiv(layout.hidden, bn))](
-            mid_p, idx.pair_tok, idx.pair_row, rows.contiguous(), globals_.contiguous(), lut, out_p,
+            mid_p, idx.pair_tok, idx.pair_row, rows.contiguous(), globals_.contiguous(), lut, out,
             H=layout.hidden, I=layout.inter, BN_=bn, BK_=gbk, DOWN_D=d.data, DOWN_S=d.scale, ROW_BYTES=row_bytes,
             num_warps=gw,
         )
-        combine[(n, triton.cdiv(layout.hidden, 256))](out_p, idx.slot_index, w, y, H=layout.hidden, BN_=256, TOP_=TOP_K, num_warps=4)
-        return y
+        return out
     mid = torch.empty((blocks * BM, layout.inter), dtype=BF, device=dev)
-    out = torch.zeros((len(plan.pair_row), layout.hidden), dtype=BF, device=dev)  # 畳んだ lane の pair は書かれないため 0
     gate_up[(blocks, triton.cdiv(layout.inter, bn))](
         x.contiguous(),
         idx.blk_row,
@@ -444,7 +467,25 @@ def fused_routed_cuda(
         PREC=tiling.prec,
         num_warps=warps,
     )
-    combine[(n, triton.cdiv(layout.hidden, 256))](out, idx.slot_index, w, y, H=layout.hidden, BN_=256, TOP_=TOP_K, num_warps=4)
+    return out
+
+
+def combine_cuda(pairs: Tensor, plan: Plan, index: DeviceIndex, rw: Tensor) -> Tensor:
+    """1 つの加算器（E-H10、CUDA）: pair 表（BF16[N*10, hidden]）を token ごとに expert ID 昇順で acc + v·w（FP32）として
+    足し、BF16 へ 1 回だけ丸める（既存の combine kernel）。2 段 cache では GPU 段と RAM 段の pair を同じ表に書いてから呼ぶ。
+
+    index の slot の並びは元の計画（全 pair）のもの。部分計画の index でも slot の並びは同じ（token_slots を共有）。
+    """
+    import triton
+
+    if pairs.dtype != BF or pairs.device.type != "cuda" or pairs.dim() != 2 or pairs.shape[0] != len(plan.token_slots) * TOP_K:
+        raise BlockError("BLOCK fused combine needs a CUDA BF16 pair table [tokens*10, hidden]")
+    combine = _kernels()[2]
+    n, hidden = len(plan.token_slots), int(pairs.shape[1])
+    dev = pairs.device
+    w = torch.tensor(plan.folded_weights, dtype=torch.float32, device=dev) if plan.folded_weights else rw.float().contiguous()
+    y = torch.empty((n, hidden), dtype=BF, device=dev)
+    combine[(n, triton.cdiv(hidden, 256))](pairs.contiguous(), index.slot_index, w, y, H=hidden, BN_=256, TOP_=TOP_K, num_warps=4)
     return y
 
 
@@ -453,4 +494,5 @@ def global_table(globals_rows: list[tuple[float, float, float]], device: torch.d
     return torch.tensor(globals_rows, dtype=torch.float32, device=device).reshape(-1, 3).contiguous()
 
 
-__all__ = ["BK", "BN", "DEFAULT_TILING", "DeviceIndex", "Tiling", "check_cuda_dims", "fused_routed_cuda", "global_table", "make_device_index"]
+__all__ = ["BK", "BN", "DEFAULT_TILING", "DeviceIndex", "Tiling", "check_cuda_dims", "combine_cuda", "fused_pairs_cuda", "fused_routed_cuda",
+           "global_table", "make_device_index"]

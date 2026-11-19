@@ -17,7 +17,9 @@ dependencies = [
 
 [project.optional-dependencies]
 # CUDAの候補runtime版だけを固定する。kernel接続・GPU資格は後段であり、coreには入れない。
-cuda = ["torch==2.13.0"]
+# E-H10: CUDA の既定の GDN は FLA（fla-core 0.5.2、MIT）。版は gdn_fla の binding（source manifest の全 314 file の
+# SHA）と sdist の SHA-256（9360fc41…39680）で固定し、不一致は起動時に BLOCK する。einops は fla-core の依存。
+cuda = ["torch==2.13.0", "fla-core==0.5.2", "einops==0.8.2"]
 # MLX/Metalのruntime版・kernel依存は後段で確定する。
 mlx = [
     "mlx==0.32.4",
@@ -37,6 +39,10 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/vtrino_engine"]
+
+[tool.uv]
+# FLA は sdist（SHA-256 9360fc41…39680、gdn_fla の binding と同じ）から入れる。wheel は binding の検証対象外。
+no-binary-package = ["fla-core"]
 
 [tool.ruff]
 line-length = 140

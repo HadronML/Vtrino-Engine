@@ -14,8 +14,9 @@ from __future__ import annotations
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -30,14 +31,25 @@ from vtrino_engine.backends.torch_device.cpu_route import cpu_routed_moe
 from vtrino_engine.backends.torch_device.device import parse_device
 from vtrino_engine.backends.torch_device.device_slots import DeviceSlotMirror, open_device_slots, resolve_device_slots
 from vtrino_engine.backends.torch_device.fp8_linear import FP8Weight, linear_cuda, prepare_fp8_weights
-from vtrino_engine.backends.torch_device.fused_routed_triton import fused_routed_cuda
+from vtrino_engine.backends.torch_device.fused_routed_triton import combine_cuda, fused_pairs_cuda, fused_routed_cuda, make_device_index
 from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
-from vtrino_engine.backends.torch_device.hybrid import Route as RouteKind
 from vtrino_engine.backends.torch_device.op_graphs import OpGraphs
-from vtrino_engine.backends.torch_device.routed_fused import Layout, layout_from_pieces, plan_routed
+from vtrino_engine.backends.torch_device.routed_fused import (
+    TOP_K,
+    Layout,
+    Plan,
+    assignments_of,
+    combine_pairs,
+    emulate_pairs,
+    layout_from_pieces,
+    native_layout,
+    plan_routed,
+    subset_plan,
+)
 from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic import SourceDynamicResident
+from vtrino_engine.routed.gpu_segment import GpuSegment, SegmentPolicy, TopUtilityPolicy
 from vtrino_engine.routed.resident import ResidentPool
 
 # device 経路の staging 上限（tile あたりの expert 数）。§2.2 の 48 expert 二重 buffer（約 253MiB）を目安にする。
@@ -60,12 +72,22 @@ def _globals_of_rows(rows: Tensor, layout: Layout) -> Tensor:
     return torch.cat(cols, dim=1)
 
 
+RoutedKind = Literal["cpu", "device", "two_tier", "two_tier_staged"]
+# 2 段 cache の RAM 段を C kernel で計算する token 数の上限（既定）。これを超える呼出し（prefill の chunk）は、RAM 段の bytes を
+# device の staging へ送って融合 kernel で計算する（C kernel は token 数に比例して遅い。host の 6 コアで 312 token は分単位）。
+RAM_TIER_CPU_MAX_TOKENS = 16
+
+
 @dataclass(frozen=True)
 class RoutedResult:
-    """routed MoE の結果と、選んだ経路（観測・検査用。silent fallback を見えるようにする）。"""
+    """routed MoE の結果と、選んだ経路（観測・検査用。silent fallback を見えるようにする）。
+
+    route は hybrid の "cpu"・"device"、2 段 cache（E-H10）の "two_tier"（RAM 段は C kernel）・"two_tier_staged"
+    （RAM 段の bytes を device へ staging して融合 kernel、prefill 等の多 token）。
+    """
 
     output: Tensor
-    route: RouteKind
+    route: RoutedKind
 
 
 @dataclass
@@ -94,48 +116,81 @@ class TorchDeviceBackend(ReferenceBackend):
 
     def __init__(self, device: str = "cpu", *, policy: HybridPolicy | None = None, device_slots: bool | None = None,
                  stage_factory: Any = None, fused_routed: bool | None = None, dense_prec: int = 1,
-                 gdn_kernel: str = "reference", hc_kernel: str = "torch", cuda_graphs: bool = False) -> None:
+                 gdn_kernel: str | None = None, hc_kernel: str | None = None, cuda_graphs: bool | None = None,
+                 gpu_slots: int | None = None, segment_policy: SegmentPolicy | None = None, ram_tier_kernel: str = "native",
+                 ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
+        既定（E-H10）: CUDA は GDN を FLA・HC を融合・CUDA graph on・融合 routed on・routed は全 token を device 経路。
+        CPU は従来どおり参照の経路（routed は CPU 経路）。FLA が読めない CUDA 環境は理由付き BLOCK（参照へ黙って戻さない）。
         device_slots は動的 cache の device slot（読込みを device へ発行する鏡）の on/off。None は既定（CUDA の時だけ on）。
         stage_factory は検査用の注入口（偽 lane）。None なら `open_device_slots`（実 lane）を使う。
-        fused_routed は device 経路の融合 kernel（E-H4）の on/off。None は既定（off）。CUDA 以外での on は BLOCK する。
-        gdn_kernel（E-H9）: "reference"（既定、参照の式の torch 演算）か "fla"（FLA 0.5.2。CUDA のみ。`gdn_fla` hook に登録）。
-        hc_kernel（E-H9）: "torch"（既定、E-H8c の W8A16 の torch 経路）か "triton"（HC の mix・combine の融合。CUDA のみ）。
-        cuda_graphs（E-H9）: decode・検証 block（token 数 ≤ 8）の演算を CUDA graph で再生する（CUDA のみ。既定 off）。
+        fused_routed は device 経路の融合 kernel（E-H4）の on/off。None は既定（CUDA は on）。CUDA 以外での on は BLOCK する。
+        gdn_kernel（E-H9）: "reference"（参照の式の torch 演算）か "fla"（FLA 0.5.2。CUDA のみ。`gdn_fla` hook に登録）。
+        hc_kernel（E-H9）: "torch"（E-H8c の W8A16 の torch 経路）か "triton"（HC の mix・combine の融合。CUDA のみ）。
+        cuda_graphs（E-H9）: decode・検証 block（token 数 ≤ 8）の演算を CUDA graph で再生する（CUDA のみ）。
+        gpu_slots（E-H10）: 2 段 cache の GPU 段の容量（device の row 数）。None は従来（物理 slot の全部が device）。
+        int を与えると、GPU 段は `GpuSegment`（segment_policy、既定は D1 上位）で turn の始まりに選び、RAM 段の expert は
+        ram_tier_kernel（"native" は C kernel、"torch" は同じ式の torch の模倣）で計算する。両段の pair の down 出力を
+        1 つの pair 表に集め、expert ID 昇順の combine で BF16 へ 1 回だけ丸める。ram_tier_cpu_max_tokens を超える
+        token 数（prefill）は RAM 段の bytes を device の staging へ送って融合 kernel で計算する。
         """
         spec = parse_device(device)
         super().__init__(spec.torch_device)
         self.spec = spec
+        cuda = spec.kind == "cuda"
         if fused_routed is not None and type(fused_routed) is not bool:
             raise BlockError("BLOCK fused_routed must be a bool or None")
         if dense_prec not in (0, 1) or type(dense_prec) is not int:
             raise BlockError("BLOCK dense_prec must be 0 (ieee, default) or 1 (tf32)")
+        gdn_kernel = ("fla" if cuda else "reference") if gdn_kernel is None else gdn_kernel
+        hc_kernel = ("triton" if cuda else "torch") if hc_kernel is None else hc_kernel
+        cuda_graphs = cuda if cuda_graphs is None else cuda_graphs
         if gdn_kernel not in ("reference", "fla"):
             raise BlockError(f"BLOCK gdn_kernel must be 'reference' or 'fla': {gdn_kernel!r}")
         if hc_kernel not in ("torch", "triton"):
             raise BlockError(f"BLOCK hc_kernel must be 'torch' or 'triton': {hc_kernel!r}")
         if type(cuda_graphs) is not bool:
             raise BlockError("BLOCK cuda_graphs must be a bool")
-        if spec.kind != "cuda" and (gdn_kernel != "reference" or hc_kernel != "torch" or cuda_graphs):
+        if not cuda and (gdn_kernel != "reference" or hc_kernel != "torch" or cuda_graphs):
             raise BlockError("BLOCK the FLA GDN, the fused HC and CUDA graphs require a CUDA device (the CPU path is the reference)")
         self.gdn_kernel = gdn_kernel
         self.hc_kernel = hc_kernel
         self.cuda_graphs = cuda_graphs
         self.dense_prec = dense_prec  # dense の tl.dot の精度（既定 1: tf32、E-H8 の親の決定。0 は ieee の比較用）
-        if fused_routed and spec.kind != "cuda":
+        if fused_routed and not cuda:
             raise BlockError("BLOCK fused routed kernel requires a CUDA device (the CPU path is the reference)")
-        self.fused_routed = bool(fused_routed)
+        self.fused_routed = cuda if fused_routed is None else fused_routed
+        if gpu_slots is not None and (type(gpu_slots) is not int or gpu_slots < 0):
+            raise BlockError("BLOCK gpu_slots must be a non-negative integer or None")
+        if ram_tier_kernel not in ("native", "torch"):
+            raise BlockError(f"BLOCK ram_tier_kernel must be 'native' or 'torch': {ram_tier_kernel!r}")
+        if type(ram_tier_cpu_max_tokens) is not int or ram_tier_cpu_max_tokens < 1:
+            raise BlockError("BLOCK ram_tier_cpu_max_tokens must be a positive integer")
+        self.gpu_slots = gpu_slots
+        self.ram_tier_kernel = ram_tier_kernel
+        self.ram_tier_cpu_max_tokens = ram_tier_cpu_max_tokens
+        self._segment_policy: SegmentPolicy = TopUtilityPolicy() if segment_policy is None else segment_policy
+        self._segment: GpuSegment | None = None  # 2 段 cache の GPU 段（attach_residency で作る）
 
-        self.policy = HybridPolicy() if policy is None else policy
+        # routed の経路: CUDA の既定は全 token を device（device slot ＋ 融合 kernel）。CPU の既定は CPU 経路（C kernel）。
+        self.policy = (HybridPolicy(device_min_tokens=1) if cuda else HybridPolicy()) if policy is None else policy
         self._resident: ResidentPool | SourceDynamicResident | None = None
         self._cpu_moe: NativeMoE | None = None
         self._stage: Stage | None = None  # device 経路の常駐 staging（初回の device 経路で確保）
         self._guards: list[Any] = []  # slot ごとに、直前の計算の完了 event（次の copy の guard）
         self.device_slots = resolve_device_slots(cuda=spec.kind == "cuda", explicit=device_slots)
+        if gpu_slots is not None and not self.device_slots:
+            raise BlockError("BLOCK the two-tier cache (gpu_slots) needs device slots (device_slots=True; the CUDA default)")
         self._stage_factory = stage_factory
         self._transfers: DeviceSlotMirror | None = None  # 動的 cache の device slot（attach_residency で作る）
-        self.route_counts: dict[str, int] = {"cpu": 0, "device": 0}  # 経路の観測（検査用。どちらを何回使ったか）
+        # 経路の観測（検査用。どれを何回使ったか）。2 段 cache は two_tier（RAM 段は C kernel）・two_tier_staged（prefill）。
+        self.route_counts: dict[str, int] = {"cpu": 0, "device": 0, "two_tier": 0, "two_tier_staged": 0}
+        # 2 段 cache の段ごとの expert の計算件数（累計、E-H10）。gpu は GPU 段（device の row）、ram は RAM 段（host の bytes）。
+        self.tier_counts: dict[str, int] = {"gpu": 0, "ram": 0}
+        self.tier_moves: dict[str, int] = {"turns": 0, "promoted": 0, "demoted": 0}  # turn の始まりの選び直しの累計
+        self._ram_pinned: Tensor | None = None  # RAM 段の pair 出力を device へ送る pinned buffer（再利用）
+        self._ram_event: Any = None  # 上の buffer の直前の copy の完了 event（上書きの前に待つ）
         # expert 単位の読みの観測（request の dynamic_cache に出す）。device_slot_reads は device slot を直接読んだ件数、
         # host_staged_reads は host の bytes を staging し直して device へ送った件数、cpu_host_reads は CPU 経路が host を読んだ件数。
         self.read_counts: dict[str, int] = {"device_slot_reads": 0, "host_staged_reads": 0, "cpu_host_reads": 0}
@@ -311,9 +366,14 @@ class TorchDeviceBackend(ReferenceBackend):
         return out
 
     def _register_fla_gdn(self) -> None:
-        """FLA の GDN を `gdn_fla` hook に登録する（E-H9）。FLA の読込み・検査は生成時に 1 回（失敗は BLOCK、参照へ戻さない）。"""
+        """FLA の GDN を `gdn_fla` hook に登録する（E-H9）。FLA の読込み・検査は生成時に 1 回（失敗は BLOCK、参照へ戻さない）。
+
+        E-H10（CUDA の既定化）: FLA の import 前に要る固定の flags（REQUIRED_ENV）が未設定なら固定値を入れる
+        （`gdn_fla.pin_environment`。別の値が設定済みなら BLOCK）。FLA が入っていない・版・source の hash が違う環境は BLOCK。
+        """
         from vtrino_engine.backends.torch_device import gdn_fla
 
+        gdn_fla.pin_environment()
         self._gdn_kernels = gdn_fla.FLAKernels(gdn_fla.load_runtime(), eps=1e-6)
         self.hooks.register("gdn_fla", self._gdn_fla)
 
@@ -514,13 +574,47 @@ class TorchDeviceBackend(ReferenceBackend):
         self._stage = None
         self._guards = []
         self._transfers = None
+        self._segment = None
         if not self.device_slots:
             return
         if not isinstance(resident, SourceDynamicResident):
             raise BlockError("BLOCK device slots are attached to the dynamic cache only (a fixed pool is comparison-only)")
+        if self.gpu_slots is not None:
+            # 2 段 cache（E-H10）: device の row は GPU 段の容量だけ。段は GpuSegment（turn の始まりに選ぶ）。
+            segment = GpuSegment(layers=resident.layers, experts=resident.experts, capacity=self.gpu_slots, policy=self._segment_policy)
+            stage = (self._stage_factory(resident) if self._stage_factory is not None
+                     else open_device_slots(self.device, resident, rows=self.gpu_slots))
+            self._transfers = DeviceSlotMirror(resident, stage, segment=segment, release_host=True)
+            self._segment = segment
+            return
         stage = (self._stage_factory(resident) if self._stage_factory is not None
                  else open_device_slots(self.device, resident))
         self._transfers = DeviceSlotMirror(resident, stage)
+
+    def gpu_segment(self) -> GpuSegment | None:
+        """2 段 cache の GPU 段（無い構成は None）。"""
+        return self._segment
+
+    def begin_gpu_turn(self, utility: Any) -> dict[str, int] | None:
+        """turn の始まり（decode pool を決めた時、D1 の有用度）に GPU 段を選び、常駐の expert の段を入れ替える（E-H10）。
+
+        GPU 段の選び方は `GpuSegment`（既定は D1 上位、turn の途中は入れ替えない＝同じ turn の再選択は BLOCK）。
+        入替えは `DeviceSlotMirror.retier`（外れたものは host へ読み戻し、入ったものは発行）。動的 cache の状態は変えない。
+        2 段 cache でない構成は何もしない（None）。
+        """
+        if self._segment is None or self._transfers is None:
+            return None
+        self._segment.begin_turn(np.asarray(utility, dtype=np.float64))
+        moved = self._transfers.retier()
+        self.tier_moves["turns"] += 1
+        self.tier_moves["promoted"] += moved["promoted"]
+        self.tier_moves["demoted"] += moved["demoted"]
+        return moved
+
+    def end_gpu_turn(self) -> None:
+        """turn の終わり（次の turn の始まりの前）。次の begin_gpu_turn で選び直せるようにする。2 段 cache でなければ何もしない。"""
+        if self._segment is not None:
+            self._segment.end_turn()
 
     def dynamic_transfers(self) -> DeviceSlotMirror | None:
         """動的 cache の device slot（発行の鏡）。device slot が無い（CPU・既定）なら None。"""
@@ -554,6 +648,12 @@ class TorchDeviceBackend(ReferenceBackend):
         xt = check_tensor(x, "routed input", self.device)
         ids = check_tensor(route.ids, "route ids", self.device)
         rw = check_tensor(route.weights, "route weights", self.device)
+        if self._segment is not None:
+            # 2 段 cache（E-H10）: 段の割当は GpuSegment。hybrid の policy は使わない（GPU 段の bytes は host に無い）。
+            staged = int(xt.shape[0]) > self.ram_tier_cpu_max_tokens
+            two: RoutedKind = "two_tier_staged" if staged else "two_tier"
+            self.route_counts[two] += 1
+            return RoutedResult(self._two_tier_routed(xt, ids, rw, layer=layer, staged=staged), two)
         kind = select_route(int(xt.shape[0]), self.policy)
         self.route_counts[kind] += 1
         if kind == "cpu":
@@ -638,6 +738,129 @@ class TorchDeviceBackend(ReferenceBackend):
         for slot in slots:
             mirror.mark_guard(slot)  # 読み終えた印（追い出し後の copy はこの後に走る）
         return out
+
+    def _two_tier_routed(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int, staged: bool) -> Tensor:
+        """2 段 cache の routed（E-H10、report-H8b 段 4 の設計）。
+
+        1. 計画（plan_routed、動的 route の重複 lane は畳む）を host で作り、expert を段で分ける（`DeviceSlotMirror.is_gpu`）。
+        2. GPU 段: device の row（完了済み）を集め、融合 kernel の pair 出力の口（`fused_pairs_cuda`）で pair 表へ書く（非同期）。
+        3. RAM 段: staged でなければ C kernel の pair 出力の口（host の bytes、`routed_pairs_raw`）で計算する。GPU の kernel は
+           発行済みなので、CPU と GPU は並行に動く。結果（bf16 の値）は pinned 経由で pair 表の同じ行へ送る。
+           staged（多 token の prefill）は RAM 段の bytes を device の staging へ送り、融合 kernel で pair 表へ書く。
+        4. 1 つの加算器: pair 表を expert ID 昇順の combine（FP32 の acc + v·w）で足し、BF16 へ 1 回だけ丸める。
+        段ごとの部分和は作らないので、段の割当が加算順・丸めを変えない（違いは pair の値を作る kernel の積和順だけ）。
+        CPU（代用 device）は GPU 段も同じ式の torch の模倣（`emulate_pairs`・`combine_pairs`）で計算する。
+        """
+        assert self._transfers is not None and isinstance(self._resident, SourceDynamicResident)
+        mirror = self._transfers
+        resident = self._resident
+        ids_cpu = ids.to("cpu")
+        rw_cpu = rw.to("cpu")
+        plan = plan_routed(ids_cpu.tolist(), rw_cpu.tolist())
+        layout = self._fused_layout()
+        slots = {e: resident.slot_of((layer, e)) for e in plan.experts}
+        gpu = [e for e in plan.experts if mirror.is_gpu(slots[e])]
+        ram = [e for e in plan.experts if not mirror.is_gpu(slots[e])]
+        n = int(x.shape[0])
+        cuda = self.device.type == "cuda"
+        xd = x.to(self.device)
+        # RAM 段の C kernel の入力（host）。GPU の kernel を発行する前に取る（前の計算の完了を待つ同期はここで 1 回）。
+        x_host = xd.to("cpu") if (ram and not staged) else None
+        pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
+        if gpu:
+            sub = subset_plan(plan, gpu)
+            rows = torch.stack([mirror.read(slots[e]) for e in sub.experts])  # 完了済みの row だけ読む（未完了は BLOCK）
+            self.read_counts["device_slot_reads"] += len(gpu)
+            self._pairs_into(pairs, xd, sub, layout, rows)
+        if ram:
+            if staged:
+                self._staged_ram_pairs(pairs, xd, plan, layout, ram, layer=layer)
+            else:
+                assert x_host is not None
+                self._cpu_ram_pairs(pairs, x_host, plan, layout, ram, layer=layer)
+        if cuda:
+            out = combine_cuda(pairs, plan, make_device_index(plan, self.device), rw.to(self.device))
+        else:
+            out = combine_pairs(plan, pairs, rw_cpu)
+        for e in gpu:
+            mirror.mark_guard(slots[e])  # 読み終えた印（row の再利用の copy はこの後に走る）
+        self.tier_counts["gpu"] += len(gpu)
+        self.tier_counts["ram"] += len(ram)
+        return out
+
+    def _pairs_into(self, pairs: Tensor, x: Tensor, sub: Plan, layout: Layout, rows: Tensor) -> None:
+        """部分計画（一方の段）の pair の down 出力を pair 表の同じ行へ書く。CUDA は融合 kernel、CPU は同じ式の torch の模倣。"""
+        if self.device.type == "cuda":
+            fused_pairs_cuda(x, sub, layout, rows, _globals_of_rows(rows, layout), make_device_index(sub, self.device), out=pairs)
+            return
+        got = emulate_pairs(x, sub, layout, rows, self.device)
+        live = torch.tensor([p for p in sub.row_pair if p >= 0], dtype=torch.int64, device=self.device)
+        pairs[live] = got[live]
+
+    def _host_bytes(self, layer: int, expert: int) -> np.ndarray:
+        """RAM 段の expert の host の bytes（常駐か予備）。host に無い（GPU 段）なら BLOCK（黙ってゼロを読まない）。"""
+        assert isinstance(self._resident, SourceDynamicResident)
+        raw = self._resident.get(layer, expert)
+        if not isinstance(raw, np.ndarray):
+            raise BlockError(f"BLOCK RAM-tier expert bytes are not on the host (layer={layer} expert={expert})")
+        return raw
+
+    def _cpu_ram_pairs(self, pairs: Tensor, x_host: Tensor, plan: Plan, layout: Layout, ram: list[int], *, layer: int) -> None:
+        """RAM 段の pair の down 出力を CPU で計算し、pair 表へ送る（C kernel か、同じ式の torch の模倣）。"""
+        n = len(plan.token_slots)
+        start, tok, pair = assignments_of(plan, ram)
+        if self.ram_tier_kernel == "native":
+            moe = self._cpu_moe if self._cpu_moe is not None else NativeMoE.shared(threads=None)
+            raws = [self._host_bytes(layer, e) for e in ram]  # 計算の間、bytes を生かしておく
+            bases = np.array([r.ctypes.data for r in raws], dtype=np.uint64)
+            host = moe.routed_pairs_raw(x_host, bases, start, tok, pair, native_layout(layout), pairs=n * TOP_K)
+            values = torch.from_numpy(host[pair]).to(BF)  # bf16 の値（C kernel が丸め済み。変換は厳密）
+            del raws
+        else:
+            sub = subset_plan(plan, ram)
+            rows = torch.stack([torch.from_numpy(self._host_bytes(layer, e)) for e in sub.experts])
+            values = emulate_pairs(x_host, sub, layout, rows, torch.device("cpu"))[torch.from_numpy(pair.astype(np.int64))]
+        self.read_counts["cpu_host_reads"] += len(ram)
+        index = torch.from_numpy(pair.astype(np.int64))
+        if self.device.type == "cuda":
+            staged = self._pinned_ram(values)
+            index_d = index.to(self.device, non_blocking=True)
+            pairs.index_copy_(0, index_d, staged.to(self.device, non_blocking=True))
+            event = torch.cuda.Event()  # type: ignore[no-untyped-call]
+            event.record(torch.cuda.current_stream(self.device))
+            self._ram_event = event
+        else:
+            pairs[index] = values
+
+    def _pinned_ram(self, values: Tensor) -> Tensor:
+        """RAM 段の pair の値を pinned の常駐 buffer へ詰める（直前の copy の完了を待ってから上書きする）。"""
+        if self._ram_event is not None:
+            self._ram_event.synchronize()
+        cached = self._ram_pinned
+        need = int(values.shape[0])
+        if cached is None or cached.shape[0] < need or cached.shape[1] != values.shape[1]:
+            cached = torch.empty((max(need, TOP_K * 8), int(values.shape[1])), dtype=BF, pin_memory=True)
+            self._ram_pinned = cached
+        view = cached[:need]
+        view.copy_(values)
+        return view
+
+    def _staged_ram_pairs(self, pairs: Tensor, x: Tensor, plan: Plan, layout: Layout, ram: list[int], *, layer: int) -> None:
+        """RAM 段の expert を device の staging（48 expert の tile）へ送り、融合 kernel で pair 表へ書く（多 token の prefill）。
+
+        bytes は host の RAM 段の bytes（file から黙って読まない）。tile の slot の再利用は、前の計算の完了（guard）の後に copy する。
+        """
+        stage = self._device_stage()
+        for tile in expert_tiles(ram, tile=DEVICE_TILE_EXPERTS):
+            copies = [self._submit_expert(stage, layer, e, slot=i) for i, e in enumerate(tile)]
+            for event in copies:
+                stage.lane.wait_for_copy(event)
+            rows = stage.buffer[:len(tile)]
+            self._pairs_into(pairs, x, subset_plan(plan, tile), layout, rows)
+            mark = stage.lane.mark_compute()
+            for i in range(len(tile)):
+                self._guards[i] = mark  # slot i はこの計算が読み終えてから次に上書きする
+        stage.ring.drain()
 
     def _fused_layout(self) -> Layout:
         """融合 kernel の expert の layout（常駐 pool の寸法と、9 tensor の位置から作る。1 回だけ作る）。"""

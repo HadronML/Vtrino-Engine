@@ -22,7 +22,7 @@ import numpy as np
 
 from vtrino_engine.errors import BlockError
 
-ABI_VERSION = 3
+ABI_VERSION = 4  # 4: vt_moe_raw_pairs（pair ごとの down 出力、E-H10）
 PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2}
 CSRC = Path(__file__).with_name("csrc") / "vt_nvfp4_moe.c"
 # Linux の名前を `_vt_nvfp4_moe.so` にすると、pkgutil・import 系が Python の拡張 module と見なして import しようとし
@@ -128,6 +128,8 @@ class NativeMoE:
         self.lib.vt_moe.restype = ctypes.c_int
         self.lib.vt_moe_raw.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 8
         self.lib.vt_moe_raw.restype = ctypes.c_int
+        self.lib.vt_moe_raw_pairs.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 10
+        self.lib.vt_moe_raw_pairs.restype = ctypes.c_int
         self.lib.vt_scratch_bytes.argtypes = [ctypes.c_int] * 5
         self.lib.vt_scratch_bytes.restype = ctypes.c_long
         self.lib.vt_dot_rows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float,
@@ -194,6 +196,49 @@ class NativeMoE:
         if rc != 0:
             raise BlockError(f"BLOCK CPU kernel failed ({rc})")
         return torch.from_numpy(out).to(torch.bfloat16)
+
+    def routed_pairs_raw(self, x: Any, bases: np.ndarray, start: np.ndarray, tok: np.ndarray, pair: np.ndarray,
+                         layout: ExpertLayout, *, pairs: int) -> np.ndarray:
+        """置き場から直接、割当てごとの down 出力（bf16 の値、FP32[pairs, hidden]）を返す（E-H10、2 段 cache の RAM 段）。
+
+        割当ては expert（logical ID 昇順）ごとに連続: expert k の割当ては start[k]..start[k+1]、tok はその token 行、
+        pair は書き先の行（割当てごとに相異なる）。bases[k] は expert k の連続 byte 列の先頭。
+        重みは掛けず加算もしない（1 つの加算器は呼出側の combine）。書かない行は 0。値は `routed_moe_raw` の途中の値と同じ。
+        形・範囲・重複の不正は BLOCK する。
+        """
+        import torch
+
+        n, hidden = x.shape
+        if x.dtype != torch.bfloat16 or hidden != layout.hidden:
+            raise BlockError("BLOCK pair routed input must be BF16 [N, hidden] matching the layout")
+        k = int(bases.size)
+        if bases.dtype != np.uint64 or bases.ndim != 1:
+            raise BlockError("BLOCK pair routed bases must be 1-D uint64")
+        if start.dtype != np.int32 or start.shape != (k + 1,) or int(start[0]) != 0 or bool((np.diff(start) < 0).any()):
+            raise BlockError("BLOCK pair routed start must be int32[experts+1], from 0 and non-decreasing")
+        a = int(start[-1])
+        if tok.dtype != np.int32 or pair.dtype != np.int32 or tok.shape != (a,) or pair.shape != (a,):
+            raise BlockError("BLOCK pair routed token/pair arrays must be int32[assignments]")
+        if type(pairs) is not int or pairs < 1:
+            raise BlockError("BLOCK pair routed output rows must be a positive integer")
+        if a and (int(tok.min()) < 0 or int(tok.max()) >= n):
+            raise BlockError("BLOCK pair routed token row out of range")
+        if a and (int(pair.min()) < 0 or int(pair.max()) >= pairs or np.unique(pair).size != a):
+            raise BlockError("BLOCK pair routed pair rows must be distinct and within the output")
+        if not bases.all():
+            raise BlockError("BLOCK pair routed expert base is 0 (not in the store)")
+        out = np.zeros((pairs, hidden), np.float32)
+        if a == 0:
+            return out
+        bases, start, tok, pair = (np.ascontiguousarray(v) for v in (bases, start, tok, pair))
+        xb = x.contiguous().view(torch.int16).numpy()
+        scratch = np.empty(self.lib.vt_scratch_bytes(n, hidden, layout.inter, k, a), np.uint8)
+        rc = self.lib.vt_moe_raw_pairs(n, hidden, layout.inter, k, bases.ctypes.data, layout.offsets.ctypes.data,
+                                       start.ctypes.data, tok.ctypes.data, None, pair.ctypes.data, xb.ctypes.data, None,
+                                       out.ctypes.data, scratch.ctypes.data)
+        if rc != 0:
+            raise BlockError(f"BLOCK CPU kernel failed ({rc})")
+        return out
 
     def routed_moe(self, x: Any, route: Any, experts: Mapping[int, Mapping[str, Any]], expert_map: Mapping[int, int]) -> Any:
         """参照 `routed_moe` と同じ入出力（torch）。expert は logical ID 昇順に加算する。"""
