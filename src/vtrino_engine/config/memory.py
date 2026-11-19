@@ -411,7 +411,12 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo)
         add("embedding", "cpu", g.embedding_bytes)
         add("non_routed", "gpu", g.non_routed_bytes() - g.embedding_bytes)
     pool_place: Literal["gpu", "cpu"] = "gpu" if s.prompt_pool in ("streamed", "gpu") else "cpu"
-    add("prompt_pool", pool_place, resident)
+    if s.p2t_gpu_slots > 0:
+        # 2 段 cache（E-H8）: GPU 段の slot は GPU、残り（RAM 段）は既存の置き場（prompt_pool）。合計は論理 slot 数。
+        add("prompt_pool_gpu", "gpu", s.p2t_gpu_slots * expert)
+        add("prompt_pool", pool_place, resident - s.p2t_gpu_slots * expert)
+    else:
+        add("prompt_pool", pool_place, resident)
     add("expert_cache", "gpu", s.pool_gpu_cache_bytes)
     add("routed_all", s.routed_all, g.num_layers * g.routed_experts * expert)
     add("ngram", s.ngram, g.ngram_bytes)

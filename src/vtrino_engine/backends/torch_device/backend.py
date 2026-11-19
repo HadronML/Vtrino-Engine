@@ -72,7 +72,7 @@ class TorchDeviceBackend(ReferenceBackend):
     """指定 device 上で `ReferenceBackend` の全操作を実行する。routed MoE は hybrid（経路を記録する）。"""
 
     def __init__(self, device: str = "cpu", *, policy: HybridPolicy | None = None, device_slots: bool | None = None,
-                 stage_factory: Any = None, fused_routed: bool | None = None, dense_prec: int = 0) -> None:
+                 stage_factory: Any = None, fused_routed: bool | None = None, dense_prec: int = 1) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         device_slots は動的 cache の device slot（読込みを device へ発行する鏡）の on/off。None は既定（CUDA の時だけ on）。
@@ -86,7 +86,7 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError("BLOCK fused_routed must be a bool or None")
         if dense_prec not in (0, 1) or type(dense_prec) is not int:
             raise BlockError("BLOCK dense_prec must be 0 (ieee, default) or 1 (tf32)")
-        self.dense_prec = dense_prec  # dense の tl.dot の精度（0: ieee は参照と近い既定、1: tf32。E-H4c の決定待ち）
+        self.dense_prec = dense_prec  # dense の tl.dot の精度（既定 1: tf32、E-H8 の親の決定。0 は ieee の比較用）
         if fused_routed and spec.kind != "cuda":
             raise BlockError("BLOCK fused routed kernel requires a CUDA device (the CPU path is the reference)")
         self.fused_routed = bool(fused_routed)

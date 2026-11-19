@@ -103,6 +103,13 @@ def linear_cpu(x: Tensor, weight: FP8Weight) -> Tensor:
 _KERNEL_CACHE: dict[str, Any] = {}
 
 
+def _jit_e4m3() -> Any:
+    """E4M3 → FP32 の整数 helper（sm_86 でも動く。型変換の fp8e4nv を使わない。e4m3_triton の正本）。"""
+    from vtrino_engine.backends.torch_device.e4m3_triton import _jit_helper
+
+    return _jit_helper()
+
+
 def _w8a16_kernel() -> Any:
     """W8A16 の Triton kernel（初回の CUDA 呼出しで 1 回だけ定義し、以後は同じ JIT 関数を使う）。
 
@@ -115,6 +122,8 @@ def _w8a16_kernel() -> Any:
     import triton  # type: ignore[import-not-found, unused-ignore]  # CUDA extra（Linux の triton）でのみ入る（core 依存にしない）
     import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
 
+    _e4m3_to_f32 = _jit_e4m3()
+
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _kernel(x_ptr, code_ptr, scale_ptr, out_ptr, M, N, K, scale_stride, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr):  # type: ignore[no-untyped-def, unused-ignore]
         pid_m = tl.program_id(0)
@@ -126,7 +135,7 @@ def _w8a16_kernel() -> Any:
             rk = k0 + tl.arange(0, BK)
             xa = tl.load(x_ptr + rm[:, None] * K + rk[None, :], mask=(rm[:, None] < M) & (rk[None, :] < K), other=0.0)
             codes = tl.load(code_ptr + rn[None, :] * K + rk[:, None], mask=(rn[None, :] < N) & (rk[:, None] < K), other=0)
-            w = codes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            w = _e4m3_to_f32(codes.to(tl.int32))
             s = tl.load(scale_ptr + (rn[None, :] // 128) * scale_stride + (k0 // 128), mask=rn[None, :] < N, other=1.0).to(tl.float32)
             wb = (w * s).to(tl.bfloat16).to(tl.float32)
             if PREC == 1:
@@ -139,12 +148,12 @@ def _w8a16_kernel() -> Any:
     return _kernel
 
 
-def linear_cuda(x: Tensor, weight: FP8Weight, prec: int = 0) -> Tensor:
+def linear_cuda(x: Tensor, weight: FP8Weight, prec: int = 1) -> Tensor:
     """CUDA の W8A16 kernel（Triton）。BF16[M,K] × FP8[N,K]（block128 の BF16 scale）→ BF16[M,N]。
 
     kernel 内で FP8 を FP32 へ復元し、scale を掛けて BF16 に丸める（復元値は BF16 に厳密。読込み時に検査済み）。
     BF16 の活性と FP32 で積和する。参照と違うのは K 方向の加算順だけ（block 単位の部分和）。
-    prec は tl.dot の精度: 0 = ieee（既定、FP32 の積和）、1 = tf32（比較用・dense の精度の切替え）。
+    prec は tl.dot の精度: 0 = ieee（FP32 の積和。参照に近い、比較用）、1 = tf32（既定、E-H8 の親の決定）。
     """
     import triton
 

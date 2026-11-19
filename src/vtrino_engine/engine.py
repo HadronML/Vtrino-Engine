@@ -325,12 +325,14 @@ class Engine:
 
     @classmethod
     def from_distribution(cls, root: Path, *, manifest_sha256: str, config: EngineConfig,
-                          expert_cache_bytes: int = 2**30, backend: Backend | None = None) -> Engine:
+                          expert_cache_bytes: int = 2**30, backend: Backend | None = None,
+                          procedural_routed: bool = False) -> Engine:
         """配布物から engine を作る。manifest の SHA は外部 pin で照合する。
 
         backend を省略すると CPU 参照（従来どおり）。TorchDeviceBackend を渡すと、その backend に常駐 pool を結び付ける
         （decode の CPU 経路が読む）。chat template が同梱版と byte 一致することを、重みを読む前に検査する（ずれは BLOCK）。
         P2T は 48 層×512 expert 固定なので、それ以外の配布は BLOCK（黙って縮めない）。tokenizer は配布の tokenizer.json。
+        procedural_routed=True は手続き生成の routed（合成）を検査で読む明示指定。本番の配布には使わない（loader が BLOCK する）。
         """
         from vtrino_engine.backends.reference.loader import load_distribution
         from vtrino_engine.backends.reference.ops import ReferenceBackend
@@ -354,7 +356,8 @@ class Engine:
                                    resident_factory=None if dynamic or not callable(factory) else factory,
                                    dynamic=dynamic,
                                    dynamic_factory=dyn_factory if dynamic and callable(dyn_factory) else None,
-                                   reserve_slots=config.reserve_slots)
+                                   reserve_slots=config.reserve_slots,
+                                   procedural_routed=procedural_routed)
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T requires {LAYERS} layers ×{EXPERTS} experts fixed (distribution uses {loaded.cfg.layers}×{loaded.cfg.experts})")
         attach = getattr(chosen, "attach_residency", None)

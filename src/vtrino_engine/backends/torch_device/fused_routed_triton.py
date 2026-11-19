@@ -69,6 +69,10 @@ def _kernels() -> tuple[Any, ...]:
     import triton  # type: ignore[import-not-found, unused-ignore]
     import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
 
+    from vtrino_engine.backends.torch_device.fp8_linear import _jit_e4m3
+
+    _e4m3_to_f32 = _jit_e4m3()
+
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _deq_join(  # type: ignore[no-untyped-def, unused-ignore]
         data_ptr, scale_ptr, lut_ptr, glob_val, cols, k0, in_dim, BN_: tl.constexpr, BK_: tl.constexpr
@@ -80,7 +84,7 @@ def _kernels() -> tuple[Any, ...]:
         val = tl.load(lut_ptr + nib)
         ks = k0 + tl.arange(0, BK_)
         scale_raw = tl.load(scale_ptr + cols[:, None] * (in_dim // 16) + (ks // 16)[None, :])
-        scale = scale_raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        scale = _e4m3_to_f32(scale_raw.to(tl.int32))
         return (val * (scale * glob_val)).to(tl.bfloat16).to(tl.float32)
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
@@ -167,7 +171,7 @@ def _kernels() -> tuple[Any, ...]:
         )
         val = tl.where((nib & 8) != 0, -mag, mag)
         scale_raw = tl.load(scale_ptr + cols[None, :] * (in_dim // 16) + ks[:, None] // 16)
-        scale = scale_raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        scale = _e4m3_to_f32(scale_raw.to(tl.int32))
         return (val * (scale * glob_val)).to(tl.bfloat16).to(tl.float32)
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]

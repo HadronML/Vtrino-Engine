@@ -216,9 +216,9 @@ def test_engine_from_distribution_blocks_a_procedural_distribution_by_default(tm
         Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
 
 
-def test_dense_precision_is_validated_and_defaults_to_ieee() -> None:
-    """dense の精度の切替え（0=ieee 既定、1=tf32）。それ以外は BLOCK する。"""
-    assert TorchDeviceBackend("cpu").dense_prec == 0
-    assert TorchDeviceBackend("cpu", dense_prec=1).dense_prec == 1
+def test_dense_precision_is_validated_and_defaults_to_tf32() -> None:
+    """dense の精度: 既定 tf32（E-H8 の親の決定）、ieee（0）も選べる、それ以外は BLOCK。"""
+    assert TorchDeviceBackend("cpu").dense_prec == 1
+    assert TorchDeviceBackend("cpu", dense_prec=0).dense_prec == 0
     with pytest.raises(BlockError, match="dense_prec"):
         TorchDeviceBackend("cpu", dense_prec=2)

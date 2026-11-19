@@ -111,11 +111,13 @@ class DeviceSlotMirror:
             self.issued_async += 1
 
     def _place(self, slot: int, layer: int, expert: int) -> None:
-        """置き場が expert を slot に入れた時の hook（発行のみ。完了は await_all）。"""
+        """置き場が expert を slot に入れた時の hook（発行のみ。完了は await_all）。RAM 段の slot は発行しない（2 段 cache・E-H8）。"""
+        if self.resident.tier_of(slot) != "gpu":
+            return
         self.issue((layer, expert), slot)
 
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
-        """追い出しの hook。未完了の copy が残る slot は、先に完了を待つ（内容の入替えの順序を守る）。"""
+        """追い出しの hook。未完了の copy が残る slot は、先に完了を待つ（内容の入替えの順序を守る）。RAM 段の slot は何もしない。"""
         del layer, expert
         event = self._pending.pop(slot, None)
         if event is not None:

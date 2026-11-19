@@ -48,8 +48,12 @@ class DynamicResident:
         place: Hook | None = None,
         vacate: Hook | None = None,
         reserve_slots: int = 0,
+        gpu_slots: int | None = None,
     ) -> None:
-        """寸法と読込みの hook を検査して受ける。容量・層・expert は正の整数（bool 除く）。reserve_slots は予備の物理 slot 数（0 以上）。"""
+        """寸法と読込みの hook を検査して受ける。容量・層・expert は正の整数（bool 除く）。reserve_slots は予備の物理 slot 数（0 以上）。
+
+        gpu_slots は 2 段 cache（E-H8）の GPU 段の slot 数（物理 slot の先頭 gpu_slots 個）。None は全 slot が GPU 段（従来の device slot 構成）。
+        """
         for name, value in (("capacity", capacity), ("layers", layers), ("experts", experts)):
             if type(value) is not int or value <= 0:
                 raise BlockError(f"BLOCK {name} must be a positive integer")
@@ -57,9 +61,15 @@ class DynamicResident:
             raise BlockError("BLOCK expert_bytes must be an integer ≥ 0")
         if type(reserve_slots) is not int or reserve_slots < 0:
             raise BlockError("BLOCK reserve_slots must be an integer ≥ 0")
+        physical = capacity + reserve_slots
+        if gpu_slots is None:
+            gpu_slots = physical
+        if type(gpu_slots) is not int or not 0 <= gpu_slots <= physical:
+            raise BlockError("BLOCK gpu_slots must be an integer in [0, physical slots]")
         self.capacity, self.layers, self.experts = capacity, layers, experts
         self.reserve_slots = reserve_slots
-        self.physical_slots = capacity + reserve_slots
+        self.physical_slots = physical
+        self.gpu_slots = gpu_slots
         self.expert_bytes = expert_bytes
         self._loader, self._place, self._vacate = loader, place, vacate
         self._settle: Callable[[], None] | None = None  # 入替えの終わりに呼ぶ（device slot の copy の完了待ち）
@@ -147,6 +157,12 @@ class DynamicResident:
         return evicted
 
     # --- 参照 ---------------------------------------------------------------------------------
+
+    def tier_of(self, slot: int) -> str:
+        """物理 slot の段（2 段 cache）。先頭 gpu_slots 個は "gpu"、残りは "ram"。範囲外は BLOCK。"""
+        if type(slot) is not int or not 0 <= slot < self.physical_slots:
+            raise BlockError(f"BLOCK slot out of range: {slot}")
+        return "gpu" if slot < self.gpu_slots else "ram"
 
     def contains(self, key: Key) -> bool:
         """(層, expert) が常駐しているか（予備は含まない）。"""

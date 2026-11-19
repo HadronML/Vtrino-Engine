@@ -67,6 +67,8 @@ class VtrinoSettings(BaseModel):
     # 明示GPU枠だけを使い、残りはpinned RAM。既定は全KVをRAMに置く保守案。
     kv_gpu_budget_bytes: StrictInt = Field(default=0, ge=0)
     p2t_budget_slots: StrictInt = Field(default=DEFAULT_P2T_BUDGET_SLOTS, ge=MIN_P2T_BUDGET_SLOTS, le=MAX_P2T_BUDGET_SLOTS)
+    # 2 段 cache（E-H8）: 動的 cache の slot のうち GPU 側に置く数。残りは RAM 側。0 は従来どおり（全 slot を prompt_pool の置き場に置く）。
+    p2t_gpu_slots: StrictInt = Field(default=0, ge=0)
     tensor_parallel: StrictInt = 1
     gpu_memory_utilization: float = Field(default=1.0, gt=0, le=1, strict=True)
     max_num_seqs: StrictInt = Field(default=1, ge=1)
@@ -128,6 +130,8 @@ class VtrinoSettings(BaseModel):
             raise ValueError("max_output_tokens must be ≤ max_total_tokens")
         if self.pool_resident_all and self.pool_resident_bytes is not None:
             raise ValueError("pool_resident_all and pool_resident_bytes cannot be set together (all resident, or partial residency by bytes)")
+        if self.p2t_gpu_slots > self.p2t_budget_slots:
+            raise ValueError("p2t_gpu_slots must be ≤ p2t_budget_slots (the GPU segment is part of the dynamic cache)")
         if self.backend == "torch":
             if self.device is None or not _DEVICE_SYNTAX.fullmatch(self.device):
                 raise ValueError("backend=torch requires device (cpu or cuda:N)")

@@ -90,6 +90,13 @@ def target_hardware(target: str) -> HardwareInfo:
     if target == "nvidia-32gb-8gb":
         return HardwareInfo(8_000_000_000, 8_000_000_000, 32_000_000_000, 0, False,
                             "design target NVIDIA RAM 32GB / VRAM 8GB (no hardware detected)", nvme_capacity_known=False)
+    if target == "nvidia-24gb-12gb":
+        # 12GB 構成（E-H8、親の決定 2026-11-19）。VRAM は 3060 の実測（nvidia-smi 12288 MiB = 12 GiB）。RAM は推奨 32GB・最低 24GB。
+        return HardwareInfo(12 * 2**30, 12 * 2**30, 24_000_000_000, 0, False,
+                            "design target NVIDIA RAM 24GB / VRAM 12GiB (RTX 3060 12288 MiB measured; no hardware detected)", nvme_capacity_known=False)
+    if target == "nvidia-32gb-12gb":
+        return HardwareInfo(12 * 2**30, 12 * 2**30, 32_000_000_000, 0, False,
+                            "design target NVIDIA RAM 32GB / VRAM 12GiB (RTX 3060 12288 MiB measured; no hardware detected)", nvme_capacity_known=False)
     if target == "apple-32gb":
         # M6 32GiB の実機の値（2026-11-12 担当者の mx.device_info: memory_size 34,359,738,368・recommended 26,800,603,136、
         # wired_limit_mb 0）。搭載量は GiB で数える（旧値 32e9 bytes は保守的すぎ、実機と合わない）。
