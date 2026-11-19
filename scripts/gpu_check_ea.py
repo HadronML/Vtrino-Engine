@@ -1178,15 +1178,36 @@ def _layer_metrics(ref_out: Tensor, dev_out: Tensor, ref_lg: Tensor, dev_lg: Ten
     }
 
 
+def _route_metrics(ref_out: Tensor, dev_out: Tensor, ref_ids: list[frozenset[int]] | None,
+                   dev_ids: list[frozenset[int]] | None) -> dict[str, Any]:
+    """実際に使った routing（mask・動的 cache の保持の後の expert ID の集合）の比較（E-H9 で追加した診断）。
+
+    mask 前の top-10 が同じでも、P2T の許可集合・動的 cache の保持（読めない lane を落とす）が両側で違えば、その行は別の
+    expert で計算される（離散の差。数値の許容とは別）。route_changed_rows はその行数、rel_out_same_route は使った routing が
+    同じ行だけの出力の相対 L2。記録が無い（routing を通らない）時は None。
+    """
+    if ref_ids is None or dev_ids is None or len(ref_ids) != len(dev_ids) or len(ref_ids) != len(ref_out):
+        return {"route_changed_rows": None, "rel_out_same_route": None}
+    same = torch.tensor([a == b for a, b in zip(ref_ids, dev_ids, strict=True)], dtype=torch.bool)
+    a, b = ref_out.double()[same], dev_out.double()[same]
+    rel = float(torch.linalg.vector_norm(a - b) / torch.linalg.vector_norm(a).clamp_min(1e-30)) if bool(same.any()) else None
+    return {"route_changed_rows": int((~same).sum()), "rel_out_same_route": rel}
+
+
 def stage_tf_parity_real(device: str) -> None:
-    """実寸法の配布で、層ごとの teacher-forced parity（E-H8b の受入れ基準 a・b）。
+    """実寸法の配布で、層ごとの teacher-forced parity（E-H8b の受入れ基準 a'・b）。
 
     reference（CPU）の各層の入力（残差の stream）を、device の同じ層へ強制して入れ、層の出力と router logits を比べる。
-    前の層の差は持ち込まない（各層が reference と同じ入力で計算される）。対象は prefill（prompt "hi" の全 token、1 forward）。
-    decode の検証 block（forward_verify → _verify_layer）は対象外（out の decode_covered に明記）。
-    判定: 入替わらない行の出力の相対 L2 の最大 ≤ 1e-2（a）、入替わり行は全て 10 位と 11 位の余裕 ≤ 2δ（b）。
-    参考: reference と device の 1 token（強制なしの生成の token は、device の強制版の token と並べて出す）。
-    配布は EA_REAL_ROOT（manifest SHA は `<root>.sha256`）。大きい tensor は host の RAM に置き、JSON だけを出す。
+    前の層の差は持ち込まない（各層が reference と同じ入力で計算される）。既定の対象は prefill（prompt "hi" の全 token、1 forward）。
+    E-H9 の追加（既定は従来どおり 0・空）:
+    - EA_TFP_DECODE=N: generate の decode N token も比べる（decode は検証 block B=1 の経路 `_verify_layer`）。device の token は
+      reference の token に強制する（Engine.chooser。PLE の N-gram の履歴を両側で同じにする）。
+    - EA_TFP_VERIFY="4,8": generate の後に、同じ token 列の検証 block（forward_verify、B 個）を両側で流して比べる（各 block の後は
+      block を捨てて snapshot へ戻す）。block の token は (最後の生成 token, 1000, 2000, …)。
+    - EA_TFP_PREFILL2=N: generate の後に、続きの prefill（N token、0 でない状態からの chunk の経路）を両側で流して比べる（後で戻す）。
+    判定: 入替わらない行の出力の相対 L2 の最大 ≤ 3e-2 かつ router logits の相対 L2 ≤ 5e-3（a'）、入替わり行は全て 10 位と 11 位の
+    余裕 ≤ 2δ（b）。prefill・decode・verify の別の最悪値も出す。
+    配布は EA_REAL_ROOT（manifest SHA は `<root>.sha256`）。device の経路は EA_GDN・EA_HC・EA_GRAPH（`_h9_options`）。
     """
     if not device.startswith("cuda"):
         raise SystemExit("BLOCK tf_parity_real needs a cuda device")
@@ -1196,67 +1217,162 @@ def stage_tf_parity_real(device: str) -> None:
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
     from vtrino_engine.engine import Engine, EngineConfig
     from vtrino_engine.model import executor as ex_mod
+    from vtrino_engine.routed import dynamic_runtime as dyn_mod
 
     root, sha = _real_root()
+    n_decode = int(os.environ.get("EA_TFP_DECODE", "0"))
+    blocks = [int(v) for v in os.environ.get("EA_TFP_VERIFY", "").split(",") if v.strip()]
+    prefill2 = int(os.environ.get("EA_TFP_PREFILL2", "0"))
+    if n_decode < 0 or any(not 1 <= b <= 8 for b in blocks) or prefill2 < 0:
+        raise SystemExit("BLOCK EA_TFP_DECODE/EA_TFP_PREFILL2 must be ≥ 0 and EA_TFP_VERIFY blocks must be 1..8")
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
     msgs = [{"role": "user", "content": "hi"}]
-    config = EngineConfig(speculative=None, p2t_budget_slots=480)
+    config = EngineConfig(speculative=None, p2t_budget_slots=480, max_verify_block=max([1, *blocks]))
     orig_layer = ex_mod.Executor._layer
+    orig_verify_layer = ex_mod.Executor._verify_layer
     orig_observe = engine_mod._Observed.observe
+    orig_route_layer = dyn_mod.DynamicRouting.route_layer
+    orig_route_block = dyn_mod.DynamicRouting.route_block_layer
+    ref_route: dict[tuple[int, int], list[frozenset[int]]] = {}
+    dev_route: dict[tuple[int, int], list[frozenset[int]]] = {}
     ref_in: dict[tuple[int, int], Tensor] = {}
     ref_out: dict[tuple[int, int], Tensor] = {}
     ref_lg: dict[tuple[int, int], Tensor] = {}
     dev_out: dict[tuple[int, int], Tensor] = {}
     dev_lg: dict[tuple[int, int], Tensor] = {}
-    state: dict[str, Any] = {"mode": "ref", "fwd": -1}
+    kinds: dict[int, str] = {}
+    state: dict[str, Any] = {"mode": "ref", "fwd": -1, "kind": "prefill"}
 
-    def layer_hook(self: Any, layer: int, h: Any, tokens: Any, positions: Any) -> Any:
+    def run_layer(orig: Any, self: Any, layer: int, h: Any, tokens: Any, positions: Any) -> Any:
         """層の入口で、reference の入力を記録する（ref）か、その入力を強制する（dev）。出力も記録する（値は変えない）。"""
         if layer == 0:
             state["fwd"] += 1
+            kinds[state["fwd"]] = state["kind"]
         key = (state["fwd"], layer)
         if state["mode"] == "ref":
             ref_in[key] = h.detach().clone().cpu()
         else:
             h = ref_in[key].to(h.device)  # 強制: 層の入力を reference の同じ層の入力にする
-        out = orig_layer(self, layer, h, tokens, positions)
-        (ref_out if state["mode"] == "ref" else dev_out)[key] = out.detach().clone().cpu()
-        return out
+        res = orig(self, layer, h, tokens, positions)
+        (ref_out if state["mode"] == "ref" else dev_out)[key] = res.detach().clone().cpu()
+        return res
+
+    def layer_hook(self: Any, layer: int, h: Any, tokens: Any, positions: Any) -> Any:
+        """prefill の層（`_layer`）。"""
+        return run_layer(orig_layer, self, layer, h, tokens, positions)
+
+    def verify_layer_hook(self: Any, layer: int, h: Any, tokens: Any, positions: Any) -> Any:
+        """decode（B=1 の検証 block）と検証 block の層（`_verify_layer`）。"""
+        if state["kind"] == "prefill":
+            state["kind"] = "decode"
+        return run_layer(orig_verify_layer, self, layer, h, tokens, positions)
+
+    def record_logits(layer: int, logits: Any) -> None:
+        """mask 前の router logits を記録する（値は変えない）。"""
+        key = (state["fwd"], layer)
+        (ref_lg if state["mode"] == "ref" else dev_lg)[key] = logits.detach().float().cpu()
 
     def observe_hook(self: Any, layer: int, logits: Any) -> None:
         """mask 前の router logits を記録してから元の observe へ渡す（値は変えない）。"""
-        key = (state["fwd"], layer)
-        (ref_lg if state["mode"] == "ref" else dev_lg)[key] = logits.detach().float().cpu()
+        record_logits(layer, logits)
         orig_observe(self, layer, logits)
 
+    def record_route(layer: int, ids: Any) -> None:
+        """実際に routed_moe へ渡した expert ID（mask・動的 cache の保持の後）を記録する（値は変えない）。"""
+        key = (state["fwd"], layer)
+        rows = ids.detach().to("cpu").reshape(len(ids), -1).tolist() if hasattr(ids, "detach") else [list(r) for r in ids]
+        (ref_route if state["mode"] == "ref" else dev_route)[key] = [frozenset(int(e) for e in r if int(e) >= 0) for r in rows]
+
+    def route_layer_hook(self: Any, layer: int, logits: Any, phase: Any) -> Any:
+        """prefill・decode の routing（`DynamicRouting.route_layer`）の結果を記録する。"""
+        route = orig_route_layer(self, layer, logits, phase)
+        record_route(layer, route.ids)
+        return route
+
+    def route_block_hook(self: Any, layer: int, inputs: Any) -> Any:
+        """検証 block の routing（`DynamicRouting.route_block_layer`）の結果を記録する。"""
+        route = orig_route_block(self, layer, inputs)
+        record_route(layer, route.ids)
+        return route
+
+    def run_blocks(eng: Any, last_token: int) -> None:
+        """generate の後の検証 block（forward_verify）と続きの prefill を流し、捨てて snapshot へ戻す。"""
+        conv = eng._conversation
+        if conv is None:
+            raise SystemExit("BLOCK tf_parity_real: no conversation executor after generate")
+        ex = conv.executor
+        ex.observer = record_logits  # 終わった request の flow ではなく、記録だけを行う観測に替える
+        snap = ex.snapshot()
+        for b in blocks:
+            state["kind"] = f"verify{b}"
+            ex.forward_verify((last_token, *range(1000, 1000 * b, 1000)))
+            ex.commit_verify(0)  # block を捨てる（cache は変えない）
+            ex.restore(snap)
+        if prefill2:
+            state["kind"] = f"prefill2_{prefill2}"
+            ex.forward((last_token, *range(2000, 2000 + prefill2 - 1)), phase="prefill", last_only=True)
+            ex.restore(snap)
+
     ex_mod.Executor._layer = layer_hook  # type: ignore[method-assign]
+    ex_mod.Executor._verify_layer = verify_layer_hook  # type: ignore[method-assign]
     engine_mod._Observed.observe = observe_hook  # type: ignore[method-assign]
+    dyn_mod.DynamicRouting.route_layer = route_layer_hook  # type: ignore[method-assign]
+    dyn_mod.DynamicRouting.route_block_layer = route_block_hook  # type: ignore[method-assign]
     try:
         ref = Engine.from_distribution(root, manifest_sha256=sha, config=config, procedural_routed=True)
-        ref_tok = list(ref.generate(msgs, sampling=greedy, max_tokens=1, stop=(), request_id="tf-ref").generated)
+        ref_tok = list(ref.generate(msgs, sampling=greedy, max_tokens=1 + n_decode, stop=(), request_id="tf-ref").generated)
+        if blocks or prefill2:
+            run_blocks(ref, ref_tok[-1])
         del ref
         gc.collect()
-        state.update(mode="dev", fwd=-1)
-        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+        state.update(mode="dev", fwd=-1, kind="prefill")
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_h9_backend_kwargs())
         dev = Engine.from_distribution(root, manifest_sha256=sha, config=config, backend=backend, procedural_routed=True)
-        dev_tok = list(dev.generate(msgs, sampling=greedy, max_tokens=1, stop=(), request_id="tf-dev").generated)
+        if n_decode:
+            dev.chooser = lambda step, _history: ref_tok[step]  # token を reference に強制（PLE の履歴を揃える）
+        dev_tok = list(dev.generate(msgs, sampling=greedy, max_tokens=1 + n_decode, stop=(), request_id="tf-dev").generated)
+        if blocks or prefill2:
+            run_blocks(dev, ref_tok[-1])
     finally:
         ex_mod.Executor._layer = orig_layer  # type: ignore[method-assign]
+        ex_mod.Executor._verify_layer = orig_verify_layer  # type: ignore[method-assign]
         engine_mod._Observed.observe = orig_observe  # type: ignore[method-assign]
+        dyn_mod.DynamicRouting.route_layer = orig_route_layer  # type: ignore[method-assign]
+        dyn_mod.DynamicRouting.route_block_layer = orig_route_block  # type: ignore[method-assign]
     if sorted(ref_out) != sorted(dev_out) or sorted(ref_lg) != sorted(dev_lg):
         raise SystemExit("BLOCK reference and device recorded different (forward, layer) keys")
-    rows = [{"forward": f, "layer": layer, **_layer_metrics(ref_out[(f, layer)], dev_out[(f, layer)],
-                                                             ref_lg[(f, layer)], dev_lg[(f, layer)])}
+    rows = [{"forward": f, "kind": kinds[f], "layer": layer, **_layer_metrics(ref_out[(f, layer)], dev_out[(f, layer)],
+                                                                           ref_lg[(f, layer)], dev_lg[(f, layer)]),
+             **_route_metrics(ref_out[(f, layer)], dev_out[(f, layer)], ref_route.get((f, layer)), dev_route.get((f, layer)))}
             for f, layer in sorted(ref_out)]
     worst_out = max(float(r["rel_out_unchanged"] or 0.0) for r in rows)
     worst_logit = max(float(r["rel_logits"]) for r in rows)
     violations = sum(int(r["two_delta_violations"]) for r in rows)
+    by_kind: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        k = str(r["kind"])
+        cur = by_kind.setdefault(k, {"forwards": set(), "worst_rel_out_unchanged": 0.0, "worst_rel_logits": 0.0,
+                                     "two_delta_violations": 0, "changed_rows": 0, "route_changed_rows": 0,
+                                     "worst_rel_out_same_route": 0.0})
+        cur["forwards"].add(r["forward"])
+        cur["worst_rel_out_unchanged"] = max(cur["worst_rel_out_unchanged"], float(r["rel_out_unchanged"] or 0.0))
+        cur["worst_rel_logits"] = max(cur["worst_rel_logits"], float(r["rel_logits"]))
+        cur["two_delta_violations"] += int(r["two_delta_violations"])
+        cur["changed_rows"] += int(r["changed_rows"])
+        cur["route_changed_rows"] += int(r["route_changed_rows"] or 0)
+        cur["worst_rel_out_same_route"] = max(cur["worst_rel_out_same_route"], float(r["rel_out_same_route"] or 0.0))
+    for cur in by_kind.values():
+        cur["forwards"] = sorted(cur["forwards"])
+    route_recorded = all(r["route_changed_rows"] is not None for r in rows)
     out(
-        "tf_parity_real", device=device, distribution=str(root), layers=len(rows),
+        "tf_parity_real", device=device, distribution=str(root), options=_h9_options(), layers=len(rows),
         tokens_reference_free=ref_tok, tokens_device_teacher_forced=dev_tok,
         worst_rel_out_unchanged=worst_out, worst_rel_logits=worst_logit, two_delta_violations=violations,
         verdict_a_prime_out_le_3e2=worst_out <= 3e-2, verdict_a_prime_logits_le_5e3=worst_logit <= 5e-3,
-        verdict_b_two_delta=violations == 0, decode_covered=False, rows=rows,
+        verdict_b_two_delta=violations == 0, decode_covered=n_decode > 0, verify_blocks=blocks, prefill2=prefill2,
+        route_recorded=route_recorded, route_changed_rows=sum(int(r["route_changed_rows"] or 0) for r in rows),
+        worst_rel_out_same_route=max(float(r["rel_out_same_route"] or 0.0) for r in rows), by_kind=by_kind,
+        rows=rows,
     )
 
 
@@ -1560,7 +1676,7 @@ def _real_engine(device: str, *, fused: bool, budget: int = 480, reserve: int | 
     from vtrino_engine.engine import Engine, EngineConfig
 
     root, sha = _real_root()
-    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), fused_routed=fused)
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), fused_routed=fused, **_h9_backend_kwargs())
     kw: dict[str, Any] = {"speculative": None, "p2t_budget_slots": budget}
     if reserve is not None:
         kw["reserve_slots"] = reserve
@@ -1574,6 +1690,40 @@ def _env_flag(name: str, default: str) -> bool:
     if raw not in ("0", "1"):
         raise SystemExit(f"BLOCK {name} must be 0 or 1: {raw!r}")
     return raw == "1"
+
+
+def _h9_options() -> dict[str, Any]:
+    """E-H9 の経路の選択（環境変数）。EA_GDN（reference/fla）、EA_HC（torch/triton）、EA_GRAPH（0/1）。既定は全て従来の経路。"""
+    gdn = os.environ.get("EA_GDN", "reference")
+    hc = os.environ.get("EA_HC", "torch")
+    if gdn not in ("reference", "fla") or hc not in ("torch", "triton"):
+        raise SystemExit(f"BLOCK EA_GDN must be reference|fla and EA_HC must be torch|triton: {gdn!r} {hc!r}")
+    return {"gdn_kernel": gdn, "hc_kernel": hc, "cuda_graphs": _env_flag("EA_GRAPH", "0")}
+
+
+def _h9_backend_kwargs() -> dict[str, Any]:
+    """TorchDeviceBackend へ渡す E-H9 の引数（既定の経路なら空。既定の引数を持たない版の backend とも動く）。"""
+    opts = _h9_options()
+    if opts == {"gdn_kernel": "reference", "hc_kernel": "torch", "cuda_graphs": False}:
+        return {}
+    return opts
+
+
+_LAUNCH_NAMES = ("cudaLaunchKernel", "cuLaunchKernel", "cuLaunchKernelEx", "cudaLaunchKernelExC", "cudaGraphLaunch",
+                 "cudaMemcpyAsync", "cudaMemsetAsync")
+
+
+def _launch_counts(ka: Any) -> dict[str, int]:
+    """profile の key_averages から、起動の API の呼出し回数を名前ごとに数える（kernel・graph・memcpy・memset）。
+
+    kernel_total は kernel の起動（runtime と driver の API の和。Triton は driver の cuLaunchKernel 系を使う）。
+    """
+    counts = {name: 0 for name in _LAUNCH_NAMES}
+    for r in ka:
+        if r.key in counts:
+            counts[r.key] += int(r.count)
+    counts["kernel_total"] = sum(counts[n] for n in ("cudaLaunchKernel", "cuLaunchKernel", "cuLaunchKernelEx", "cudaLaunchKernelExC"))
+    return counts
 
 
 def stage_decode_steady(device: str) -> None:
@@ -1676,6 +1826,7 @@ def stage_decode_steady(device: str) -> None:
                 "self_device_ms": round(float(getattr(r, "self_device_time_total", 0.0)) / 1e3, 3)} for r in by_dev]
     out(
         "decode_steady", device=device, fused_routed=fused, budget=480, engine_create_s=round(created, 2),
+        options=_h9_options(), launches=_launch_counts(ka),
         generate_s=round(gen_s, 2), prefill_s=round(float(box.get("prefill_s", 0.0)), 2), tokens=list(result.generated),
         steps=rows, steady_steps=[2, steps + 1], steady_period_minus_gen_s_sorted=per,
         steady_period_median_s=per[len(per) // 2], steady_forward_median_s=round(fwd[len(fwd) // 2], 4),
@@ -1779,7 +1930,7 @@ def stage_verify_block(device: str) -> None:
     slots_mod.DeviceSlotMirror._place = place  # type: ignore[method-assign]
     try:
         backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), fused_routed=fused,
-                                     stage_factory=_alias_stage_factory(device, rows, boxes))
+                                     stage_factory=_alias_stage_factory(device, rows, boxes), **_h9_backend_kwargs())
         config = EngineConfig(speculative=None, p2t_budget_slots=48 * dmax, max_verify_block=8)
         t0 = time.perf_counter()
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=config, backend=backend, procedural_routed=True)
@@ -1861,7 +2012,7 @@ def stage_verify_block(device: str) -> None:
         ex.restore(snap)
     finally:
         slots_mod.DeviceSlotMirror._place = orig_place  # type: ignore[method-assign]
-    out("verify_block", device=device, fused_routed=fused, budget=48 * dmax, alias_rows=rows, reps=reps,
+    out("verify_block", device=device, fused_routed=fused, options=_h9_options(), budget=48 * dmax, alias_rows=rows, reps=reps,
         engine_create_s=round(created, 2), generate_s=round(gen_s, 2), fill_loaded=loaded, fill_s=round(fill_s, 2),
         tokens=list(res.generated), table=table,
         note="device slot は expert ID % 128 の実 row へ別名（計測専用、値は無意味）。全 hit・読込み 0。1 step = forward_verify＋logits の host 取出し＋commit。")

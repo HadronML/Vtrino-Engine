@@ -11,8 +11,9 @@
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -33,6 +34,7 @@ from vtrino_engine.backends.torch_device.fused_routed_triton import fused_routed
 from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
 from vtrino_engine.backends.torch_device.hybrid import Route as RouteKind
+from vtrino_engine.backends.torch_device.op_graphs import OpGraphs
 from vtrino_engine.backends.torch_device.routed_fused import Layout, layout_from_pieces, plan_routed
 from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic import SourceDynamicResident
@@ -66,6 +68,15 @@ class RoutedResult:
     route: RouteKind
 
 
+@dataclass
+class _GDNBuffers:
+    """graph の GDN の層ごとの常駐状態（conv context BF16・再帰 FP32）と、今それを値として持つ state（弱参照）。"""
+
+    ctx: Tensor
+    recur: Tensor
+    holder: Any = field(default=None)
+
+
 def expert_tiles(experts: list[int], *, tile: int) -> list[list[int]]:
     """expert ID を昇順に並べ、tile 個ずつに分ける（決定的）。空・tile<1 は BLOCK する。"""
     if type(tile) is not int or tile < 1:
@@ -82,12 +93,16 @@ class TorchDeviceBackend(ReferenceBackend):
     """指定 device 上で `ReferenceBackend` の全操作を実行する。routed MoE は hybrid（経路を記録する）。"""
 
     def __init__(self, device: str = "cpu", *, policy: HybridPolicy | None = None, device_slots: bool | None = None,
-                 stage_factory: Any = None, fused_routed: bool | None = None, dense_prec: int = 1) -> None:
+                 stage_factory: Any = None, fused_routed: bool | None = None, dense_prec: int = 1,
+                 gdn_kernel: str = "reference", hc_kernel: str = "torch", cuda_graphs: bool = False) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         device_slots は動的 cache の device slot（読込みを device へ発行する鏡）の on/off。None は既定（CUDA の時だけ on）。
         stage_factory は検査用の注入口（偽 lane）。None なら `open_device_slots`（実 lane）を使う。
         fused_routed は device 経路の融合 kernel（E-H4）の on/off。None は既定（off）。CUDA 以外での on は BLOCK する。
+        gdn_kernel（E-H9）: "reference"（既定、参照の式の torch 演算）か "fla"（FLA 0.5.2。CUDA のみ。`gdn_fla` hook に登録）。
+        hc_kernel（E-H9）: "torch"（既定、E-H8c の W8A16 の torch 経路）か "triton"（HC の mix・combine の融合。CUDA のみ）。
+        cuda_graphs（E-H9）: decode・検証 block（token 数 ≤ 8）の演算を CUDA graph で再生する（CUDA のみ。既定 off）。
         """
         spec = parse_device(device)
         super().__init__(spec.torch_device)
@@ -96,6 +111,17 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError("BLOCK fused_routed must be a bool or None")
         if dense_prec not in (0, 1) or type(dense_prec) is not int:
             raise BlockError("BLOCK dense_prec must be 0 (ieee, default) or 1 (tf32)")
+        if gdn_kernel not in ("reference", "fla"):
+            raise BlockError(f"BLOCK gdn_kernel must be 'reference' or 'fla': {gdn_kernel!r}")
+        if hc_kernel not in ("torch", "triton"):
+            raise BlockError(f"BLOCK hc_kernel must be 'torch' or 'triton': {hc_kernel!r}")
+        if type(cuda_graphs) is not bool:
+            raise BlockError("BLOCK cuda_graphs must be a bool")
+        if spec.kind != "cuda" and (gdn_kernel != "reference" or hc_kernel != "torch" or cuda_graphs):
+            raise BlockError("BLOCK the FLA GDN, the fused HC and CUDA graphs require a CUDA device (the CPU path is the reference)")
+        self.gdn_kernel = gdn_kernel
+        self.hc_kernel = hc_kernel
+        self.cuda_graphs = cuda_graphs
         self.dense_prec = dense_prec  # dense の tl.dot の精度（既定 1: tf32、E-H8 の親の決定。0 は ieee の比較用）
         if fused_routed and spec.kind != "cuda":
             raise BlockError("BLOCK fused routed kernel requires a CUDA device (the CPU path is the reference)")
@@ -118,7 +144,14 @@ class TorchDeviceBackend(ReferenceBackend):
         self._layout: Layout | None = None  # 融合 kernel の expert の layout（初回の融合呼出しで 1 回作る）
         self._pinned_rows: Tensor | None = None  # host 行の pinned 常駐 buffer（同じ stream の copy は順に完了する前提で再利用する）
         self._host_checked: dict[int, Tensor] = {}  # 配置時に有限検査済みの host 常駐の表（id → 表。参照を持つので id は再利用されない）
+        self._weights_checked: dict[int, Tensor] = {}  # 有限検査を積んだ device の重み（E-H9 の融合 HC。id → 重み）
         self._guard: FiniteGuard | None = FiniteGuard() if spec.kind == "cuda" else None  # device 経路の有限検査（遅延）
+        # E-H9: FLA の GDN の口（gdn_kernel="fla"）、演算ごとの CUDA graph（cuda_graphs）、graph の GDN の状態 buffer（層ごと）
+        self._gdn_kernels: Any = None
+        self._graphs: OpGraphs | None = OpGraphs(self.device, self._guard) if cuda_graphs else None
+        self._gdn_bufs: dict[int, _GDNBuffers] = {}
+        if gdn_kernel == "fla":
+            self._register_fla_gdn()
         if spec.kind == "cuda":
             # FP32 積和の定義を保つ（TF32 は仮数を削るため参照と違う数値になる）。
             torch.backends.cuda.matmul.allow_tf32 = False
@@ -144,7 +177,16 @@ class TorchDeviceBackend(ReferenceBackend):
         """dense 線形。CUDA で読込み時に検査済みの FP8 重みは W8A16 kernel、それ以外は参照（super）を使う。
 
         CPU は従来どおり参照（bit 一致を保つ）。登録済みの Marlin hook があれば最優先で使う。
+        cuda_graphs（E-H9）は router の gate（`mlp.gate.weight`、層ごとに 1 回）だけを単独の graph で再生する（他の線形は、
+        graph に入れる演算（GDN・shared expert）の中で一緒に記録されるか、QSA の経路で eager）。
         """
+        if self._graphs is not None and name.endswith("mlp.gate.weight") and isinstance(x, Tensor):
+            gate: Tensor = self._graphs.run(("gate", name), lambda a: self._linear_eager(a, weights, name), (x,))
+            return gate
+        return self._linear_eager(x, weights, name)
+
+    def _linear_eager(self, x: TensorHandle, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
+        """linear の本体（graph の外の 1 回の計算）。"""
         if self.hooks.resolve("linear_fp8_marlin") == "registered":
             out: Tensor = self.hooks.call("linear_fp8_marlin", x, weights, name)
             return out
@@ -185,7 +227,19 @@ class TorchDeviceBackend(ReferenceBackend):
         射影は `_hc_dense_f32`（FP8 は読込み時に検査済みの W8A16 kernel）。参照は呼出しごとに dense_matrix で FP8 を
         FP32 へ展開し BF16 厳密性を検査・同期していた（実寸法の decode で 1 回 4 ms、E-H8c の実測）。
         有限検査は `_finite`（CUDA は forward 末の 1 回、CPU は即時）。
+        hc_kernel="triton"（E-H9）は融合 kernel（`_hc_mix_fused`）を使う。cuda_graphs（E-H9）は呼出し点（prefix）ごとの graph で再生する。
         """
+        if self._graphs is not None and isinstance(x, Tensor):
+            out: tuple[Tensor, Tensor | None] = self._graphs.run(
+                ("hc_mix", prefix, final), lambda s: self._hc_mix_eager(s, weights, cfg, prefix, final=final), (x,))
+            return out
+        return self._hc_mix_eager(x, weights, cfg, prefix, final=final)
+
+    def _hc_mix_eager(self, x: TensorHandle, weights: Mapping[str, TensorHandle], cfg: Geometry, prefix: str,
+                      *, final: bool) -> tuple[Tensor, Tensor | None]:
+        """hc_mix の本体（graph の外の 1 回の計算。融合か torch 経路）。"""
+        if self.hc_kernel == "triton":
+            return self._hc_mix_fused(x, weights, cfg, prefix, final=final)
         s = self._finite(x, "hc_mix")
         width = cfg.streams * cfg.hidden
         if s.dtype != BF or s.ndim != 2 or s.shape[1] != width:
@@ -201,6 +255,148 @@ class TorchDeviceBackend(ReferenceBackend):
             return mixed, None
         logits = bf(self._hc_dense_f32(normed, weights, prefix + "inject") / cfg.streams)
         return mixed, bf(2.0 * torch.sigmoid(logits.float()))
+
+    def _weight_once(self, w: TensorHandle, name: str) -> Tensor:
+        """重み（不変）の有限検査を初回の 1 回だけ積む（E-H9。毎回の呼出しで重み全体を走査しない）。"""
+        t = check_handle(w, name, self.device)
+        if self._weights_checked.get(id(t)) is not t:
+            self._weights_checked[id(t)] = t
+            return self._finite(t, name)
+        return t
+
+    def _hc_mix_fused(self, x: TensorHandle, weights: Mapping[str, TensorHandle], cfg: Geometry, prefix: str,
+                      *, final: bool) -> tuple[Tensor, Tensor | None]:
+        """HC の mix の融合（E-H9、`hc_triton`）。式・丸めの位置は参照 `hc_mix` と同じ（down・up は E-H8c と同じ W8A16）。
+
+        起動は 5 回（norm と BF16 inject・down・silu・up・mix の出力）。inject が FP8 の時だけ inject を W8A16 で別に計算する。
+        入力の有限検査は kernel の中（`check_flags`）、重みは初回の 1 回。
+        """
+        from vtrino_engine.backends.torch_device import hc_triton
+
+        if self._guard is None:
+            raise BlockError("BLOCK the fused HC kernel runs on CUDA only")
+        s = check_handle(x, "hc_mix", self.device)
+        if s.dtype != BF or s.ndim != 2 or s.shape[1] != cfg.streams * cfg.hidden:
+            raise ValueError("hc_mix input must be BF16[N,C*H]")
+        norm_w = self._weight_once(weights[prefix + "norm"], prefix + "norm")
+        inj_name = prefix + "inject"
+        inj_bf16: Tensor | None = None
+        if not final:
+            w = weights[inj_name]
+            if isinstance(w, Tensor) and w.dtype == BF and inj_name + ".scale" not in weights:
+                inj_bf16 = self._weight_once(w, inj_name)
+        normed, injection, flags = hc_triton.norm_inject(s, norm_w, inj_bf16, hidden=cfg.hidden, streams=cfg.streams, eps=cfg.eps)
+        self._guard.check_flags(flags, "hc_mix")
+        s1 = hc_triton.silu_lowrank(self._hc_dense_f32(normed, weights, prefix + "down"), streams=cfg.streams)
+        mixed = hc_triton.mix_out(self._hc_dense_f32(s1, weights, prefix + "up"), normed, hidden=cfg.hidden, streams=cfg.streams)
+        if final:
+            return mixed, None
+        if injection is None:
+            logits = bf(self._hc_dense_f32(normed, weights, inj_name) / cfg.streams)
+            injection = bf(2.0 * torch.sigmoid(logits.float()))
+        return mixed, injection
+
+    def hc_combine(self, stream: TensorHandle, sub: TensorHandle, injection: TensorHandle | None, cfg: Geometry) -> Tensor:
+        """stream + sub ⊗ injection。hc_kernel="triton"（E-H9）は 1 回の融合 kernel（式・丸めは参照と同じ）、それ以外は参照。"""
+        if self.hc_kernel != "triton":
+            return super().hc_combine(stream, sub, injection, cfg)
+        from vtrino_engine.backends.torch_device import hc_triton
+
+        if self._guard is None:
+            raise BlockError("BLOCK the fused HC kernel runs on CUDA only")
+        s, y = check_handle(stream, "stream", self.device), check_handle(sub, "sub", self.device)
+        inj = None if injection is None else check_handle(injection, "injection", self.device)
+        out, flags = hc_triton.combine(s, y, inj, hidden=cfg.hidden, streams=cfg.streams)
+        self._guard.check_flags(flags, "hc_combine")
+        return out
+
+    def _register_fla_gdn(self) -> None:
+        """FLA の GDN を `gdn_fla` hook に登録する（E-H9）。FLA の読込み・検査は生成時に 1 回（失敗は BLOCK、参照へ戻さない）。"""
+        from vtrino_engine.backends.torch_device import gdn_fla
+
+        self._gdn_kernels = gdn_fla.FLAKernels(gdn_fla.load_runtime(), eps=1e-6)
+        self.hooks.register("gdn_fla", self._gdn_fla)
+
+    def _gdn_fla(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int, cfg: Geometry) -> Tensor:
+        """FLA の GDN（E-H9）。cuda_graphs で token 数が上限以下なら層ごとの graph（状態は層ごとの常駐 buffer）、それ以外は eager。"""
+        from vtrino_engine.backends.torch_device import gdn_fla
+
+        kernels = self._gdn_kernels
+        if kernels is None:
+            raise BlockError("BLOCK the FLA GDN kernels are not bound")
+        if cfg.eps != kernels.eps:
+            raise BlockError(f"BLOCK the FLA binding uses eps {kernels.eps}: {cfg.eps}")
+        graphs = self._graphs
+        if graphs is None or not isinstance(x, Tensor) or len(x) > graphs.max_tokens:
+            return gdn_fla.gdn_forward(self, kernels, x, weights, state, layer, cfg)
+        return self._gdn_graphed(graphs, kernels, x, weights, state, layer, cfg)
+
+    def _gdn_graphed(self, graphs: OpGraphs, kernels: Any, x: Tensor, weights: Mapping[str, TensorHandle], state: StateHandle,
+                     layer: int, cfg: Geometry) -> Tensor:
+        """GDN の graph の経路（E-H9）。conv context と再帰状態は層ごとの常駐 buffer に置き、graph の中で上書きする。
+
+        - state（RefState）の値が buffer でなければ（初回・snapshot の restore 後・別の会話）、buffer へ写してから再生する。
+        - buffer を別の state が持っていた時は、先にその state の値を buffer の写しへ替える（同じ buffer を 2 つの state で共有しない）。
+        - 再生の後は state の値を buffer にする（snapshot は値を複製するので、buffer の上書きは snapshot に及ばない）。
+        式は eager の `gdn_fla.gdn_core` と同じ（graph はその計算を記録したもの）。
+        """
+        from vtrino_engine.backends.torch_device import gdn_fla
+
+        st = check_state(state)
+        ctx_key, s_key = f"gdn.{layer}.ctx", f"gdn.{layer}.S"
+        channels = 2 * cfg.key_heads * cfg.key_dim + cfg.value_heads * cfg.value_dim
+        shapes = {ctx_key: ((channels, cfg.conv_width - 1), BF), s_key: ((cfg.value_heads, cfg.key_dim, cfg.value_dim), torch.float32)}
+        bufs = self._gdn_bufs.get(layer)
+        if bufs is None:
+            bufs = _GDNBuffers(torch.zeros(shapes[ctx_key][0], dtype=BF, device=self.device),
+                               torch.zeros(shapes[s_key][0], dtype=torch.float32, device=self.device))
+            self._gdn_bufs[layer] = bufs
+        pairs = ((ctx_key, bufs.ctx), (s_key, bufs.recur))
+        holder = bufs.holder() if bufs.holder is not None else None
+        if holder is not None and holder is not st:
+            for key, buf in pairs:
+                if holder.data.get(key) is buf:
+                    holder.data[key] = buf.clone()  # 前の持ち主の値を写しへ（buffer は次の state が使う）
+        for key, buf in pairs:
+            cur = st.data.get(key)
+            if cur is None:
+                buf.zero_()  # 上流の数学的ゼロ初期状態
+            elif cur is not buf:
+                if not isinstance(cur, Tensor) or (tuple(cur.shape), cur.dtype) != shapes[key]:
+                    raise ValueError(f"{key}: state shape/dtype mismatch")
+                buf.copy_(check_handle(cur, key, self.device))
+
+        def body(a: Tensor) -> Tensor:
+            a = self._finite(a, "gdn input")
+            self._finite(bufs.ctx, ctx_key)
+            self._finite(bufs.recur, s_key)
+            out, new_ctx, new_s = gdn_fla.gdn_core(self, kernels, a, weights, bufs.ctx, bufs.recur, layer, cfg)
+            bufs.ctx.copy_(new_ctx)
+            bufs.recur.copy_(new_s)
+            return out
+
+        kernels.check()  # binding の検査（graph の再生では FLA の Python 側を通らないため、ここで毎回）
+        result: Tensor = graphs.run(("gdn", layer), body, (x,))
+        st.data[ctx_key] = bufs.ctx
+        st.data[s_key] = bufs.recur
+        bufs.holder = weakref.ref(st)
+        return result
+
+    def shared_expert(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> Tensor:
+        """shared expert（参照と同じ式）。cuda_graphs（E-H9）は呼出し点（prefix）ごとの graph で再生する。"""
+        if self._graphs is not None and isinstance(x, Tensor):
+            out: Tensor = self._graphs.run(("shared", prefix), lambda a: super(TorchDeviceBackend, self).shared_expert(a, weights, prefix),
+                                           (x,))
+            return out
+        return super().shared_expert(x, weights, prefix)
+
+    def add(self, x: TensorHandle, y: TensorHandle) -> Tensor:
+        """同 shape BF16 の和（参照と同じ式）。cuda_graphs（E-H9）は token 数ごとの graph（出力は次の add の再生で上書きされる。
+        executor は add の出力を直後の hc_combine で使い終える）。"""
+        if self._graphs is not None and isinstance(x, Tensor) and isinstance(y, Tensor):
+            out: Tensor = self._graphs.run(("add",), lambda a, b: super(TorchDeviceBackend, self).add(a, b), (x, y))
+            return out
+        return super().add(x, y)
 
     def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
             cfg: Geometry) -> Tensor:

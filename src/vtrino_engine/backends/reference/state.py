@@ -39,29 +39,98 @@ class FiniteGuard:
     `flush`（forward の終わり）で 1 回だけ host へ読み、非有限が一つでもあれば BLOCK する。
     検査点の名前は積んだ順に保持し、BLOCK の本文に出す（どの検査点で非有限かを debug で特定する）。
     flush の後は状態を消す（次の forward へ持ち越さない）。
+
+    CUDA graph（E-H9）: capture 中（`begin_capture`〜`end_capture`）に積んだ検査は、graph の中で slot の印（device の bool の
+    常駐 buffer の 1 要素）へ OR する演算になる。再生のたびに `mark_slots` で印を読む予定を立て、flush で通常の検査と
+    一緒に 1 回で取り出し、印を 0 に戻す。slot の名前は capture の label と検査点の名前。
     """
+
+    SLOT_CAPACITY = 4096
 
     def __init__(self) -> None:
         """空の累積状態を作る。"""
         self._sites: list[str] = []
         self._bad: list[Tensor] = []
+        self._capture: list[tuple[Tensor, str]] | None = None
+        self._slot_buf: Tensor | None = None
+        self._slot_sites: list[str] = []
+        self._slots_dirty = False
 
     def check(self, value: Tensor, site: str) -> Tensor:
         """値を返す（同じ tensor）。浮動小数でなければ何もしない。非有限の判定だけを累積へ積む。"""
         if not value.is_floating_point():
             return value
         bad = (~torch.isfinite(value)).any()
+        if self._capture is not None:
+            self._capture.append((bad, site))
+            return value
         self._bad.append(bad)
         self._sites.append(site)
         return value
+
+    def check_flags(self, flags: Tensor, site: str) -> None:
+        """融合 kernel が書いた非有限の印（整数の配列、0 以外が非有限）を積む（E-H9）。値の走査は kernel の中で済んでいる。"""
+        bad = flags.any()
+        if self._capture is not None:
+            self._capture.append((bad, site))
+            return
+        self._bad.append(bad)
+        self._sites.append(site)
+
+    def slot_buffer(self, device: torch.device) -> Tensor:
+        """graph の印の常駐 buffer（capture の外で 1 回だけ確保する）。"""
+        if self._slot_buf is None:
+            self._slot_buf = torch.zeros(self.SLOT_CAPACITY, dtype=torch.bool, device=device)
+        return self._slot_buf
+
+    def begin_capture(self) -> None:
+        """capture を始める（以後の検査は slot へ回す）。入れ子は BLOCK。"""
+        if self._capture is not None:
+            raise BlockError("BLOCK nested finite-check capture")
+        self._capture = []
+
+    def abort_capture(self) -> None:
+        """capture の失敗時に、積みかけの検査を捨てる。"""
+        self._capture = None
+
+    def end_capture(self, label: str) -> int | None:
+        """capture 中に積んだ検査を 1 つの slot へ OR する演算を出して終える（graph の中で呼ぶ）。戻りは slot（検査が無ければ None）。"""
+        items, self._capture = self._capture, None
+        if items is None:
+            raise BlockError("BLOCK end_capture without begin_capture")
+        if not items:
+            return None
+        buf = self._slot_buf
+        if buf is None:
+            raise BlockError("BLOCK slot buffer must be allocated before capture")
+        slot = len(self._slot_sites)
+        if slot >= buf.numel():
+            raise BlockError("BLOCK too many graph finite-check slots")
+        self._slot_sites.append(f"{label}: {', '.join(dict.fromkeys(site for _, site in items))}")
+        buf.narrow(0, slot, 1).logical_or_(torch.stack([b for b, _ in items]).any().reshape(1))
+        return slot
+
+    def mark_slots(self) -> None:
+        """graph を再生した（次の flush で slot の印を読む）。"""
+        self._slots_dirty = True
 
     def flush(self) -> None:
         """積んだ検査を 1 回の取り出しで判定する。非有限なら BLOCK（検査点の名前を出す）。状態は消す。"""
         bad, sites = self._bad, self._sites
         self._bad, self._sites = [], []
-        if not bad:
+        dirty = self._slots_dirty and self._slot_buf is not None and bool(self._slot_sites)
+        self._slots_dirty = False
+        if not bad and not dirty:
             return
-        flags = torch.stack(bad).to("cpu").tolist()  # 1 回の取り出し（検査点ごとの同期を作らない）
+        parts = [torch.stack(bad).reshape(-1)] if bad else []
+        if dirty:
+            assert self._slot_buf is not None
+            parts.append(self._slot_buf[: len(self._slot_sites)])
+            sites = sites + self._slot_sites
+        flags = (parts[0] if len(parts) == 1 else torch.cat(parts)).to("cpu").tolist()  # 1 回の取り出し
+        if dirty:
+            assert self._slot_buf is not None
+            self._slot_buf.zero_()
         hits = [s for s, f in zip(sites, flags, strict=True) if f]
         if hits:
             raise BlockError(f"BLOCK non-finite value at {len(hits)} site(s): {', '.join(hits[:8])}")
