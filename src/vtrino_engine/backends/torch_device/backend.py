@@ -23,8 +23,8 @@ from vtrino_engine.backends.cpu.native import NativeMoE
 from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.reference.loader import expert_pieces
-from vtrino_engine.backends.reference.ops import BF, ReferenceBackend, bf, packed_linear
-from vtrino_engine.backends.reference.state import FiniteGuard, check_handle, check_tensor
+from vtrino_engine.backends.reference.ops import BF, ReferenceBackend, bf, dense_matrix, group_rms, matmul_rows, packed_linear
+from vtrino_engine.backends.reference.state import FiniteGuard, check_handle, check_state, check_tensor
 from vtrino_engine.backends.torch_device.cpu_route import cpu_routed_moe
 from vtrino_engine.backends.torch_device.device import parse_device
 from vtrino_engine.backends.torch_device.device_slots import DeviceSlotMirror, open_device_slots, resolve_device_slots
@@ -46,6 +46,16 @@ def _globals_of(row: Tensor, layout: Layout) -> Tensor:
     """expert の bytes 行から、gate・up・down の global（FP32[3]）を取り出す（bytes の整列しない位置は 4 byte ずつ読む）。"""
     parts = [row[p.glob:p.glob + 4].clone().view(torch.float32).reshape(()) for p in (layout.gate, layout.up, layout.down)]
     return torch.stack(parts)
+
+
+def _globals_of_rows(rows: Tensor, layout: Layout) -> Tensor:
+    """集めた expert の行（[D, bytes] の uint8）から global を一括で取り出す（FP32[D, 3]、`_globals_of` と bit 一致）。
+
+    expert ごとに読むと 1 expert あたり 4〜5 回の kernel の起動になる（D=75・48 層の検証 block で約 1.4 万回、E-H8c）。
+    ここは射影ごとに 4 byte の列を 1 回で写して FP32 として読む（3 射影で数回の起動）。
+    """
+    cols = [rows[:, p.glob:p.glob + 4].clone().view(torch.float32) for p in (layout.gate, layout.up, layout.down)]
+    return torch.cat(cols, dim=1)
 
 
 @dataclass(frozen=True)
@@ -107,6 +117,7 @@ class TorchDeviceBackend(ReferenceBackend):
         self._fp8: dict[str, FP8Weight] = {}  # 読込み時に検査済みの FP8 重み（CUDA の W8A16 kernel が使う）
         self._layout: Layout | None = None  # 融合 kernel の expert の layout（初回の融合呼出しで 1 回作る）
         self._pinned_rows: Tensor | None = None  # host 行の pinned 常駐 buffer（同じ stream の copy は順に完了する前提で再利用する）
+        self._host_checked: dict[int, Tensor] = {}  # 配置時に有限検査済みの host 常駐の表（id → 表。参照を持つので id は再利用されない）
         self._guard: FiniteGuard | None = FiniteGuard() if spec.kind == "cuda" else None  # device 経路の有限検査（遅延）
         if spec.kind == "cuda":
             # FP32 積和の定義を保つ（TF32 は仮数を削るため参照と違う数値になる）。
@@ -139,11 +150,57 @@ class TorchDeviceBackend(ReferenceBackend):
             return out
         prepared = self._fp8.get(name)
         if prepared is not None and self.device.type == "cuda":
-            a = check_tensor(x, "linear input", self.device)
+            a = self._finite(x, "linear input")  # CUDA は forward 末の 1 回（E-H8c: 呼出しごとの同期をやめる。H2c の linear と同じ規則）
             if a.dtype != BF or a.ndim != 2 or a.shape[1] != prepared.codes.shape[1]:
                 raise ValueError("linear input must be BF16[N,I] matching the weight")
             return linear_cuda(a, prepared, prec=self.dense_prec)
+        w = weights.get(name)
+        if self.device.type == "cuda" and isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
+            # BF16 の重み（router の gate・in_proj_a/b・shared_expert_gate 等）: 参照（dense_matrix の BF16 → w.float()）と同じ式。
+            # 重みと入力の有限検査は forward 末の 1 回（呼出しごとの同期をしない）。
+            a = self._finite(x, "linear input")
+            if a.dtype != BF or a.ndim != 2 or a.shape[1] != w.shape[1]:
+                raise ValueError("linear input must be BF16[N,I] matching the weight")
+            return bf(matmul_rows(a.float(), self._finite(w, name).float()))
         return super().linear(x, weights, name)
+
+    def _hc_dense_f32(self, x: Tensor, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
+        """HC の射影の FP32 積和（丸め前）。FP8 で準備済みなら W8A16 kernel、BF16 は重みをそのまま FP32 にして行ごとの mv。
+
+        参照（`dense_matrix` → `matmul_rows`）と同じ式。違いは、FP8 の展開と BF16 厳密性の検査を呼出しごとにしないこと
+        （読込み時の 1 回で済んでいる）と、有限検査を `_finite`（CUDA は forward 末の 1 回）に回すことだけ。
+        """
+        prepared = self._fp8.get(name)
+        if prepared is not None:
+            return linear_cuda(x, prepared, prec=self.dense_prec, out_f32=True)
+        w = weights[name]
+        if isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
+            return matmul_rows(x.float(), self._finite(w, name).float())
+        return matmul_rows(x.float(), dense_matrix(weights, name, self.device))
+
+    def hc_mix(self, x: TensorHandle, weights: Mapping[str, TensorHandle], cfg: Geometry, prefix: str,
+               *, final: bool = False) -> tuple[Tensor, Tensor | None]:
+        """HC の mix（参照 `ReferenceBackend.hc_mix` と同じ式・同じ丸めの位置: FP32 の積和 → streams で割る → BF16）。
+
+        射影は `_hc_dense_f32`（FP8 は読込み時に検査済みの W8A16 kernel）。参照は呼出しごとに dense_matrix で FP8 を
+        FP32 へ展開し BF16 厳密性を検査・同期していた（実寸法の decode で 1 回 4 ms、E-H8c の実測）。
+        有限検査は `_finite`（CUDA は forward 末の 1 回、CPU は即時）。
+        """
+        s = self._finite(x, "hc_mix")
+        width = cfg.streams * cfg.hidden
+        if s.dtype != BF or s.ndim != 2 or s.shape[1] != width:
+            raise ValueError("hc_mix input must be BF16[N,C*H]")
+        n = len(s)
+        normed = group_rms(s, self._finite(weights[prefix + "norm"], "norm"), cfg.hidden, cfg.eps)
+        z = bf(self._hc_dense_f32(normed, weights, prefix + "down") / cfg.streams)
+        s1 = bf(torch.nn.functional.silu(z.float()))
+        mix_pre = bf(self._hc_dense_f32(s1, weights, prefix + "up"))
+        mix = bf(torch.sigmoid(mix_pre.float())).reshape(n, cfg.streams, cfg.hidden)
+        mixed = bf((mix.float() * normed.float().reshape(n, cfg.streams, cfg.hidden)).mean(dim=1))
+        if final:
+            return mixed, None
+        logits = bf(self._hc_dense_f32(normed, weights, prefix + "inject") / cfg.streams)
+        return mixed, bf(2.0 * torch.sigmoid(logits.float()))
 
     def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
             cfg: Geometry) -> Tensor:
@@ -159,7 +216,45 @@ class TorchDeviceBackend(ReferenceBackend):
         if self.hooks.resolve("qsa_triton") == "registered":
             out: Tensor = self.hooks.call("qsa_triton", q, gate, selection, state, layer, positions, cfg)
             return out
+        if self.device.type == "cuda":
+            return self.qsa_attention_heads(q, gate, selection, state, layer, positions, cfg)
         return super().qsa_attention(q, gate, selection, state, layer, positions, cfg)
+
+    def qsa_attention_heads(self, q: TensorHandle, gate: TensorHandle, selection: TensorHandle, state: StateHandle,
+                            layer: int, positions: tuple[int, ...], cfg: Geometry) -> Tensor:
+        """QSA の attention を head について束ねて計算する（参照 `ReferenceBackend.qsa_attention` と同じ式・同じ丸めの位置）。
+
+        参照は行ごと・head ごとに mv・softmax・mv を回す（実寸法の decode で 1 層 15 ms、24 head × 約 8 kernel、E-H8c の実測）。
+        ここは行ごとに、kv head ごとの group（query head h → kv head h // group）を bmm でまとめる:
+        logits = (K·q) × d^-0.5（FP32）→ softmax を BF16 に丸める → P·V（FP32）を BF16 に丸める → gate の sigmoid を掛けて BF16。
+        違いは内積の加算順だけ（GPU の kernel の選び方）。選択 ID の検査（空・重複・未来参照）と KV の復元は参照と同じ。
+        """
+        st = check_state(state)
+        qt, gt, sel = self._finite(q, "q"), self._finite(gate, "gate"), self._finite(selection, "selection")
+        n = len(qt)
+        if len(positions) != n:
+            raise ValueError("positions must match the number of queries")
+        width = cfg.block_budget * 4 + 4
+        if sel.dtype != torch.int32 or sel.shape != (n, width):
+            raise ValueError("selection must be int32[N, width]")
+        group = cfg.query_heads // cfg.kv_heads
+        rows: list[Tensor] = []
+        for row in range(n):
+            count = int(sel[row, -1])
+            ids = tuple(int(i) for i in sel[row, :count].tolist())
+            if count < 1 or len(set(ids)) != len(ids) or any(i > positions[row] for i in ids):
+                raise ValueError("invalid selection: empty, duplicate, or future reference")
+            keys, values = self.kv_gather(st, layer, ids)  # [S, kv, d] の BF16
+            kq = keys.float().permute(1, 0, 2)  # [kv, S, d]
+            vv = values.float().permute(1, 0, 2)  # [kv, S, d]
+            qq = qt[row].float().reshape(cfg.kv_heads, group, cfg.head_dim)  # [kv, group, d]（head = kv*group + g）
+            logits = torch.bmm(qq, kq.transpose(1, 2)) * cfg.head_dim ** -0.5  # [kv, group, S]
+            prob = bf(torch.softmax(logits, dim=-1))
+            u = bf(torch.bmm(prob.float(), vv))  # [kv, group, d]
+            rows.append(u.float().reshape(cfg.query_heads, cfg.head_dim))
+        out = torch.stack(rows)
+        gated = bf(out * torch.sigmoid(gt.float()))
+        return gated.reshape(n, cfg.query_heads * cfg.head_dim)
 
     def place_weights(self, weights: Mapping[str, Tensor]) -> tuple[dict[str, Tensor], list[str]]:
         """non-routed の重みを device へ置く。host 常駐の表（HOST_RESIDENT_SUFFIXES）は CPU のまま（行だけ引く）。
@@ -173,6 +268,8 @@ class TorchDeviceBackend(ReferenceBackend):
             if name.endswith(HOST_RESIDENT_SUFFIXES):
                 placed[name] = value
                 kept.append(name)
+                # 有限検査は配置時に 1 回だけ（表は不変）。lookup では表全体を走査しない（E-H8c: 実寸法の embedding で 0.9 秒/token）。
+                self._host_checked[id(value)] = check_tensor(value, name, torch.device("cpu"))
             else:
                 placed[name] = value if value.device == self.device else value.to(self.device)
         if self.device.type == "cuda":
@@ -181,10 +278,21 @@ class TorchDeviceBackend(ReferenceBackend):
         return placed, kept
 
     def host_rows(self, table: TensorHandle, ids: Tensor, name: str) -> Tensor:
-        """host 常駐の表なら CPU で行を引いてから device へ送る（値は同じ）。device にある表は参照と同じ。"""
-        if isinstance(table, Tensor) and table.device.type == "cpu" and self.device.type != "cpu":
+        """host 常駐の表なら CPU で行を引いてから device へ送る（値は同じ）。device にある表は参照と同じ。
+
+        配置時に検査済みの表（`place_weights` の host 常駐）は表全体の有限検査をやり直さず、引いた行だけを検査する。
+        配置を通らない表は従来どおり lookup のたびに表全体を検査する。
+        """
+        if isinstance(table, Tensor) and table.device.type == "cpu":
+            if self._host_checked.get(id(table)) is table:
+                rows = check_tensor(check_handle(table, name, torch.device("cpu"))[ids.to("cpu")], name, torch.device("cpu"))
+            elif self.device.type != "cpu":
+                rows = check_tensor(table, name, torch.device("cpu"))[ids.to("cpu")]
+            else:
+                return check_tensor(table, name, self.device)[ids.to(self.device)]
+            if self.device.type == "cpu":
+                return rows
             # ids が CPU なら同期は起きない（呼出側が CPU の ID を渡す）。引いた行は pinned の常駐 buffer へ詰め、非同期に送る（値は同じ）。
-            rows = check_tensor(table, name, torch.device("cpu"))[ids.to("cpu")]
             staged = self._pinned_for(rows)
             staged.copy_(rows)
             return staged.to(self.device, non_blocking=True)
@@ -324,14 +432,12 @@ class TorchDeviceBackend(ReferenceBackend):
         layout = self._fused_layout()
         slots = [mirror.resident.slot_of((layer, e)) for e in plan.experts]
         rows_list = []
-        globals_list = []
-        for e, slot in zip(plan.experts, slots, strict=True):
+        for slot in slots:
             row = mirror.read(slot)  # 完了済みの slot だけ読む（未完了なら BLOCK）
             self.read_counts["device_slot_reads"] += 1
             rows_list.append(row)
-            globals_list.append(_globals_of(row, layout))
         rows = torch.stack(rows_list)
-        globals_t = torch.stack(globals_list)
+        globals_t = _globals_of_rows(rows, layout)  # 集めた行から一括で読む（expert ごとの起動をしない。値は同じ）
         out = fused_routed_cuda(x.to(self.device), plan, layout, rows, globals_t, rw.to(self.device))
         for slot in slots:
             mirror.mark_guard(slot)  # 読み終えた印（追い出し後の copy はこの後に走る）

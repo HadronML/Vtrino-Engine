@@ -237,14 +237,14 @@ class ReferenceBackend:
 
     def rows(self, x: TensorHandle, indices: tuple[int, ...]) -> Tensor:
         """指定行の取り出し。"""
-        a = check_tensor(x, "rows", self.device)
+        a = self._finite(x, "rows")
         if not indices or any(type(i) is not int or not 0 <= i < len(a) for i in indices):
             raise ValueError("rows index out of range")
         return a[torch.tensor(indices, dtype=torch.int64, device=self.device)].clone()
 
     def hc_expand(self, x: TensorHandle, cfg: Geometry) -> Tensor:
         """embedding を C 本の stream に同値複製する（stream 主順）。"""
-        a = check_tensor(x, "hc_expand", self.device)
+        a = self._finite(x, "hc_expand")
         if a.shape[1] != cfg.hidden:
             raise ValueError("hc_expand width does not match hidden")
         return a.repeat(1, cfg.streams)
@@ -252,11 +252,11 @@ class ReferenceBackend:
     def hc_mix(self, x: TensorHandle, weights: Mapping[str, TensorHandle], cfg: Geometry, prefix: str,
                *, final: bool = False) -> tuple[Tensor, Tensor | None]:
         """HC の mix。norm → down/C → SiLU → up → sigmoid → stream 平均。final は注入 logit を返さない。"""
-        s = check_tensor(x, "hc_mix", self.device)
+        s = self._finite(x, "hc_mix")
         width = cfg.streams * cfg.hidden
         if s.dtype != BF or s.shape[1] != width:
             raise ValueError("hc_mix input must be BF16[N,C*H]")
-        normed = group_rms(s, check_tensor(weights[prefix + "norm"], "norm", self.device), cfg.hidden, cfg.eps)
+        normed = group_rms(s, self._finite(weights[prefix + "norm"], "norm"), cfg.hidden, cfg.eps)
         down = dense_matrix(weights, prefix + "down", self.device)
         up = dense_matrix(weights, prefix + "up", self.device)
         z = bf(matmul_rows(normed.float(), down) / cfg.streams)
@@ -273,11 +273,11 @@ class ReferenceBackend:
 
     def hc_combine(self, stream: TensorHandle, sub: TensorHandle, injection: TensorHandle | None, cfg: Geometry) -> Tensor:
         """stream + sub ⊗ injection（injection が無い時は係数 1）。FP32 加算後 BF16。"""
-        s, y = check_tensor(stream, "stream", self.device), check_tensor(sub, "sub", self.device)
+        s, y = self._finite(stream, "stream"), self._finite(sub, "sub")
         n = len(s)
         if s.shape != (n, cfg.streams * cfg.hidden) or y.shape != (n, cfg.hidden):
             raise ValueError("invalid hc_combine shape")
-        coef = torch.ones(n, cfg.streams, dtype=F32, device=self.device) if injection is None else check_tensor(injection, "injection", self.device).float()
+        coef = torch.ones(n, cfg.streams, dtype=F32, device=self.device) if injection is None else self._finite(injection, "injection").float()
         if coef.shape != (n, cfg.streams):
             raise ValueError("invalid injection shape")
         out = s.float().reshape(n, cfg.streams, cfg.hidden) + y.float()[:, None, :] * coef[:, :, None]
@@ -285,12 +285,12 @@ class ReferenceBackend:
 
     def hc_mean(self, stream: TensorHandle, cfg: Geometry) -> Tensor:
         """stream の平均（FP32）→ BF16。読取りのみで状態を変えない。"""
-        s = check_tensor(stream, "hc_mean", self.device)
+        s = self._finite(stream, "hc_mean")
         return bf(s.float().reshape(len(s), cfg.streams, cfg.hidden).mean(dim=1))
 
     def add(self, x: TensorHandle, y: TensorHandle) -> Tensor:
         """同 shape BF16 の和。"""
-        a, b = check_tensor(x, "add", self.device), check_tensor(y, "add", self.device)
+        a, b = self._finite(x, "add"), self._finite(y, "add")
         if a.shape != b.shape or a.dtype != BF or b.dtype != BF:
             raise ValueError("add shape/dtype mismatch")
         return bf(a.float() + b.float())
@@ -298,7 +298,7 @@ class ReferenceBackend:
     def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int, cfg: Geometry) -> Tensor:
         """GDN 層の1 forward（chunk 可）。conv context・再帰 S を state に保持する。"""
         st = check_state(state)
-        a = check_tensor(x, "gdn input", self.device)
+        a = self._finite(x, "gdn input")
         p = f"layers.{layer}.linear_attn."
         n, kh, kd, vh, vd = len(a), cfg.key_heads, cfg.key_dim, cfg.value_heads, cfg.value_dim
         channels = 2 * kh * kd + vh * vd
@@ -306,7 +306,7 @@ class ReferenceBackend:
         recur = _state_tensor(st, f"gdn.{layer}.S", (vh, kd, vd), F32, self.device)
         proj = self.linear(a, weights, p + "in_proj_qkv.weight")
         hist = torch.cat((conv_ctx.float().T, proj.float()), dim=0)
-        conv_w = check_tensor(weights[p + "conv1d.weight"], "conv1d", self.device).float()
+        conv_w = self._finite(weights[p + "conv1d.weight"], "conv1d").float()
         raw = torch.zeros(n, channels, dtype=F32, device=self.device)
         for j in range(cfg.conv_width):
             raw = raw + hist[j:j + n] * conv_w[:, j]
@@ -321,8 +321,8 @@ class ReferenceBackend:
         a_proj = self.linear(a, weights, p + "in_proj_a.weight").float()
         b_proj = self.linear(a, weights, p + "in_proj_b.weight").float()
         z = self.linear(a, weights, p + "in_proj_z.weight").float().reshape(n, vh, vd)
-        a_log = check_tensor(weights[p + "A_log"], "A_log", self.device).float()
-        dt_bias = check_tensor(weights[p + "dt_bias"], "dt_bias", self.device).float()
+        a_log = self._finite(weights[p + "A_log"], "A_log").float()
+        dt_bias = self._finite(weights[p + "dt_bias"], "dt_bias").float()
         g = -torch.exp(a_log) * torch.nn.functional.softplus(a_proj + dt_bias)
         beta = torch.sigmoid(b_proj)
         state_s = recur.clone()
@@ -335,7 +335,7 @@ class ReferenceBackend:
             outs.append(torch.einsum("hk,hkv->hv", q[t], state_s))
         u = bf(torch.stack(outs))
         uf = u.float()
-        norm_w = check_tensor(weights[p + "norm.weight"], "gdn norm", self.device).float()
+        norm_w = self._finite(weights[p + "norm.weight"], "gdn norm").float()
         y = bf(uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + cfg.eps) * norm_w * torch.sigmoid(z))
         st.data[f"gdn.{layer}.ctx"] = new_ctx
         st.data[f"gdn.{layer}.S"] = state_s.clone()
@@ -344,15 +344,15 @@ class ReferenceBackend:
     def qsa_project(self, x: TensorHandle, weights: Mapping[str, TensorHandle], layer: int,
                     positions: tuple[int, ...], cfg: Geometry) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         """Q/gate・K・V の射影と、Q/K の Gemma norm・RoPE。"""
-        a = check_tensor(x, "qsa input", self.device)
+        a = self._finite(x, "qsa input")
         p = f"layers.{layer}.self_attn."
         n, qh, kvh, d = len(a), cfg.query_heads, cfg.kv_heads, cfg.head_dim
         pairs = self.linear(a, weights, p + "q_proj.weight").reshape(n, qh, 2, d)
         raw_q, gate = pairs[:, :, 0], pairs[:, :, 1]
         raw_k = self.linear(a, weights, p + "k_proj.weight").reshape(n, kvh, d)
         v = self.linear(a, weights, p + "v_proj.weight").reshape(n, kvh, d)
-        q_norm = check_tensor(weights[p + "q_norm.weight"], "q_norm", self.device)
-        k_norm = check_tensor(weights[p + "k_norm.weight"], "k_norm", self.device)
+        q_norm = self._finite(weights[p + "q_norm.weight"], "q_norm")
+        k_norm = self._finite(weights[p + "k_norm.weight"], "k_norm")
         q = neox_rope(gemma_norm(raw_q, q_norm, cfg.eps), positions, cfg.rotary_dim, cfg.theta)
         k = neox_rope(gemma_norm(raw_k, k_norm, cfg.eps), positions, cfg.rotary_dim, cfg.theta)
         return q, k, v, bf(gate)
@@ -361,12 +361,12 @@ class ReferenceBackend:
                   positions: tuple[int, ...], cfg: Geometry) -> Tensor:
         """決定的 indexer。圧縮 key と未完 tail だけを state に保持し、packed の選択 ID を返す。"""
         st = check_state(state)
-        a = check_tensor(x, "indexer input", self.device)
+        a = self._finite(x, "indexer input")
         p = f"layers.{layer}.self_attn.indexer."
         ih, idim, budget = cfg.index_heads, cfg.index_dim, cfg.block_budget
         proj_w = dense_matrix(weights, p + "index_qk_proj.weight", self.device)
-        q_norm = check_tensor(weights[p + "q_layernorm.weight"], "index q norm", self.device)
-        k_norm = check_tensor(weights[p + "k_layernorm.weight"], "index k norm", self.device)
+        q_norm = self._finite(weights[p + "q_layernorm.weight"], "index q norm")
+        k_norm = self._finite(weights[p + "k_layernorm.weight"], "index k norm")
         width = budget * 4 + 4
         key = f"idx.{layer}"
         raw_state = st.data.get(key)
@@ -414,7 +414,7 @@ class ReferenceBackend:
     def kv_append(self, state: StateHandle, layer: int, k: TensorHandle, v: TensorHandle, *, k_scale: float) -> None:
         """K は層別 scale の E4M3、V は token/head ごとの global と group16 の E2M1 で末尾へ追加する。"""
         st = check_state(state)
-        kt, vt = check_tensor(k, "K", self.device), check_tensor(v, "V", self.device)
+        kt, vt = self._finite(k, "K"), self._finite(v, "V")
         c = st.cfg
         if kt.shape != vt.shape or kt.ndim != 3 or kt.shape[1:] != (c.kv_heads, c.head_dim) or kt.dtype != BF or vt.dtype != BF:
             raise ValueError("invalid KV append shape/dtype")
@@ -474,7 +474,7 @@ class ReferenceBackend:
                       layer: int, positions: tuple[int, ...], cfg: Geometry) -> Tensor:
         """選択 ID の KV だけ復元して attention。確率は BF16 に丸めてから PV を FP32 で行う。"""
         st = check_state(state)
-        qt, gt, sel = check_tensor(q, "q", self.device), check_tensor(gate, "gate", self.device), check_tensor(selection, "selection", self.device)
+        qt, gt, sel = self._finite(q, "q"), self._finite(gate, "gate"), self._finite(selection, "selection")
         n = len(qt)
         if len(positions) != n:
             raise ValueError("positions must match the number of queries")
@@ -502,7 +502,7 @@ class ReferenceBackend:
             layer: int, cfg: Geometry) -> Tensor:
         """PLE の残差加算。N-gram 行は FP8 から必要行だけ復元し、token 履歴と conv context を state に保持する。"""
         st = check_state(state)
-        h = check_tensor(x, "ple input", self.device)
+        h = self._finite(x, "ple input")
         p = f"layers.{layer}.ple."
         n = len(h)
         if len(tokens) != n or any(type(t) is not int or not 0 <= t < cfg.vocab for t in tokens):
@@ -510,26 +510,26 @@ class ReferenceBackend:
         # 行 ID は CPU で作る（表は host 常駐なので、引く行 ID を device から読み戻さない）。global は device 上の 0 次元 tensor（float() の同期を避ける。値は同じ）。
         ids: Tensor = ngram_rows(cfg, tokens, st, layer, torch.device("cpu"))
         table_rows = self.host_rows(weights[p + "table"], ids.reshape(-1), "ple table")
-        table_global = check_tensor(weights[p + "table.global"], "ple global", self.device).float()
+        table_global = self._finite(weights[p + "table.global"], "ple global").float()
         emb = (e4m3_decode(table_rows) * table_global).reshape(n, -1)
         if emb.shape[1] != cfg.ple_dim:
             raise ValueError("PLE embedding width does not match ple_dim")
         emb_b = bf(emb)
         key = group_rms(bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "key_proj", self.device))),
-                        check_tensor(weights[p + "norm_key"], "norm_key", self.device), cfg.hidden, cfg.eps)
+                        self._finite(weights[p + "norm_key"], "norm_key"), cfg.hidden, cfg.eps)
         value = bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "value_proj", self.device)))
-        query = group_rms(h, check_tensor(weights[p + "norm_query"], "norm_query", self.device), cfg.hidden, cfg.eps)
+        query = group_rms(h, self._finite(weights[p + "norm_query"], "norm_query"), cfg.hidden, cfg.eps)
         key3 = key.float().reshape(n, cfg.streams, cfg.hidden)
         query3 = query.float().reshape(n, cfg.streams, cfg.hidden)
         gate_raw = bf((key3 * query3).sum(dim=-1) / math.sqrt(cfg.hidden))
         gate = bf(torch.sqrt(gate_raw.float().abs().clamp(min=1e-6)) * torch.sign(gate_raw.float()))
         sg = bf(torch.sigmoid(gate.float()))
         gated = bf(sg.float()[:, :, None] * value.float()[:, None, :]).reshape(n, cfg.streams * cfg.hidden)
-        normed = group_rms(gated, check_tensor(weights[p + "norm_conv"], "norm_conv", self.device), cfg.hidden, cfg.eps)
+        normed = group_rms(gated, self._finite(weights[p + "norm_conv"], "norm_conv"), cfg.hidden, cfg.eps)
         span = (cfg.ple_conv - 1) * cfg.ngram_size
         ctx = _state_tensor(st, f"ple.{layer}.conv", (span, cfg.streams * cfg.hidden), BF, self.device)
         padded = torch.cat((ctx.float(), normed.float()), dim=0)
-        conv_w = check_tensor(weights[p + "conv1d.weight"], "conv1d", self.device).float()
+        conv_w = self._finite(weights[p + "conv1d.weight"], "conv1d").float()
         raw = torch.zeros(n, cfg.streams * cfg.hidden, dtype=F32, device=self.device)
         for j in range(cfg.ple_conv):
             raw = raw + padded[j * cfg.ngram_size:j * cfg.ngram_size + n] * conv_w[:, j]
@@ -547,7 +547,7 @@ class ReferenceBackend:
 
         式は `observe` と同じ（上位 10 だけの softmax）。値は同じで、同期だけが無い。
         """
-        a = check_tensor(logits, "observe", self.device).double()
+        a = self._finite(logits, "observe").double()
         if a.ndim != 2 or a.shape[1] < 10:
             raise ValueError("observe requires [N,E] with E>=10")
         top = torch.argsort(-a, dim=-1, stable=True)[:, :10]
@@ -609,7 +609,7 @@ class ReferenceBackend:
 
     def shared_expert(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> Tensor:
         """shared SwiGLU と scalar sigmoid gate（shared_expert_gate は BF16 の [1,H]）。"""
-        a = check_tensor(x, "shared input", self.device)
+        a = self._finite(x, "shared input")
         gate = self.linear(a, weights, prefix + "shared_expert.gate_proj.weight")
         up = self.linear(a, weights, prefix + "shared_expert.up_proj.weight")
         mixed = bf(bf(torch.nn.functional.silu(gate.float())).float() * up.float())

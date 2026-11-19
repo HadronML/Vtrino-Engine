@@ -125,7 +125,7 @@ def _w8a16_kernel() -> Any:
     _e4m3_to_f32 = _jit_e4m3()
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
-    def _kernel(x_ptr, code_ptr, scale_ptr, out_ptr, M, N, K, scale_stride, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr):  # type: ignore[no-untyped-def, unused-ignore]
+    def _kernel(x_ptr, code_ptr, scale_ptr, out_ptr, M, N, K, scale_stride, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr, OUT_F32: tl.constexpr):  # type: ignore[no-untyped-def, unused-ignore]
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
         rm = pid_m * BM + tl.arange(0, BM)
@@ -142,29 +142,35 @@ def _w8a16_kernel() -> Any:
                 acc += tl.dot(xa.to(tl.float32), wb, input_precision="tf32")
             else:
                 acc += tl.dot(xa.to(tl.float32), wb, input_precision="ieee")
-        tl.store(out_ptr + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=(rm[:, None] < M) & (rn[None, :] < N))
+        if OUT_F32:
+            tl.store(out_ptr + rm[:, None] * N + rn[None, :], acc, mask=(rm[:, None] < M) & (rn[None, :] < N))
+        else:
+            tl.store(out_ptr + rm[:, None] * N + rn[None, :], acc.to(tl.bfloat16), mask=(rm[:, None] < M) & (rn[None, :] < N))
 
     _KERNEL_CACHE["w8a16"] = _kernel
     return _kernel
 
 
-def linear_cuda(x: Tensor, weight: FP8Weight, prec: int = 1) -> Tensor:
-    """CUDA の W8A16 kernel（Triton）。BF16[M,K] × FP8[N,K]（block128 の BF16 scale）→ BF16[M,N]。
+def linear_cuda(x: Tensor, weight: FP8Weight, prec: int = 1, out_f32: bool = False) -> Tensor:
+    """CUDA の W8A16 kernel（Triton）。BF16[M,K] × FP8[N,K]（block128 の BF16 scale）→ BF16[M,N]（out_f32 なら FP32）。
 
     kernel 内で FP8 を FP32 へ復元し、scale を掛けて BF16 に丸める（復元値は BF16 に厳密。読込み時に検査済み）。
     BF16 の活性と FP32 で積和する。参照と違うのは K 方向の加算順だけ（block 単位の部分和）。
     prec は tl.dot の精度: 0 = ieee（FP32 の積和。参照に近い、比較用）、1 = tf32（既定、E-H8 の親の決定）。
+    out_f32 は FP32 の積和を丸めずに返す（E-H8c: HC の mix のように、積和の後で割ってから BF16 へ丸める式に使う）。
     """
     import triton
 
+    if x.dtype != BF:
+        raise BlockError("BLOCK W8A16 input must be BF16 (the kernel's products are exact only for BF16 activations)")
     kernel = _w8a16_kernel()
     m, k = x.shape
     n = weight.codes.shape[0]
-    out = torch.empty((m, n), dtype=BF, device=x.device)
+    out = torch.empty((m, n), dtype=torch.float32 if out_f32 else BF, device=x.device)
     grid = (triton.cdiv(m, 16), triton.cdiv(n, 64))
     kernel[grid](
         x.contiguous(), weight.codes.contiguous(), weight.scale.contiguous(), out, m, n, k, weight.scale.shape[1],
-        BM=16, BN=64, BK=BLOCK, PREC=prec,
+        BM=16, BN=64, BK=BLOCK, PREC=prec, OUT_F32=bool(out_f32),
     )
     return out
 

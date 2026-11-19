@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import struct
+import time
 from pathlib import Path
 from typing import Any
 
@@ -118,6 +120,9 @@ class ProceduralExpertSource(ExpertSource):
 
     file は読まない（配布に routed の実 file は無い）。`read` は (層, expert) から決定的に作った bytes を返す。
     生成結果は record の大きさと一致することを読みの都度検査する（黙って短い bytes を返さない）。
+    E-H8b: 生成済み bytes を RAM に memo する（検査専用、既定上限 EA_PROC_MEMO_GB、既定 16GB）。
+    生成にかかった時間は `generation_seconds` に積む（計測で decode の時間から引けるように、呼出し側が読む）。
+    memo は同じ (hidden, intermediate, layer, expert) の bytes だけを返す（値は変えない）。
     """
 
     def __init__(self, root: Path, table: dict[tuple[int, int], ExpertRecord], *, hidden: int, intermediate: int) -> None:
@@ -127,9 +132,34 @@ class ProceduralExpertSource(ExpertSource):
         self._intermediate = intermediate
 
     def read(self, layer: int, expert: int) -> bytes:
-        """(層, expert) の生成 bytes。record の大きさと違えば BLOCK する。"""
+        """(層, expert) の生成 bytes。record の大きさと違えば BLOCK する。memo が有れば生成しない。"""
         record = self.record(layer, expert)
-        raw = procedural_expert_bytes(layer=layer, expert=expert, hidden=self._hidden, intermediate=self._intermediate)
+        key = (self._hidden, self._intermediate, layer, expert)
+        raw = _MEMO.get(key)
+        if raw is None:
+            t0 = time.perf_counter()
+            raw = procedural_expert_bytes(layer=layer, expert=expert, hidden=self._hidden, intermediate=self._intermediate)
+            _STATS["generation_seconds"] += time.perf_counter() - t0
+            _STATS["generated"] += 1
+            if _STATS["memo_bytes"] + len(raw) <= _memo_cap_bytes():
+                _MEMO[key] = raw
+                _STATS["memo_bytes"] += len(raw)
+        else:
+            _STATS["memo_hits"] += 1
         if len(raw) != record.size:
             raise BlockError(f"BLOCK procedural expert size {len(raw)} does not match the offset table {record.size}")
         return raw
+
+
+_MEMO: dict[tuple[int, int, int, int], bytes] = {}
+_STATS: dict[str, float] = {"generation_seconds": 0.0, "generated": 0, "memo_hits": 0, "memo_bytes": 0}
+
+
+def _memo_cap_bytes() -> int:
+    """memo の上限（bytes）。環境変数 EA_PROC_MEMO_GB（GiB、既定 16）。検査専用の上限で、超えたら memo せず生成する。"""
+    return int(float(os.environ.get("EA_PROC_MEMO_GB", "16")) * (1 << 30))
+
+
+def procedural_stats() -> dict[str, float]:
+    """生成の計時と memo の状態（計測で decode の時間から生成時間を引くため）。コピーを返す。"""
+    return dict(_STATS)
