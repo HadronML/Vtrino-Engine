@@ -1,9 +1,10 @@
 """検証 block の routing（torch・CPU 参照）。1 層ぶんの式。`dynamic_route.decode_route` と同じ式で、block=1 で bit 一致する。
 
-- 決定（どの lane を読み・残すか）は `vtrino_engine.routed.dynamic_block.plan_block`（numpy の正本）で行う。
+- 決定（どの lane を読み、元の top-10 のどの lane が使えるか）は `vtrino_engine.routed.dynamic_block.plan_block`（numpy の正本）で行う。
 - 重み（ids・weights）・捨てた mass は `decode_route` と同じ演算で作る（元の top-10 の softmax・補助 tensor の device）。
+  refill（既定）は token j の使える集合 A_j = cache ∪ plan.visible[j]（union / causal の見え方）から `refill_select` で選び直す。
+  drop（明示）は使える lane だけを再正規化する。
 - 検証 block の規則（union・causal・予備 slot・block 末の反映）は `routed/dynamic_runtime.py` が持つ。ここは 1 層の式だけ。
-既存の `dynamic_route.py`（decode・prefill）は変えない。
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import numpy as np
 import torch
 from numpy.typing import NDArray
 
+from vtrino_engine.backends.reference.dynamic_route import refill_select, refilled_counts
 from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic_block import block_route_from_plan, plan_block
 from vtrino_engine.routed.dynamic_types import BlockRoute, DynamicPolicy
@@ -58,12 +60,33 @@ def block_route(
     )
     dev = raw.device
     keep = torch.as_tensor(plan.keep, device=dev)
-    selected = original * keep
-    weights = selected / selected.sum(1, keepdim=True).clamp_min(torch.finfo(selected.dtype).tiny)
-    first_kept = keep.to(torch.int32).argmax(1, keepdim=True)
-    filler = before.gather(1, first_kept).expand_as(before)
-    ids = torch.where(keep, before, filler)
     dropped = (original * ~keep).sum(1)
+    if policy.selection == "drop":
+        selected = original * keep
+        weights = selected / selected.sum(1, keepdim=True).clamp_min(torch.finfo(selected.dtype).tiny)
+        first_kept = keep.to(torch.int32).argmax(1, keepdim=True)
+        filler = before.gather(1, first_kept).expand_as(before)
+        ids = torch.where(keep, before, filler)
+        return block_route_from_plan(
+            plan,
+            lanes=lanes,
+            probs=probs,
+            ids=ids.to(torch.int64),
+            weights=weights.to(torch.float32),
+            dropped=tuple(float(v) for v in dropped.tolist()),
+        )
+    # refill: token j の使える集合 A_j = cache ∪ その token に見える読込み（union / causal の規則のまま）。
+    n = x.shape[0]
+    mask = np.zeros((n, EXPERTS), dtype=bool)
+    if resident:
+        mask[:, list(resident)] = True
+    for j, seen in enumerate(plan.visible):
+        if seen:
+            mask[j, sorted(seen)] = True
+    ids, weights, usable = refill_select(x, torch.as_tensor(mask, device=dev))
+    ids_host = ids.cpu().tolist()
+    usable_host = usable.cpu().tolist()
+    used_rows = tuple(tuple(int(e) for e, u in zip(ids_host[j], usable_host[j], strict=True) if u) for j in range(n))
     return block_route_from_plan(
         plan,
         lanes=lanes,
@@ -71,6 +94,8 @@ def block_route(
         ids=ids.to(torch.int64),
         weights=weights.to(torch.float32),
         dropped=tuple(float(v) for v in dropped.tolist()),
+        used=used_rows,
+        refilled=tuple(int(v) for v in refilled_counts(ids, usable, before).tolist()),
     )
 
 

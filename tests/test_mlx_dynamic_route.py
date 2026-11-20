@@ -31,8 +31,12 @@ def _cases() -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("case", _cases(), ids=lambda c: f"seed{c['seed']}-t{c['tokens']}")
 def test_decode_matches_learning_route_threshold(case: dict[str, Any]) -> None:
-    """学習側 route_threshold と同じ入力で、重み・加算数・捨てた mass・使用カウンタが一致する。"""
-    policy = DynamicPolicy(threshold=case["threshold"], token_cap=case["token_cap"], layer_cap=case["layer_cap"])
+    """学習側 route_threshold（drop、E-H11 より前の正本）と同じ入力で、重み・加算数・捨てた mass・使用カウンタが一致する。
+
+    この fixture は drop の出力なので drop を明示して読む。refill の一致は `test_p2t_refill.py`。
+    """
+    policy = DynamicPolicy(threshold=case["threshold"], token_cap=case["token_cap"], layer_cap=case["layer_cap"],
+                           selection="drop")
     resident = tuple(i for i, v in enumerate(case["allowed"][0]) if v)
     raw = np.asarray(case["raw"], dtype=np.float32)
     out = dynamic_route(raw, resident, tuple(case["used_in"]), policy, phase="decode")

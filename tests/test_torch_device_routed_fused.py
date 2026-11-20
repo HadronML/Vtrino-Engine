@@ -199,6 +199,37 @@ def test_fused_emulation_matches_reference_for_a_dynamic_route_with_zero_weight_
     assert torch.equal(work.combine(rw), ref)
 
 
+@pytest.mark.parametrize("resident_size", [3, 40])
+def test_fused_emulation_matches_reference_for_a_refill_route(resident_size: int) -> None:
+    """E-H11: refill（既定）の本物の route（top-10 の外から選び直した常駐・|A| < 10 の重み 0 の filler を含む）も参照と bit 一致する。
+
+    route は参照の `dynamic_route`（decode、閾値 0.3 で読込みは少数）で作る。|A| < 10 の行は filler（A の最小 ID）が
+    重み > 0 の lane と重複し、計画で畳まれる。
+    """
+    from vtrino_engine.backends.reference.dynamic_route import dynamic_route
+    from vtrino_engine.routed.dynamic_types import DynamicPolicy
+
+    gen = torch.Generator().manual_seed(53 + resident_size)
+    tokens = 5
+    logits = torch.randn((tokens, 512), generator=gen) * 2.0
+    resident = tuple(sorted(torch.randperm(512, generator=gen)[:resident_size].tolist()))
+    route = dynamic_route(logits, resident, (0,) * tokens, DynamicPolicy(threshold=0.3), phase="decode")
+    assert sum(route.refilled) > 0  # top-10 の外から選び直した lane がある（refill が効いている）
+    ids, rw = route.ids, route.weights
+    if resident_size < 10:
+        assert bool((rw == 0).any())  # |A| < 10 の重み 0 の filler を含む
+    used = sorted({int(e) for e in ids.reshape(-1).tolist()})
+    experts = {e: _expert(gen, H, I) for e in used}
+    x = (torch.randn((tokens, H), generator=gen) * 0.3).to(BF)
+    ref = ReferenceBackend("cpu").routed_moe(x, Route(ids, rw), experts, {e: e for e in experts})
+    layout = layout_sequential(hidden=H, inter=I)
+    plan = plan_routed(ids.tolist(), rw.tolist())
+    rows = torch.stack([pack_expert_bytes(experts[e], layout) for e in plan.experts])
+    work = FusedRouted(plan, layout, torch.device("cpu"))
+    work.run_blocks(x, rows, plan.row_of_block())
+    assert torch.equal(work.combine(rw), ref)
+
+
 def test_fused_emulation_folds_a_real_duplicate_lane_into_the_reference_sum() -> None:
     """同じ expert が重み > 0 の複数 lane に現れる場合も、lane 重みの合計で参照と bit 一致する（畳みの式の検査）。"""
     gen = torch.Generator().manual_seed(47)

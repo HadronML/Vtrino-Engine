@@ -281,30 +281,33 @@ def test_discard_block_restores_the_cache_exactly() -> None:
 # --- 参照 routing（torch）と decode の一致 ------------------------------------------------
 
 
+@pytest.mark.parametrize("selection", ["refill", "drop"])
 @pytest.mark.parametrize("seed", range(6))
-def test_block_route_of_one_token_is_bitwise_the_decode_route(seed: int) -> None:
+def test_block_route_of_one_token_is_bitwise_the_decode_route(seed: int, selection: str) -> None:
     rng = np.random.default_rng(seed)
     raw = torch.from_numpy(rng.normal(size=(1, EXPERTS)).astype(np.float32) * 2.0)
     resident = tuple(sorted(int(e) for e in rng.choice(EXPERTS, size=int(rng.integers(0, 30)), replace=False)))
     used = (int(rng.integers(0, 17)),)
-    policy = _policy(threshold=0.002)
+    policy = DynamicPolicy(threshold=0.002, token_cap=16, layer_cap=2, prefill_cap=8, selection=selection)
     a = decode_route(raw, resident, used, policy)
     b = block_route(raw, resident, used, policy, semantics="union", count_forced_in_used=True)
     assert torch.equal(a.ids, b.ids) and torch.equal(a.weights, b.weights)
     assert a.added == b.added and a.forced == b.forced and a.hits == b.hits and a.misses == b.misses
     assert a.loads == b.loads and a.kept == b.kept and a.used_out == b.used_out and a.dropped == b.dropped
+    assert a.refilled == b.refilled
 
 
 # --- 検証 forward（Executor）---------------------------------------------------------------
 
 
-def _executor(model: Any, cfg: Geometry, *, capacity: int = 600) -> tuple[Executor, DynamicResident, DynamicRouting]:
+def _executor(model: Any, cfg: Geometry, *, capacity: int = 600,
+              policy: DynamicPolicy | None = None) -> tuple[Executor, DynamicResident, DynamicRouting]:
     keys = [(layer, expert) for layer in range(cfg.layers) for expert in range(cfg.experts)]
     chosen = [keys[i] for i in np.random.default_rng(7).permutation(len(keys))[:capacity]]
     res = DynamicResident(capacity, cfg.layers, cfg.experts, loader=lambda layer, expert: model.experts[layer][expert],
                           expert_bytes=1, reserve_slots=RESERVE)
     res.fill(chosen)
-    routing = TorchRouting(res, _policy(), expert_bytes=1)
+    routing = TorchRouting(res, policy or _policy(), expert_bytes=1)
     full = tuple(tuple(range(cfg.experts)) for _ in range(cfg.layers))
     pool = TwoPhasePool(full, lambda _m: full, cfg.layers, full_diff_loader, cfg.experts)
     experts = {layer: DynamicLayer(res, layer) for layer in range(cfg.layers)}

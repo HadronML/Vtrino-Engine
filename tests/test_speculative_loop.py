@@ -10,15 +10,18 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 import torch
 
-from tests.test_p2t_block import PREFILL, _executor, _toy48
+from tests.test_p2t_block import PREFILL, _executor, _experts_view, _FixedRouteRouting, _toy48
 from vtrino_engine.backends.base import Sampling
 from vtrino_engine.engine import EngineConfig
 from vtrino_engine.errors import BlockError
 from vtrino_engine.model import Executor
+from vtrino_engine.routed.dynamic_types import DynamicPolicy
 from vtrino_engine.speculative import SpeculativeConfig
 
 GREEDY = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
@@ -113,16 +116,27 @@ def test_right_drafter_accepts_all_and_matches_the_block_reference() -> None:
     assert spec.position == ref.position == len(PREFILL) + 2
 
 
-def test_rollback_state_equals_a_run_that_fed_only_the_accepted_tokens() -> None:
+@pytest.mark.parametrize("selection,semantics", [("drop", "union"), ("refill", "causal")])
+def test_rollback_state_equals_a_run_that_fed_only_the_accepted_tokens(selection: str, semantics: str) -> None:
     """(d) 採用 k<B の巻戻し後の状態は、採用分 k 個だけを同じ block 規則で流した状態と一致する。
 
     規則（依頼 E-F3・学習側 block_replay）: 不採用 token の読込みは cache に残し、LRU の先頭（最も古い）へ置く。
     よって期待は「採用分の参照の並び」の先頭に、不採用 token の読込み（予備にあったもの）を並べたもの。
     KV・GDN・QSA は採用分の状態と一致し、続きの 1 token の logits で確かめる。
+
+    E-H11: この性質は「採用 token の routing が不採用 token の読込みに依らない」時だけ成り立つ。drop＋union（従来の既定）は
+    toy でそうなっている（従来の検査）。refill＋union（新しい既定）は union の規則で採用 token が不採用 token の読込み
+    （自分の top-10 の外も）を計算に選びうるため成り立たない（別の検査
+    `test_union_refill_rollback_keeps_the_verify_time_routing_of_the_accepted_tokens`）。refill は causal で検査する。
+    refill では計算する expert が cache の中身（元の top-10 の外）にも依存し、不採用の読込みは規則どおり cache に残って
+    他の expert を追い出すので、続きの 1 token は spec の検証 block の routing（ids・weights）に固定して参照へ与え、
+    KV・GDN・QSA の状態だけを比べる。drop は従来どおり各自の routing で比べる。
     """
     cfg, model = _toy48()
-    spec, res_s, _ = _executor(model, cfg)
-    ref, res_r, _ = _executor(model, cfg)
+    policy = DynamicPolicy(threshold=0.005, token_cap=16, layer_cap=2, prefill_cap=8, selection=selection)
+    spec, res_s, _ = _executor(model, cfg, policy=policy)
+    ref, res_r, _ = _executor(model, cfg, policy=policy)
+    spec.verify_semantics = ref.verify_semantics = semantics
     spec.forward(PREFILL, phase="prefill")
     ref.forward(PREFILL, phase="prefill")
     got = spec.speculate_round(2, drafts=(300, 301), policy=GREEDY, histories=[(), (), ()], rng=np.random.default_rng(0))
@@ -141,6 +155,58 @@ def test_rollback_state_equals_a_run_that_fed_only_the_accepted_tokens() -> None
     surviving = [k for k in spec_order if k in rejected_loads]
     assert surviving == spec_order[: len(surviving)], "the surviving rejected loads must be at the LRU head"
     # KV・GDN・QSA の状態は、続きの 1 token の logits で確かめる（同じ状態なら同じ logits）
-    a = spec.forward((5,), phase="decode", last_only=True).logits
+    if selection == "drop":
+        a = spec.forward((5,), phase="decode", last_only=True).logits
+        b = ref.forward((5,), phase="decode", last_only=True).logits
+        assert torch.equal(a, b)
+        return
+    _assert_next_token_equal_with_fixed_routing(spec, ref, model, cfg)
+
+
+def _assert_next_token_equal_with_fixed_routing(spec: Executor, ref: Executor, model: Any, cfg: Any) -> None:
+    """続きの 1 token を spec の検証 block（B=1）の routing に固定して参照へ与え、logits の bit 一致で KV・GDN・QSA の状態を比べる。"""
+    verify = spec.forward_verify((5,))
+    rows = dict(spec.dynamic.block_layers())
+    spec.commit_verify(1)
+    ref.dynamic = _FixedRouteRouting(rows)  # spec と同じ routing（ids・weights）を層ごとに与える（読込みは無い）
+    ref.experts = _experts_view(model, cfg)  # 参照の expert 表は合成モデルの全 expert（cache に依らない同じ値）
     b = ref.forward((5,), phase="decode", last_only=True).logits
-    assert torch.equal(a, b)
+    assert torch.equal(verify.logits, b)
+
+
+def test_union_refill_rollback_keeps_the_verify_time_routing_of_the_accepted_tokens() -> None:
+    """E-H11: refill＋union（既定）の巻戻しは、採用 token を検証時の routing のまま再 forward した状態になる。
+
+    union では、採用 token（anchor）の使える集合に同じ block の不採用 token の読込みが入り、refill はそれを（top-10 の外でも）
+    計算に選びうる。`speculate_round` は再 forward で routing を再計算しない（検証時の routing を固定する）ので、巻戻し後の
+    状態は「採用分だけを流した状態」ではなく「採用分を検証時の routing で流した状態」に一致する。
+    参照: anchor を検証時の routing（3 token の block の行 0）に固定して流し、続きの 1 token も同じ routing で比べる。
+    """
+    cfg, model = _toy48()
+    spec, _, _ = _executor(model, cfg)
+    ref, _, _ = _executor(model, cfg)
+    assert spec.dynamic.policy.selection == "refill" and spec.verify_semantics == "union"
+    spec.forward(PREFILL, phase="prefill")
+    ref.forward(PREFILL, phase="prefill")
+    captured: dict[int, Any] = {}
+    commit = spec.dynamic.commit_block
+
+    def capture(accepted: int, **kwargs: Any) -> int:
+        """commit の直前に、検証 block の層ごとの routing を控える（commit 後は block が閉じる）。"""
+        captured.update(dict(spec.dynamic.block_layers()))
+        return int(commit(accepted, **kwargs))
+
+    spec.dynamic.commit_block = capture
+    got = spec.speculate_round(2, drafts=(300, 301), policy=GREEDY, histories=[(), (), ()], rng=np.random.default_rng(0))
+    spec.dynamic.commit_block = commit
+    assert got.accepted == 0 and got.replayed == 1
+    rejected = set(got.rejected_loads)
+    # anchor（行 0）の計算に、不採用 token の読込み（union で見える）が入った層がある（refill の選び直しによる）
+    assert any((layer, e) in rejected for layer, route in captured.items() for e in route.used[0])
+    dynamic_ref, experts_ref = ref.dynamic, ref.experts
+    ref.dynamic = _FixedRouteRouting(captured)
+    ref.experts = _experts_view(model, cfg)
+    ref.forward((2,), phase="decode", last_only=True)  # anchor を検証時の routing（行 0）で流す
+    ref.dynamic, ref.experts = dynamic_ref, experts_ref
+    assert spec.position == ref.position and spec.observed_tokens == ref.observed_tokens
+    _assert_next_token_equal_with_fixed_routing(spec, ref, model, cfg)

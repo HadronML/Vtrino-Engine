@@ -41,26 +41,29 @@ def _raw_logits(seed: int, tokens: int) -> np.ndarray:
     return (rng.normal(size=(tokens, EXPERTS)) * 3.0).astype(np.float32)
 
 
+@pytest.mark.parametrize("selection", ["refill", "drop"])
 @pytest.mark.parametrize("seed", range(4))
 @pytest.mark.parametrize("semantics", ["union", "causal"])
 @pytest.mark.parametrize("count_forced", [True, False])
-def test_mlx_block_route_matches_the_torch_block_route_bit_for_bit(seed: int, semantics: str, count_forced: bool) -> None:
+def test_mlx_block_route_matches_the_torch_block_route_bit_for_bit(seed: int, semantics: str, count_forced: bool,
+                                                                   selection: str) -> None:
     """MLX 経路の numpy 版は torch 版と同じ決定（ids・読込み・使用・保持率）と同じ捨てた mass を返す。
 
     重みは FP32 の softmax の丸めの順序だけが違い（実測の最大差 6e-8、1 ulp 程度）、許容差 1e-6 で比べる。
-    決定（ids・読込み・使用）は完全一致を要求する。
+    決定（ids・読込み・使用）は完全一致を要求する。選択（refill 既定・drop 明示）の両方で検査する（E-H11）。
     """
     raw = _raw_logits(seed, tokens=4)
     resident = tuple(sorted({int(e) for e in np.random.default_rng(seed + 100).choice(EXPERTS, size=40, replace=False)}))
     used = (0, 3, 7, 15)
-    a = mlx_block_route(raw, resident, used, _policy(), semantics=semantics, count_forced_in_used=count_forced)
-    b = torch_block_route(torch.from_numpy(raw), resident, used, _policy(), semantics=semantics,
+    policy = DynamicPolicy(threshold=0.005, token_cap=16, layer_cap=2, prefill_cap=8, selection=selection)
+    a = mlx_block_route(raw, resident, used, policy, semantics=semantics, count_forced_in_used=count_forced)
+    b = torch_block_route(torch.from_numpy(raw), resident, used, policy, semantics=semantics,
                           count_forced_in_used=count_forced)
     assert np.array_equal(np.asarray(a.ids), b.ids.numpy())
     assert np.allclose(np.asarray(a.weights), b.weights.numpy(), rtol=0.0, atol=1e-6)
     assert a.token_loads == b.token_loads and a.loads == b.loads and a.kept == b.kept
     assert a.added == b.added and a.forced == b.forced and a.hits == b.hits and a.misses == b.misses
-    assert a.used_out == b.used_out
+    assert a.used_out == b.used_out and a.used == b.used and a.refilled == b.refilled
     assert np.allclose(a.dropped, b.dropped, rtol=0.0, atol=1e-6)
     assert np.allclose(a.retention, b.retention, rtol=0.0, atol=1e-6)
 

@@ -8,21 +8,26 @@ decode（1 token ずつ、または少数の token）:
 - 確率は full-512 softmax（再正規化前）。cache に無く確率が閾値以上の lane を候補にする。
 - 候補のうち順位が layer_cap 以内、かつ token の残り上限（token_cap − 既使用）以内のものを読む。
 - 常駐にも読込みにも何も残らない token は、上限を超えても top-1 を 1 個だけ読む（救済、forced）。
-- 残した lane（常駐＋読込み）の重みを和 1 に再正規化する。捨てた mass は元の top-10 の正規化 mass。
+- 捨てた mass は元の top-10 の正規化 mass のうち使えなかった分（選択の方式に依らない）。
 
 prefill（chunk 単位）:
 - chunk 内の需要（token ごとの元の top-10 の重みの和）を expert ごとに足す。cache に無い expert のうち需要の高い
   prefill_cap 個だけ読む（閾値は使わない）。読んだ expert を chunk の間だけ使える。
 - chunk の中で lane が 1 つも残らない token は top-1 を救済で読む（forced）。読込み数は loads に含める。
 
-フィラー lane（重み 0）は残した最初の lane の ID に向ける（常に有効な ID で、新しい読込みを起こさない）。
-学習側は常駐の最小 ID を使うが、重み 0 の lane は数値に効かない。
+計算する expert の選択（`DynamicPolicy.selection`、E-H11）:
+- refill（既定）: 使える集合 A = cache ∪ 読込み（decode はその token の読込み、prefill は chunk の読込み全体）から router の
+  logit 上位 10 個を選び直し（同点は ID 昇順）、その 10 個の logit の softmax を重みにする（legacy と同じ式。学習側
+  V1-Flash `route_threshold` の refill と同じ演算列）。|A| < 10 の残りの lane は A の最小 ID・重み 0（学習側と同じ）。
+- drop（比較用）: 残した lane（常駐＋読込み）の重みを和 1 に再正規化する。フィラー lane（重み 0）は残した最初の lane の ID に
+  向ける（常に有効な ID で、新しい読込みを起こさない。学習側は常駐の最小 ID だが、重み 0 の lane は数値に効かない）。
 """
 
 from __future__ import annotations
 
 import torch
 
+from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic_types import DynamicPolicy, DynamicRoute, Phase
 
 TOP_K = 10
@@ -32,6 +37,33 @@ EXPERTS = 512
 def _top10(raw: torch.Tensor) -> torch.Tensor:
     """mask 前 logit の上位 10 expert（降順、同点は ID 昇順）。"""
     return torch.argsort(raw, dim=-1, descending=True, stable=True)[:, :TOP_K]
+
+
+def refill_select(x: torch.Tensor, available: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """refill の選択: 使える集合（token×512 の bool）の中の logit 上位 10 個と、その 10 個の softmax の重み。
+
+    学習側 V1-Flash `route_threshold`（selection='refill'）と同じ演算列（mask → 安定降順 argsort → gather → softmax）。
+    戻りは (ids int64 [N,10], weights [N,10]（x の dtype）, usable bool [N,10])。usable が偽の lane は重み 0・ID は A の最小 ID。
+    使える expert が 1 個も無い token は BLOCK（救済があるので routing の中では起きない）。
+    """
+    if available.shape != x.shape or available.dtype != torch.bool:
+        raise BlockError("BLOCK refill available mask must be a bool tensor shaped like the logits")
+    if not bool(available.any(1).all()):
+        raise BlockError("BLOCK refill has no available expert for a token (the rescue must keep at least one)")
+    masked = x.masked_fill(~available, -torch.inf)
+    order = torch.argsort(masked, dim=1, descending=True, stable=True)[:, :TOP_K]
+    usable = available.gather(1, order)
+    chosen = x.gather(1, order).masked_fill(~usable, -torch.inf)
+    weights = torch.softmax(chosen, -1).masked_fill(~usable, 0.0)
+    filler = available.to(torch.int32).argmax(1, keepdim=True).expand_as(order)
+    ids = torch.where(usable, order, filler)
+    return ids, weights, usable
+
+
+def refilled_counts(ids: torch.Tensor, usable: torch.Tensor, before: torch.Tensor) -> torch.Tensor:
+    """token ごとに、計算に使う lane（usable）のうち元の top-10 の外から選び直した数。"""
+    in_top = (ids[:, :, None] == before[:, None, :]).any(-1)
+    return (usable & ~in_top).sum(1)
 
 
 def _check_inputs(logits: torch.Tensor, resident: tuple[int, ...], used: tuple[int, ...], phase: Phase) -> None:
@@ -70,17 +102,26 @@ def decode_route(raw: torch.Tensor, resident: tuple[int, ...], used: tuple[int, 
     forced[:, 0] = none_left  # 救済: 上限を超えても top-1 を 1 個だけ読む
     extra = extra | forced
     keep = resident_lane | extra
-    selected = original * keep
-    weights = selected / selected.sum(1, keepdim=True).clamp_min(torch.finfo(selected.dtype).tiny)
-    first_kept = keep.to(torch.int32).argmax(1, keepdim=True)
-    filler = before.gather(1, first_kept).expand_as(before)
-    ids = torch.where(keep, before, filler)
+    if policy.selection == "drop":
+        selected = original * keep
+        weights = selected / selected.sum(1, keepdim=True).clamp_min(torch.finfo(selected.dtype).tiny)
+        first_kept = keep.to(torch.int32).argmax(1, keepdim=True)
+        filler = before.gather(1, first_kept).expand_as(before)
+        ids = torch.where(keep, before, filler)
+        kept = tuple(sorted({int(e) for e in ids[keep].tolist()}))
+        refilled = tuple(0 for _ in range(n))
+    else:
+        # refill: 読込んだ lane を使える集合へ足し、使える中の logit 上位 10 個で softmax（学習側と同じ演算列）。
+        available = res_mask.expand(n, EXPERTS).clone()
+        available.scatter_(1, before, extra | available.gather(1, before))
+        ids, weights, usable = refill_select(x, available)
+        kept = tuple(sorted({int(e) for e in ids[usable].tolist()}))
+        refilled = tuple(int(v) for v in refilled_counts(ids, usable, before).tolist())
     dropped = (original * ~keep).sum(1)
     added = extra.sum(1).to(torch.int64)
     hits = (resident_lane & keep).sum(1).to(torch.int64)
     misses = (~resident_lane).sum(1).to(torch.int64)  # top-10 のうち常駐でない lane（読込みの候補の母数）
     loads = tuple(sorted({int(e) for e in before[extra].tolist()}))
-    kept = tuple(sorted({int(e) for e in ids[keep].tolist()}))
     used_out = tuple(int(v) for v in (used_t + added.to(torch.int32)).tolist())
     return DynamicRoute(
         ids=ids.to(torch.int64),
@@ -93,11 +134,15 @@ def decode_route(raw: torch.Tensor, resident: tuple[int, ...], used: tuple[int, 
         loads=loads,
         kept=kept,
         used_out=used_out,
+        refilled=refilled,
     )
 
 
 def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicPolicy) -> DynamicRoute:
-    """prefill の chunk の routing。chunk 内の需要（top-10 の重みの和）が高い cache 外 expert を prefill_cap 個だけ読む。"""
+    """prefill の chunk の routing。chunk 内の需要（top-10 の重みの和）が高い cache 外 expert を prefill_cap 個だけ読む。
+
+    refill の使える集合は、chunk の全 token で共通の cache ∪ chunk の読込み（救済の top-1 を含む。読込みは計算の前に全て揃う）。
+    """
     _check_inputs(raw, resident, (0,) * raw.shape[0], "prefill")
     x = raw.float()
     n = x.shape[0]
@@ -126,10 +171,17 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
             pool[top1] = True
             in_pool[row, 0] = True
     keep = in_pool
-    selected = original * keep
-    weights = selected / selected.sum(1, keepdim=True).clamp_min(torch.finfo(selected.dtype).tiny)
-    first_kept = keep.to(torch.int32).argmax(1, keepdim=True)
-    ids = torch.where(keep, before, before.gather(1, first_kept).expand_as(before))
+    if policy.selection == "drop":
+        selected = original * keep
+        weights = selected / selected.sum(1, keepdim=True).clamp_min(torch.finfo(selected.dtype).tiny)
+        first_kept = keep.to(torch.int32).argmax(1, keepdim=True)
+        ids = torch.where(keep, before, before.gather(1, first_kept).expand_as(before))
+        kept = tuple(sorted({int(e) for e in ids[keep].tolist()}))
+        refilled = tuple(0 for _ in range(n))
+    else:
+        ids, weights, usable = refill_select(x, pool.expand(n, EXPERTS).clone())
+        kept = tuple(sorted({int(e) for e in ids[usable].tolist()}))
+        refilled = tuple(int(v) for v in refilled_counts(ids, usable, before).tolist())
     dropped = (original * ~keep).sum(1)
     hits = (res_mask[before] & keep).sum(1).to(torch.int64)
     misses = (~res_mask[before]).sum(1).to(torch.int64)
@@ -143,8 +195,9 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
         hits=tuple(int(v) for v in hits.tolist()),
         misses=tuple(int(v) for v in misses.tolist()),
         loads=tuple(sorted(loads_set)),
-        kept=tuple(sorted({int(e) for e in ids[keep].tolist()})),
+        kept=kept,
         used_out=zeros,
+        refilled=refilled,
     )
 
 

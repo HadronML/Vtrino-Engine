@@ -224,6 +224,22 @@ def test_mlx_dynamic_blocks_before_load(tmp_path: Path, monkeypatch: pytest.Monk
         Engine.from_distribution(tmp_path, manifest_sha256="0" * 64, config=EngineConfig(speculative=None), backend=backend)
 
 
+def test_refill_is_the_default_selection_and_drop_is_explicit(byte_tokenizer: ChatTokenizer) -> None:
+    """E-H11: Engine の既定は refill（メモリにある中から top-10）。drop は dynamic_policy の明示でだけ選べる。
+
+    両方とも実 Engine の生成経路（prefill・decode の B=1 block）を通る。refill は top-10 の外から選び直した lane を数え、
+    request の観測に方式を出す（drop は 0）。
+    """
+    msgs = [{"role": "user", "content": "q"}]
+    refill = generate(make_engine(byte_tokenizer), msgs, "refill")
+    drop = generate(make_engine(byte_tokenizer, dynamic_policy=DynamicPolicy(selection="drop")), msgs, "drop")
+    assert refill.p2t.dynamic is not None and drop.p2t.dynamic is not None
+    assert refill.p2t.dynamic["selection"] == "refill" and drop.p2t.dynamic["selection"] == "drop"
+    assert refill.p2t.dynamic["refilled_lanes"] > 0 and drop.p2t.dynamic["refilled_lanes"] == 0
+    assert all(f["refilled_lanes"] == 0 for f in drop.p2t.dynamic["forwards"])
+    assert any(f["refilled_lanes"] > 0 for f in refill.p2t.dynamic["forwards"] if f["phase"] == "decode")
+
+
 def test_overlap_mode_is_bit_identical_to_sync_and_records_the_window(byte_tokenizer: ChatTokenizer) -> None:
     """読込みと計算の重なりの口（overlap）は sync と bit 一致の出力を出し、重なりの余地（window）を観測に出す。
 

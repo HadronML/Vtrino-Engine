@@ -19,6 +19,7 @@ Phase = Literal["decode", "prefill"]
 MAX_TOKEN_CAP = 480  # 1 token の読込み上限は 48 層 × 10（learning の route_threshold と同じ上限）
 MAX_LAYER_CAP = 10
 MAX_PREFILL_CAP = 512
+SELECTIONS = ("refill", "drop")  # 計算する expert の選び方（E-H11、ユーザー決定 2026-11-20）。既定は refill
 
 
 @dataclass(frozen=True)
@@ -30,15 +31,20 @@ class DynamicPolicy:
     - layer_cap: 1 層あたりの読込み上限。
     - prefill_cap: prefill の chunk 1 回・1 層あたりに読む cache 外 expert の上限（B_prefill）。
       既定 8 は設計の仮置き（GPU・実測で決める）。
+    - selection: 計算する expert の選び方（読込みの決定は両方で同じ）。
+      refill（既定、ユーザー決定 2026-11-20）: 使える集合 A = cache ∪ 読込み の中から router の logit 上位 10 個を選び直し、
+      その 10 個の logit の softmax を重みにする（legacy と同じ式、学習側 V1-Flash `route_threshold` の refill）。
+      drop（比較用、明示時だけ）: 元の top-10 のうち使えない lane を捨てて残りで再正規化する（2026-11-20 までの既定）。
     """
 
     threshold: float = 0.005
     token_cap: int = 16
     layer_cap: int = 2
     prefill_cap: int = 8
+    selection: str = "refill"
 
     def __post_init__(self) -> None:
-        """範囲外・bool・非有限値は黙って補正せず BLOCK する。"""
+        """範囲外・bool・非有限値・未知の選択は黙って補正せず BLOCK する。"""
         if type(self.threshold) not in (int, float) or not math.isfinite(self.threshold) or not 0.0 <= self.threshold <= 1.0:
             raise BlockError("BLOCK routed threshold must be a finite value in [0, 1]")
         for name, value, high in (
@@ -48,22 +54,26 @@ class DynamicPolicy:
         ):
             if type(value) is not int or not 0 <= value <= high:
                 raise BlockError(f"BLOCK routed {name} must be an integer in [0, {high}]")
+        if type(self.selection) is not str or self.selection not in SELECTIONS:
+            raise BlockError(f"BLOCK routed selection must be one of {SELECTIONS}: {self.selection!r}")
 
 
 @dataclass(frozen=True)
 class DynamicRoute:
     """1 呼出し（1 層・1 forward の token 群）の routing 結果と観測。token ごとの値は長さ N の tuple。
 
-    - ids・weights: 使う expert（int64 [N,10]）と重み（FP32 [N,10]、残した lane を和 1 に正規化）。重み 0 の lane は
-      残した最初の lane の ID を指す（既に使う ID のため新しい読込みを起こさない）。
+    - ids・weights: 使う expert（int64 [N,10]）と重み（FP32 [N,10]、和 1）。
+      refill: A（cache ∪ 読込み）の logit 上位 10 個（logit の降順）とその softmax。|A| < 10 の残りの lane は A の最小 ID・重み 0。
+      drop: 残した lane を和 1 に再正規化。重み 0 の lane は残した最初の lane の ID を指す（既に使う ID のため新しい読込みを起こさない）。
     - added: token ごとに新たに読んだ expert 数（上限・強制救済を含む）。prefill は chunk 単位なので 0。
-    - dropped: token ごとの捨てた mass（元の top-10 の正規化 mass のうち残らなかった分）。
+    - dropped: token ごとの捨てた mass（元の top-10 の正規化 mass のうち使えなかった分。refill では置き換えた分）。
     - forced: token ごとに top-1 を救済で読んだか。
-    - hits: token ごとに cache にあって使った expert 数。
+    - hits: token ごとに、元の top-10 のうち cache にあって使った lane 数（refill でも意味は同じ。選び直した lane は含めない）。
     - misses: token ごとに cache に無かった top-10 の lane 数（読込みの候補の母数）。
     - loads: この呼出しで読んだ expert ID（重複なし、昇順）。
-    - kept: この呼出しで使った expert ID（重複なし、昇順）。
+    - kept: この呼出しで計算に使った expert ID（重み > 0、重複なし、昇順）。即時の口の touch・追い出しの保護に使う。
     - used_out: token ごとの既使用数（token 上限の累積、decode の次の層へ渡す）。
+    - refilled: token ごとに、元の top-10 の外から選び直して計算に使った lane 数（drop は常に 0）。
     """
 
     ids: Tensor
@@ -76,6 +86,7 @@ class DynamicRoute:
     loads: tuple[int, ...]
     kept: tuple[int, ...]
     used_out: tuple[int, ...]
+    refilled: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -83,8 +94,11 @@ class BlockRoute:
     """検証 block（B 位置を 1 回の forward で通す）の 1 層ぶんの routing 結果。DynamicRoute の全項目に加えて以下を持つ。
 
     - token_loads: token ごとに読む expert（読んだ順。候補の順・救済の top-1 を末尾に含む）。予備 slot と block 末の反映の正本。
-    - lanes・lane_probs: token ごとの top-10 の ID と確率（mask 前・512 の softmax）。block 末の使用（touch）の順と判定に使う。
-    - retention: token ごとの保持率（この層で残した lane の確率和 ÷ top-10 の確率和）。
+    - lanes・lane_probs: token ごとの top-10 の ID と確率（mask 前・512 の softmax）。保持率と観測に使う。
+    - keep: token ごとの元の top-10 の lane のうち使える（cache ∪ 見える読込み）lane。
+    - retention: token ごとの保持率（この層で残した lane の確率和 ÷ top-10 の確率和）。refill でも意味は同じ。
+    - used: token ごとに計算に使う expert（重み > 0）。block 末の使用（LRU の touch）の正本で、並びは touch の順
+      （refill は選び直した順＝logit の降順、drop は lane の順）。
     - ids・weights の形は DynamicRoute と同じ [B, 10]。
     """
 
@@ -98,8 +112,10 @@ class BlockRoute:
     loads: tuple[int, ...]
     kept: tuple[int, ...]
     used_out: tuple[int, ...]
+    refilled: tuple[int, ...]
     token_loads: tuple[tuple[int, ...], ...]
     lanes: tuple[tuple[int, ...], ...]
     lane_probs: tuple[tuple[float, ...], ...]
     keep: tuple[tuple[bool, ...], ...]
     retention: tuple[float, ...]
+    used: tuple[tuple[int, ...], ...]

@@ -7,8 +7,9 @@
   1 個も無い token は、order の先頭（top-1）を上限外で 1 個だけ読む（救済・forced）。
 - 既使用数は層を跨いで累積する。救済を既使用に数えるかは count_forced_in_used（既定の decode 経路と同じ true）。
 
-この関数は routing の決定だけを返す。置き場への書込み（予備 slot）と block 末の LRU 反映は `DynamicResident`／
-`DynamicRouting` が行う。
+この関数は routing の決定（どの lane を読み、元の top-10 のどの lane が使えるか）だけを返す。計算する expert の選択
+（refill: 使える集合 A_j = cache ∪ visible[j] の logit 上位 10 個、drop: 使える lane だけ）は呼出側（torch・numpy の
+block_route）が決める。置き場への書込み（予備 slot）と block 末の LRU 反映は `DynamicResident`／`DynamicRouting` が行う。
 """
 
 from __future__ import annotations
@@ -29,7 +30,11 @@ SEMANTICS = ("union", "causal")
 
 @dataclass(frozen=True)
 class BlockPlan:
-    """1 層の決定（lane は入力の順）。keep は token×10 の bool（使う lane）。"""
+    """1 層の決定（lane は入力の順）。keep は token×10 の bool（使う lane）。
+
+    visible は token ごとに、その token が使える読込み（union は token j の決定の時点の block の読込み全体、causal は
+    token 0..j の読込み。どちらも token j の救済を含む）。refill の使える集合 A_j = cache ∪ visible[j] に使う。
+    """
 
     keep: NDArray[np.bool_]
     forced: tuple[bool, ...]
@@ -41,6 +46,7 @@ class BlockPlan:
     used_out: tuple[int, ...]
     retention: tuple[float, ...]
     kept: tuple[int, ...]
+    visible: tuple[frozenset[int], ...]
 
 
 def _check_inputs(lanes: NDArray[Any], probs: NDArray[Any], order: NDArray[Any], used: tuple[int, ...],
@@ -110,6 +116,7 @@ def plan_block(
 
     forced = [False] * n
     keep = np.zeros((n, TOP), dtype=bool)
+    visible_of: list[frozenset[int]] = []
     for j in range(n):
         if semantics == "union":
             visible = loaded  # block 中の全 token の読込み（救済で増えた分も後の token に見える）
@@ -124,6 +131,8 @@ def plan_block(
             loaded.add(top)
             forced[j] = True
             keep[j, top_k] = True
+            visible = visible | {top}  # causal の集合は別物なので足す（union は loaded と同じ集合で既に入っている）
+        visible_of.append(frozenset(visible))  # refill の A_j（cache を除く読込みの部分）。keep[j] と同じ時点の見え方
 
     token_loads = tuple(tuple(m) for m in per_token)
     added = tuple(len(m) for m in per_token)
@@ -138,18 +147,29 @@ def plan_block(
     misses = tuple(int((~res_lane[j]).sum()) for j in range(n))
     kept = tuple(sorted({int(lanes_a[j, k]) for j in range(n) for k in range(TOP) if keep[j, k]}))
     return BlockPlan(keep=keep, forced=tuple(forced), token_loads=token_loads, loads=tuple(sorted(loaded)),
-                     hits=hits, misses=misses, added=added, used_out=used_out, retention=retention, kept=kept)
+                     hits=hits, misses=misses, added=added, used_out=used_out, retention=retention, kept=kept,
+                     visible=tuple(visible_of))
 
 
 def block_route_from_plan(plan: BlockPlan, *, lanes: NDArray[Any], probs: NDArray[Any], ids: Any, weights: Any,
-                          dropped: tuple[float, ...]) -> BlockRoute:
+                          dropped: tuple[float, ...], used: tuple[tuple[int, ...], ...] | None = None,
+                          refilled: tuple[int, ...] | None = None) -> BlockRoute:
     """決定と、呼出側が作った ids・weights（形 [token, 10]）・捨てた mass から BlockRoute を作る。
 
     lanes・probs は保持と読込みの検査に使う値（学習側と同じ lane の順）。
+    used・refilled は refill の選択（token ごとの計算に使う expert と、top-10 の外から選び直した lane 数）。省略は drop の
+    選択（使う expert は残した lane を lane の順、選び直しは 0）で、学習側の記録（lane・確率だけ）の再生にも使う。
+    kept は used の和集合（drop では plan.kept と同じ集合）。
     """
     lanes_a = np.asarray(lanes, dtype=np.int64)
     probs_a = np.asarray(probs, dtype=np.float64)
     keep = plan.keep
+    n = lanes_a.shape[0]
+    used_rows = used if used is not None else tuple(
+        tuple(int(lanes_a[j, k]) for k in range(TOP) if keep[j, k]) for j in range(n))
+    refilled_rows = refilled if refilled is not None else (0,) * n
+    if len(used_rows) != n or len(refilled_rows) != n or any(not row for row in used_rows):
+        raise BlockError("BLOCK verify route must use at least one expert per token")
     return BlockRoute(
         ids=ids,
         weights=weights,
@@ -159,13 +179,15 @@ def block_route_from_plan(plan: BlockPlan, *, lanes: NDArray[Any], probs: NDArra
         hits=plan.hits,
         misses=plan.misses,
         loads=plan.loads,
-        kept=plan.kept,
+        kept=tuple(sorted({e for row in used_rows for e in row})),
         used_out=plan.used_out,
+        refilled=refilled_rows,
         token_loads=plan.token_loads,
         lanes=tuple(tuple(int(e) for e in row) for row in lanes_a),
         lane_probs=tuple(tuple(float(p) for p in row) for row in probs_a),
         keep=tuple(tuple(bool(v) for v in row) for row in keep),
         retention=plan.retention,
+        used=used_rows,
     )
 
 

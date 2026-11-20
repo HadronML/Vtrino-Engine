@@ -38,6 +38,7 @@ class DynamicStats:
     hits: int = 0
     misses: int = 0
     dropped_mass: float = 0.0
+    refilled: int = 0
     tokens: int = 0
     per_token_loads: list[int] = field(default_factory=list)
     per_layer_loads: list[int] = field(default_factory=lambda: [0] * LAYERS)
@@ -52,13 +53,18 @@ class DynamicStats:
         self.hits += sum(out.hits)
         self.misses += sum(out.misses)
         self.dropped_mass += sum(out.dropped)
+        self.refilled += sum(out.refilled)
         self.per_layer_loads[layer] += len(out.loads)
         if not self.per_token_loads:
             self.per_token_loads = [0] * len(out.added)
         self.per_token_loads = [a + b for a, b in zip(self.per_token_loads, out.added, strict=True)]
 
     def document(self) -> dict[str, Any]:
-        """request の結果（x_vtrino）と log に出す数値（英語 log の元）。"""
+        """request の結果（x_vtrino）と log に出す数値（英語 log の元）。
+
+        refilled_lanes は refill で元の top-10 の外から選び直して計算に使った lane の数（drop は 0）。
+        dropped_mass は元の top-10 の正規化 mass のうち使えなかった（refill では置き換えた）分の合計。
+        """
         total = self.hits + self.misses
         return {
             "loaded_experts": self.loads,
@@ -69,6 +75,7 @@ class DynamicStats:
             "misses": self.misses,
             "evictions": self.evictions,
             "dropped_mass": self.dropped_mass,
+            "refilled_lanes": self.refilled,
             "tokens": self.tokens,
             "forwards": list(self.forwards),
         }
@@ -157,7 +164,7 @@ class DynamicRouting:
         doc.update(loaded_experts=self.resident.loads - loads, loaded_bytes=self.resident.load_bytes - size,
                    evictions=self.resident.evictions - evictions, routing_loaded_experts=self.stats.loads,
                    overlap=self.overlap_mode, overlap_window_layers=self.overlap_window_layers,
-                   async_copies=self.async_copies)
+                   async_copies=self.async_copies, selection=self.policy.selection)
         if self._reads is not None:
             now = self._reads()
             doc.update({k: now.get(k, 0) - self._reads_base.get(k, 0) for k in ("device_slot_reads", "host_staged_reads", "cpu_host_reads")})
@@ -289,8 +296,10 @@ class DynamicRouting:
     def commit_block(self, accepted: int, *, touch_order: str = "lane", load_order: str = "lane") -> int:
         """block 末の反映。先頭 accepted 個の token の使用と読込みを、学習側 `block_replay` と同じ順で LRU へ反映する。
 
-        順序（token 順 → 層順）: その token の cache に居る lane を、lane の順に使用（LRU の末尾へ）→ その token の読込みを
-        cache へ入れる（予備から、空きが無ければ LRU の先頭を追い出す）。
+        順序（token 順 → 層順）: その token が計算に使った expert（`BlockRoute.used`）のうち cache に居るものを使用（LRU の末尾へ）
+        → その token の読込みを cache へ入れる（予備から、空きが無ければ LRU の先頭を追い出す）。
+        使用の並び: refill（既定）は選び直した順（logit の降順。元の top-10 の外から選び直した常駐も使用に数える）、drop は
+        lane の順（残した lane だけ。cache に居る lane は常に残した lane なので、E-H11 より前の「lanes で touch」と同じ結果）。
         不採用 token（accepted より後）の読込みは、読込み自体は予備にあるので、採用の後に先頭（最も古い）へ入れる。
         戻りは反映した読込みの件数（不採用分を含む）。使用は採用 token の分だけ。
         """
@@ -310,8 +319,8 @@ class DynamicRouting:
         for j in range(block.size):
             for layer, route in enumerate(block.routes):
                 if j < accepted:
-                    for k in range(TOP):
-                        self.resident.use_cached((layer, int(route.lanes[j][k])))
+                    for expert in route.used[j]:
+                        self.resident.use_cached((layer, int(expert)))
                 for expert in route.token_loads[j]:
                     key = (layer, expert)
                     if self.resident.contains(key):

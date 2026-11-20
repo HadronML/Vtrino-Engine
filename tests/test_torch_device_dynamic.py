@@ -82,20 +82,22 @@ def test_engine_toy_dynamic_matches_reference_greedy_and_records_overlap_mode(tm
     assert doc["overlap"] == "sync"
 
 
-def test_dynamic_cache_device_path_matches_reference_on_every_token(tmp_path: Path) -> None:
+@pytest.mark.parametrize("selection", ["refill", "drop"])
+def test_dynamic_cache_device_path_matches_reference_on_every_token(tmp_path: Path, selection: str) -> None:
     """動的 cache の値を device 経路（prefill 相当の tile 計算）で計算しても、reference と同じ token 列になる。
 
     device_min_tokens=1 で全呼出しを device 経路にする（decode も device を通す）。CPU の代用 lane の検査であり、
-    CUDA の転送・帯域・stream の検査ではない（gpu-pending）。
+    CUDA の転送・帯域・stream の検査ではない（gpu-pending）。選択は refill（既定）と drop（明示）の両方（E-H11）。
     """
     from vtrino_engine.backends.reference.ops import ReferenceBackend
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
 
     _, sha = _write_distribution(tmp_path, toy_geometry())
-    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
+    config = EngineConfig(speculative=None, dynamic_policy=DynamicPolicy(selection=selection))
+    ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=config)
     dev_backend = TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=1))
-    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=dev_backend)
+    dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=config, backend=dev_backend)
     assert type(ref.backend) is ReferenceBackend
     msgs = [{"role": "user", "content": "hi"}]
     a = ref.generate(msgs, sampling=GREEDY, max_tokens=3, stop=(), request_id="ea-ref-all")
@@ -103,6 +105,9 @@ def test_dynamic_cache_device_path_matches_reference_on_every_token(tmp_path: Pa
     assert a.generated == b.generated
     assert dev_backend.route_counts["device"] > 0 and dev_backend.route_counts["cpu"] == 0
     assert b.p2t.dynamic is not None and b.p2t.dynamic["loaded_experts"] > 0
+    assert a.p2t.dynamic is not None and a.p2t.dynamic["selection"] == b.p2t.dynamic["selection"] == selection
+    assert a.p2t.dynamic["refilled_lanes"] == b.p2t.dynamic["refilled_lanes"]
+    assert (b.p2t.dynamic["refilled_lanes"] > 0) is (selection == "refill")
 
 
 def test_device_routed_output_is_bit_identical_to_reference_for_a_dynamic_route(tmp_path: Path) -> None:
