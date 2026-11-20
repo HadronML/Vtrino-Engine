@@ -50,6 +50,14 @@ def refill_select(x: torch.Tensor, available: torch.Tensor) -> tuple[torch.Tenso
         raise BlockError("BLOCK refill available mask must be a bool tensor shaped like the logits")
     if not bool(available.any(1).all()):
         raise BlockError("BLOCK refill has no available expert for a token (the rescue must keep at least one)")
+    return refill_select_core(x, available)
+
+
+def refill_select_core(x: torch.Tensor, available: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`refill_select` の演算列だけ（検査なし・host への読出しなし・固定 shape）。E-H12 の device routing が使う。
+
+    使える expert が無い token の検査は呼出側が持つ（device routing は救済で構造上起きないことを error 印で確かめる）。
+    """
     masked = x.masked_fill(~available, -torch.inf)
     order = torch.argsort(masked, dim=1, descending=True, stable=True)[:, :TOP_K]
     usable = available.gather(1, order)

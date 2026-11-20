@@ -36,6 +36,9 @@ from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
 from vtrino_engine.backends.torch_device.op_graphs import OpGraphs
 from vtrino_engine.backends.torch_device.routed_fused import (
+    BM as PLAN_BM,
+)
+from vtrino_engine.backends.torch_device.routed_fused import (
     TOP_K,
     Layout,
     Plan,
@@ -118,7 +121,7 @@ class TorchDeviceBackend(ReferenceBackend):
                  stage_factory: Any = None, fused_routed: bool | None = None, dense_prec: int = 1,
                  gdn_kernel: str | None = None, hc_kernel: str | None = None, cuda_graphs: bool | None = None,
                  gpu_slots: int | None = None, segment_policy: SegmentPolicy | None = None, ram_tier_kernel: str = "native",
-                 ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS) -> None:
+                 ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS, device_routing: str | None = None) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         既定（E-H10）: CUDA は GDN を FLA・HC を融合・CUDA graph on・融合 routed on・routed は全 token を device 経路。
@@ -134,6 +137,9 @@ class TorchDeviceBackend(ReferenceBackend):
         ram_tier_kernel（"native" は C kernel、"torch" は同じ式の torch の模倣）で計算する。両段の pair の down 出力を
         1 つの pair 表に集め、expert ID 昇順の combine で BF16 へ 1 回だけ丸める。ram_tier_cpu_max_tokens を超える
         token 数（prefill）は RAM 段の bytes を device の staging へ送って融合 kernel で計算する。
+        device_routing（E-H12）: 検証 block（decode を含む）の routing と LRU の touch を device で行う（Engine が
+        `DeviceDynamicRouting` を作る）。None は従来（host の routing）。"optimistic" は forward の途中で host へ読み出さず、
+        読込みが要れば token をやり直す。"check" は層ごとに読込みの数を読む。既定は None（GPU で確かめるまで明示時だけ）。
         """
         spec = parse_device(device)
         super().__init__(spec.torch_device)
@@ -167,6 +173,13 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError(f"BLOCK ram_tier_kernel must be 'native' or 'torch': {ram_tier_kernel!r}")
         if type(ram_tier_cpu_max_tokens) is not int or ram_tier_cpu_max_tokens < 1:
             raise BlockError("BLOCK ram_tier_cpu_max_tokens must be a positive integer")
+        if device_routing not in (None, "optimistic", "check"):
+            raise BlockError(f"BLOCK device_routing must be None, 'optimistic' or 'check': {device_routing!r}")
+        if device_routing is not None and gpu_slots is not None:
+            raise BlockError("BLOCK device routing is not wired for the two-tier cache (gpu_slots) yet")
+        self.device_routing = device_routing
+        self._dev_routing: Any = None  # E-H12: Engine が結ぶ DeviceDynamicRouting（融合 routed の計画を device で作る）
+        self.planned_routed_calls = 0  # device の計画で計算した routed の呼出し数（観測）
         self.gpu_slots = gpu_slots
         self.ram_tier_kernel = ram_tier_kernel
         self.ram_tier_cpu_max_tokens = ram_tier_cpu_max_tokens
@@ -222,6 +235,15 @@ class TorchDeviceBackend(ReferenceBackend):
         """forward の終わりに、積んだ有限検査を 1 回で判定する（非有限なら BLOCK、検査点名つき）。CPU は no-op。"""
         if self._guard is not None:
             self._guard.flush()
+
+    def finite_flush_with(self, extra: Tensor) -> list[int]:
+        """有限検査の flush と同じ 1 回の読出しに、device の値（E-H12 の routing の印）を載せて返す。
+
+        CUDA は FiniteGuard の取り出しに連結する（forward 末の読出しは増えない）。CPU は有限検査が即時なので印だけを読む。
+        """
+        if self._guard is not None:
+            return self._guard.flush(extra)
+        return [int(v) for v in extra.to("cpu").tolist()]
 
     def capabilities(self) -> Capabilities:
         """実行 device を申告する。数値 policy は参照と同じ。"""
@@ -620,6 +642,13 @@ class TorchDeviceBackend(ReferenceBackend):
         """動的 cache の device slot（発行の鏡）。device slot が無い（CPU・既定）なら None。"""
         return self._transfers
 
+    def bind_device_routing(self, routing: Any) -> None:
+        """E-H12: device routing（`DeviceDynamicRouting`）を結ぶ。CUDA の融合 routed は、token 数 ≤ 16 の呼出し（decode・検証
+        block）の計画を device で作り（`device_plan`）、slot の表は routing の device の写しを使う。device_routing の指定が無ければ BLOCK。"""
+        if self.device_routing is None:
+            raise BlockError("BLOCK bind_device_routing needs TorchDeviceBackend(device_routing=...)")
+        self._dev_routing = routing
+
     def dynamic_read_counts(self) -> dict[str, int]:
         """expert 単位の読みの累計（コピー）。request ごとの差分は呼出側（DynamicRouting）が取る。"""
         return dict(self.read_counts)
@@ -691,6 +720,9 @@ class TorchDeviceBackend(ReferenceBackend):
         assert self._resident is not None and self._transfers is not None
         mirror = self._transfers
         if self.fused_routed:
+            if self._dev_routing is not None and self._dev_routing.block_open and int(x.shape[0]) <= PLAN_BM:
+                # device の slot の表は検証 block の中だけ最新（prefill・再 forward は host の計画、E-H12b）
+                return self._device_routed_planned(x, ids, rw, layer=layer)
             return self._device_routed_fused(x, ids, rw, layer=layer)
         n = int(x.shape[0])
         ids = ids.to(self.device)
@@ -737,6 +769,29 @@ class TorchDeviceBackend(ReferenceBackend):
         out = fused_routed_cuda(x.to(self.device), plan, layout, rows, globals_t, rw.to(self.device))
         for slot in slots:
             mirror.mark_guard(slot)  # 読み終えた印（追い出し後の copy はこの後に走る）
+        return out
+
+    def _device_routed_planned(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
+        """融合 routed の device の計画の経路（E-H12）: host への読出しなしで計画を作り、slot の buffer 全体を行として融合 kernel へ渡す。
+
+        slot の表は device routing の写し（`DeviceLRU.slot`、予備の slot を含む）。使う expert の bytes を集めて複製しない。
+        slot の完了は routing の側（check の方式は層ごとに await、optimistic は読込みの要る層の後の計算を捨てる）が保証する。
+        読み終えた印は `mark_guard_all`（全 row の guard、以後の copy はこの後）。式は `_device_routed_fused` と同じ kernel。
+        """
+        from vtrino_engine.backends.torch_device.device_plan import device_plan, slot_globals
+
+        assert self._transfers is not None and self._dev_routing is not None
+        mirror = self._transfers
+        experts = int(self._dev_routing.lru.experts)
+        slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
+        plan = device_plan(ids.to(self.device), rw.to(self.device).float(), slots)
+        layout = self._fused_layout()
+        globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
+        n = int(x.shape[0])
+        pairs = fused_pairs_cuda(x.to(self.device), None, layout, mirror.buffer, globals_, plan.index, shape=(plan.blocks, n))
+        out = combine_cuda(pairs, None, plan.index, plan.weights)
+        mirror.mark_guard_all()
+        self.planned_routed_calls += 1
         return out
 
     def _two_tier_routed(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int, staged: bool) -> Tensor:

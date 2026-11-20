@@ -32,6 +32,10 @@ from vtrino_engine.speculative import decide_round
 SPEC_TAP_LAYERS: tuple[int, ...] = (5, 15, 25, 35, 45)
 
 
+class _VerifyRedo(Exception):  # 内部の制御（executor の外へ出さない）
+    """device routing の optimistic な検証 forward で読込みが要る層があった（forward 末の印）。token の前へ戻してやり直す。"""
+
+
 @dataclass(frozen=True)
 class SpecRound:
     """投機の 1 round の結果。tokens は確定した token 列（草案の採用分＋bonus）、accepted は採用した草案の数。
@@ -228,12 +232,49 @@ class Executor:
         """decode 1 token を検証 block（B=1）の規則で実行し、forward の終わりに反映する（P2T v2 の decode 規則）。
 
         検証 forward と同じ経路（`forward_verify` → `commit_verify(1)`）を使う。`dynamic` は検証 block の口を持つ必要がある。
+        device routing の optimistic（E-H12）は `_verify_redoable` で包む（読込みが要れば token の前へ戻して check で再実行）。
         """
         if not hasattr(self.dynamic, "begin_block"):
             raise BlockError("BLOCK decode needs the block-capable dynamic cache (p2t_mode=dynamic)")
-        result = self.forward_verify(tokens, last_only=last_only)
+        result = self._verify_redoable(tokens, last_only=last_only, snap=None)
         self.commit_verify(1)
         return result
+
+    def _verify_redoable(self, tokens: tuple[int, ...], *, last_only: bool, snap: _RoundCheckpoint | None) -> StepResult:
+        """検証 forward。device routing の optimistic（E-H12）で読込みの要る層があれば、token の前の checkpoint へ戻し、
+        層ごとに読込みを確かめる方式（stepwise）でやり直す。戻すのは backend 状態・位置・観測・pool の mass（投機の巻戻しと同じ口）。
+
+        optimistic でない動的 cache（reference・check）は検証 forward をそのまま 1 回行う。
+        """
+        if not getattr(self.dynamic, "optimistic_now", False):
+            return self.forward_verify(tokens, last_only=last_only)
+        checkpoint = self._round_checkpoint() if snap is None else snap
+        try:
+            return self.forward_verify(tokens, last_only=last_only)
+        except _VerifyRedo:
+            self.dynamic.abort_block()
+            self._restore_round(checkpoint)
+            with self.dynamic.stepwise():
+                return self.forward_verify(tokens, last_only=last_only)
+
+    def _end_verify_reads(self) -> bool:
+        """検証 forward の終わりの読出し: 有限検査の flush と、device routing の印（[poison, errors]）を 1 回で読む。
+
+        backend が `finite_flush_with`（印を同じ読出しに載せる口）を持てばそれを使い、無ければ有限検査の flush と印の読出しを
+        別に行う（CPU は同期ではない）。戻りは optimistic のやり直しが要るか。device routing でなければ有限検査の flush だけ。
+        """
+        flags = getattr(self.dynamic, "forward_flags", None)
+        extra: Any = flags() if callable(flags) else None
+        if extra is None:
+            self._flush_finite()
+            return False
+        flush_with = getattr(self.backend, "finite_flush_with", None)
+        values: Any = None  # None は印を dynamic が自分で読む（executor は torch を読まない）
+        if callable(flush_with):
+            values = list(flush_with(extra))
+        else:
+            self._flush_finite()
+        return bool(self.dynamic.resolve_forward(values))
 
     def _layer(self, layer: int, h: TensorHandle, tokens: tuple[int, ...], positions: tuple[int, ...]) -> TensorHandle:
         """1 層の共通手順。順序を変えると数値が変わるので、この関数だけが正本。"""
@@ -297,8 +338,11 @@ class Executor:
         if last_only:
             final = b.rows(final, (len(tokens) - 1,))
         logits = b.linear(final, self.weights, "lm_head.weight")
+        # 有限検査と device routing の印を 1 回で読む（E-H12）。optimistic で読込みが要った forward は観測を捨ててやり直す。
+        if self._end_verify_reads():
+            self._pending_observe = []
+            raise _VerifyRedo
         self._flush_observe()  # 検証 forward の観測も forward の終わりに層順で取り出す（採用分の数え方は decode 側の accept_verify）
-        self._flush_finite()  # 検証 forward の有限検査も forward の終わりに 1 回で判定する
         self._verify_tokens = len(tokens)
         self._verify_positions = positions
         return StepResult(logits, taps, positions)
@@ -332,7 +376,7 @@ class Executor:
         block = (anchor,) + tuple(drafts)
         if on_verify_begin is not None:
             on_verify_begin(block)
-        verify = self.forward_verify(block)
+        verify = self._verify_redoable(block, last_only=False, snap=snap)
         if on_verify_end is not None:
             on_verify_end()
         rows = _host_rows(verify.logits)  # 採否の入力（FP64 の numpy、[B, V]）。CPU 参照（torch）の経路だけ（MLX は E-G 以降）

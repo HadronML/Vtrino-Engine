@@ -114,26 +114,35 @@ class FiniteGuard:
         """graph を再生した（次の flush で slot の印を読む）。"""
         self._slots_dirty = True
 
-    def flush(self) -> None:
-        """積んだ検査を 1 回の取り出しで判定する。非有限なら BLOCK（検査点の名前を出す）。状態は消す。"""
+    def flush(self, extra: Tensor | None = None) -> list[int]:
+        """積んだ検査を 1 回の取り出しで判定する。非有限なら BLOCK（検査点の名前を出す）。状態は消す。
+
+        extra（device の int64 の 1 次元、E-H12 の device routing の印）を与えると、同じ 1 回の取り出しに載せて値を返す
+        （forward 末の読出しを増やさない）。
+        """
         bad, sites = self._bad, self._sites
         self._bad, self._sites = [], []
         dirty = self._slots_dirty and self._slot_buf is not None and bool(self._slot_sites)
         self._slots_dirty = False
         if not bad and not dirty:
-            return
+            return [] if extra is None else [int(v) for v in extra.to("cpu").tolist()]
         parts = [torch.stack(bad).reshape(-1)] if bad else []
         if dirty:
             assert self._slot_buf is not None
             parts.append(self._slot_buf[: len(self._slot_sites)])
             sites = sites + self._slot_sites
-        flags = (parts[0] if len(parts) == 1 else torch.cat(parts)).to("cpu").tolist()  # 1 回の取り出し
+        merged = parts[0] if len(parts) == 1 else torch.cat(parts)
+        if extra is not None:
+            merged = torch.cat([merged.to(torch.int64), extra.reshape(-1).to(torch.int64)])
+        values = merged.to("cpu").tolist()  # 1 回の取り出し
+        flags, tail = values[: len(sites)], values[len(sites):]
         if dirty:
             assert self._slot_buf is not None
             self._slot_buf.zero_()
         hits = [s for s, f in zip(sites, flags, strict=True) if f]
         if hits:
             raise BlockError(f"BLOCK non-finite value at {len(hits)} site(s): {', '.join(hits[:8])}")
+        return [int(v) for v in tail]
 
 
 

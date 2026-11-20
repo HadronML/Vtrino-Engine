@@ -120,6 +120,8 @@ class DeviceSlotMirror:
         self._pending: dict[int, Any] = {}  # row → 完了 event（未完了の発行）
         self._issued: set[int] = set()  # 発行済みの row（未発行の row の読みを BLOCK するため）
         self._guards: dict[int, Any] = {}  # row → 直前の計算の完了 event（次の copy の guard）
+        # E-H12: device の計画（slot 番号を host が知らない）で読んだ計算の後の印。全 row の guard を兼ねる（最新の計算の位置）。
+        self._global_guard: Any = None
         self.issued = 0
         self.issued_async = 0
         self.promoted = 0  # 選び直しで GPU 段へ入れた件数（累計）
@@ -187,7 +189,8 @@ class DeviceSlotMirror:
         """
         del key
         row = self._row_of[slot]
-        event = self.stage.ring.submit(row, self._payload(slot), after=self._guards.get(row))
+        after = self._global_guard if self._global_guard is not None else self._guards.get(row)
+        event = self.stage.ring.submit(row, self._payload(slot), after=after)
         self._pending[row] = event
         self._issued.add(row)
         self.issued += 1
@@ -216,7 +219,15 @@ class DeviceSlotMirror:
         row = self._row_of.get(slot)
         if row is None:
             raise BlockError(f"BLOCK slot {slot} has no device row (RAM tier)")
-        self._guards[row] = self.stage.lane.mark_compute()
+        mark = self.stage.lane.mark_compute()
+        self._guards[row] = mark
+        if self._global_guard is not None:
+            self._global_guard = mark  # 全 row の guard を使う構成では、最新の計算の位置へ進める
+
+    def mark_guard_all(self) -> None:
+        """device の計画（E-H12）で slot を読んだ計算の後の印。どの row を読んだかを host が知らないので、以後の copy は全て
+        この印（計算 stream の最新の位置）の後に走る（row ごとの guard より粗いが、読み終わる前の上書きは起きない）。"""
+        self._global_guard = self.stage.lane.mark_compute()
 
     def await_all(self, *, host: bool) -> None:
         """未完了の copy を全て待つ。host=True は host が止まる（sync の経路）、False は計算 stream だけが待つ（overlap）。"""

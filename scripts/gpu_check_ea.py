@@ -66,28 +66,52 @@ def stage_env(device: str) -> None:
 _TOY_ROOT: Path | None = None  # --root で指定された固定パス（段をまたいで再利用する）
 
 
-def _toy_root() -> tuple[Path, str]:
+def _toy_backend_kwargs() -> dict[str, Any]:
+    """toy の段の backend は従来の経路を明示する（E-H12 段 A）。
+
+    E-H10 で CUDA の既定は融合 routed・FLA・融合 HC・graph になったが、toy 配布（hidden・intermediate 16）は融合 kernel の
+    寸法条件（64 の倍数）を満たさず BLOCK する（2026-11-20 PRO 6000 で `fused kernel needs hidden and inter to be multiples of 64`）。
+    toy の段は backend を直接作るので EA_* が効かない。ここで参照の GDN・torch の HC・graph なし・融合なしを明示する
+    （E-H9 以前の toy の段の意味と同じ。CPU では既定と同じ値）。
+    """
+    return {"gdn_kernel": "reference", "hc_kernel": "torch", "cuda_graphs": False, "fused_routed": False}
+
+
+def _toy64_geometry() -> Any:
+    """融合 kernel の寸法条件（hidden・intermediate が 64 の倍数）を満たす toy（E-H12 段 A の fused_e2e 用）。他は toy と同じ。"""
+    import dataclasses
+
+    from vtrino_engine.engine import toy_geometry
+
+    return dataclasses.replace(toy_geometry(), hidden=64, intermediate=64)
+
+
+def _toy_root(variant: str = "toy") -> tuple[Path, str]:
     """toy 配布を作る（検査用の合成重み。実重みは読まない）。
 
     --root を指定した時は固定パスに 1 回だけ作り、以後の段は再利用する（作成が約 105 秒かかるため）。
     manifest の SHA は配布の外（`<root>.sha256`）へ書く（配布の中へ余分なファイルを置かない）。
     既にある配布を作り直すのは --rebuild-root を明示した時だけ。SHA の無い既存配布は BLOCK（黙って作り直さない）。
+    variant="toy64" は hidden・intermediate 64 の toy（融合 kernel の段）。--root の時は `<root>-toy64` に作る。
     """
     from tests.test_reference_loader import _write_distribution
     from vtrino_engine.engine import toy_geometry
 
+    if variant not in ("toy", "toy64"):
+        raise SystemExit(f"BLOCK toy variant must be toy|toy64: {variant!r}")
+    geometry = toy_geometry() if variant == "toy" else _toy64_geometry()
     if _TOY_ROOT is None:
         root = Path(tempfile.mkdtemp(prefix="ea-gpu-toy-")).resolve()  # repo の外（作業木を汚さない）
-        _, sha = _write_distribution(root, toy_geometry())
+        _, sha = _write_distribution(root, geometry)
         return root, sha
-    root = _TOY_ROOT
+    root = _TOY_ROOT if variant == "toy" else _TOY_ROOT.parent / (_TOY_ROOT.name + "-toy64")
     sidecar = root.parent / (root.name + ".sha256")
     if sidecar.exists():
         return root, sidecar.read_text(encoding="utf-8").strip()
     if root.exists() and any(root.iterdir()):
         raise RuntimeError(f"BLOCK toy root exists without its SHA sidecar: {root} (rebuild with --rebuild-root)")
     root.mkdir(parents=True, exist_ok=True)
-    _, sha = _write_distribution(root, toy_geometry())
+    _, sha = _write_distribution(root, geometry)
     sidecar.write_text(sha + "\n", encoding="utf-8")
     return root, sha
 
@@ -117,7 +141,7 @@ def stage_parity(device: str) -> None:
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
     root, sha = _toy_root()
     ref = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None))
-    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs())
     dev = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
     msgs = [{"role": "user", "content": "hi"}]
     ref_logits: list[Any] = []
@@ -166,7 +190,7 @@ def stage_overlap(device: str) -> None:
     msgs = [{"role": "user", "content": "hi"}]
     results = {}
     for mode in ("sync", "overlap"):
-        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs())
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode, speculative=None), backend=backend)
         results[mode] = eng.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id=f"gpu-{mode}")
     s, o = results["sync"], results["overlap"]
@@ -194,7 +218,7 @@ def stage_overlap_time(device: str) -> None:
     for mode in ("sync", "overlap"):
         samples: list[float] = []
         for rep in range(5):
-            backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+            backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs())
             eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode, speculative=None), backend=backend)
             sync(device)
             t0 = time.perf_counter()
@@ -300,7 +324,7 @@ def stage_toks(device: str) -> None:
     root, sha = _toy_root()
     rates: dict[str, float] = {}
     for mode in ("sync", "overlap"):
-        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs())
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode, speculative=None), backend=backend)
         t0 = time.perf_counter()
         r = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=8, stop=(), request_id=f"toks-{mode}")
@@ -334,7 +358,7 @@ def stage_slot_compare(device: str) -> None:
     toks: dict[str, float] = {}
     counts: dict[str, dict[str, Any]] = {}
     for label, slots in (("slot", True), ("host", False)):
-        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), device_slots=slots)
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs(), device_slots=slots)
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap="sync", p2t_budget_slots=480,
                                                                                      speculative=None),
                                        backend=backend)
@@ -500,7 +524,7 @@ def stage_sync_count(device: str) -> None:
 
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
     root, sha = _toy_root()
-    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs())
     eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
     msgs = [{"role": "user", "content": "hi"}]
     eng.generate(msgs, sampling=greedy, max_tokens=2, stop=(), request_id="sync-warm")  # 初回（確保）を外す
@@ -565,7 +589,7 @@ def stage_decode_time(device: str) -> None:
     samples: dict[int, list[float]] = {1: [], 8: []}
     created: list[float] = []
     for n in (1, 8):
-        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs())
         t0 = time.perf_counter()
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
         created.append(time.perf_counter() - t0)
@@ -598,7 +622,7 @@ def stage_decode_profile(device: str) -> None:
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
     root, sha = _toy_root()
     msgs = [{"role": "user", "content": "hi"}]
-    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs())
     eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
     # 定常化: 4 token まで流して、初回の確保・expert 読込みを計測の外に出す。
     eng.generate(msgs, sampling=greedy, max_tokens=4, stop=(), request_id="dp-warm")
@@ -657,7 +681,7 @@ def stage_decode_layers(device: str) -> None:
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
     root, sha = _toy_root()
     msgs = [{"role": "user", "content": "hi"}]
-    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs())
     eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
     eng.generate(msgs, sampling=greedy, max_tokens=4, stop=(), request_id="dl-warm")  # 初回の確保・expert 読込みを外す
 
@@ -790,7 +814,7 @@ def stage_finite_share(device: str) -> None:
 
         同じ会話の再利用は prompt を空にして BLOCK するため、会話ごとに Engine を作る。初回の確保も両条件に同じだけ入る。
         """
-        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1))
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs())
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
         real_ops = ops_mod.check_tensor
         real_finite = backend._finite  # type: ignore[attr-defined]
@@ -838,7 +862,7 @@ def stage_layer_parity(device: str) -> None:
     root, sha = _toy_root()
     ref = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None))
     dev = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None),
-                                   backend=TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1)))
+                                   backend=TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **_toy_backend_kwargs()))
     msgs = [{"role": "user", "content": "hi"}]
     rec_r: list[tuple[int, Any]] = []
     rec_d: list[tuple[int, Any]] = []
@@ -1089,10 +1113,13 @@ def _counting_wrapper(original: Any, calls: dict[str, int]) -> Any:
 
 
 def stage_fused_e2e(device: str) -> None:
-    """融合（E-H4b）の end-to-end: 実寸法の縮小配布（`--root`）で、reference・device（融合 off）・device（融合 on）の greedy token 列を比べる。
+    """融合（E-H4b）の end-to-end: toy64 配布（hidden・intermediate 64、融合 kernel の寸法条件を満たす）で、reference・
+    device（融合 off）・device（融合 on）の greedy token 列を比べる。
 
     融合 on の時に `fused_routed_cuda` が実際に呼ばれた回数も出す（経路が使われたことの確認）。
-    融合は CUDA のみ（TorchDeviceBackend が CPU の on を BLOCK する）。配布は `--root` で固定パスを指定する。
+    融合は CUDA のみ（TorchDeviceBackend が CPU の on を BLOCK する）。CPU の代用では融合 on を走らせず、結果に理由を書く。
+    E-H12 段 A: budget は全 engine で同じ既定（`EngineConfig` の 5,500、規則 ≥ 48×10）。旧版は reference だけ 44 で、
+    E-D 以降の規則（≥ layers×K）で BLOCK していた。device の経路は融合以外を従来の経路に明示する（`_toy_backend_kwargs`）。
     """
     from vtrino_engine.backends.base import Sampling
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
@@ -1100,14 +1127,19 @@ def stage_fused_e2e(device: str) -> None:
     from vtrino_engine.engine import Engine, EngineConfig
 
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
-    root, sha = _toy_root()
+    root, sha = _toy_root("toy64")
     msgs = [{"role": "user", "content": "hi"}]
-    ref = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None, p2t_budget_slots=44))
+    config = EngineConfig(speculative=None)
+    ref = Engine.from_distribution(root, manifest_sha256=sha, config=config)
     a = ref.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="e2e-ref")
     results: dict[str, Any] = {"reference": list(a.generated)}
     for label, fused in (("device_off", False), ("device_fused", True)):
-        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), fused_routed=fused)
-        eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=backend)
+        if fused and not device.startswith("cuda"):
+            results[label] = {"skipped": "the fused routed kernel runs on CUDA only (CPU substitute)"}
+            continue
+        kwargs = {**_toy_backend_kwargs(), "fused_routed": fused}
+        backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **kwargs)
+        eng = Engine.from_distribution(root, manifest_sha256=sha, config=config, backend=backend)
         calls = {"n": 0}
         from vtrino_engine.backends.torch_device import backend as backend_mod
 
@@ -1120,7 +1152,7 @@ def stage_fused_e2e(device: str) -> None:
         results[label] = {"tokens": list(b.generated), "tokens_equal_reference": list(b.generated) == list(a.generated),
                           "fused_calls": calls["n"]}
     out("fused_e2e", device=device, root=str(root), sha=sha, results=results,
-        note="縮小配布（層 4・expert 12・語彙 8192、寸法は実寸法の hidden 2560・intermediate 640）。実重みは未使用。")
+        note="toy64 配布（48 層・512 expert・hidden 64・intermediate 64、合成重み）。実重みは未使用。")
 
 
 STAGES = {"env": stage_env, "parity": stage_parity, "overlap": stage_overlap, "overlap_time": stage_overlap_time,
@@ -1296,6 +1328,25 @@ def stage_tf_parity_real(device: str) -> None:
         record_route(layer, route.ids)
         return route
 
+    # E-H12b: device routing（`DeviceDynamicRouting`）は route_block_layer を上書きするので、その口も記録する。optimistic の
+    # 捨てた forward（abort_block）の後のやり直しは同じ forward 番号に上書きする（記録は採用した forward の値になる）。
+    from vtrino_engine.backends.torch_device import device_dynamic as dd_mod
+
+    orig_dev_route_block = dd_mod.DeviceDynamicRouting.route_block_layer
+    orig_dev_abort = dd_mod.DeviceDynamicRouting.abort_block
+
+    def dev_route_block_hook(self: Any, layer: int, inputs: Any) -> Any:
+        """device routing の検証 block の 1 層の結果（routed_moe へ渡す ids）を記録する（値は変えない）。"""
+        route = orig_dev_route_block(self, layer, inputs)
+        record_route(layer, route.ids)
+        return route
+
+    def dev_abort_hook(self: Any) -> None:
+        """optimistic の forward を捨てる時、forward 番号を 1 つ戻す（やり直しが同じ番号に記録される）。"""
+        orig_dev_abort(self)
+        state["fwd"] -= 1
+        state["redos"] = int(state.get("redos", 0)) + 1
+
     def run_blocks(eng: Any, last_token: int) -> None:
         """generate の後の検証 block（forward_verify）と続きの prefill を流し、捨てて snapshot へ戻す。"""
         conv = eng._conversation
@@ -1306,7 +1357,8 @@ def stage_tf_parity_real(device: str) -> None:
         snap = ex.snapshot()
         for b in blocks:
             state["kind"] = f"verify{b}"
-            ex.forward_verify((last_token, *range(1000, 1000 * b, 1000)))
+            # optimistic の device routing は読込みのある block をやり直す（executor の内部の口。やり直しは同じ forward 番号）
+            ex._verify_redoable((last_token, *range(1000, 1000 * b, 1000)), last_only=False, snap=None)
             ex.commit_verify(0)  # block を捨てる（cache は変えない）
             ex.restore(snap)
         if prefill2:
@@ -1319,6 +1371,8 @@ def stage_tf_parity_real(device: str) -> None:
     engine_mod._Observed.observe = observe_hook  # type: ignore[method-assign]
     dyn_mod.DynamicRouting.route_layer = route_layer_hook  # type: ignore[method-assign]
     dyn_mod.DynamicRouting.route_block_layer = route_block_hook  # type: ignore[method-assign]
+    dd_mod.DeviceDynamicRouting.route_block_layer = dev_route_block_hook  # type: ignore[method-assign]
+    dd_mod.DeviceDynamicRouting.abort_block = dev_abort_hook  # type: ignore[method-assign]
     try:
         ref = Engine.from_distribution(root, manifest_sha256=sha, config=config, procedural_routed=True)
         ref_tok = list(ref.generate(msgs, sampling=greedy, max_tokens=1 + n_decode, stop=(), request_id="tf-ref").generated)
@@ -1341,6 +1395,8 @@ def stage_tf_parity_real(device: str) -> None:
         engine_mod._Observed.observe = orig_observe  # type: ignore[method-assign]
         dyn_mod.DynamicRouting.route_layer = orig_route_layer  # type: ignore[method-assign]
         dyn_mod.DynamicRouting.route_block_layer = orig_route_block  # type: ignore[method-assign]
+        dd_mod.DeviceDynamicRouting.route_block_layer = orig_dev_route_block  # type: ignore[method-assign]
+        dd_mod.DeviceDynamicRouting.abort_block = orig_dev_abort  # type: ignore[method-assign]
     if sorted(ref_out) != sorted(dev_out) or sorted(ref_lg) != sorted(dev_lg):
         raise SystemExit("BLOCK reference and device recorded different (forward, layer) keys")
     rows = [{"forward": f, "kind": kinds[f], "layer": layer, **_layer_metrics(ref_out[(f, layer)], dev_out[(f, layer)],
@@ -1381,6 +1437,7 @@ def stage_tf_parity_real(device: str) -> None:
         # 旧定義（E-H8b〜H9）: mask 前の top-10 が入れ替わらない行の出力の相対 L2（参考に併記。判定には使わない）。
         old_definition={"worst_rel_out_unchanged": worst_out, "verdict_a_prime_out_le_3e2": worst_out <= 3e-2},
         decode_covered=n_decode > 0, verify_blocks=blocks, prefill2=prefill2,
+        optimistic_redos=int(state.get("redos", 0)),
         tier=_tier_stats(backend), memory=_memory_peaks(device), by_kind=by_kind,
         rows=rows,
     )
@@ -1733,6 +1790,11 @@ def _h9_backend_kwargs() -> dict[str, Any]:
         kw["gpu_slots"] = int(os.environ["EA_GPU_SLOTS"])
     if os.environ.get("EA_RAM_KERNEL") is not None:
         kw["ram_tier_kernel"] = os.environ["EA_RAM_KERNEL"]
+    routing = os.environ.get("EA_DEVICE_ROUTING")  # E-H12: optimistic|check（無指定は従来の host の routing）
+    if routing is not None:
+        if routing not in ("optimistic", "check"):
+            raise SystemExit(f"BLOCK EA_DEVICE_ROUTING must be optimistic|check: {routing!r}")
+        kw["device_routing"] = routing
     segment = os.environ.get("EA_SEGMENT")
     if segment is not None:
         if segment not in ("resident_half", "utility_alternate"):
@@ -1780,12 +1842,18 @@ _SEGMENT_POLICY = _ResidentHalfPolicy()
 def _h9_options(backend: Any = None) -> dict[str, Any]:
     """経路の記録（環境変数の明示と、backend が実際に使う値）。"""
     opts: dict[str, Any] = {"env": {k: os.environ[k] for k in ("EA_GDN", "EA_HC", "EA_GRAPH", "EA_FUSED", "EA_GPU_SLOTS", "EA_RAM_KERNEL",
-                                                               "EA_SEGMENT") if k in os.environ}}
+                                                               "EA_SEGMENT", "EA_DEVICE_ROUTING") if k in os.environ}}
     if backend is not None:
         opts.update(gdn_kernel=backend.gdn_kernel, hc_kernel=backend.hc_kernel, cuda_graphs=backend.cuda_graphs,
                     fused_routed=backend.fused_routed, gpu_slots=getattr(backend, "gpu_slots", None),
                     ram_tier_kernel=getattr(backend, "ram_tier_kernel", None),
+                    device_routing=getattr(backend, "device_routing", None),
+                    planned_routed_calls=getattr(backend, "planned_routed_calls", None),
                     device_min_tokens=backend.policy.device_min_tokens)
+        routing = getattr(backend, "_dev_routing", None)
+        if routing is not None:  # E-H12b: device routing の観測（やり直し・反映・host 読出しの理由ごとの回数）
+            opts["routing_stats"] = {"redos": int(routing.redos), "device_commits": int(routing.device_commits),
+                                     "host_commits": int(routing.host_commits), "host_reads": dict(routing.host_reads)}
     return opts
 
 
@@ -1837,6 +1905,9 @@ def _tier_stats(backend: Any) -> dict[str, Any]:
 
 _LAUNCH_NAMES = ("cudaLaunchKernel", "cuLaunchKernel", "cuLaunchKernelEx", "cudaLaunchKernelExC", "cudaGraphLaunch",
                  "cudaMemcpyAsync", "cudaMemsetAsync")
+# E-H12b: host が GPU を待つ API（host 同期の回数の代わりに数える）と、tensor の値の読出し（item 等）
+_SYNC_NAMES = ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaEventSynchronize", "cudaMemcpy",
+               "aten::_local_scalar_dense", "aten::item")
 
 
 def _launch_counts(ka: Any) -> dict[str, int]:
@@ -1845,10 +1916,13 @@ def _launch_counts(ka: Any) -> dict[str, int]:
     kernel_total は kernel の起動（runtime と driver の API の和。Triton は driver の cuLaunchKernel 系を使う）。
     """
     counts = {name: 0 for name in _LAUNCH_NAMES}
+    counts.update({name: 0 for name in _SYNC_NAMES})
     for r in ka:
         if r.key in counts:
             counts[r.key] += int(r.count)
     counts["kernel_total"] = sum(counts[n] for n in ("cudaLaunchKernel", "cuLaunchKernel", "cuLaunchKernelEx", "cudaLaunchKernelExC"))
+    counts["host_sync_total"] = sum(counts[n] for n in ("cudaStreamSynchronize", "cudaDeviceSynchronize", "cudaEventSynchronize",
+                                                        "cudaMemcpy"))
     return counts
 
 
@@ -2033,6 +2107,11 @@ def stage_verify_block(device: str) -> None:
     - 1 step = forward_verify（B token）＋ logits の host への取出し（採否の入力）＋ commit_verify(B)。各条件 warm 2・計測 5 の中央値。
       条件の間は executor の snapshot へ戻す（時間の外）。B=1・D=10 は同じ構成の decode 相当の参考。
     環境変数: EA_REAL_ROOT、EA_FUSED（既定 1）、EA_VB_REPS（既定 5）。
+    E-H12b の追加: EA_VB_DMAX（常駐の expert 数／層、既定 75）、EA_VB_ALIAS（既定 1。0 は別名なしの本物の slot。device routing の
+    計画は slot の buffer 全体を行として読むので別名と併用できない → device routing は EA_VB_ALIAS=0 が必要、併用は BLOCK）。
+    device routing（EA_DEVICE_ROUTING）では合成 logits を `DeviceDynamicRouting.route_block_layer` の入力へ差し替える。
+    routing の取出し（block_layers、host への読出し）は 1 回目（rep 0）だけで、時間の外（従来は毎 rep の時間の内）。
+    EA_VB_PROFILE=1 は、各条件で計測の後にもう 1 回（時間の集計の外）を torch.profiler で囲み、起動・同期の API の回数を出す。
     """
     if not device.startswith("cuda"):
         raise SystemExit("BLOCK verify_block needs a cuda device")
@@ -2044,8 +2123,12 @@ def stage_verify_block(device: str) -> None:
 
     fused = _env_flag("EA_FUSED", "1")
     reps = int(os.environ.get("EA_VB_REPS", "5"))
-    dmax, rows = 75, 128
-    cases = [(1, 10)] + [(b, d) for b in (4, 8) for d in (10, 25, 40, 75)]
+    dmax, rows = int(os.environ.get("EA_VB_DMAX", "75")), 128
+    alias = _env_flag("EA_VB_ALIAS", "1")
+    profile_last = _env_flag("EA_VB_PROFILE", "0")  # E-H12b: 各条件の最後の 1 回を profile（起動・同期の回数、時間の集計の外）
+    if os.environ.get("EA_DEVICE_ROUTING") and alias:
+        raise SystemExit("BLOCK verify_block with EA_DEVICE_ROUTING needs EA_VB_ALIAS=0 (the device plan reads the whole slot buffer)")
+    cases = [(1, 10)] + [(b, d) for b in (4, 8) for d in (10, 25, 40, 75) if d <= dmax]
     root, sha = _real_root()
     boxes: list[_AliasRows] = []
     orig_place = slots_mod.DeviceSlotMirror._place
@@ -2056,10 +2139,12 @@ def stage_verify_block(device: str) -> None:
             box.row_of[int(slot)] = int(expert) % rows
         orig_place(self, slot, layer, expert)
 
-    slots_mod.DeviceSlotMirror._place = place  # type: ignore[method-assign]
+    if alias:
+        slots_mod.DeviceSlotMirror._place = place  # type: ignore[method-assign]
     try:
+        stage_kw: dict[str, Any] = {"stage_factory": _alias_stage_factory(device, rows, boxes)} if alias else {}
         backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), fused_routed=fused,
-                                     stage_factory=_alias_stage_factory(device, rows, boxes), **_h9_backend_kwargs())
+                                     **stage_kw, **_h9_backend_kwargs())
         config = EngineConfig(speculative=None, p2t_budget_slots=48 * dmax, max_verify_block=8)
         t0 = time.perf_counter()
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=config, backend=backend, procedural_routed=True)
@@ -2089,6 +2174,17 @@ def stage_verify_block(device: str) -> None:
             return real_fn(synth["logits"][layer].to(inputs.device), resident_ids, used, policy, **kw)
 
         dyn._block_route_fn = route_fn
+        from vtrino_engine.backends.torch_device.device_dynamic import DeviceDynamicRouting
+
+        dev_routing = isinstance(dyn, DeviceDynamicRouting)
+        if dev_routing:
+            real_block = dyn.route_block_layer
+
+            def dev_route_block(layer: int, inputs: Any) -> Any:
+                """device routing の入力（router の logits）を合成 logits へ差し替える（routing の演算は本物）。"""
+                return real_block(layer, synth["logits"][layer].to(inputs.device))
+
+            dyn.route_block_layer = dev_route_block  # type: ignore[method-assign]
         # generate の後の executor の observer は終わった request の flow を指す。P2T の観測と同じ host への取出し
         # （層ごとの mask 前 logits を FP32 の numpy へ）だけを行う観測に替える（1 step の費用に含める）。
         from vtrino_engine.engine import _to_numpy_fp32
@@ -2112,19 +2208,32 @@ def stage_verify_block(device: str) -> None:
             fwd_times: list[float] = []
             distinct: list[int] = []
             loads = 0
-            for rep in range(2 + reps):
+            launch_counts: dict[str, int] | None = None
+            for rep in range(2 + reps + int(profile_last)):
                 ex.restore(snap)
                 sync(device)
+                prof_cm: Any = None
+                if profile_last and rep == 2 + reps:  # E-H12b: 計測の後の 1 回（時間の集計の外）だけ起動・同期の回数を数える
+                    from torch.profiler import ProfilerActivity, profile
+
+                    prof_cm = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=False)
+                    prof_cm.__enter__()
                 t0 = time.perf_counter()
-                step = ex.forward_verify((token,) * b)
+                step = ex._verify_redoable((token,) * b, last_only=False, snap=None)
                 sync(device)
                 t1 = time.perf_counter()
                 _ = cast(Any, step.logits).double().cpu()
-                routes = dict(dyn.block_layers())
+                if rep == 0:
+                    t_skip = time.perf_counter()
+                    routes = dict(dyn.block_layers())  # 検査用の取出し（時間の外）
+                    t0 += time.perf_counter() - t_skip
                 ex.commit_verify(b)
                 sync(device)
                 t2 = time.perf_counter()
-                if rep >= 2:
+                if prof_cm is not None:
+                    prof_cm.__exit__(None, None, None)
+                    launch_counts = _launch_counts(prof_cm.key_averages())
+                elif rep >= 2:
                     times.append(t2 - t0)
                     fwd_times.append(t1 - t0)
                 if rep == 0:
@@ -2135,13 +2244,16 @@ def stage_verify_block(device: str) -> None:
             table.append({"block": b, "distinct_target": d, "distinct_min": min(distinct), "distinct_max": max(distinct),
                           "loads": loads, "step_median_s": round(times[len(times) // 2], 4),
                           "forward_verify_median_s": round(fwd_times[len(fwd_times) // 2], 4),
-                          "step_sorted_s": [round(v, 4) for v in times]})
+                          "step_sorted_s": [round(v, 4) for v in times], "launches_last_rep": launch_counts})
             print(json.dumps({"progress": table[-1]}), file=sys.stderr, flush=True)
         dyn._block_route_fn = real_fn
+        if dev_routing:
+            dyn.route_block_layer = real_block  # type: ignore[method-assign]
         ex.restore(snap)
     finally:
         slots_mod.DeviceSlotMirror._place = orig_place  # type: ignore[method-assign]
-    out("verify_block", device=device, fused_routed=fused, options=_h9_options(backend), budget=48 * dmax, alias_rows=rows, reps=reps,
+    out("verify_block", device=device, fused_routed=fused, options=_h9_options(backend), budget=48 * dmax,
+        alias_rows=rows if alias else None, reps=reps,
         engine_create_s=round(created, 2), generate_s=round(gen_s, 2), fill_loaded=loaded, fill_s=round(fill_s, 2),
         tokens=list(res.generated), table=table,
         note="device slot は expert ID % 128 の実 row へ別名（計測専用、値は無意味）。全 hit・読込み 0。1 step = forward_verify＋logits の host 取出し＋commit。")

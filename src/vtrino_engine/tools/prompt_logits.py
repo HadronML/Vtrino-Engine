@@ -81,7 +81,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--backend", choices=["reference", "torch"], default="torch")
     p.add_argument("--device", default=None, help="cpu or cuda:N (backend=torch only)")
     p.add_argument("--requests", required=True, type=Path)
-    p.add_argument("--chunk", type=int, default=256)
+    # 既定は配布の設計の区切り（EngineConfig の既定 1,568、E-H12b）。学生 engine と比べる時はこの既定のまま測る
+    p.add_argument("--chunk", type=int, default=1568)
     p.add_argument("--out", required=True, type=Path)
     a = p.parse_args(argv)
     from vtrino_engine.engine import Engine, EngineConfig

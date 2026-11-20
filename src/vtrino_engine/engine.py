@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 from collections.abc import Callable, Mapping
@@ -52,6 +53,9 @@ SPECULATIVE_AUTO = "auto"  # 既定の投機: 配布の drafter の block（mani
 DEFAULT_MAX_TOTAL_TOKENS = 262_144
 DEFAULT_MAX_OUTPUT_TOKENS = 65_536
 DEFAULT_EFFORT = "xhigh"
+# prefill の区切り（ユーザー決定 2026-11-20、配布の設計）: 新しい区間を先頭から 1,568 token ずつ区切り、各区切りを 1 forward。
+# 学生 engine（vLLM の hybrid/mamba align、prefix cache の block 1,568）の prefill の chunk と同じ（report-A22b 項目 1）。
+DEFAULT_PREFILL_CHUNK_TOKENS = 1568
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,7 @@ class EngineConfig:
     max_total_tokens: int = DEFAULT_MAX_TOTAL_TOKENS
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS
     history_pool: str = "c"  # KV の無い会話の prefill の pool（決定 2026-11-11、既定 c）
+    prefill_chunk_tokens: int = DEFAULT_PREFILL_CHUNK_TOKENS  # prefill の 1 forward の最大 token 数（区切りの大きさ）
     # 投機的デコード（E-F4 で既定化）。"auto" は配布の drafter の block（manifest の必須項目）で解決する（from_distribution だけ）。
     # SpeculativeConfig は明示の block、None は投機なし（比較用・`--speculative off`）。
     speculative: SpeculativeConfig | None | str = SPECULATIVE_AUTO
@@ -94,7 +99,8 @@ class EngineConfig:
             raise BlockError("BLOCK dynamic_policy must be a DynamicPolicy")
         if self.dynamic_overlap not in ("sync", "overlap"):
             raise BlockError("BLOCK dynamic_overlap must be sync or overlap")
-        for name in ("p2t_budget_slots", "max_verify_block", "turn_store_max_records", "max_total_tokens", "max_output_tokens"):
+        for name in ("p2t_budget_slots", "max_verify_block", "turn_store_max_records", "max_total_tokens", "max_output_tokens",
+                     "prefill_chunk_tokens"):
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise BlockError(f"BLOCK {name} must be a positive integer")
@@ -163,6 +169,8 @@ class P2TReport:
     flow_decode_pool: tuple[tuple[int, ...], ...] | None = None
     loaded_experts: int = 0
     segments: tuple[Segment, ...] = ()
+    # prefill の forward の列 [start, end)（区切りの receipt。方式 a の過去 turn の prompt 区間を含め、実行順）
+    prefill_chunks: tuple[tuple[int, int], ...] = ()
     p1s_source: str = "full"  # "full"（prompt 全体）または "segment"（一致した前 turn の後の区間の token だけ）
     p1s_input_tokens: int = 0
     # 動的 cache の観測（request 単位）。動的 cache を使わない経路では None。
@@ -283,7 +291,19 @@ class Engine:
             if callable(reads):
                 read_counts = _read_counts_of(reads)
             route_fn = getattr(backend, "dynamic_route_fn", None)
-            if callable(route_fn):
+            device_routing = getattr(backend, "device_routing", None)
+            if device_routing is not None:
+                # E-H12: 検証 block（decode を含む）の routing と LRU の touch を device で行う（torch_device の明示時だけ）。
+                from vtrino_engine.backends.torch_device.device_dynamic import DeviceDynamicRouting
+
+                self.dynamic = DeviceDynamicRouting(residency, config.dynamic_policy, device=getattr(backend, "device"),  # noqa: B009
+                                                    expert_bytes=residency.expert_bytes, overlap=config.dynamic_overlap,
+                                                    transfers=transfers() if callable(transfers) else None,
+                                                    reads=read_counts, miss_mode=device_routing)
+                bind = getattr(backend, "bind_device_routing", None)
+                if callable(bind):
+                    bind(self.dynamic)  # 融合 routed の計画を device で作る（slot の表は routing の device の写し）
+            elif callable(route_fn):
                 # backend が routing を持つ（MLX は numpy の式）。torch を MLX 経路へ持ち込まない。
                 made: Any = route_fn()
                 block_fn = getattr(backend, "dynamic_block_route_fn", None)
@@ -434,10 +454,11 @@ class Engine:
         executor, cache = self._prepare(prompt, spliced=spliced is not None, effort=_p2t_effort(kwargs))
         bounds = self._history_bounds(messages, tools, kwargs, prompt, strict=method == "a") if cache.path == "new" else []
         flow_cached = cache.reused_tokens
+        prefill_chunks: list[tuple[int, int]] = []  # prefill の forward の receipt（実行順）
         if method == "a" and bounds:
             # 方式 a: 過去 turn を自前会話と同じ手順でたどり、KV・P2T 記録を作ってから最後の turn を始める。
             try:
-                flow_cached = self._replay_history(prompt, bounds, executor, kwargs, request_id)
+                flow_cached = self._replay_history(prompt, bounds, executor, kwargs, request_id, prefill_chunks)
             except BaseException:
                 self._conversation = None
                 raise
@@ -476,6 +497,8 @@ class Engine:
         draft_boundary: Any = None
         try:
             # 再利用した分を除く新しい区間だけを prefill。最後の位置の logits で最初の token を決める。
+            # 新しい区間は先頭（flow_cached）から prefill_chunk_tokens ずつ区切り、各区切りを 1 forward（E-H12b、配布の設計）。
+            # 方式 c の区間（pool の切替え）の境界でも切る（格子は新しい区間の先頭から）。区切りの routing は従来の 1 forward の規則。
             segments: list[Segment] = []
             prefill_taps: list[dict[int, Any]] = []  # 投機の drafter 用（prompt 全位置の tap。区間は先頭から連続していること）
             for start, end, seg_pool in self._prefill_plan(prompt, cache, method, flow, _p2t_effort(kwargs), bounds, flow_cached):
@@ -483,14 +506,16 @@ class Engine:
                     p1s_input = prompt[-flow.p1s_input_tokens:] if end == len(prompt) else prompt[:end]
                     self.residency.set_order(p1s_utility(p1s_input, flow.effort, self.params))
                 executor.pool.swap_prefill(seg_pool)
-                chunk = prompt[start:end]
-                forward_flow.begin(chunk, phase_prefill=True)
-                prefill_step = executor.forward(chunk, phase="prefill", last_only=True)
-                logits = prefill_step.logits
-                forward_flow.end()
+                for lo, hi in prefill_chunks_of(flow_cached, start, end, self.config.prefill_chunk_tokens):
+                    chunk = prompt[lo:hi]
+                    forward_flow.begin(chunk, phase_prefill=True)
+                    prefill_step = executor.forward(chunk, phase="prefill", last_only=True)
+                    logits = prefill_step.logits
+                    forward_flow.end()
+                    prefill_chunks.append((lo, hi))
+                    if self.config.speculative is not None:
+                        prefill_taps.extend(_tap_rows(prefill_step.taps, hi - lo))
                 segments.append(Segment(start, end, seg_pool))
-                if self.config.speculative is not None:
-                    prefill_taps.extend(_tap_rows(prefill_step.taps, end - start))
             boundary = executor.snapshot()
             if self.config.speculative is not None:
                 if self.draft_source is None:
@@ -575,7 +600,8 @@ class Engine:
             cache=cache,
             p2t=replace(p2t.report, prefill_pool=executor.pool.prefill, decode_pool=executor.pool.decode,
                         flow_decode_pool=None if flow.decode_pool is None else _allowed(flow.decode_pool),
-                        loaded_experts=loaded + (executor.pool.loaded - loaded_before), segments=tuple(segments), dynamic=dynamic_doc),
+                        loaded_experts=loaded + (executor.pool.loaded - loaded_before), segments=tuple(segments), dynamic=dynamic_doc,
+                        prefill_chunks=tuple(prefill_chunks)),
             history_pool=method,
             speculative=spec_doc,
         )
@@ -831,10 +857,11 @@ class Engine:
         return out
 
     def _replay_history(self, prompt: tuple[int, ...], bounds: list[tuple[int, int]], executor: Executor,
-                        kwargs: dict[str, Any], request_id: str) -> int:
+                        kwargs: dict[str, Any], request_id: str, chunks: list[tuple[int, int]]) -> int:
         """方式 a: 過去 turn ごとに RequestFlow を作り、prompt 区間を P1s pool で prefill、応答を D1 pool で1 token ずつ
         decode として forward し、完了時に記録を登録する（自前会話と同じ手順）。KV の長さ（最後の応答の終わり）を返す。
 
+        prompt 区間は、その区間の先頭から `prefill_chunk_tokens` ずつ区切って forward する（E-H12b）。区切りは chunks へ積む。
         応答を1 token ずつ流すため、この経路の prefill は decode の速さになる（長い履歴では遅い）。
         """
         effort = _p2t_effort(kwargs)
@@ -858,10 +885,12 @@ class Engine:
             executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
             observed = _Observed(self, flow)
             executor.observer = observed.observe
-            chunk = prompt[pos:end]
-            observed.begin(chunk, phase_prefill=True)
-            executor.forward(chunk, phase="prefill", last_only=True)
-            observed.end()
+            for lo, hi in prefill_chunks_of(pos, pos, end, self.config.prefill_chunk_tokens):
+                chunk = prompt[lo:hi]
+                observed.begin(chunk, phase_prefill=True)
+                executor.forward(chunk, phase="prefill", last_only=True)
+                observed.end()
+                chunks.append((lo, hi))
             for token in prompt[end:resp_end]:
                 observed.begin((token,), phase_prefill=False)
                 executor.forward((token,), phase="decode", last_only=True)
@@ -1123,6 +1152,22 @@ def _p2t_effort(kwargs: dict[str, Any]) -> str:
 def _allowed(rows: np.ndarray) -> tuple[tuple[int, ...], ...]:
     """P2T の層×expert の pool（bool）を、層ごとの許可 expert ID の tuple にする。"""
     return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in rows)
+
+
+def prefill_chunks_of(head: int, start: int, end: int, size: int) -> list[tuple[int, int]]:
+    """prefill の区間 [start, end) を、新しい区間の先頭 head から size ずつの格子で区切った forward の列（E-H12b）。
+
+    格子は head＋k×size（区間の内側の点だけ）。最後の区切りは残りの token。方式 c の区間（pool の切替え）は呼出側が
+    区間ごとに呼ぶので、区間の境界でも切れる。空の区間・head が区間より後・size が正の整数でないものは BLOCK。
+    """
+    if type(size) is not int or size < 1:
+        raise BlockError("BLOCK prefill_chunk_tokens must be a positive integer")
+    if not 0 <= head <= start < end:
+        raise BlockError(f"BLOCK prefill interval must be non-empty and start at or after the new-interval head: "
+                         f"head={head} start={start} end={end}")
+    first = start + (-(start - head)) % size  # start より後（または同じ）の最初の格子点
+    points = [start, *range(first if first > start else first + size, end, size), end]
+    return list(itertools.pairwise(points))
 
 
 def _tap_rows(taps: dict[int, Any], count: int) -> list[dict[int, Any]]:

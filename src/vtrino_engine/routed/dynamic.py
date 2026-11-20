@@ -83,6 +83,10 @@ class DynamicResident:
         self.load_bytes = 0
         self.evictions = 0
         self.hits = 0
+        # E-H12: device の写し（DeviceLRU）との同期。mutations は host が並び・常駐・slot を変えた回数（device へ写す要否の判定）。
+        # _order_sync は device が並びを先に進めた時（全 hit の block の touch）に設定され、並びに依る host の操作の前に呼ぶ。
+        self.mutations = 0
+        self._order_sync: Callable[[], None] | None = None
 
     # --- 内部 ---------------------------------------------------------------------------------
 
@@ -111,8 +115,16 @@ class DynamicResident:
             raise BlockError("BLOCK internal: no free slot although the capacity check passed")
         return slot
 
+    def _fresh(self) -> None:
+        """device が並びを先に進めていれば、host の並びを device から戻す（E-H12。並びに依る操作の前に呼ぶ）。"""
+        sync = self._order_sync
+        if sync is not None:
+            self._order_sync = None
+            sync()
+
     def _write(self, key: Key, slot: int) -> None:
         """読込み（loader）→ 物理 slot の値 → 置き場の hook（発行）。対応表と統計は呼出側が更新する。"""
+        self.mutations += 1
         value = self._loader(key[0], key[1]) if self._loader is not None else None
         self._values[slot] = value
         if self._place is not None:
@@ -127,6 +139,7 @@ class DynamicResident:
 
     def _drop_slot(self, slot: int, key: Key) -> None:
         """物理 slot を空きに戻す（置き場の解放 hook。未完了の copy は置き場が待つ）。統計は呼出側が数える。"""
+        self.mutations += 1
         if self._vacate is not None:
             self._vacate(slot, key[0], key[1])
         self._values[slot] = None
@@ -174,7 +187,12 @@ class DynamicResident:
 
     def order(self) -> list[Key]:
         """LRU の並び（先頭が最も古い＝追い出し候補）。"""
+        self._fresh()
         return list(self._lru.keys())
+
+    def reserved_items(self) -> list[tuple[Key, int]]:
+        """検証 block の予備の (key, 物理 slot) の列（予備を置いた順）。device の slot 表の写しに使う。"""
+        return list(self._reserve.items())
 
     def resident_ids(self, layer: int) -> tuple[int, ...]:
         """層の常駐 expert ID（昇順。予備は含まない）。"""
@@ -214,6 +232,7 @@ class DynamicResident:
     def fill(self, keys: Iterable[Key]) -> None:
         """空の cache に初期内容を入れる（与えた順に読み、先頭ほど追い出されやすい）。"""
         self._no_block_open("fill")
+        self._fresh()
         if self._lru:
             raise BlockError("BLOCK fill requires an empty cache")
         items = list(keys)
@@ -227,6 +246,7 @@ class DynamicResident:
     def admit(self, key: Key) -> Key | None:
         """1 expert を読む。常駐が満杯なら LRU の先頭を追い出す。追い出した key を返す（無ければ None）。"""
         self._no_block_open("admit")
+        self._fresh()
         self._check_key(key)
         if key in self._lru:
             raise BlockError(f"BLOCK expert is already resident: {key}")
@@ -243,6 +263,7 @@ class DynamicResident:
         入りきらなければ BLOCK（容量を超えて黙って捨てない）。追い出した key を LRU 順に返す。
         """
         self._no_block_open("admit")
+        self._fresh()
         items = list(keys)
         if len(set(items)) != len(items):
             raise BlockError("BLOCK duplicate keys in one admission")
@@ -260,11 +281,13 @@ class DynamicResident:
     def touch(self, keys: Iterable[Key]) -> None:
         """使った expert を LRU の末尾へ移す。常駐でない key は BLOCK（黙って読み替えない）。"""
         self._no_block_open("touch")
+        self._fresh()
         for key in keys:
             if key not in self._lru:
                 raise BlockError(f"BLOCK touched expert is not resident: {key}")
             self._lru.move_to_end(key)
             self.hits += 1
+            self.mutations += 1
 
     # --- 検証 block の予備（block 中は常駐の対応表を変えず、block 末に反映する）-----------------
 
@@ -325,6 +348,8 @@ class DynamicResident:
         """
         if key not in self._reserve:
             raise BlockError(f"BLOCK expert is not reserved: {key}")
+        self._fresh()
+        self.mutations += 1
         if len(self._lru) >= self.capacity:
             self._release(next(iter(self._lru)))  # 追い出した slot は空きに戻る（予備の slot は使わない）
         self._lru[key] = self._reserve.pop(key)
@@ -341,10 +366,12 @@ class DynamicResident:
 
     def use_cached(self, key: Key) -> bool:
         """常駐なら LRU の末尾へ移して True、無ければ何もせず False（block 末の使用の反映に使う）。"""
+        self._fresh()
         if key not in self._lru:
             return False
         self._lru.move_to_end(key)
         self.hits += 1
+        self.mutations += 1
         return True
 
     def set_order(self, utility: np.ndarray) -> None:
@@ -362,6 +389,7 @@ class DynamicResident:
         """
         del old
         self._no_block_open("pool switch")
+        self._fresh()
         if len(new) != self.layers:
             raise BlockError("BLOCK pool layer count mismatch")
         wanted: set[Key] = set()
@@ -394,15 +422,18 @@ class DynamicResident:
         """LRU の並びを keys の順に組み直す（同じ集合であること）。"""
         if set(keys) != set(self._lru):
             raise BlockError("BLOCK reorder requires the same set of keys")
+        self.mutations += 1
         self._lru = OrderedDict((k, self._lru[k]) for k in keys)
 
     def snapshot(self) -> tuple[Key, ...]:
         """checkpoint: 常駐の並び（値は持たない。戻すときに読み直す）。"""
+        self._fresh()
         return tuple(self._lru.keys())
 
     def restore(self, snap: tuple[Key, ...]) -> None:
         """checkpoint の並びへ戻す。足りない expert は読み直す（loader の呼出しとして数える）、余分は追い出す。"""
         self._no_block_open("restore")
+        self._fresh()
         target = list(snap)
         if len(set(target)) != len(target) or len(target) > self.capacity:
             raise BlockError("BLOCK snapshot has duplicates or exceeds the capacity")

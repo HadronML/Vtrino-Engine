@@ -77,15 +77,22 @@ def _kernels() -> tuple[Any, ...]:
     def _deq_join(  # type: ignore[no-untyped-def, unused-ignore]
         data_ptr, scale_ptr, lut_ptr, glob_val, cols, k0, in_dim, BN_: tl.constexpr, BK_: tl.constexpr
     ):
-        """GEMV 形の復元タイル（[BN, BK] の FP32）。byte をベクトルで読み、LUT で nibble を値へ写す。値は参照と同じ式（BF16 に丸めた後の値）。"""
+        """GEMV 形の復元タイル（[BN, BK] の FP32）。byte をベクトルで読み、LUT で nibble を値へ写す。値は参照と同じ式（BF16 に丸めた後の値）。
+
+        K（入力）が in_dim を超える列は 0（E-H12b: in_dim が BK の倍数でない時、行の外の byte を読んで次の expert・
+        未初期化の領域の値を積和へ混ぜていた。in_dim が BK の倍数の寸法（実寸法 2560・640）では mask は全て真で値は不変）。
+        """
         half = tl.arange(0, BK_ // 2)
-        byte = tl.load(data_ptr + cols[:, None] * (in_dim // 2) + (k0 // 2 + half)[None, :]).to(tl.int32)
+        byte = tl.load(data_ptr + cols[:, None] * (in_dim // 2) + (k0 // 2 + half)[None, :],
+                       mask=(k0 + 2 * half < in_dim)[None, :], other=0).to(tl.int32)
         nib = tl.reshape(tl.join(byte & 15, (byte >> 4) & 15), (BN_, BK_))
         val = tl.load(lut_ptr + nib)
         ks = k0 + tl.arange(0, BK_)
-        scale_raw = tl.load(scale_ptr + cols[:, None] * (in_dim // 16) + (ks // 16)[None, :])
+        inside = ks < in_dim
+        scale_raw = tl.load(scale_ptr + cols[:, None] * (in_dim // 16) + (ks // 16)[None, :], mask=inside[None, :], other=0)
         scale = _e4m3_to_f32(scale_raw.to(tl.int32))
-        return (val * (scale * glob_val)).to(tl.bfloat16).to(tl.float32)
+        out = (val * (scale * glob_val)).to(tl.bfloat16).to(tl.float32)
+        return tl.where(inside[None, :], out, 0.0)
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _gemv_gate_up(  # type: ignore[no-untyped-def, unused-ignore]
@@ -108,7 +115,7 @@ def _kernels() -> tuple[Any, ...]:
         acc_u = tl.zeros((BN_,), dtype=tl.float32)
         for k0 in range(0, H, BK_):
             ks = k0 + tl.arange(0, BK_)
-            xa = tl.load(x_ptr + tok_s.to(tl.int64) * H + ks).to(tl.float32)
+            xa = tl.load(x_ptr + tok_s.to(tl.int64) * H + ks, mask=ks < H, other=0.0).to(tl.float32)
             wg = _deq_join(base + GATE_D, base + GATE_S, lut_ptr, g_gate, cols, k0, H, BN_, BK_)
             wu = _deq_join(base + UP_D, base + UP_S, lut_ptr, g_up, cols, k0, H, BN_, BK_)
             acc_g += tl.sum(wg * xa[None, :], axis=1)
@@ -137,7 +144,7 @@ def _kernels() -> tuple[Any, ...]:
         acc = tl.zeros((BN_,), dtype=tl.float32)
         for k0 in range(0, I, BK_):
             ks = k0 + tl.arange(0, BK_)
-            ma = tl.load(mid_ptr + p.to(tl.int64) * I + ks, mask=valid, other=0.0).to(tl.float32)
+            ma = tl.load(mid_ptr + p.to(tl.int64) * I + ks, mask=valid & (ks < I), other=0.0).to(tl.float32)
             wd = _deq_join(base + DOWN_D, base + DOWN_S, lut_ptr, g_down, cols, k0, I, BN_, BK_)
             acc += tl.sum(wd * ma[None, :], axis=1)
         tl.store(out_ptr + p.to(tl.int64) * H + cols, acc.to(tl.bfloat16), mask=valid & (cols < H))
@@ -376,19 +383,23 @@ def fused_routed_cuda(
 
 def fused_pairs_cuda(
     x: Tensor,
-    plan: Plan,
+    plan: Plan | None,
     layout: Layout,
     rows: Tensor,
     globals_: Tensor,
     index: DeviceIndex,
     tiling: Tiling = DEFAULT_TILING,
     out: Tensor | None = None,
+    *,
+    shape: tuple[int, int] | None = None,
 ) -> Tensor:
     """融合 kernel の pair 出力の口（E-H10）: gate・up・SwiGLU・down を計算し、pair（token×10＋slot）の行へ down の出力
     （BF16）を書く。重みは掛けず、加算もしない（combine の前で止める）。
 
     plan は部分計画（`subset_plan`、2 段 cache の GPU 段）でもよい。計画に無い pair の行は書かない（out の値のまま）。
     out は書き先（BF16[N*10, hidden]）。省略時は 0 で作る。戻りは out。
+    E-H12: device の計画（`device_plan`）は plan=None・shape=(固定の block 数, token 数) で渡す（index は device の値、
+    空き block は全行 −1 で何も書かない。rows は device slot の buffer 全体）。
     """
     import triton
 
@@ -398,8 +409,12 @@ def fused_pairs_cuda(
     gate_up, down, _combine, gemv_gate_kernel, gemv_down_kernel = _kernels()
     dev = x.device
     idx = index
-    blocks = plan.blocks
-    n = len(plan.token_slots)
+    if plan is not None:
+        blocks, n = plan.blocks, len(plan.token_slots)
+    elif shape is not None:
+        blocks, n = shape
+    else:
+        raise BlockError("BLOCK fused pairs need a host plan or the device plan shape")
     pairs = n * TOP_K
     if out is None:
         out = torch.zeros((pairs, layout.hidden), dtype=BF, device=dev)
@@ -470,20 +485,25 @@ def fused_pairs_cuda(
     return out
 
 
-def combine_cuda(pairs: Tensor, plan: Plan, index: DeviceIndex, rw: Tensor) -> Tensor:
+def combine_cuda(pairs: Tensor, plan: Plan | None, index: DeviceIndex, rw: Tensor) -> Tensor:
     """1 つの加算器（E-H10、CUDA）: pair 表（BF16[N*10, hidden]）を token ごとに expert ID 昇順で acc + v·w（FP32）として
     足し、BF16 へ 1 回だけ丸める（既存の combine kernel）。2 段 cache では GPU 段と RAM 段の pair を同じ表に書いてから呼ぶ。
 
     index の slot の並びは元の計画（全 pair）のもの。部分計画の index でも slot の並びは同じ（token_slots を共有）。
+    E-H12: device の計画は plan=None で、rw に畳んだ重み（`DevicePlan.weights`）を渡す（token 数は index の slot の並びから）。
     """
     import triton
 
-    if pairs.dtype != BF or pairs.device.type != "cuda" or pairs.dim() != 2 or pairs.shape[0] != len(plan.token_slots) * TOP_K:
+    n = len(plan.token_slots) if plan is not None else int(index.slot_index.shape[0])
+    if pairs.dtype != BF or pairs.device.type != "cuda" or pairs.dim() != 2 or pairs.shape[0] != n * TOP_K:
         raise BlockError("BLOCK fused combine needs a CUDA BF16 pair table [tokens*10, hidden]")
     combine = _kernels()[2]
-    n, hidden = len(plan.token_slots), int(pairs.shape[1])
+    hidden = int(pairs.shape[1])
     dev = pairs.device
-    w = torch.tensor(plan.folded_weights, dtype=torch.float32, device=dev) if plan.folded_weights else rw.float().contiguous()
+    if plan is not None and plan.folded_weights:
+        w = torch.tensor(plan.folded_weights, dtype=torch.float32, device=dev)
+    else:
+        w = rw.float().contiguous()
     y = torch.empty((n, hidden), dtype=BF, device=dev)
     combine[(n, triton.cdiv(hidden, 256))](pairs.contiguous(), index.slot_index, w, y, H=hidden, BN_=256, TOP_=TOP_K, num_warps=4)
     return y
