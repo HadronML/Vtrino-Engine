@@ -53,8 +53,8 @@ class VtrinoSettings(BaseModel):
     pool_gpu_cache_bytes: StrictInt = Field(default=2**28, ge=0)
     decode_miss_compute: Literal["cpu", "gpu"] = "cpu"
     prefill_compute: Literal["gpu", "cpu"] = "gpu"
-    # prefill の区切り（1 forward の最大 token 数）。配布の設計の 1,568（E-H12b、engine の EngineConfig.prefill_chunk_tokens と同じ値）
-    prefill_chunk_tokens: StrictInt = Field(default=1568, ge=1)
+    # prefill の区切り（1 forward の最大 token 数）。配布の設計の 1,680（2026-11-21 案 A、engine の EngineConfig.prefill_chunk_tokens と同じ値）
+    prefill_chunk_tokens: StrictInt = Field(default=1680, ge=1)
     ngram: Literal["gpu", "cpu", "nvme"] = "nvme"
     ngram_cache_bytes: StrictInt = Field(default=64 * 1024**2, ge=0)
     ngram_prefetch_tokens: StrictInt = Field(default=256, ge=1)

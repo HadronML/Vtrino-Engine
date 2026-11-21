@@ -98,11 +98,11 @@ def test_prefill_chunks_of_uses_the_grid_from_the_new_interval_head() -> None:
 
 
 def test_prefill_chunk_tokens_default_is_the_distribution_design() -> None:
-    """既定は 1,568（学生 engine の vLLM の hybrid/mamba align の block と同じ）。起動時設定の既定も同じ値。"""
+    """既定は 1,680（2026-11-21 ユーザー決定 案 A。学生 engine の vLLM の attention block と同じ、DFlash2 の有無によらない）。起動時設定の既定も同じ値。"""
     from vtrino_engine.config import VtrinoSettings
 
-    assert DEFAULT_PREFILL_CHUNK_TOKENS == 1568
-    assert EngineConfig(speculative=None).prefill_chunk_tokens == 1568
+    assert DEFAULT_PREFILL_CHUNK_TOKENS == 1680
+    assert EngineConfig(speculative=None).prefill_chunk_tokens == 1680
     assert VtrinoSettings().prefill_chunk_tokens == DEFAULT_PREFILL_CHUNK_TOKENS
 
 
@@ -123,7 +123,7 @@ def test_prefill_is_split_from_the_head_of_the_new_interval(tokenizer: ChatToken
 
 def test_default_chunk_keeps_a_short_prompt_in_one_forward(tokenizer: ChatTokenizer, template: ChatTemplate,
                                                            prefill_calls: list[tuple[int, int]]) -> None:
-    """既定（1,568）では短い prompt は従来どおり 1 forward。"""
+    """既定（1,680）では短い prompt は従来どおり 1 forward。"""
     eng = _engine(tokenizer, template, None, [[*_ids("AB"), IM_END]])
     out = eng.generate([{"role": "user", "content": "hi"}], sampling=None, max_tokens=None, stop=(), request_id="r1",
                        template_kwargs=NO_THINK)

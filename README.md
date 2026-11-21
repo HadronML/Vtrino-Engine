@@ -39,9 +39,9 @@ NVMe空きが未指定ならその検査は対象外と明示する。実環境�
 | kv_mode / kv_placement | k_fp8_v_nvfp4 / ram_pinned | k_fp8_v_nvfp4 / unified |
 | kv_gpu_budget_bytes | 0（明示GPU枠を超えるKVはRAM pinned） | 0 |
 | max_total_tokens / max_output_tokens | 262144 / 65536 | 同じ |
-| prefill_chunk_tokens | 1568 | 1568 |
+| prefill_chunk_tokens | 1680 | 1680 |
 
-prefill は新しい区間を先頭から `prefill_chunk_tokens`（既定 1,568）ずつ区切り、各区切りを 1 forward で計算する
+prefill は新しい区間を先頭から `prefill_chunk_tokens`（既定 1,680）ずつ区切り、各区切りを 1 forward で計算する
 （engine の `EngineConfig.prefill_chunk_tokens`、最後の区切りは残りの token）。
 `{"backend":"mlx"}` でAppleの未指定項目だけが上記に解決される。明示配置は勝手に読み替えない。
 NVIDIAはembedding/lm_headをRAM、残りnon-routedをGPUへ計上する保守案。
