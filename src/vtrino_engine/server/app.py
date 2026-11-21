@@ -259,7 +259,8 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
             if result is None:
                 self._write(error_event("vtrino_engine_error"))
                 return
-            self._write(chunk_event(request_id, created, {}, finish=result.finish_reason))
+            self._write(chunk_event(request_id, created, {}, finish=result.finish_reason,
+                                    extra=_malformed_note(result)))
             if req.include_usage:
                 self._write(usage_event(request_id, created, result))
             self._write(b"data: [DONE]\n\n")
@@ -294,17 +295,27 @@ def completion_body(request_id: str, result: GenerationResult, req: NormalizedRe
                      "p2t_matched_turn": result.p2t.matched_turn_id, "p2t_has_history": result.p2t.has,
                      "history_pool": result.history_pool, "prefill_segments": len(result.p2t.segments),
                      "loaded_experts": result.p2t.loaded_experts, "dynamic_cache": result.p2t.dynamic,
-                     "routing": result.p2t.routing},  # E-H12d: 検証 block の routing の経路名（Engine.routing_receipt）
+                     "routing": result.p2t.routing,  # E-H12d: 検証 block の routing の経路名（Engine.routing_receipt）
+                     # E-H13: 崩れた tool call を本文で返した時の理由（崩れ無しは null）
+                     "tool_call_malformed": None if result.tool_call_malformed is None else {"reason": result.tool_call_malformed}},
     }
     if result.speculative is not None:
         body["x_vtrino"]["speculative"] = result.speculative
     return body
 
 
-def chunk_event(request_id: str, created: int, delta: dict[str, Any], *, finish: str | None = None) -> bytes:
-    """SSE の1 event（chat.completion.chunk）。"""
+def _malformed_note(result: GenerationResult) -> dict[str, Any] | None:
+    """E-H13: SSE の finish の chunk に付ける x_vtrino（崩れた tool call の時だけ。それ以外は None で key を付けない）。"""
+    if result.tool_call_malformed is None:
+        return None
+    return {"x_vtrino": {"tool_call_malformed": {"reason": result.tool_call_malformed}}}
+
+
+def chunk_event(request_id: str, created: int, delta: dict[str, Any], *, finish: str | None = None,
+                extra: dict[str, Any] | None = None) -> bytes:
+    """SSE の1 event（chat.completion.chunk）。extra は payload の最上位へ足す key（E-H13 の x_vtrino）。"""
     payload = {"id": request_id, "object": "chat.completion.chunk", "created": created, "model": MODEL_NAME,
-               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}], **(extra or {})}
     return b"data: " + json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n\n"
 
 

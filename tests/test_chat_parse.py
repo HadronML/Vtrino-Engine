@@ -69,18 +69,69 @@ def test_tool_call_is_parsed_with_schema_types() -> None:
         "<tool_call>\n<function=get_weather>\n<parameter=city>\n東京\n</parameter>\n<parameter=zzz>\n1\n</parameter>\n</function>\n</tool_call>",
     ],
 )
-def test_invalid_tool_calls_are_rejected(text: str) -> None:
-    """未知の tool、必須欠落、整数の不正、schema 外の引数はすべて明示エラー（黙って捨てない）。"""
-    with pytest.raises(OutputError):
-        _run(text, thinking=False, tools=TOOLS)
+@pytest.mark.parametrize("step", [1, 7, 1000])
+def test_malformed_tool_calls_become_content(text: str, step: int) -> None:
+    """E-H13（ユーザー決定 2026-11-21）: 未知の tool、必須欠落、整数の不正、schema 外の引数は、その出力だけの扱い。
+
+    例外にせず、生成の本文をそのまま content にして tool call は返さない（vLLM と同じ）。理由は `malformed` に残す。
+    """
+    parser = StreamParser(thinking=False, tools=TOOLS)
+    deltas = [parser.feed(text[i : i + step]) for i in range(0, len(text), step)]
+    assert all(d == Delta() for d in deltas)  # tool_call の開始以降は finish まで保留（途中で出した差分と矛盾しない）
+    final = parser.finish()
+    assert final == Delta(content=text)
+    assert parser.malformed is not None and not parser.malformed.startswith("BLOCK")
 
 
-def test_unclosed_tool_call_is_error_only_at_finish() -> None:
+@pytest.mark.parametrize(("text", "reason"), [
+    ("<tool_call>\n<function=rm_all>\n</function>\n</tool_call>", "tool was not offered: rm_all"),
+    (("<tool_call>\n<function=get_weather>\n<parameter=city>\n東京\n</parameter>\n<parameter=days>\nabc\n</parameter>\n"
+      "</function>\n</tool_call>"), "days must be an integer: 'abc'"),
+    ("<tool_call>\n<function=bash\n</function\n", "tool_call is not closed"),
+])
+def test_malformed_reason_is_recorded(text: str, reason: str) -> None:
+    parser = StreamParser(thinking=False, tools={**TOOLS, "bash": {"type": "object"}})
+    parser.feed(text)
+    assert parser.finish().content == text
+    assert parser.malformed == reason
+
+
+def test_student_example_keeps_reasoning_and_returns_the_body_as_content() -> None:
+    """学生 serve の実例（p2tv2-4、閉じの `>` 抜け）。reasoning は従来どおり分け、本文（区切りの改行の後）を content に。"""
+    raw = "check\n</think>\n\n<tool_call>\n<function=bash\n</function\n"
+    total, deltas = _run(raw, thinking=True, tools={"bash": {"type": "object"}})
+    assert total == Delta(reasoning="check\n", content="<tool_call>\n<function=bash\n</function\n")
+    assert all(not d.calls for d in deltas)
+
+
+def test_a_valid_call_followed_by_a_malformed_one_returns_no_calls() -> None:
+    """1 つでも崩れていれば tool call は返さず、本文全体（正しい call の部分も含む）を content にする。"""
+    good = "<tool_call>\n<function=get_weather>\n<parameter=city>\n東京\n</parameter>\n</function>\n</tool_call>"
+    bad = "<tool_call>\n<function=rm_all>\n</function>\n</tool_call>"
+    parser = StreamParser(thinking=False, tools=TOOLS)
+    first = parser.feed("前置き\n" + good)
+    assert first == Delta(content="前置き\n")  # 正しい call も finish まで出さない（後で崩れると取り消せないため）
+    assert parser.feed("\n" + bad) == Delta()
+    assert parser.finish() == Delta(content=good + "\n" + bad)
+    assert parser.malformed == "tool was not offered: rm_all"
+
+
+def test_unclosed_tool_call_is_content_at_finish() -> None:
     text = "<tool_call>\n<function=get_weather>\n<parameter=city>\n東京\n</parameter>\n</function>"
     parser = StreamParser(thinking=False, tools=TOOLS)
     partial = parser.feed(text)
     assert partial.calls == () and partial.content == ""
-    with pytest.raises(OutputError):
+    assert parser.finish() == Delta(content=text)
+    assert parser.malformed == "tool_call is not closed"
+
+
+def test_misuse_of_the_parser_is_still_an_error() -> None:
+    """parser の使い方の誤り（engine の不具合）は出力の崩れではないので、従来どおり OutputError。"""
+    parser = StreamParser(thinking=False, tools=TOOLS)
+    parser.finish()
+    with pytest.raises(OutputError, match="input after finish"):
+        parser.feed("x")
+    with pytest.raises(OutputError, match="finish was called twice"):
         parser.finish()
 
 
@@ -106,12 +157,14 @@ def test_stream_with_tool_call_equals_final(step: int) -> None:
 
 
 def test_no_partial_marker_is_emitted_as_content() -> None:
-    """<tool_call> の途中まで来た差分は content に出さず、続きで確定する。"""
+    """<tool_call> の途中まで来た差分は content に出さず、続きで確定する。E-H13: 完成した call は finish で出す。"""
     parser = StreamParser(thinking=False, tools=TOOLS)
     first = parser.feed("答え <tool_")
     assert first.content == "答え "
     second = parser.feed("call>\n<function=get_weather>\n<parameter=city>\n東京\n</parameter>\n</function>\n</tool_call>")
-    assert second.calls and second.content == ""
+    assert second == Delta()
+    last = parser.finish()
+    assert last.calls and last.content == "" and parser.malformed is None
 
 
 def test_parallel_calls_are_both_returned() -> None:

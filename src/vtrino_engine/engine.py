@@ -199,6 +199,8 @@ class GenerationResult:
     p2t: P2TReport
     history_pool: str = "c"
     speculative: dict[str, Any] | None = None
+    # E-H13: 崩れた tool call の理由（その request だけの扱いで本文を content に返した時）。崩れ無しは None
+    tool_call_malformed: str | None = None
 
 
 @dataclass
@@ -325,6 +327,7 @@ class Engine:
         elif isinstance(residency, DynamicResident):
             raise BlockError("BLOCK fixed mode cannot use DynamicResident")
         self.routing_receipt = _routing_receipt(backend, config, self.dynamic)
+        self.tool_call_malformed_total = 0  # E-H13: 崩れた tool call を本文で返した回数（process の累計）
         self.kv_scale = kv_scale
         self.params = params
         self.tokenizer = tokenizer
@@ -564,20 +567,28 @@ class Engine:
                     forward_flow.begin((token,), phase_prefill=False)
                     logits = executor.forward((token,), phase="decode", last_only=True).logits
                     forward_flow.end()
-            if finish != "stop":
+            if finish != "stop" or stop_token is not None:
+                # 長さ・EOS の終わり: decoder と stop の保留を確定する（E-H13: EOS でも保留を捨てない）。
                 held += decoder.flush()
                 held = self._emit(held, stop, parser, acc, final=True)
-                acc.add(parser.finish())
+            # E-H13: tool call は finish まで保留する（parse.py）ので、EOS・stop の一致でも finish を必ず 1 回呼ぶ。
+            acc.add(parser.finish())
 
         except _Stop:
             finish = "stop"
-            acc.add(parser.finish())  # stop の一致は finish を一度だけ呼ぶ（_emit では呼ばない）
+            acc.add(parser.finish())  # final の _emit の stop の一致（finish の前に投げる）。finish は 1 回だけ
         except BaseException:
             self._conversation = None
             raise
         calls = acc.calls
         if finish == "stop" and calls:
             finish = "tool_calls"
+        if parser.malformed is not None:
+            # E-H13（ユーザー決定 2026-11-21）: 崩れた tool call はこの request だけの扱い（本文を content、tool_calls なし）。
+            # engine は止めない。回数と理由を記録する（log に本文は出さない。本文は応答の content にある）。
+            self.tool_call_malformed_total += 1
+            logging.getLogger(__name__).warning("tool_call_malformed: request=%s reason=%r chars=%d total=%d", request_id,
+                                                parser.malformed, len(acc.content), self.tool_call_malformed_total)
         self._commit(prompt, generated, executor, p2t, finish, request_id, stop_token, boundary, draft_boundary)
         if self._conversation is not None:
             conv = self._conversation
@@ -608,6 +619,7 @@ class Engine:
                         prefill_chunks=tuple(prefill_chunks), routing=str(self.routing_receipt["routing"])),
             history_pool=method,
             speculative=spec_doc,
+            tool_call_malformed=parser.malformed,
         )
 
     # --- 内部 -----------------------------------------------------------------------------------

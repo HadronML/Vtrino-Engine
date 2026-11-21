@@ -63,6 +63,17 @@ Metal wired limitは変更しない。未実装の配置組合せは実行BLOCK�
 core importでtorch/MLX/CUDAを読み込まない。`cuda` extraはtorchの候補版固定、`mlx` extraは空の枠。
 `dev` はCPU検査用（torchのCPU演算も含む）。CUDA extraの導入はGPU資格の代用ではない。
 
+## tool call の扱い（HTTP API）
+
+- tool を渡した request では、生成の最初の `<tool_call>` 以降（後に続く本文を含む）を生成の終わりまで保留し、そこでまとめて解析する。
+  stream（SSE）でも tool call の差分は生成の終わりに出る（途中で流した差分と最終の応答は一致する）。
+- 崩れた tool call（未提示の tool 名・閉じない tool_call・schema に無い引数・型の合わない値など）は、その request だけの扱いにする。
+  生成の本文をそのまま `content` で返し、`tool_calls` は返さない（1 つでも崩れていれば、正しい call も含めて全体を本文にする）。
+  finish_reason は通常どおり（stop か length）。engine は止めず、次の request はそのまま処理する。
+- 崩れた理由は応答の `x_vtrino.tool_call_malformed.reason`（stream は最後の finish の chunk）と、log の
+  `tool_call_malformed: request=... reason=... chars=... total=...`（本文は出さず長さだけ）に出る。
+- forward の BLOCK・非有限・資源の不足などの engine の障害は従来どおり engine を止める（その request は 502、以後は 503）。
+
 ## 配布形式の継承
 
 既存Fのsafetensors・manifest・provenance・schema識別子を維持する。全expertを含み6300本に間引かない。

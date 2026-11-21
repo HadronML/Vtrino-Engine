@@ -9,8 +9,13 @@
   値の型変換は schema の型で行い、schema に無い引数・型に合わない値は明示エラーにする（mlx-lm の
   ast.literal_eval による黙った推測はしない）。
 
-逐次の規則: 差分（delta）は「確定した本文・reasoning・完成した tool call」だけを出す。途中の tag の接頭辞
-（例 `<tool_`）は次の入力を待つ。final の時に未完成の tool call や未知の tool 名は OutputError。
+逐次の規則: 差分（delta）は「確定した本文・reasoning」だけを出す。途中の tag の接頭辞（例 `<tool_`）は次の入力を待つ。
+
+E-H13（ユーザー決定 2026-11-21）: tools がある時、最初の `<tool_call>` 以降（後に続く本文を含む）は finish まで保留し、finish で
+まとめて解析する。崩れた tool call（未提示の tool・未完成・parameter の不整合・型違い）は、その出力だけの扱いにして、保留した本文を
+そのまま content として返す（tool call は 1 つも返さない。正しい call が混ざっていても全体を本文にする。vLLM・学生 serve と同じ）。
+理由は `StreamParser.malformed` に残す。後の call が崩れても先に流した call を取り消せないので、call の差分も finish まで出さない
+（stream の途中の差分と最終の扱いが矛盾しない）。parser の使い方の誤り（finish の後の入力・finish 2 回）は従来どおり OutputError。
 """
 
 from __future__ import annotations
@@ -34,7 +39,11 @@ _STRING_TYPES = ("string", "str", "text")
 
 
 class OutputError(BlockError):
-    """モデル出力が文法・schema に合わない（HTTP 502 相当）。黙って捨てない。"""
+    """モデル出力・parser の使い方の誤り（HTTP 502 相当）。黙って捨てない。"""
+
+
+class _Malformed(OutputError):
+    """E-H13: 出力の形式に由来する tool call の崩れ（その出力だけの扱い。finish が本文に替える）。文面は理由だけ。"""
 
 
 @dataclass(frozen=True)
@@ -81,7 +90,10 @@ class StreamParser:
 
     thinking: bool
     tools: dict[str, dict[str, Any]] | None
+    malformed: str | None = field(default=None, init=False)  # E-H13: 崩れた tool call の理由（finish の後に読む。None は崩れ無し）
     _buf: str = field(default="", init=False)
+    _tail: str = field(default="", init=False)  # E-H13: 最初の <tool_call> 以降の保留（finish で解析する）
+    _holding: bool = field(default=False, init=False)
     _reasoning_done: bool = field(default=False, init=False)
     _skip_separator: bool = field(default=False, init=False)
     _emitted_reasoning: int = field(default=0, init=False)
@@ -99,14 +111,14 @@ class StreamParser:
         return self._drain(final=False)
 
     def finish(self) -> Delta:
-        """生成終了。未完成の tool call・reasoning の残りを確定し、矛盾があれば OutputError。"""
+        """生成終了。reasoning の残りと保留した tool call を確定する。崩れた tool call は本文に替え、理由を `malformed` に残す。"""
         if self._finished:
             raise OutputError("BLOCK finish was called twice")
         self._finished = True
         return self._drain(final=True)
 
     def _drain(self, *, final: bool) -> Delta:
-        reasoning, content, calls = "", "", []
+        reasoning, content = "", ""
         while True:
             if not self._reasoning_done:
                 i = self._buf.find(THINK_CLOSE)
@@ -129,19 +141,17 @@ class StreamParser:
                 else:
                     self._buf = ""
                     break
+            if self._holding:
+                self._tail += self._buf
+                self._buf = ""
+                break
             if self.tools is not None and CALL_OPEN in self._buf:
                 i = self._buf.find(CALL_OPEN)
-                before = self._buf[:i]
-                content += before
-                j = self._buf.find(CALL_CLOSE, i)
-                if j < 0:
-                    if final:
-                        raise OutputError("BLOCK tool_call is not closed")
-                    self._buf = self._buf[i:]
-                    break
-                calls.append(self._call(self._buf[i + len(CALL_OPEN) : j]))
-                self._buf = self._buf[j + len(CALL_CLOSE) :]
-                continue
+                content += self._buf[:i]
+                self._tail = self._buf[i:]  # 最初の <tool_call> 以降は finish まで保留する（E-H13）
+                self._buf = ""
+                self._holding = True
+                break
             keep = 0 if final else (_partial_suffix(self._buf, CALL_OPEN) if self.tools is not None else 0)
             content += self._buf[: len(self._buf) - keep]
             self._buf = self._buf[len(self._buf) - keep :]
@@ -149,44 +159,66 @@ class StreamParser:
         if final and self._buf:
             content += self._buf
             self._buf = ""
-        return Delta(reasoning=reasoning, content=content, calls=tuple(calls))
+        calls: tuple[ToolCall, ...] = ()
+        if final and self._holding:
+            rest, calls = self._resolve(self._tail)
+            content += rest
+            self._tail = ""
+        return Delta(reasoning=reasoning, content=content, calls=calls)
+
+    def _resolve(self, tail: str) -> tuple[str, tuple[ToolCall, ...]]:
+        """保留した部分（最初の <tool_call> 以降）を本文と tool call に分ける。崩れていれば全体を本文にし、理由を残す。"""
+        content, calls, rest = "", [], tail
+        try:
+            while CALL_OPEN in rest:
+                i = rest.find(CALL_OPEN)
+                content += rest[:i]
+                j = rest.find(CALL_CLOSE, i)
+                if j < 0:
+                    raise _Malformed("tool_call is not closed")
+                calls.append(self._call(rest[i + len(CALL_OPEN) : j]))
+                rest = rest[j + len(CALL_CLOSE) :]
+        except _Malformed as exc:
+            self.malformed = str(exc)
+            return tail, ()
+        return content + rest, tuple(calls)
 
     def _call(self, body: str) -> ToolCall:
-        """`<function=名>…</function>` 1 個を schema に照らして JSON object にする。"""
+        """`<function=名>…</function>` 1 個を schema に照らして JSON object にする。合わなければ `_Malformed`（理由）。"""
         assert self.tools is not None
         match = _FUNCTION_OPEN.search(body)
         if match is None or body[: match.start()].strip() or "</function>" not in body:
-            raise OutputError("BLOCK tool_call <function=> is missing or not closed")
+            raise _Malformed("tool_call <function=> is missing or not closed")
         name = match.group(1).strip()
         if name not in self.tools:
-            raise OutputError(f"BLOCK tool was not offered: {name}")
+            raise _Malformed(f"tool was not offered: {name}")
         inner = body[match.end() : body.rfind("</function>")]
         if inner.strip() and not inner.lstrip().startswith("<parameter="):
-            raise OutputError("BLOCK <function> contains something other than parameter")
+            raise _Malformed("<function> contains something other than parameter")
         schema = self.tools[name]
         props = schema.get("properties", {}) if isinstance(schema, dict) else {}
         arguments: dict[str, Any] = {}
         for pm in _PARAM_OPEN.finditer(inner):
             end = inner.find("</parameter>", pm.end())
             if end < 0:
-                raise OutputError("BLOCK <parameter> is not closed")
+                raise _Malformed("<parameter> is not closed")
             key = pm.group(1).strip()
             if key in arguments:
-                raise OutputError(f"BLOCK duplicate parameter: {key}")
+                raise _Malformed(f"duplicate parameter: {key}")
             if props and key not in props:
-                raise OutputError(f"BLOCK parameter not in schema: {key}")
+                raise _Malformed(f"parameter not in schema: {key}")
             value = inner[pm.end() : end]
             value = value.removeprefix("\n")
             value = value.removesuffix("\n")
             arguments[key] = _typed(value, props.get(key, {}), key)
         for req in schema.get("required", []) if isinstance(schema, dict) else []:
             if req not in arguments:
-                raise OutputError(f"BLOCK required parameter missing: {req}")
+                raise _Malformed(f"required parameter missing: {req}")
         return ToolCall(name, json.dumps(arguments, ensure_ascii=False))
 
 
 def _typed(value: str, spec: Any, key: str) -> Any:
-    """schema の型で値を変換する。変換できなければ明示エラー（黙って文字列にしない）。"""
+    """schema の型で値を変換する。変換できなければ `_Malformed`（黙って文字列にしない）。"""
     kind = spec.get("type") if isinstance(spec, dict) else None
     if kind is None or kind in _STRING_TYPES:
         return value
@@ -194,26 +226,26 @@ def _typed(value: str, spec: Any, key: str) -> Any:
         try:
             return int(value.strip())
         except ValueError as exc:
-            raise OutputError(f"BLOCK {key} must be an integer: {value!r}") from exc
+            raise _Malformed(f"{key} must be an integer: {value!r}") from exc
     if kind in _NUM_TYPES:
         try:
             x = float(value.strip())
         except ValueError as exc:
-            raise OutputError(f"BLOCK {key} must be a number: {value!r}") from exc
+            raise _Malformed(f"{key} must be a number: {value!r}") from exc
         return int(x) if x.is_integer() and "." not in value else x
     if kind in _BOOL_TYPES:
         low = value.strip().lower()
         if low not in ("true", "false"):
-            raise OutputError(f"BLOCK {key} must be true/false: {value!r}")
+            raise _Malformed(f"{key} must be true/false: {value!r}")
         return low == "true"
     if kind in ("object", "array"):
         try:
             return json.loads(value)
         except json.JSONDecodeError as exc:
-            raise OutputError(f"BLOCK {key} must be JSON: {exc}") from exc
+            raise _Malformed(f"{key} must be JSON: {exc}") from exc
     if value.strip().lower() == "null":
         return None
-    raise OutputError(f"BLOCK {key} type {kind!r} is not supported")
+    raise _Malformed(f"{key} type {kind!r} is not supported")
 
 
 def _partial_suffix(text: str, token: str) -> int:

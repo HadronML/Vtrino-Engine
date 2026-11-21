@@ -193,7 +193,8 @@ def test_tool_call_is_returned_as_openai_tool_calls(tokenizer: ChatTokenizer, te
         server.server_close()
 
 
-def test_unknown_tool_output_is_an_engine_error_not_a_silent_drop(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+def test_unknown_tool_output_is_returned_as_content_not_a_silent_drop(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    """E-H13（ユーザー決定 2026-11-21）: 未提示の tool の出力は engine を止めず、本文を content で返す（黙って捨てない）。"""
     bad = "<tool_call>\n<function=rm_all>\n</function>\n</tool_call>"
     server, addr = _serve(tokenizer, template, _text_script(bad))
     try:
@@ -201,8 +202,9 @@ def test_unknown_tool_output_is_an_engine_error_not_a_silent_drop(tokenizer: Cha
                 "chat_template_kwargs": {"enable_thinking": False}, "max_tokens": 512,
                 "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {}}}]}
         status, out = _post(addr, body)
-        assert status == 502
-        assert out["error"]["type"] == "vtrino_engine_error"
+        assert status == 200 and isinstance(out, dict)
+        assert out["choices"][0]["message"]["content"] == bad and "tool_calls" not in out["choices"][0]["message"]
+        assert out["x_vtrino"]["tool_call_malformed"] == {"reason": "tool was not offered: rm_all"}
     finally:
         server.shutdown()
         server.server_close()
