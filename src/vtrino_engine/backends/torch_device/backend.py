@@ -26,7 +26,7 @@ from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.reference.loader import expert_pieces
 from vtrino_engine.backends.reference.ops import BF, ReferenceBackend, bf, dense_matrix, group_rms, matmul_rows, packed_linear
-from vtrino_engine.backends.reference.state import FiniteGuard, check_handle, check_state, check_tensor
+from vtrino_engine.backends.reference.state import FiniteGuard, RefState, check_handle, check_state, check_tensor
 from vtrino_engine.backends.torch_device.cpu_route import cpu_routed_moe
 from vtrino_engine.backends.torch_device.device import parse_device
 from vtrino_engine.backends.torch_device.device_slots import DeviceSlotMirror, open_device_slots, resolve_device_slots
@@ -95,11 +95,70 @@ class RoutedResult:
 
 @dataclass
 class _GDNBuffers:
-    """graph の GDN の層ごとの常駐状態（conv context BF16・再帰 FP32）と、今それを値として持つ state（弱参照）。"""
+    """graph の GDN の層ごとの常駐状態（conv context BF16・再帰 FP32）の 2 面と、今その面を値として持つ state（弱参照）。
 
-    ctx: Tensor
-    recur: Tensor
+    E-H12c: 状態の二重化。graph は読む面（state が今指している面）から読み、もう一方の面へ書く（面ごとに別の graph）。
+    書いた後は state の値を書いた面にする。読んだ面は次の forward まで上書きされないので、forward の前の軽い checkpoint
+    （`snapshot_light`、値を複製しない）はその面を指すだけで戻せる。gen は面ごとの書込みの回数（軽い checkpoint の鮮度の検査）。
+    """
+
+    ctx: tuple[Tensor, Tensor]
+    recur: tuple[Tensor, Tensor]
+    gen: list[int] = field(default_factory=lambda: [0, 0])
     holder: Any = field(default=None)
+
+
+ROUTING_REQUESTS: tuple[str, ...] = ("host", "check", "optimistic")  # device_routing の明示の語彙（None は既定）
+
+
+@dataclass(frozen=True)
+class RoutingChoice:
+    """動的 P2T の検証 block（decode を含む）の routing の経路（E-H12d）。起動の receipt・log に出す。
+
+    routing: "host"（reference の `DynamicRouting`）・"device_check"・"device_optimistic"（`DeviceDynamicRouting`）。
+    source: "explicit"（device_routing の明示）か "default"（構成から決まる既定）。
+    graphs: device routing の層の routing を CUDA graph で再生するか（host は False）。reason: 決まった理由（英語、利用者向け）。
+    """
+
+    routing: str
+    source: str
+    graphs: bool
+    reason: str
+
+    @property
+    def mode(self) -> str | None:
+        """`DeviceDynamicRouting` の miss_mode（"check"・"optimistic"）。host routing は None。"""
+        return None if self.routing == "host" else self.routing.removeprefix("device_")
+
+    def document(self) -> dict[str, Any]:
+        """receipt の形（JSON にできる dict）。"""
+        return {"routing": self.routing, "source": self.source, "graphs": self.graphs, "reason": self.reason}
+
+
+def resolve_routing(requested: str | None, *, cuda_graphs: bool, two_tier: bool) -> RoutingChoice:
+    """routing の経路を決める（E-H12d、親の決定・ユーザー承認 2026-11-21）。
+
+    既定（requested=None）: 2 段 cache（gpu_slots）は host routing（device routing は未配線。既定で BLOCK を踏まない）。
+    それ以外は、CUDA graph が有効なら device routing の check（graph で再生）、無ければ host routing（eager の device routing は
+    host より遅いので既定にしない）。明示（"host"・"check"・"optimistic"）はそのまま使い、2 段 cache と device routing の明示は
+    BLOCK（未配線の組合せ）。語彙外は BLOCK。
+    """
+    if requested is not None and (type(requested) is not str or requested not in ROUTING_REQUESTS):
+        raise BlockError(f"BLOCK device_routing must be None (default), 'host', 'check' or 'optimistic': {requested!r}")
+    if requested is None:
+        if two_tier:
+            return RoutingChoice("host", "default", False,
+                                 "two-tier cache (gpu_slots) is not wired for device routing: host routing is the default")
+        if cuda_graphs:
+            return RoutingChoice("device_check", "default", True, "CUDA graphs are on: device routing (check) is the default")
+        return RoutingChoice("host", "default", False,
+                             "CUDA graphs are off: host routing is the default (eager device routing is explicit only)")
+    if requested == "host":
+        return RoutingChoice("host", "explicit", False, "device_routing='host' was requested")
+    if two_tier:
+        raise BlockError("BLOCK device routing is not wired for the two-tier cache (gpu_slots) yet")
+    eager = "" if cuda_graphs else " (eager: CUDA graphs are off)"
+    return RoutingChoice(f"device_{requested}", "explicit", cuda_graphs, f"device_routing={requested!r} was requested{eager}")
 
 
 def expert_tiles(experts: list[int], *, tile: int) -> list[list[int]]:
@@ -138,8 +197,10 @@ class TorchDeviceBackend(ReferenceBackend):
         1 つの pair 表に集め、expert ID 昇順の combine で BF16 へ 1 回だけ丸める。ram_tier_cpu_max_tokens を超える
         token 数（prefill）は RAM 段の bytes を device の staging へ送って融合 kernel で計算する。
         device_routing（E-H12）: 検証 block（decode を含む）の routing と LRU の touch を device で行う（Engine が
-        `DeviceDynamicRouting` を作る）。None は従来（host の routing）。"optimistic" は forward の途中で host へ読み出さず、
-        読込みが要れば token をやり直す。"check" は層ごとに読込みの数を読む。既定は None（GPU で確かめるまで明示時だけ）。
+        `DeviceDynamicRouting` を作る）。"optimistic" は forward の途中で host へ読み出さず、読込みが要れば token をやり直す。
+        "check" は層ごとに読込みの数を読む。"host" は従来の host の routing。
+        E-H12d: None は構成から決まる既定（`resolve_routing`）: CUDA graph が有効なら "check"（graph で再生）、cuda_graphs off・
+        CPU・2 段 cache（gpu_slots）は host の routing。決まった経路は `routing_choice`（receipt）に残す。
         """
         spec = parse_device(device)
         super().__init__(spec.torch_device)
@@ -173,13 +234,12 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError(f"BLOCK ram_tier_kernel must be 'native' or 'torch': {ram_tier_kernel!r}")
         if type(ram_tier_cpu_max_tokens) is not int or ram_tier_cpu_max_tokens < 1:
             raise BlockError("BLOCK ram_tier_cpu_max_tokens must be a positive integer")
-        if device_routing not in (None, "optimistic", "check"):
-            raise BlockError(f"BLOCK device_routing must be None, 'optimistic' or 'check': {device_routing!r}")
-        if device_routing is not None and gpu_slots is not None:
-            raise BlockError("BLOCK device routing is not wired for the two-tier cache (gpu_slots) yet")
-        self.device_routing = device_routing
+        # E-H12d: 経路の既定は構成から決める（CUDA graph あり → device の check、無し・2 段 cache → host）。明示はそのまま。
+        self.routing_choice = resolve_routing(device_routing, cuda_graphs=cuda_graphs, two_tier=gpu_slots is not None)
+        self.device_routing = self.routing_choice.mode  # Engine が DeviceDynamicRouting を作る方式（host routing は None）
         self._dev_routing: Any = None  # E-H12: Engine が結ぶ DeviceDynamicRouting（融合 routed の計画を device で作る）
         self.planned_routed_calls = 0  # device の計画で計算した routed の呼出し数（観測）
+        self.graph_planned_calls = 0  # そのうち、層の routing の graph が作った計画を使った呼出し数（E-H12c、観測）
         self.gpu_slots = gpu_slots
         self.ram_tier_kernel = ram_tier_kernel
         self.ram_tier_cpu_max_tokens = ram_tier_cpu_max_tokens
@@ -415,11 +475,12 @@ class TorchDeviceBackend(ReferenceBackend):
 
     def _gdn_graphed(self, graphs: OpGraphs, kernels: Any, x: Tensor, weights: Mapping[str, TensorHandle], state: StateHandle,
                      layer: int, cfg: Geometry) -> Tensor:
-        """GDN の graph の経路（E-H9）。conv context と再帰状態は層ごとの常駐 buffer に置き、graph の中で上書きする。
+        """GDN の graph の経路（E-H9、E-H12c で状態を二重化）。conv context と再帰状態は層ごとの常駐 buffer の 2 面に置く。
 
-        - state（RefState）の値が buffer でなければ（初回・snapshot の restore 後・別の会話）、buffer へ写してから再生する。
-        - buffer を別の state が持っていた時は、先にその state の値を buffer の写しへ替える（同じ buffer を 2 つの state で共有しない）。
-        - 再生の後は state の値を buffer にする（snapshot は値を複製するので、buffer の上書きは snapshot に及ばない）。
+        - state の値が片方の面なら、その面を読み、もう一方の面へ書く（面ごとに別の graph。複製しない）。
+        - state の値が面でなければ（初回・snapshot の restore 後・別の会話）、面 0 へ写してから面 0 を読む。
+        - 面を別の state が持っていた時は、先にその state の値を面の写しへ替える（同じ面を 2 つの state で共有しない）。
+        - 再生の後は state の値を書いた面にする（full の snapshot は値を複製するので、面の上書きは snapshot に及ばない）。
         式は eager の `gdn_fla.gdn_core` と同じ（graph はその計算を記録したもの）。
         """
         from vtrino_engine.backends.torch_device import gdn_fla
@@ -430,39 +491,62 @@ class TorchDeviceBackend(ReferenceBackend):
         shapes = {ctx_key: ((channels, cfg.conv_width - 1), BF), s_key: ((cfg.value_heads, cfg.key_dim, cfg.value_dim), torch.float32)}
         bufs = self._gdn_bufs.get(layer)
         if bufs is None:
-            bufs = _GDNBuffers(torch.zeros(shapes[ctx_key][0], dtype=BF, device=self.device),
-                               torch.zeros(shapes[s_key][0], dtype=torch.float32, device=self.device))
+            bufs = _GDNBuffers((torch.zeros(shapes[ctx_key][0], dtype=BF, device=self.device),
+                                torch.zeros(shapes[ctx_key][0], dtype=BF, device=self.device)),
+                               (torch.zeros(shapes[s_key][0], dtype=torch.float32, device=self.device),
+                                torch.zeros(shapes[s_key][0], dtype=torch.float32, device=self.device)))
             self._gdn_bufs[layer] = bufs
-        pairs = ((ctx_key, bufs.ctx), (s_key, bufs.recur))
         holder = bufs.holder() if bufs.holder is not None else None
         if holder is not None and holder is not st:
-            for key, buf in pairs:
-                if holder.data.get(key) is buf:
-                    holder.data[key] = buf.clone()  # 前の持ち主の値を写しへ（buffer は次の state が使う）
-        for key, buf in pairs:
-            cur = st.data.get(key)
-            if cur is None:
-                buf.zero_()  # 上流の数学的ゼロ初期状態
-            elif cur is not buf:
-                if not isinstance(cur, Tensor) or (tuple(cur.shape), cur.dtype) != shapes[key]:
-                    raise ValueError(f"{key}: state shape/dtype mismatch")
-                buf.copy_(check_handle(cur, key, self.device))
+            for side in (0, 1):
+                for key, buf in ((ctx_key, bufs.ctx[side]), (s_key, bufs.recur[side])):
+                    if holder.data.get(key) is buf:
+                        holder.data[key] = buf.clone()  # 前の持ち主の値を写しへ（面は次の state が使う）
+        read = next((side for side in (0, 1) if st.data.get(ctx_key) is bufs.ctx[side] and st.data.get(s_key) is bufs.recur[side]),
+                    None)
+        if read is None:
+            read = 0
+            for key, buf in ((ctx_key, bufs.ctx[0]), (s_key, bufs.recur[0])):
+                cur = st.data.get(key)
+                if cur is None:
+                    buf.zero_()  # 上流の数学的ゼロ初期状態
+                elif cur is not buf:
+                    if not isinstance(cur, Tensor) or (tuple(cur.shape), cur.dtype) != shapes[key]:
+                        raise ValueError(f"{key}: state shape/dtype mismatch")
+                    buf.copy_(check_handle(cur, key, self.device))
+            bufs.gen[0] += 1
+        write = 1 - read
+        src_ctx, src_s, dst_ctx, dst_s = bufs.ctx[read], bufs.recur[read], bufs.ctx[write], bufs.recur[write]
 
         def body(a: Tensor) -> Tensor:
             a = self._finite(a, "gdn input")
-            self._finite(bufs.ctx, ctx_key)
-            self._finite(bufs.recur, s_key)
-            out, new_ctx, new_s = gdn_fla.gdn_core(self, kernels, a, weights, bufs.ctx, bufs.recur, layer, cfg)
-            bufs.ctx.copy_(new_ctx)
-            bufs.recur.copy_(new_s)
+            self._finite(src_ctx, ctx_key)
+            self._finite(src_s, s_key)
+            out, new_ctx, new_s = gdn_fla.gdn_core(self, kernels, a, weights, src_ctx, src_s, layer, cfg)
+            dst_ctx.copy_(new_ctx)
+            dst_s.copy_(new_s)
             return out
 
         kernels.check()  # binding の検査（graph の再生では FLA の Python 側を通らないため、ここで毎回）
-        result: Tensor = graphs.run(("gdn", layer), body, (x,))
-        st.data[ctx_key] = bufs.ctx
-        st.data[s_key] = bufs.recur
+        result: Tensor = graphs.run(("gdn", layer, read), body, (x,))
+        bufs.gen[write] += 1
+        st.data[ctx_key] = dst_ctx
+        st.data[s_key] = dst_s
         bufs.holder = weakref.ref(st)
         return result
+
+    def _light_guards(self, st: RefState) -> tuple[tuple[Any, int, int], ...]:
+        """E-H12c: 軽い checkpoint が指す GDN の面と、その時点の書込みの回数（restore_light で上書きされていないことを確かめる）。"""
+        guards: list[tuple[Any, int, int]] = []
+        for layer, bufs in self._gdn_bufs.items():
+            for side in (0, 1):
+                if st.data.get(f"gdn.{layer}.ctx") is bufs.ctx[side] or st.data.get(f"gdn.{layer}.S") is bufs.recur[side]:
+                    guards.append((bufs, side, bufs.gen[side]))
+        return tuple(guards)
+
+    def _light_stale(self, guards: tuple[tuple[Any, int, int], ...]) -> bool:
+        """軽い checkpoint の指す面が、その後に書かれたか（書かれていれば戻せない）。"""
+        return any(bufs.gen[side] != gen for bufs, side, gen in guards)
 
     def shared_expert(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> Tensor:
         """shared expert（参照と同じ式）。cuda_graphs（E-H9）は呼出し点（prefix）ごとの graph で再生する。"""
@@ -644,10 +728,30 @@ class TorchDeviceBackend(ReferenceBackend):
 
     def bind_device_routing(self, routing: Any) -> None:
         """E-H12: device routing（`DeviceDynamicRouting`）を結ぶ。CUDA の融合 routed は、token 数 ≤ 16 の呼出し（decode・検証
-        block）の計画を device で作り（`device_plan`）、slot の表は routing の device の写しを使う。device_routing の指定が無ければ BLOCK。"""
+        block）の計画を device で作り（`device_plan`）、slot の表は routing の device の写しを使う。device_routing の指定が無ければ BLOCK。
+
+        E-H12c: cuda_graphs の時は、層の routing（＋融合 routed の計画）を backend の graph の表（`OpGraphs`、token 数ごとの graph）で
+        再生させる。計画は融合 routed の device slot 経路（CUDA）の時だけ同じ graph の中で作る（`_graph_plan`）。
+        """
         if self.device_routing is None:
             raise BlockError("BLOCK bind_device_routing needs TorchDeviceBackend(device_routing=...)")
         self._dev_routing = routing
+        attach = getattr(routing, "attach", None)
+        if callable(attach):
+            plan_fn = self._graph_plan if (self.fused_routed and self._transfers is not None) else None
+            attach(graphs=self._graphs, plan_fn=plan_fn)
+
+    def _graph_plan(self, ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tensor, ...]:
+        """E-H12c: 層の routing の graph の中で作る融合 routed の計画（`device_plan` の index・畳んだ重み）と、slot の buffer 全体の
+        global（`slot_globals`）。戻りの順は `_device_routed_planned` が読む順（index の 6 個・重み・global）。"""
+        from vtrino_engine.backends.torch_device.device_plan import device_plan, slot_globals
+
+        assert self._transfers is not None
+        plan = device_plan(ids, weights.float(), slots)
+        layout = self._fused_layout()
+        globals_ = slot_globals(self._transfers.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
+        i = plan.index
+        return (i.blk_row, i.blk_tok, i.blk_pair, i.slot_index, i.pair_tok, i.pair_row, plan.weights, globals_)
 
     def dynamic_read_counts(self) -> dict[str, int]:
         """expert 単位の読みの累計（コピー）。request ごとの差分は呼出側（DynamicRouting）が取る。"""
@@ -671,12 +775,22 @@ class TorchDeviceBackend(ReferenceBackend):
         """token 数で経路を選び、routed MoE を計算する。経路は結果に記録する。
 
         CPU 経路は常駐 pool が必須（無ければ BLOCK）。device 経路は pool の bytes を CPU から読んで device へ送る。
+        E-H12c: CUDA の device 経路（2 段 cache を除く）は、入力と重みの有限検査を forward 末の 1 回の flush（`FiniteGuard`）へ
+        遅らせる（層ごとの host 同期 2 回を除く。他の CUDA の演算の有限検査と同じ扱い、非有限は forward 末で検査点名つきの BLOCK）。
+        CPU 経路・2 段 cache（どちらも x を host へ読む）と CPU の backend は従来どおり即時に検査する。
         """
         if self._resident is None:
             raise BlockError("BLOCK attach_residency (resident pool) is required before hybrid routed")
-        xt = check_tensor(x, "routed input", self.device)
+        xt = check_handle(x, "routed input", self.device)
         ids = check_tensor(route.ids, "route ids", self.device)
-        rw = check_tensor(route.weights, "route weights", self.device)
+        rw = check_handle(route.weights, "route weights", self.device)
+        guard = self._guard
+        if guard is not None and self._segment is None and select_route(int(xt.shape[0]), self.policy) == "device":
+            guard.check(xt, "routed input")
+            guard.check(rw, "route weights")
+        else:
+            check_tensor(xt, "routed input", self.device)
+            check_tensor(rw, "route weights", self.device)
         if self._segment is not None:
             # 2 段 cache（E-H10）: 段の割当は GpuSegment。hybrid の policy は使わない（GPU 段の bytes は host に無い）。
             staged = int(xt.shape[0]) > self.ram_tier_cpu_max_tokens
@@ -779,17 +893,29 @@ class TorchDeviceBackend(ReferenceBackend):
         読み終えた印は `mark_guard_all`（全 row の guard、以後の copy はこの後）。式は `_device_routed_fused` と同じ kernel。
         """
         from vtrino_engine.backends.torch_device.device_plan import device_plan, slot_globals
+        from vtrino_engine.backends.torch_device.fused_routed_triton import DeviceIndex
 
         assert self._transfers is not None and self._dev_routing is not None
         mirror = self._transfers
-        experts = int(self._dev_routing.lru.experts)
-        slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
-        plan = device_plan(ids.to(self.device), rw.to(self.device).float(), slots)
-        layout = self._fused_layout()
-        globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         n = int(x.shape[0])
-        pairs = fused_pairs_cuda(x.to(self.device), None, layout, mirror.buffer, globals_, plan.index, shape=(plan.blocks, n))
-        out = combine_cuda(pairs, None, plan.index, plan.weights)
+        pre = self._dev_routing.planned_for(layer, ids)
+        if pre is not None:
+            # E-H12c: 層の routing の graph が同じ ids から作った計画（slot の表は graph の再生の時点の値＝読込みの無い層）
+            blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, globals_ = pre
+            index = DeviceIndex(blk_row=blk_row, blk_tok=blk_tok, blk_pair=blk_pair, slot_index=slot_index,
+                                pair_tok=pair_tok, pair_row=pair_row)
+            blocks = int(blk_row.shape[0])
+            self.graph_planned_calls += 1
+        else:
+            experts = int(self._dev_routing.lru.experts)
+            slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
+            plan = device_plan(ids.to(self.device), rw.to(self.device).float(), slots)
+            layout = self._fused_layout()
+            globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
+            index, folded, blocks = plan.index, plan.weights, plan.blocks
+        layout = self._fused_layout()
+        pairs = fused_pairs_cuda(x.to(self.device), None, layout, mirror.buffer, globals_, index, shape=(blocks, n))
+        out = combine_cuda(pairs, None, index, folded)
         mirror.mark_guard_all()
         self.planned_routed_calls += 1
         return out
@@ -1004,4 +1130,5 @@ class TorchDeviceBackend(ReferenceBackend):
         return out
 
 
-__all__ = ["DEVICE_TILE_EXPERTS", "HOST_RESIDENT_SUFFIXES", "RoutedResult", "TorchDeviceBackend", "expert_tiles"]
+__all__ = ["DEVICE_TILE_EXPERTS", "HOST_RESIDENT_SUFFIXES", "ROUTING_REQUESTS", "RoutedResult", "RoutingChoice", "TorchDeviceBackend",
+           "expert_tiles", "resolve_routing"]

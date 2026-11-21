@@ -60,7 +60,9 @@ def _same_cache(a: DynamicResident, b: DynamicResident) -> None:
     assert (a.loads, a.load_bytes, a.evictions, a.hits) == (b.loads, b.load_bytes, b.evictions, b.hits)
 
 
-def _run(ref: DynamicRouting, dev: DeviceDynamicRouting, *, steps: int, seed: int, optimistic: bool) -> dict[str, Any]:
+def _run(ref: DynamicRouting, dev: DeviceDynamicRouting, *, steps: int, seed: int, optimistic: bool,
+         device: str = "cpu") -> dict[str, Any]:
+    """device は logits を置く device（E-H12c の CUDA の検査は両方へ同じ device の logits を渡す）。"""
     rng = np.random.default_rng(seed)
     ref.start_request()
     dev.start_request()
@@ -70,7 +72,7 @@ def _run(ref: DynamicRouting, dev: DeviceDynamicRouting, *, steps: int, seed: in
             ref.begin_token(n)
             dev.begin_token(n)
             for layer in range(L):
-                logits = _logits(rng, n, np.array(ref.resident_ids(layer) or (0,)))
+                logits = _logits(rng, n, np.array(ref.resident_ids(layer) or (0,))).to(device)
                 a = ref.route_layer(layer, logits, "prefill")
                 b = dev.route_layer(layer, logits, "prefill")
                 assert torch.equal(a.ids, b.ids) and torch.equal(a.weights, b.weights)
@@ -84,7 +86,7 @@ def _run(ref: DynamicRouting, dev: DeviceDynamicRouting, *, steps: int, seed: in
         inputs = []
         ref.begin_block(size, semantics=semantics)
         for layer in range(L):
-            logits = _logits(rng, size, np.array(ref.resident_ids(layer) or (0,)), all_hit=all_hit)
+            logits = _logits(rng, size, np.array(ref.resident_ids(layer) or (0,)), all_hit=all_hit).to(device)
             inputs.append(logits)
             expect = ref.route_block_layer(layer, logits)
             ref.await_block_loads()

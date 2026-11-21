@@ -16,6 +16,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -175,6 +176,8 @@ class P2TReport:
     p1s_input_tokens: int = 0
     # 動的 cache の観測（request 単位）。動的 cache を使わない経路では None。
     dynamic: dict[str, Any] | None = None
+    # 検証 block（decode を含む）の routing の経路名（E-H12d、`Engine.routing_receipt` の routing。"host"・"device_check" 等）
+    routing: str | None = None
 
 
 @dataclass(frozen=True)
@@ -321,6 +324,7 @@ class Engine:
                                               reads=read_counts)
         elif isinstance(residency, DynamicResident):
             raise BlockError("BLOCK fixed mode cannot use DynamicResident")
+        self.routing_receipt = _routing_receipt(backend, config, self.dynamic)
         self.kv_scale = kv_scale
         self.params = params
         self.tokenizer = tokenizer
@@ -601,7 +605,7 @@ class Engine:
             p2t=replace(p2t.report, prefill_pool=executor.pool.prefill, decode_pool=executor.pool.decode,
                         flow_decode_pool=None if flow.decode_pool is None else _allowed(flow.decode_pool),
                         loaded_experts=loaded + (executor.pool.loaded - loaded_before), segments=tuple(segments), dynamic=dynamic_doc,
-                        prefill_chunks=tuple(prefill_chunks)),
+                        prefill_chunks=tuple(prefill_chunks), routing=str(self.routing_receipt["routing"])),
             history_pool=method,
             speculative=spec_doc,
         )
@@ -1046,6 +1050,38 @@ def _read_counts_of(fn: Callable[..., object]) -> Callable[[], dict[str, int]]:
         return {str(k): int(v) for k, v in value.items()}
 
     return read
+
+
+def _routing_receipt(backend: Backend, config: EngineConfig, dynamic: Any) -> dict[str, Any]:
+    """起動の receipt（E-H12d）: 検証 block（decode を含む）の routing の経路名・明示か既定か・graph・理由。
+
+    動的 P2T は backend の `routing_choice`（torch_device の `resolve_routing`）を使う。持たない backend（CPU 参照・MLX）は
+    host routing。固定 pool（p2t_mode=fixed）は token ごとの動的 routing が無い。経路名と実際に作った routing の型
+    （`DeviceDynamicRouting` か）・方式が食い違えば BLOCK する（receipt が実際の経路と違うことを許さない）。
+    """
+    if config.p2t_mode != "dynamic":
+        return {"p2t_mode": config.p2t_mode, "routing": "fixed", "source": "default", "graphs": False,
+                "reason": "p2t_mode=fixed has no per-token dynamic routing"}
+    choice = getattr(backend, "routing_choice", None)
+    if choice is None:
+        doc: dict[str, Any] = {"routing": "host", "source": "default", "graphs": False,
+                               "reason": "the backend has no device routing: host routing"}
+    else:
+        doc = dict(choice.document())
+    # torch を使わない backend（MLX）へ torch を持ち込まない: module が未 import なら DeviceDynamicRouting は作られていない
+    dd_mod = sys.modules.get("vtrino_engine.backends.torch_device.device_dynamic")
+    built = dynamic.miss_mode if dd_mod is not None and isinstance(dynamic, dd_mod.DeviceDynamicRouting) else None
+    expected = None if doc["routing"] == "host" else str(doc["routing"]).removeprefix("device_")
+    if built != expected:
+        raise BlockError(f"BLOCK routing receipt says {doc['routing']!r} but the engine built "
+                         f"{'host routing' if built is None else 'device routing ' + repr(built)}")
+    return {"p2t_mode": config.p2t_mode, **doc}
+
+
+def routing_log_line(receipt: Mapping[str, Any]) -> str:
+    """起動の log の 1 行（英語、利用者向け）。例: ``routing=device_check (default, CUDA graphs: on): <reason>``。"""
+    graphs = "on" if receipt["graphs"] else "off"
+    return f"routing={receipt['routing']} ({receipt['source']}, CUDA graphs: {graphs}): {receipt['reason']}"
 
 
 def _check_history_pool(value: object) -> str:

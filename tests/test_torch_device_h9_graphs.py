@@ -58,9 +58,11 @@ def test_graphed_gdn_matches_the_reference_over_decode_and_verify_lengths() -> N
         for key in ("gdn.0.ctx", "gdn.0.S"):
             assert torch.equal(st.data[key], st_ref.data[key]), (i, key)
     assert b._graphs is not None
-    assert b._graphs.stats["eager"] == 3  # n=1・4・8 の初回
-    assert b._graphs.stats["captures"] == 2  # n=1・4（n=8 は 1 回だけ）
-    assert b._graphs.stats["replays"] == len(lengths) - 3
+    # E-H12c: 状態の二重化で graph は (token 数, 読む面) ごと。面は呼出しごとに 0→1→0… と入れ替わるので、
+    # (1,0)(1,1)(4,1)(8,0)(4,0) の初回が eager、(1,0)(4,1)(1,1) の 2 回目が capture、以後（capture の回を含む）が再生。
+    assert b._graphs.stats["eager"] == 5
+    assert b._graphs.stats["captures"] == 3
+    assert b._graphs.stats["replays"] == len(lengths) - 5
 
 
 def test_graphed_gdn_hands_the_buffer_over_between_states() -> None:
@@ -205,7 +207,8 @@ def test_cuda_graphs_match_eager_bit_for_bit_and_detect_nonfinite() -> None:
         graph.finite_flush()
         assert torch.equal(got, want), (i, n)
         assert torch.equal(st_g.data["gdn.0.S"], st_e.data["gdn.0.S"]), i
-    assert graph._graphs is not None and graph._graphs.stats["replays"] >= 5
+    # E-H12c: graph は (token 数, 読む面) ごと（状態の二重化）。この並びでは capture の回を含む再生は 3 回
+    assert graph._graphs is not None and graph._graphs.stats["replays"] >= 3
     x = torch.full((1, cfg.hidden), float("nan"), dtype=BF, device="cuda:0")
     graph.gdn(x, w, st_g, 0, cfg)
     with pytest.raises(BlockError, match="gdn"):

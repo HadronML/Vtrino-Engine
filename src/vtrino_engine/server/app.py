@@ -293,7 +293,8 @@ def completion_body(request_id: str, result: GenerationResult, req: NormalizedRe
         "x_vtrino": {"kv_reused_tokens": result.cache.reused_tokens, "kv_path": result.cache.path,
                      "p2t_matched_turn": result.p2t.matched_turn_id, "p2t_has_history": result.p2t.has,
                      "history_pool": result.history_pool, "prefill_segments": len(result.p2t.segments),
-                     "loaded_experts": result.p2t.loaded_experts, "dynamic_cache": result.p2t.dynamic},
+                     "loaded_experts": result.p2t.loaded_experts, "dynamic_cache": result.p2t.dynamic,
+                     "routing": result.p2t.routing},  # E-H12d: 検証 block の routing の経路名（Engine.routing_receipt）
     }
     if result.speculative is not None:
         body["x_vtrino"]["speculative"] = result.speculative

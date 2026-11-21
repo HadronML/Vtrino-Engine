@@ -16,13 +16,22 @@ core の `DynamicRouting`（host の正本）を継承し、検証 block の口�
   host へ読み出して、core と同じ順・同じ式（`DynamicStats.add`）で集計する。
 
 host への読出しの回数は `host_reads` に理由別で数える（報告・検査用）。
+
+E-H12c: 層ごとの routing（＋optimistic の代用の ids、＋backend が渡す融合 routed の計画）を 1 つの関数（`_step`）にし、
+backend の `OpGraphs` が渡されていれば token 数ごとに 1 つの CUDA graph で再生する（層の番号は device の入力）。
+- 出力（`DeviceBlockRoute` の全項目と、観測の記録の詰めた行）は、graph の中で B ごとの層の積み場（`_Stacks`、[層, …]）の
+  その層の行へ写す。積み場・既使用数・印は graph の pool の外（通常の allocator）に 1 回だけ確保し、block の間で使い回す。
+- 記録（`_records`）は block の終わりに詰めた行の積み場を 1 回だけ複製して持つ（次の block の再生で上書きされない）。
+  commit・touch・block_layers は block の中で積み場を読む（block の間は上書きされない）。
+- graph が無い時（CPU・cuda_graphs off）は同じ `_step` を eager で呼ぶ（値と記録の形は同じ）。
 """
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -32,6 +41,7 @@ from vtrino_engine.backends.base import Route
 from vtrino_engine.backends.reference.dynamic_block_route import block_route as _torch_block_route
 from vtrino_engine.backends.reference.dynamic_route import dynamic_route as _torch_route
 from vtrino_engine.backends.torch_device.device_routing import (
+    EXPERTS,
     DeviceBlockRoute,
     DeviceLRU,
     device_block_route,
@@ -46,6 +56,8 @@ LAYERS = _core.LAYERS
 TOP = _core.TOP
 MISS_MODES = ("optimistic", "check")
 READ_REASONS = ("end_of_forward", "layer_checks", "load_keys", "commit_routes", "order_pulls", "block_layers", "document")
+ROUTE_FIELDS: tuple[str, ...] = tuple(f.name for f in dataclasses.fields(DeviceBlockRoute))
+PlanFn = Callable[[Tensor, Tensor, Tensor], tuple[Tensor, ...]]  # (compute ids, weights, 層の slot の表) → 融合 routed の計画
 
 
 class _Recorder:
@@ -95,16 +107,51 @@ class _CommitRoute:
     token_loads: tuple[tuple[int, ...], ...]
 
 
+def _pack_record(route: DeviceBlockRoute) -> Tensor:
+    """観測の記録に要る 1 層の値を 1 本の int64 に詰める（loads[512]・forced・hits・misses・refilled・added・dropped の bit）。"""
+    return torch.cat([route.loads.to(torch.int64), route.forced.to(torch.int64), route.hits, route.misses,
+                      route.refilled.to(torch.int64), route.added, route.dropped.view(torch.int32).to(torch.int64)])
+
+
+@dataclass
+class _Stacks:
+    """token 数 B ごとの層の積み場（E-H12c）。graph の pool の外（通常の allocator）に 1 回だけ確保し、block の間で使い回す。
+
+    - fields: `DeviceBlockRoute` の項目ごとの [層, …]。層の routing の出力を graph の中でその層の行へ写す。
+    - used: token ごとの既使用数 [B]（層をまたいで graph の中で更新、block の始まりで 0）。
+    - poison: optimistic の印 [1]（読込みの要る最初の層、無ければ −1。block の始まりで −1）。
+    - record: 観測の記録の詰めた行 [層, 512＋6B]（`_pack_record`）。
+    アドレスは固定（graph が読む・書く）。中身は次の block の再生で上書きされるので、block の後へ持ち越す値は複製する。
+    """
+
+    size: int
+    fields: dict[str, Tensor]
+    used: Tensor
+    poison: Tensor
+    record: Tensor
+
+    def view(self, layer: int) -> DeviceBlockRoute:
+        """層の行の view（block の中だけ有効。次の block の再生で上書きされる）。"""
+        return DeviceBlockRoute(**{name: t[layer] for name, t in self.fields.items()})
+
+
+@dataclass(frozen=True)
+class _PackedRow:
+    """観測の記録の 1 層（block の終わりに複製した詰めた行の積み場と、その層の番号・token 数）。"""
+
+    packed: Tensor
+    layer: int
+    size: int
+
+
 @dataclass
 class _DeviceBlock:
-    """開いている検証 block の device 側の状態。"""
+    """開いている検証 block の device 側の状態（層の値は B ごとの積み場 `stacks` にある）。"""
 
     size: int
     semantics: str
     count_forced_in_used: bool
-    used: Tensor
-    poison: Tensor
-    routes: list[DeviceBlockRoute] = field(default_factory=list)
+    stacks: _Stacks
     host_loads: bool = False  # check の方式で読込みのあった層があったか（host が予備を置いた）
     resolved: bool = False  # optimistic の方式で forward 末の印を読んだか
 
@@ -138,8 +185,33 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._stepwise = False
         self._dblock: _DeviceBlock | None = None
         self._records: list[tuple[Any, ...]] = []
+        # E-H12c: 層ごとの routing の graph（backend の OpGraphs）、融合 routed の計画の口、B ごとの積み場、層の番号の表
+        self._graphs: Any = None
+        self._plan_fn: PlanFn | None = None
+        self._stacks: dict[int, _Stacks] = {}
+        self._layer_ids = torch.arange(resident.layers, dtype=torch.int64, device=self.device)
+        self._plan: tuple[int, Tensor, tuple[Tensor, ...] | None] | None = None  # 直前の層の (層, compute ids, 計画)
+        self.route_steps: dict[str, int] = {"graph": 0, "eager": 0}  # 層の routing を graph の口・eager で走らせた回数
         self.stats = _Recorder(self._records)  # type: ignore[assignment]
         self._forward = _Sink()  # type: ignore[assignment]
+
+    def attach(self, *, graphs: Any = None, plan_fn: PlanFn | None = None) -> None:
+        """E-H12c: 層の routing を再生する graph の表（`OpGraphs`、None は eager）と、融合 routed の計画を同じ graph の中で作る口
+        （backend の `_graph_plan`、None は計画を作らない）を結ぶ。block が開いている間は BLOCK。"""
+        if self._dblock is not None:
+            raise BlockError("BLOCK device routing graphs cannot be attached while a verify block is open")
+        self._graphs = graphs
+        self._plan_fn = plan_fn
+
+    def planned_for(self, layer: int, ids: Tensor) -> tuple[Tensor, ...] | None:
+        """直前の層の routing の graph が作った融合 routed の計画（backend が使う）。層と compute ids の tensor が同じ時だけ返す。
+
+        check の方式で読込みのあった層は、graph の後で予備の slot を書くので計画は古い（None。backend が作り直す）。
+        """
+        got = self._plan
+        if got is None or got[0] != layer or got[1] is not ids:
+            return None
+        return got[2]
 
     # --- 観測（request の単位）---------------------------------------------------------------
 
@@ -182,7 +254,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 stats.tokens += rec[1]
             elif rec[0] == "add":
                 _, layer, out, loaded = rec
-                if isinstance(out, DeviceBlockRoute):
+                if isinstance(out, _PackedRow):
                     out = rows[id(out)]
                     loaded = len(out.loads) * self.expert_bytes
                 stats.add(layer, out, loaded_bytes=loaded)
@@ -197,27 +269,28 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         return stats
 
     def _materialize_rows(self) -> dict[int, _HostRow]:
-        """記録の device の値を 1 回の読出しで host の tuple にする（層ごとの値を 1 本の int64 に詰める）。"""
-        routes = [rec[2] for rec in self._records if rec[0] == "add" and isinstance(rec[2], DeviceBlockRoute)]
-        if not routes:
+        """記録の device の値（block ごとの詰めた行の積み場）を 1 回の読出しで host の tuple にする。"""
+        rows_in = [rec[2] for rec in self._records if rec[0] == "add" and isinstance(rec[2], _PackedRow)]
+        if not rows_in:
             return {}
-        parts = []
-        for r in routes:
-            parts.append(torch.cat([r.loads.to(torch.int64), r.forced.to(torch.int64), r.hits, r.misses, r.refilled, r.added,
-                                    r.dropped.view(torch.int32).to(torch.int64)]))
-        flat = torch.cat(parts).to("cpu")
+        packs: dict[int, tuple[int, Tensor]] = {}
+        at = 0
+        for r in rows_in:
+            if id(r.packed) not in packs:
+                packs[id(r.packed)] = (at, r.packed)
+                at += int(r.packed.numel())
+        flat = torch.cat([p.reshape(-1) for _, p in packs.values()]).to("cpu")
         self.host_reads["document"] += 1
         out: dict[int, _HostRow] = {}
-        at = 0
-        for r in routes:
-            n = int(r.ids.shape[0])
-            width = 512 + 6 * n
-            v = flat[at:at + width]
-            at += width
-            seg = [v[512 + i * n: 512 + (i + 1) * n] for i in range(6)]
+        for r in rows_in:
+            n = r.size
+            width = EXPERTS + 6 * n
+            base = packs[id(r.packed)][0] + r.layer * width
+            v = flat[base:base + width]
+            seg = [v[EXPERTS + i * n: EXPERTS + (i + 1) * n] for i in range(6)]
             dropped = seg[5].to(torch.int32).view(torch.float32)
             out[id(r)] = _HostRow(
-                loads=tuple(int(e) for e in torch.nonzero(v[:512]).flatten().tolist()),
+                loads=tuple(int(e) for e in torch.nonzero(v[:EXPERTS]).flatten().tolist()),
                 forced=tuple(bool(x) for x in seg[0].tolist()), hits=tuple(int(x) for x in seg[1].tolist()),
                 misses=tuple(int(x) for x in seg[2].tolist()), refilled=tuple(int(x) for x in seg[3].tolist()),
                 added=tuple(int(x) for x in seg[4].tolist()), dropped=tuple(float(x) for x in dropped.tolist()),
@@ -263,9 +336,30 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self.resident.begin_reserve((self.policy.token_cap + LAYERS) * size)
         self._block = _core._OpenBlock(size=size, semantics=semantics, used=(0,) * size, count_forced_in_used=count_forced_in_used)
         self._forward_evictions = self.resident.evictions
-        self._dblock = _DeviceBlock(size=size, semantics=semantics, count_forced_in_used=count_forced_in_used,
-                                    used=torch.zeros(size, dtype=torch.int64, device=self.device),
-                                    poison=torch.full((), -1, dtype=torch.int64, device=self.device))
+        stacks = self._stacks_for(size)
+        stacks.used.zero_()
+        stacks.poison.fill_(-1)
+        self._plan = None
+        self._dblock = _DeviceBlock(size=size, semantics=semantics, count_forced_in_used=count_forced_in_used, stacks=stacks)
+
+    def _stacks_for(self, size: int) -> _Stacks:
+        """B ごとの積み場（初回だけ確保。形・型は同じ B の routing の出力から決める）。"""
+        got = self._stacks.get(size)
+        if got is not None:
+            return got
+        dev = self.device
+        probe = device_block_route(torch.zeros((size, EXPERTS), dtype=torch.float32, device=dev),
+                                   resident_row=torch.zeros(EXPERTS, dtype=torch.bool, device=dev),
+                                   used=torch.zeros(size, dtype=torch.int64, device=dev), policy=self.policy,
+                                   semantics="union", count_forced_in_used=True)
+        layers = self.lru.layers
+        shapes = {name: getattr(probe, name) for name in ROUTE_FIELDS}
+        fields = {name: torch.zeros((layers, *t.shape), dtype=t.dtype, device=dev) for name, t in shapes.items()}
+        got = _Stacks(size=size, fields=fields, used=torch.zeros(size, dtype=torch.int64, device=dev),
+                      poison=torch.full((1,), -1, dtype=torch.int64, device=dev),
+                      record=torch.zeros((layers, EXPERTS + 6 * size), dtype=torch.int64, device=dev))
+        self._stacks[size] = got
+        return got
 
     def _open(self) -> tuple[_core._OpenBlock, _DeviceBlock]:
         if self._block is None or self._dblock is None:
@@ -284,40 +378,85 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         routing の forward では表が古いことがあるので、backend は block の中だけ device の計画を使う（E-H12b）。"""
         return self._dblock is not None
 
+    def _step(self, stacks: _Stacks, *, semantics: str, count_forced_in_used: bool, optimistic: bool,
+              plan_fn: PlanFn | None) -> Callable[[Tensor, Tensor], tuple[Tensor, ...]]:
+        """層の routing の 1 段（graph に capture する関数）。入力は router の logits [B,512] と層の番号 [1]（device）。
+
+        読む・書く外の tensor（常駐の印・slot の表・積み場・既使用数・印・error）は全てアドレスが固定。戻りは
+        (routed へ渡す compute ids, weights, [融合 routed の計画…])。compute ids は optimistic で印の後の層を常駐の
+        expert（層の最小 ID）で代用したもの（計算は捨てる前提）、それ以外は routing の ids と同じ値。
+        """
+        lru, policy, errors = self.lru, self.policy, self.errors
+
+        def fn(raw: Tensor, layer_t: Tensor) -> tuple[Tensor, ...]:
+            row = lru.resident.index_select(0, layer_t).reshape(-1)
+            route = device_block_route(raw, resident_row=row, used=stacks.used, policy=policy, semantics=semantics,
+                                       count_forced_in_used=count_forced_in_used, errors=errors)
+            stacks.used.copy_(route.used_out)
+            for name in ROUTE_FIELDS:
+                stacks.fields[name].index_copy_(0, layer_t, getattr(route, name).unsqueeze(0))
+            stacks.record.index_copy_(0, layer_t, _pack_record(route).unsqueeze(0))
+            ids = route.ids
+            if optimistic:
+                # 読込みの要る最初の層を印にする。印の後の層の計算は捨てるので、routed は常駐の expert（層の最小 ID）で代用する。
+                stacks.poison.copy_(torch.where((stacks.poison < 0) & (route.n_loads > 0), layer_t, stacks.poison))
+                anchor = row.to(torch.int32).argmax().to(torch.int64)
+                ids = torch.where(stacks.poison >= 0, anchor, route.ids)
+            if plan_fn is None:
+                return ids, route.weights
+            slots = lru.slot[: lru.keys].view(lru.layers, lru.experts).index_select(0, layer_t).reshape(-1)
+            return (ids, route.weights, *plan_fn(ids, route.weights, slots))
+
+        return fn
+
     def route_block_layer(self, layer: int, inputs: Any) -> Any:
-        """検証 block の 1 層（device の routing）。戻りは routed_moe へ渡す ids・weights を持つ `DeviceBlockRoute`。"""
+        """検証 block の 1 層（device の routing）。戻りは routed_moe へ渡す ids・weights を持つ route。
+
+        optimistic は compute ids・weights だけ（`_ComputeRoute`）、check は積み場のその層の view（ids・weights は `_step` の出力）。
+        graph の表が結ばれていれば `_step` を token 数ごとの graph で再生する（層の番号は device の入力）。
+        """
         block, db = self._open()
         if layer != block.layers_done:
             raise BlockError(f"BLOCK verify layers must run in order: expected {block.layers_done}, got {layer}")
         if not isinstance(inputs, Tensor):
             raise BlockError("BLOCK device routing takes raw router logits (the (lanes, probs) replay is host-only)")
-        route = device_block_route(inputs, resident_row=self.lru.resident[layer], used=db.used, policy=self.policy,
-                                   semantics=db.semantics, count_forced_in_used=db.count_forced_in_used, errors=self.errors)
-        db.used = route.used_out
-        db.routes.append(route)
+        optimistic = self.optimistic_now
+        plan_fn = self._plan_fn
+        fn = self._step(db.stacks, semantics=db.semantics, count_forced_in_used=db.count_forced_in_used,
+                        optimistic=optimistic, plan_fn=plan_fn)
+        layer_t = self._layer_ids[layer:layer + 1]
+        graphs = self._graphs
+        if graphs is not None:
+            key = ("p2t_route", db.size, db.semantics, db.count_forced_in_used, optimistic, plan_fn is not None)
+            out = graphs.run(key, fn, (inputs, layer_t))
+            self.route_steps["graph"] += 1
+        else:
+            out = fn(inputs, layer_t)
+            self.route_steps["eager"] += 1
+        ids, weights = out[0], out[1]
+        plan = tuple(out[2:]) if plan_fn is not None else None
         block.layers_done += 1
-        if self.optimistic_now:
-            # 読込みの要る最初の層を印にする。印の後の層の計算は捨てるので、routed は常駐の expert（層の最小 ID）で代用する。
-            db.poison = torch.where((db.poison < 0) & (route.n_loads > 0), layer, db.poison)
-            anchor = self.lru.resident[layer].to(torch.int32).argmax().to(torch.int64)
-            ids = torch.where(db.poison >= 0, anchor, route.ids)
-            return _ComputeRoute(ids=ids, weights=route.weights)
-        n = int(route.n_loads.to("cpu"))
+        self._plan = (layer, ids, plan)
+        if optimistic:
+            return _ComputeRoute(ids=ids, weights=weights)
+        stacks = db.stacks
+        n = int(stacks.fields["n_loads"][layer].to("cpu"))
         self._read("layer_checks")
         if n:
-            keys: list[Key] = [(layer, int(e)) for e in torch.nonzero(route.loads).flatten().to("cpu").tolist()]
+            keys: list[Key] = [(layer, int(e)) for e in torch.nonzero(stacks.fields["loads"][layer]).flatten().to("cpu").tolist()]
             self._read("load_keys")
             self.resident.reserve_keys(keys)  # 置き場の hook が bytes を予備の slot へ発行する（device slot なら copy）
             self.lru.set_slots([(k, self.resident.slot_of(k)) for k in keys])
             self._pending = list(keys)
             db.host_loads = True
-        return route
+            self._plan = (layer, ids, None)  # graph の計画は予備の slot を書く前の表で作った（backend が作り直す）
+        return dataclasses.replace(stacks.view(layer), ids=ids, weights=weights)
 
     def forward_flags(self) -> Tensor | None:
         """forward の終わりに 1 回だけ読む device の値（[poison, errors]）。block が開いていなければ None。"""
         if self._dblock is None:
             return None
-        return torch.stack([self._dblock.poison, self.errors])
+        return torch.cat([self._dblock.stacks.poison.reshape(1), self.errors.reshape(1)])
 
     def resolve_forward(self, values: list[int] | None) -> bool:
         """forward 末に読んだ値（`forward_flags` の順）を判定する。error は BLOCK。やり直しが要れば True。
@@ -343,6 +482,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self.resident.end_reserve()
         self._block = None
         self._dblock = None
+        self._plan = None
         self._pending = []
         self.redos += 1
 
@@ -363,11 +503,15 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             self.transfers.await_all(host=self.overlap_mode == "sync")
         self._pending = []
 
-    def _record_block(self, db: _DeviceBlock) -> None:
-        """block の観測を記録へ積む（core では route_block_layer の時点で積む。block の中に host の記録は挟まらない）。"""
+    def _record_block(self, db: _DeviceBlock, layers: int) -> None:
+        """block の観測を記録へ積む（core では route_block_layer の時点で積む。block の中に host の記録は挟まらない）。
+
+        積み場は次の block で上書きされるので、詰めた行の積み場を 1 回だけ複製して持つ（graph の pool の外）。
+        """
+        packed = db.stacks.record.clone()
         self._records.append(("begin", db.size))
-        for layer, route in enumerate(db.routes):
-            self._records.append(("add", layer, route, 0))
+        for layer in range(layers):
+            self._records.append(("add", layer, _PackedRow(packed, layer, db.size), 0))
 
     def commit_block(self, accepted: int, *, touch_order: str = "lane", load_order: str = "lane") -> int:
         """block 末の反映。読込みの無い block は device の touch、読込みのある block は host の正本（core）で反映する。"""
@@ -380,13 +524,13 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             raise BlockError("BLOCK verify commit orders are fixed to the learning side (lane order)")
         if self.miss_mode == "optimistic" and not db.resolved:
             raise BlockError("BLOCK the optimistic verify forward was not resolved (read the forward flags first)")
-        self._record_block(db)
+        self._record_block(db, block.layers_done)
         self.stats.tokens += block.size
+        fields = db.stacks.fields
         if db.host_loads:
-            stacked = torch.cat([torch.stack([r.used_ids for r in db.routes]).reshape(-1),
-                                 torch.stack([r.token_loads for r in db.routes]).reshape(-1)]).to("cpu")
+            stacked = torch.cat([fields["used_ids"].reshape(-1), fields["token_loads"].reshape(-1)]).to("cpu")
             self._read("commit_routes")
-            lmax = int(db.routes[0].token_loads.shape[1])
+            lmax = int(fields["token_loads"].shape[2])
             n = block.size
             used_part = stacked[: LAYERS * n * TOP].reshape(LAYERS, n, TOP).tolist()
             loads_part = stacked[LAYERS * n * TOP:].reshape(LAYERS, n, lmax).tolist()
@@ -401,31 +545,44 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             self.host_commits += 1
         else:
             if accepted > 0:
-                self.lru.touch_commit(torch.stack([r.used_ids for r in db.routes], dim=1), accepted)
+                self.lru.touch_commit(fields["used_ids"].permute(1, 0, 2), accepted)
                 self.resident._order_sync = self._pull  # host の並びは古い（並びに依る操作の前に device から戻す）
             self.resident.end_reserve()
             self._block = None
             installed = 0
             self.device_commits += 1
         self._dblock = None
+        self._plan = None
         self._pending = []
         return installed
 
     def discard_block(self) -> None:
         """block を捨てる（cache は変えない。観測は core と同じく残す）。"""
-        _block, db = self._open()
-        self._record_block(db)
+        block, db = self._open()
+        self._record_block(db, block.layers_done)
         self.stats.tokens += db.size
         self.resident.end_reserve()
         self._block = None
         self._dblock = None
+        self._plan = None
         self._pending = []
 
     def block_layers(self) -> list[tuple[int, Any]]:
-        """開いている block の層ごとの routing（host の `BlockRoute`、1 回の読出し）。投機の再 forward・観測に使う。"""
-        _block, db = self._open()
+        """開いている block の層ごとの routing（host の `BlockRoute`）。投機の再 forward・観測に使う。
+
+        積み場をまとめて host へ読み（項目ごとに 1 回）、host の tuple を作る。ids・weights は device の複製（次の block の
+        再生で上書きされない）。
+        """
+        block, db = self._open()
         self._read("block_layers")
-        return [(layer, to_block_route(route)) for layer, route in enumerate(db.routes)]
+        fields = db.stacks.fields
+        host = {name: t.to("cpu") for name, t in fields.items()}
+        ids, weights = fields["ids"].clone(), fields["weights"].clone()
+        out: list[tuple[int, Any]] = []
+        for layer in range(block.layers_done):
+            view = DeviceBlockRoute(**{name: t[layer] for name, t in host.items()})
+            out.append((layer, dataclasses.replace(to_block_route(view), ids=ids[layer], weights=weights[layer])))
+        return out
 
 
 @dataclass(frozen=True)

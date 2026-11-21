@@ -200,7 +200,7 @@ def test_chunked_prefill_with_device_routing_matches_the_host_routing(tmp_path: 
         backend = TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=1), device_routing=routing)
         return Engine.from_distribution(tmp_path, manifest_sha256=sha, config=config, backend=backend)
 
-    host, dev = make(None), make(mode)
+    host, dev = make("host"), make(mode)  # E-H12d: 比べる相手は host の routing を明示（既定は構成で決まる）
     greedy = Sampling(**GREEDY_KW)
     msgs = [{"role": "user", "content": "hi"}]
     a = host.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="h")

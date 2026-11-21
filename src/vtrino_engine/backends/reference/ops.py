@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -28,6 +28,7 @@ from vtrino_engine.backends.handles import StateHandle, TensorHandle
 # GAMMA・MASK64・ngram_multipliers・ngram_sizes は既存の公開名（loader・tests が import）として再 export する。
 from vtrino_engine.backends.ngram_math import GAMMA, MASK64, ngram_multipliers, ngram_row_ids, ngram_sizes  # noqa: F401
 from vtrino_engine.backends.reference.state import RefState, check_state, check_tensor, clone_data, state_nbytes
+from vtrino_engine.errors import BlockError
 
 BF = torch.bfloat16
 F32 = torch.float32
@@ -633,7 +634,39 @@ class ReferenceBackend:
         st, ck = check_state(state), check_state(checkpoint)
         if st.frozen or not ck.frozen or st.owner is not ck.owner or st.identity != ck.identity or st.cfg != ck.cfg:
             raise ValueError("checkpoint binding mismatch")
+        if ck.light is not None:
+            raise BlockError("BLOCK a light checkpoint must be restored with restore_light")
         st.data = clone_data(ck.data)
+
+    def snapshot_light(self, state: StateHandle) -> RefState:
+        """E-H12c: 次の 1 forward だけを戻すための軽い checkpoint（値を複製しない。dict の浅い写しと、常駐 buffer の面の印）。
+
+        前提: forward は状態の値を置き換える（KV は torch.cat で新しい tensor、GDN の参照の式・FLA の eager は新しい tensor、
+        indexer・PLE の conv・N-gram の履歴も新しい値）。その場で書き換えるのは graph の GDN の常駐 buffer だけで、これは 2 面に
+        して書く面を読む面と分けた（torch_device）。印の面がその後に書かれていれば restore_light は BLOCK（黙って壊れた値に戻さない）。
+        """
+        st = check_state(state)
+        return RefState(st.cfg, st.identity, st.owner, dict(st.data), frozen=True, light=self._light_guards(st))
+
+    def restore_light(self, state: StateHandle, checkpoint: StateHandle) -> None:
+        """軽い checkpoint を戻す（同じ owner・identity・geometry、指している面が書かれていないこと）。"""
+        st, ck = check_state(state), check_state(checkpoint)
+        if st.frozen or not ck.frozen or st.owner is not ck.owner or st.identity != ck.identity or st.cfg != ck.cfg:
+            raise ValueError("checkpoint binding mismatch")
+        if ck.light is None:
+            raise BlockError("BLOCK restore_light needs a light checkpoint (snapshot_light)")
+        if self._light_stale(ck.light):
+            raise BlockError("BLOCK the light checkpoint is stale (its resident GDN buffer was overwritten by a later forward)")
+        st.data = dict(ck.data)
+
+    def _light_guards(self, st: RefState) -> tuple[tuple[object, int, int], ...]:
+        """軽い checkpoint が指す常駐 buffer の面（CPU 参照はその場で書き換える状態を持たないので無い）。"""
+        del st
+        return ()
+
+    def _light_stale(self, guards: tuple[tuple[Any, int, int], ...]) -> bool:
+        """軽い checkpoint の指す面が後から書かれたか（CPU 参照は印を作らないので、印があれば戻せない扱いにする）。"""
+        return bool(guards)
 
     def state_bytes(self, state: StateHandle) -> int:
         """保持している tensor payload の byte 数。"""

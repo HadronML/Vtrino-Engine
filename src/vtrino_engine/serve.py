@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, build_byte_tokenizer
-from vtrino_engine.engine import Engine, EngineConfig
+from vtrino_engine.engine import Engine, EngineConfig, routing_log_line
 from vtrino_engine.errors import BlockError
 from vtrino_engine.server.app import ServerConfig, make_server
 
@@ -41,6 +41,7 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
         except BlockError as exc:
             print(f"{exc}", file=sys.stderr)
             return 2
+        print(f"vtrino serve --toy: {routing_log_line(engine.routing_receipt)}", file=sys.stderr)  # E-H12d
         server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
         print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
         try:
@@ -125,6 +126,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     label = {"reference": "CPU reference backend (slow; numerical reference for verification)", "mlx": "MLX backend (Metal; correctness version)"}.get(
         backend, f"torch backend (device={device})")
     print(f"vtrino serve: {label}: loaded the distribution.", file=sys.stderr)
+    print(f"vtrino serve: {routing_log_line(engine.routing_receipt)}", file=sys.stderr)  # E-H12d: 選ばれた routing の経路
     server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
     print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
     try:

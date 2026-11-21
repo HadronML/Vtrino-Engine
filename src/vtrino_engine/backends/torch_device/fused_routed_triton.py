@@ -202,38 +202,43 @@ def _kernels() -> tuple[Any, ...]:
         ROW_BYTES: tl.constexpr,
         PREC: tl.constexpr,
     ):
-        """block（pid0）× 出力列タイル（pid1）。gate・up を K 方向に積和し、SwiGLU の中間（BF16）を書く。"""
+        """block（pid0）× 出力列タイル（pid1）。gate・up を K 方向に積和し、SwiGLU の中間（BF16）を書く。
+
+        E-H12c: 全行が無効の block（device の計画の固定 grid の余り。host の計画には無い）は何もしない（重みの復元・積和を
+        飛ばす）。有効な行のある block の演算は変えない（値は同じ）。
+        """
         blk = tl.program_id(0)
         nb = tl.program_id(1)
-        row = tl.load(blk_row_ptr + blk).to(tl.int64)
-        base = bytes_ptr + row * ROW_BYTES
         pair_rows = tl.arange(0, BM_)
         tok = tl.load(blk_tok_ptr + blk * BM_ + pair_rows)
-        valid = tok >= 0
-        cols = nb * BN_ + tl.arange(0, BN_)
-        g_gate = tl.load(glob_ptr + row * 3)
-        g_up = tl.load(glob_ptr + row * 3 + 1)
-        acc_g = tl.zeros((BM_, BN_), dtype=tl.float32)
-        acc_u = tl.zeros((BM_, BN_), dtype=tl.float32)
-        for k0 in range(0, H, BK_):
-            ks = k0 + tl.arange(0, BK_)
-            xa = tl.load(x_ptr + tok[:, None] * H + ks[None, :], mask=valid[:, None], other=0.0)
-            wg = _dequant_tile(base + GATE_D, base + GATE_S, lut_ptr, g_gate, cols, k0, H, BN_, BK_)
-            wu = _dequant_tile(base + UP_D, base + UP_S, lut_ptr, g_up, cols, k0, H, BN_, BK_)
-            if PREC == 2:
-                acc_g += tl.dot(xa, wg.to(tl.bfloat16))
-                acc_u += tl.dot(xa, wu.to(tl.bfloat16))
-            elif PREC == 1:
-                acc_g += tl.dot(xa.to(tl.float32), wg, input_precision="tf32")
-                acc_u += tl.dot(xa.to(tl.float32), wu, input_precision="tf32")
-            else:
-                acc_g += tl.dot(xa.to(tl.float32), wg, input_precision="ieee")
-                acc_u += tl.dot(xa.to(tl.float32), wu, input_precision="ieee")
-        g_bf = acc_g.to(tl.bfloat16).to(tl.float32)
-        silu = (g_bf * tl.sigmoid(g_bf)).to(tl.bfloat16).to(tl.float32)
-        u_bf = acc_u.to(tl.bfloat16).to(tl.float32)
-        mixed = (silu * u_bf).to(tl.bfloat16)
-        tl.store(mid_ptr + (blk * BM_ + pair_rows[:, None]) * I + cols[None, :], mixed, mask=valid[:, None] & (cols[None, :] < I))
+        if tl.max(tok, axis=0) >= 0:
+            row = tl.load(blk_row_ptr + blk).to(tl.int64)
+            base = bytes_ptr + row * ROW_BYTES
+            valid = tok >= 0
+            cols = nb * BN_ + tl.arange(0, BN_)
+            g_gate = tl.load(glob_ptr + row * 3)
+            g_up = tl.load(glob_ptr + row * 3 + 1)
+            acc_g = tl.zeros((BM_, BN_), dtype=tl.float32)
+            acc_u = tl.zeros((BM_, BN_), dtype=tl.float32)
+            for k0 in range(0, H, BK_):
+                ks = k0 + tl.arange(0, BK_)
+                xa = tl.load(x_ptr + tok[:, None] * H + ks[None, :], mask=valid[:, None], other=0.0)
+                wg = _dequant_tile(base + GATE_D, base + GATE_S, lut_ptr, g_gate, cols, k0, H, BN_, BK_)
+                wu = _dequant_tile(base + UP_D, base + UP_S, lut_ptr, g_up, cols, k0, H, BN_, BK_)
+                if PREC == 2:
+                    acc_g += tl.dot(xa, wg.to(tl.bfloat16))
+                    acc_u += tl.dot(xa, wu.to(tl.bfloat16))
+                elif PREC == 1:
+                    acc_g += tl.dot(xa.to(tl.float32), wg, input_precision="tf32")
+                    acc_u += tl.dot(xa.to(tl.float32), wu, input_precision="tf32")
+                else:
+                    acc_g += tl.dot(xa.to(tl.float32), wg, input_precision="ieee")
+                    acc_u += tl.dot(xa.to(tl.float32), wu, input_precision="ieee")
+            g_bf = acc_g.to(tl.bfloat16).to(tl.float32)
+            silu = (g_bf * tl.sigmoid(g_bf)).to(tl.bfloat16).to(tl.float32)
+            u_bf = acc_u.to(tl.bfloat16).to(tl.float32)
+            mixed = (silu * u_bf).to(tl.bfloat16)
+            tl.store(mid_ptr + (blk * BM_ + pair_rows[:, None]) * I + cols[None, :], mixed, mask=valid[:, None] & (cols[None, :] < I))
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _down_kernel(  # type: ignore[no-untyped-def, unused-ignore]
@@ -254,28 +259,33 @@ def _kernels() -> tuple[Any, ...]:
         ROW_BYTES: tl.constexpr,
         PREC: tl.constexpr,
     ):
-        """block（pid0）× 出力列タイル（pid1）。中間 × down（復元）を K 方向に積和し、pair 番号の行（out）へ書く。"""
+        """block（pid0）× 出力列タイル（pid1）。中間 × down（復元）を K 方向に積和し、pair 番号の行（out）へ書く。
+
+        E-H12c: 全行が無効の block は何もしない（gate-up と同じ）。
+        """
         blk = tl.program_id(0)
         nb = tl.program_id(1)
-        row = tl.load(blk_row_ptr + blk).to(tl.int64)
-        base = bytes_ptr + row * ROW_BYTES
         pair_rows = tl.arange(0, BM_)
         pair = tl.load(blk_pair_ptr + blk * BM_ + pair_rows)
-        valid = pair >= 0
-        cols = nb * BN_ + tl.arange(0, BN_)
-        g_down = tl.load(glob_ptr + row * 3 + 2)
-        acc = tl.zeros((BM_, BN_), dtype=tl.float32)
-        for k0 in range(0, I, BK_):
-            ks = k0 + tl.arange(0, BK_)
-            ma = tl.load(mid_ptr + (blk * BM_ + pair_rows[:, None]) * I + ks[None, :])
-            wd = _dequant_tile(base + DOWN_D, base + DOWN_S, lut_ptr, g_down, cols, k0, I, BN_, BK_)
-            if PREC == 2:
-                acc += tl.dot(ma, wd.to(tl.bfloat16))
-            elif PREC == 1:
-                acc += tl.dot(ma.to(tl.float32), wd, input_precision="tf32")
-            else:
-                acc += tl.dot(ma.to(tl.float32), wd, input_precision="ieee")
-        tl.store(out_ptr + pair[:, None].to(tl.int64) * H + cols[None, :], acc.to(tl.bfloat16), mask=valid[:, None] & (cols[None, :] < H))
+        if tl.max(pair, axis=0) >= 0:
+            row = tl.load(blk_row_ptr + blk).to(tl.int64)
+            base = bytes_ptr + row * ROW_BYTES
+            valid = pair >= 0
+            cols = nb * BN_ + tl.arange(0, BN_)
+            g_down = tl.load(glob_ptr + row * 3 + 2)
+            acc = tl.zeros((BM_, BN_), dtype=tl.float32)
+            for k0 in range(0, I, BK_):
+                ks = k0 + tl.arange(0, BK_)
+                ma = tl.load(mid_ptr + (blk * BM_ + pair_rows[:, None]) * I + ks[None, :])
+                wd = _dequant_tile(base + DOWN_D, base + DOWN_S, lut_ptr, g_down, cols, k0, I, BN_, BK_)
+                if PREC == 2:
+                    acc += tl.dot(ma, wd.to(tl.bfloat16))
+                elif PREC == 1:
+                    acc += tl.dot(ma.to(tl.float32), wd, input_precision="tf32")
+                else:
+                    acc += tl.dot(ma.to(tl.float32), wd, input_precision="ieee")
+            tl.store(out_ptr + pair[:, None].to(tl.int64) * H + cols[None, :], acc.to(tl.bfloat16),
+                     mask=valid[:, None] & (cols[None, :] < H))
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _combine_kernel(  # type: ignore[no-untyped-def, unused-ignore]

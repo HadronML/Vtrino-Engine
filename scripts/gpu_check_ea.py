@@ -1790,10 +1790,11 @@ def _h9_backend_kwargs() -> dict[str, Any]:
         kw["gpu_slots"] = int(os.environ["EA_GPU_SLOTS"])
     if os.environ.get("EA_RAM_KERNEL") is not None:
         kw["ram_tier_kernel"] = os.environ["EA_RAM_KERNEL"]
-    routing = os.environ.get("EA_DEVICE_ROUTING")  # E-H12: optimistic|check（無指定は従来の host の routing）
+    # E-H12: host|optimistic|check。E-H12d: 無指定は構成から決まる既定（CUDA graph あり → check、無し・2 段 cache → host）
+    routing = os.environ.get("EA_DEVICE_ROUTING")
     if routing is not None:
-        if routing not in ("optimistic", "check"):
-            raise SystemExit(f"BLOCK EA_DEVICE_ROUTING must be optimistic|check: {routing!r}")
+        if routing not in ("host", "optimistic", "check"):
+            raise SystemExit(f"BLOCK EA_DEVICE_ROUTING must be host|optimistic|check: {routing!r}")
         kw["device_routing"] = routing
     segment = os.environ.get("EA_SEGMENT")
     if segment is not None:
@@ -1848,12 +1849,15 @@ def _h9_options(backend: Any = None) -> dict[str, Any]:
                     fused_routed=backend.fused_routed, gpu_slots=getattr(backend, "gpu_slots", None),
                     ram_tier_kernel=getattr(backend, "ram_tier_kernel", None),
                     device_routing=getattr(backend, "device_routing", None),
+                    routing_choice=None if getattr(backend, "routing_choice", None) is None else backend.routing_choice.document(),
                     planned_routed_calls=getattr(backend, "planned_routed_calls", None),
+                    graph_planned_calls=getattr(backend, "graph_planned_calls", None),
                     device_min_tokens=backend.policy.device_min_tokens)
         routing = getattr(backend, "_dev_routing", None)
         if routing is not None:  # E-H12b: device routing の観測（やり直し・反映・host 読出しの理由ごとの回数）
             opts["routing_stats"] = {"redos": int(routing.redos), "device_commits": int(routing.device_commits),
-                                     "host_commits": int(routing.host_commits), "host_reads": dict(routing.host_reads)}
+                                     "host_commits": int(routing.host_commits), "host_reads": dict(routing.host_reads),
+                                     "route_steps": dict(getattr(routing, "route_steps", {}))}  # E-H12c: graph の口・eager の層数
     return opts
 
 
@@ -2126,8 +2130,6 @@ def stage_verify_block(device: str) -> None:
     dmax, rows = int(os.environ.get("EA_VB_DMAX", "75")), 128
     alias = _env_flag("EA_VB_ALIAS", "1")
     profile_last = _env_flag("EA_VB_PROFILE", "0")  # E-H12b: 各条件の最後の 1 回を profile（起動・同期の回数、時間の集計の外）
-    if os.environ.get("EA_DEVICE_ROUTING") and alias:
-        raise SystemExit("BLOCK verify_block with EA_DEVICE_ROUTING needs EA_VB_ALIAS=0 (the device plan reads the whole slot buffer)")
     cases = [(1, 10)] + [(b, d) for b in (4, 8) for d in (10, 25, 40, 75) if d <= dmax]
     root, sha = _real_root()
     boxes: list[_AliasRows] = []
@@ -2145,6 +2147,9 @@ def stage_verify_block(device: str) -> None:
         stage_kw: dict[str, Any] = {"stage_factory": _alias_stage_factory(device, rows, boxes)} if alias else {}
         backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), fused_routed=fused,
                                      **stage_kw, **_h9_backend_kwargs())
+        if backend.device_routing is not None and alias:  # E-H12d: 既定の device routing（CUDA graph あり）も同じ
+            raise SystemExit("BLOCK verify_block with device routing needs EA_VB_ALIAS=0 (the device plan reads the whole slot "
+                             "buffer); set EA_DEVICE_ROUTING=host for the aliased host-routing run")
         config = EngineConfig(speculative=None, p2t_budget_slots=48 * dmax, max_verify_block=8)
         t0 = time.perf_counter()
         eng = Engine.from_distribution(root, manifest_sha256=sha, config=config, backend=backend, procedural_routed=True)
@@ -2261,6 +2266,314 @@ def stage_verify_block(device: str) -> None:
 
 STAGES["verify_block"] = stage_verify_block
 
+
+# --- E-H12c: 同じ process の中で host の routing と device の routing（graph）を交互に測る ------------------------------
+
+ALT_MODES = ("host", "optimistic", "check", "optimistic_eager")
+
+
+def _alt_modes() -> list[str]:
+    """交互に測る経路（EA_ALT_MODES、既定 host,optimistic,check）。optimistic_eager は E-H12b の eager の device routing（比較用）。"""
+    modes = [m for m in os.environ.get("EA_ALT_MODES", "host,optimistic,check").split(",") if m]
+    bad = [m for m in modes if m not in ALT_MODES]
+    if bad or len(set(modes)) != len(modes) or len(modes) < 2:
+        raise SystemExit(f"BLOCK EA_ALT_MODES must be 2+ distinct names of {ALT_MODES}: {modes!r}")
+    return modes
+
+
+class _RouteSwitch:
+    """1 つの Engine の executor の動的 cache を、host の routing（reference の DynamicRouting）と device の routing（Engine が作った
+    `DeviceDynamicRouting`、方式と graph の有無を切替え）の間で切り替える。置き場（DynamicResident）・device slot は共有する。
+
+    切替えの時の写し（host の並びを device へ・device の並びを host へ）は時間の外で済ませる（`use` の中）。
+    """
+
+    def __init__(self, eng: Any, ex: Any) -> None:
+        from vtrino_engine.backends.reference.dynamic_runtime import DynamicRouting
+        from vtrino_engine.backends.torch_device.device_dynamic import DeviceDynamicRouting
+
+        dev = eng.dynamic
+        if not isinstance(dev, DeviceDynamicRouting):
+            raise SystemExit("BLOCK the alternating stages need an Engine built with device routing")
+        backend = eng.backend
+        self.ex, self.dev, self.backend = ex, dev, backend
+        self.host = DynamicRouting(dev.resident, dev.policy, expert_bytes=dev.expert_bytes, overlap=dev.overlap_mode,
+                                   transfers=backend.dynamic_transfers(), reads=None)
+        self.host.start_request()
+        self.graphs = backend._graphs
+        self.plan_fn = backend._graph_plan if (backend.fused_routed and backend.dynamic_transfers() is not None) else None
+        if self.graphs is None:
+            raise SystemExit("BLOCK the alternating stages need CUDA graphs on the backend (EA_GRAPH must not be 0)")
+
+    def use(self, mode: str) -> None:
+        """mode の経路へ切り替え、置き場の並びの写しを済ませる（時間の外）。"""
+        res = self.dev.resident
+        if mode == "host":
+            self.ex.dynamic = self.host
+            res._fresh()  # device が先に進めた並び（全 hit の touch）を host へ戻す
+            return
+        self.dev.miss_mode = "check" if mode == "check" else "optimistic"
+        if mode == "optimistic_eager":
+            self.dev.attach(graphs=None, plan_fn=None)
+        else:
+            self.dev.attach(graphs=self.graphs, plan_fn=self.plan_fn)
+        self.ex.dynamic = self.dev
+        self.dev._push_if_changed()  # host が変えた並び・常駐・slot を device へ写す
+
+    def counters(self) -> dict[str, Any]:
+        """device routing と backend の累計の観測（差分を取る元）。"""
+        d, b = self.dev, self.backend
+        return {"redos": int(d.redos), "graph_steps": int(d.route_steps["graph"]), "eager_steps": int(d.route_steps["eager"]),
+                "planned": int(b.planned_routed_calls), "graph_planned": int(b.graph_planned_calls),
+                "graph_replays": int(self.graphs.stats["replays"]) if self.graphs is not None else 0}
+
+
+def _alt_engine(device: str, *, budget: int, max_verify_block: int | None) -> Any:
+    """交互測定の Engine（device routing は optimistic で作り、方式は `_RouteSwitch` が切り替える）。"""
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+    from vtrino_engine.engine import Engine, EngineConfig
+
+    root, sha = _real_root()
+    kwargs = _h9_backend_kwargs()
+    kwargs["device_routing"] = "optimistic"
+    backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **kwargs)
+    kw: dict[str, Any] = {"speculative": None, "p2t_budget_slots": budget}
+    if max_verify_block is not None:
+        kw["max_verify_block"] = max_verify_block
+    return Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(**kw), backend=backend, procedural_routed=True)
+
+
+def _rotated(modes: list[str], r: int) -> list[str]:
+    """round r の順（経路の順を毎 round ずらす。先に走る経路の有利・不利を均す）。"""
+    k = r % len(modes)
+    return modes[k:] + modes[:k]
+
+
+def _median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    s = sorted(values)
+    return round(s[len(s) // 2], 4)
+
+
+def _profiled(device: str, fn: Any) -> dict[str, int]:
+    """fn を torch.profiler で 1 回囲み、起動・同期の API の回数を返す（時間の集計の外）。"""
+    from torch.profiler import ProfilerActivity, profile
+
+    sync(device)
+    with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=False) as prof:
+        fn()
+        sync(device)
+    return _launch_counts(prof.key_averages())
+
+
+def stage_alt_verify(device: str) -> None:
+    """E-H12c: 検証 block（全 hit・読込み 0）の 1 step を、同じ process の中で経路を交互に替えて測る（verify_block と同じ 1 step）。
+
+    - Engine は 1 つ（device routing は optimistic で作る）。経路は `_RouteSwitch` で切り替える: host（reference の DynamicRouting、
+      host の計画の融合 routed）、optimistic・check（device routing、層ごとの graph、計画も graph の中）、optimistic_eager（比較用）。
+    - cache は 48×D_MAX（別名なしの本物の slot、既定 25）で、全層の expert 0..D_MAX−1 を常駐にする。routing の入力（router の mask 前
+      logits）は層ごとの合成（verify_block と同じ窓）で、device に先に置く（時間の中に host→device の copy を入れない）。
+    - 1 step = forward_verify（B token）＋ logits の host 取出し ＋ commit_verify(B)。step の前に executor の snapshot へ戻し、経路の
+      切替えの写しを済ませる（時間の外）。round ごとに経路の順をずらす。warm EA_ALT_WARM（既定 2）round を捨て、EA_ALT_ROUNDS
+      （既定 7）round の中央値。経路の間で logits が bit 一致するかも見る（max_logit_diff、同じ round の最初の経路との差）。
+    環境変数: EA_REAL_ROOT、EA_VB_DMAX（既定 25）、EA_ALT_MODES、EA_ALT_ROUNDS、EA_ALT_WARM、EA_ALT_PROFILE（1 で経路ごとに 1 回 profile）。
+    """
+    if not device.startswith("cuda"):
+        raise SystemExit("BLOCK alt_verify needs a cuda device")
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.engine import _to_numpy_fp32
+
+    modes = _alt_modes()
+    dmax = int(os.environ.get("EA_VB_DMAX", "25"))
+    rounds, warm = int(os.environ.get("EA_ALT_ROUNDS", "7")), int(os.environ.get("EA_ALT_WARM", "2"))
+    profile_on = _env_flag("EA_ALT_PROFILE", "0")
+    cases = [(b, d) for b, d in ((1, 10), (4, 10), (4, 25), (8, 10), (8, 25)) if d <= dmax and d <= 10 * b]
+    _reset_peaks(device)
+    t0 = time.perf_counter()
+    eng = _alt_engine(device, budget=48 * dmax, max_verify_block=8)
+    created = time.perf_counter() - t0
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    res = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=3, stop=(), request_id="alt")
+    conv = eng._conversation
+    if conv is None:
+        raise SystemExit("BLOCK alt_verify: no conversation executor after generate")
+    ex = conv.executor
+    resident = eng.residency
+    resident.pool_loader(None, tuple(tuple(range(dmax)) for _ in range(48)))  # 全層で expert 0..D_MAX−1 を常駐へ
+    for layer in (0, 23, 47):
+        if tuple(resident.resident_ids(layer)) != tuple(range(dmax)):
+            raise SystemExit(f"BLOCK layer {layer} resident set is not 0..{dmax - 1}")
+    sw = _RouteSwitch(eng, ex)
+    synth: dict[str, Any] = {}
+    real_host_fn = sw.host._block_route_fn
+
+    def host_route_fn(inputs: Any, resident_ids: Any, used: Any, policy: Any, **kw: Any) -> Any:
+        """host の routing の入力を、その層の合成 logits（device に置いたもの）に差し替える（routing の演算は本物）。"""
+        return real_host_fn(synth["logits"][int(sw.host._block.layers_done)], resident_ids, used, policy, **kw)
+
+    sw.host._block_route_fn = host_route_fn
+    real_dev_block = sw.dev.route_block_layer
+
+    def dev_route_block(layer: int, inputs: Any) -> Any:
+        """device の routing の入力を合成 logits へ差し替える（routing の演算は本物）。"""
+        del inputs
+        return real_dev_block(layer, synth["logits"][layer])
+
+    sw.dev.route_block_layer = dev_route_block  # type: ignore[method-assign]
+    ex.observer = lambda _layer, logits: _to_numpy_fp32(logits)
+    snap = ex.snapshot()
+    token = int(res.generated[-1])
+    table: list[dict[str, Any]] = []
+    try:
+        for b, d in cases:
+            wins = _windows(d, b)
+            base = torch.full((b, 512), -4.0)
+            for j, w in enumerate(wins):
+                for rank, idx in enumerate(w):
+                    base[j, idx] = 6.0 - 0.05 * rank
+            synth["logits"] = [base.clone().to(device) for _ in range(48)]
+            times: dict[str, list[float]] = {m: [] for m in modes}
+            fwd: dict[str, list[float]] = {m: [] for m in modes}
+            diffs: dict[str, float] = {m: 0.0 for m in modes}
+            spent: dict[str, dict[str, int]] = {m: dict.fromkeys(sw.counters(), 0) for m in modes}
+
+            def one(mode: str, *, b: int = b, spent: dict[str, dict[str, int]] = spent) -> tuple[float, float, Any]:
+                ex.restore(snap)
+                sw.use(mode)
+                sync(device)
+                c0 = sw.counters()
+                t_a = time.perf_counter()
+                step = ex._verify_redoable((token,) * b, last_only=False, snap=None)
+                sync(device)
+                t_b = time.perf_counter()
+                rows = cast(Any, step.logits).float().cpu()
+                ex.commit_verify(b)
+                sync(device)
+                t_c = time.perf_counter()
+                c1 = sw.counters()
+                for k in c0:
+                    spent[mode][k] += c1[k] - c0[k]
+                return t_c - t_a, t_b - t_a, rows
+
+            for r in range(warm + rounds):
+                first: Any = None
+                for mode in _rotated(modes, r):
+                    total, fwd_s, rows = one(mode)
+                    if first is None:
+                        first = rows
+                    else:
+                        diffs[mode] = max(diffs[mode], float((rows - first).abs().max()))
+                    if r >= warm:
+                        times[mode].append(total)
+                        fwd[mode].append(fwd_s)
+            launches: dict[str, Any] = {}
+            if profile_on:
+                for mode in modes:
+                    launches[mode] = _profiled(device, lambda mode=mode: one(mode))
+            row: dict[str, Any] = {"block": b, "distinct_target": d, "rounds": rounds}
+            for mode in modes:
+                row[mode] = {"step_median_s": _median(times[mode]), "forward_median_s": _median(fwd[mode]),
+                             "step_sorted_s": [round(v, 4) for v in sorted(times[mode])], "max_logit_diff": diffs[mode],
+                             "counters_total": spent[mode], "launches": launches.get(mode)}
+            host_med = row["host"]["step_median_s"] if "host" in modes else None
+            if host_med:
+                row["ratio_to_host"] = {m: round(float(row[m]["step_median_s"]) / host_med, 3) for m in modes if m != "host"}
+            table.append(row)
+            print(json.dumps({"progress": {k: v for k, v in row.items() if k in ("block", "distinct_target", "ratio_to_host")} | {
+                m: row[m]["step_median_s"] for m in modes}}), file=sys.stderr, flush=True)
+    finally:
+        sw.host._block_route_fn = real_host_fn
+        sw.dev.route_block_layer = real_dev_block  # type: ignore[method-assign]
+    out("alt_verify", device=device, modes=modes, budget=48 * dmax, engine_create_s=round(created, 2), tokens=list(res.generated),
+        options=_h9_options(eng.backend), table=table, memory=_memory_peaks(device),
+        note="同じ process・同じ Engine で経路を交互に替えた 1 step（forward_verify＋logits 取出し＋commit）。全 hit・読込み 0。")
+
+
+STAGES["alt_verify"] = stage_alt_verify
+
+
+def stage_alt_decode(device: str) -> None:
+    """E-H12c: 読込みのある decode（decode_steady と同じ構成: budget EA_BUDGET 既定 480・prompt "hi"）の 1 token を、同じ process の
+    中で経路を token ごとに交互に替えて測る。
+
+    - generate（3 token）の後、executor の decode forward（`forward(phase=decode)` ＝ B=1 の検証 block）と greedy の argmax（host への
+      読出し）を 1 token とし、token ごとに経路を替える（round ごとに順をずらす）。どの経路も同じ値なので token 列は経路に依らない。
+    - 手続き生成の時間（procedural_stats の generation_seconds の差分）を引いた値（period_minus_gen）の中央値を経路ごとに出す
+      （decode_steady と同じ差引き）。warm EA_ALT_WARM round を捨てる。optimistic のやり直しの回数も経路ごとに数える。
+    環境変数: EA_REAL_ROOT、EA_BUDGET（既定 480）、EA_ALT_MODES、EA_ALT_ROUNDS（既定 7）、EA_ALT_WARM（既定 2）、EA_ALT_PROFILE。
+    """
+    if not device.startswith("cuda"):
+        raise SystemExit("BLOCK alt_decode needs a cuda device")
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.engine import _to_numpy_fp32
+    from vtrino_engine.routed import procedural as proc_mod
+
+    modes = _alt_modes()
+    budget = int(os.environ.get("EA_BUDGET", "480"))
+    rounds, warm = int(os.environ.get("EA_ALT_ROUNDS", "7")), int(os.environ.get("EA_ALT_WARM", "2"))
+    profile_on = _env_flag("EA_ALT_PROFILE", "0")
+    _reset_peaks(device)
+    t0 = time.perf_counter()
+    eng = _alt_engine(device, budget=budget, max_verify_block=None)
+    created = time.perf_counter() - t0
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    res = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=3, stop=(), request_id="altd")
+    conv = eng._conversation
+    if conv is None:
+        raise SystemExit("BLOCK alt_decode: no conversation executor after generate")
+    ex = conv.executor
+    sw = _RouteSwitch(eng, ex)
+    ex.observer = lambda _layer, logits: _to_numpy_fp32(logits)
+    token = int(res.generated[-1])
+    times: dict[str, list[float]] = {m: [] for m in modes}
+    raw: dict[str, list[float]] = {m: [] for m in modes}
+    spent: dict[str, dict[str, int]] = {m: dict.fromkeys(sw.counters(), 0) for m in modes}
+    tokens: list[int] = []
+
+    def one(mode: str) -> tuple[float, float]:
+        nonlocal token
+        sw.use(mode)
+        sync(device)
+        c0 = sw.counters()
+        g0 = float(proc_mod.procedural_stats()["generation_seconds"])
+        t_a = time.perf_counter()
+        step = ex.forward((token,), phase="decode", last_only=True)
+        token = int(torch.argmax(cast(Any, step.logits)[-1]))
+        sync(device)
+        t_b = time.perf_counter()
+        g1 = float(proc_mod.procedural_stats()["generation_seconds"])
+        c1 = sw.counters()
+        for k in c0:
+            spent[mode][k] += c1[k] - c0[k]
+        tokens.append(token)
+        return t_b - t_a - (g1 - g0), t_b - t_a
+
+    for r in range(warm + rounds):
+        for mode in _rotated(modes, r):
+            net, total = one(mode)
+            if r >= warm:
+                times[mode].append(net)
+                raw[mode].append(total)
+    launches: dict[str, Any] = {}
+    if profile_on:
+        for mode in modes:
+            launches[mode] = _profiled(device, lambda mode=mode: one(mode))
+    table = {m: {"period_minus_gen_median_s": _median(times[m]), "period_median_s": _median(raw[m]),
+                 "sorted_minus_gen_s": [round(v, 4) for v in sorted(times[m])], "counters_total": spent[m],
+                 "launches": launches.get(m)} for m in modes}
+    ratio = None
+    if "host" in modes and table["host"]["period_minus_gen_median_s"]:
+        h = float(cast(float, table["host"]["period_minus_gen_median_s"]))
+        ratio = {m: round(float(cast(float, table[m]["period_minus_gen_median_s"])) / h, 3) for m in modes if m != "host"}
+    out("alt_decode", device=device, modes=modes, budget=budget, rounds=rounds, warm=warm, engine_create_s=round(created, 2),
+        generated=list(res.generated), tokens=tokens, options=_h9_options(eng.backend), table=table, ratio_to_host=ratio,
+        memory=_memory_peaks(device),
+        note="同じ process・同じ Engine で token ごとに経路を交互に替えた decode 1 token（forward＋argmax）。手続き生成の時間を引く。")
+
+
+STAGES["alt_decode"] = stage_alt_decode
 
 # --- E-H10: 12GB 構成の 2 段 cache の end-to-end（GPU 段 1,040、合成配布） -------------------------------------------
 

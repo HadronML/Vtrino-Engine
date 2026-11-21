@@ -38,7 +38,7 @@ def test_engine_decode_with_device_routing_matches_the_host_routing(tmp_path: Pa
     （device の touch の反映、forward 途中の読出し 0）は `test_device_dynamic_executor.py` の全常駐の検査が見る。"""
     _, sha = _write_distribution(tmp_path, toy_geometry())
     config = EngineConfig(speculative=None, dynamic_policy=DynamicPolicy(selection=selection, threshold=threshold))
-    host = _engine(tmp_path, sha, config, None)
+    host = _engine(tmp_path, sha, config, "host")  # E-H12d: 比べる相手は host の routing を明示（既定は構成で決まる）
     dev = _engine(tmp_path, sha, config, mode)
     msgs = [{"role": "user", "content": "hi"}]
     for turn in range(2):  # 2 turn 目は前の turn の LRU（device が進めた並び）から始まる

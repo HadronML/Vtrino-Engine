@@ -148,13 +148,18 @@ class FiniteGuard:
 
 @dataclass
 class RefState:
-    """単一 sequence の状態。owner と identity で checkpoint の束縛を検査する。"""
+    """単一 sequence の状態。owner と identity で checkpoint の束縛を検査する。
+
+    light（E-H12c）: 軽い checkpoint（`snapshot_light`）の時だけ、指している常駐 buffer の面とその時点の書込みの回数を持つ
+    （None は通常の状態・full の snapshot）。
+    """
 
     cfg: Geometry
     identity: str
     owner: object = field(default_factory=object)
     data: dict[str, object] = field(default_factory=dict)
     frozen: bool = False
+    light: tuple[tuple[object, int, int], ...] | None = None
 
 
 def check_state(value: StateHandle) -> RefState:

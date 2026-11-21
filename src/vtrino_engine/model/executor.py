@@ -58,12 +58,18 @@ class SpecRound:
 
 @dataclass(frozen=True)
 class _RoundCheckpoint:
-    """投機 round の巻戻し用の checkpoint（backend 状態・位置・観測・pool）。動的 cache の並びは持たない（block 中は変わらない）。"""
+    """投機 round の巻戻し用の checkpoint（backend 状態・位置・観測・pool）。動的 cache の並びは持たない（block 中は変わらない）。
+
+    light（E-H12c）: backend 状態が軽い checkpoint（`snapshot_light`、値を複製しない）か。軽い checkpoint は次の 1 forward の
+    前へ戻すためだけのもので、restore の後にもう 1 回戻せる（読む面は再 forward でも書かれない）。それ以上進んだ後の restore は
+    backend が BLOCK する。
+    """
 
     state: StateHandle
     position: int
     observed: int
     pool: Any
+    light: bool = False
 
 
 def _host_rows(logits: TensorHandle) -> Any:
@@ -424,7 +430,14 @@ class Executor:
         return reserve // per_token if per_token > 0 else 0
 
     def _round_checkpoint(self) -> _RoundCheckpoint:
-        """投機 round の巻戻し用 checkpoint（backend 状態・位置・観測・pool。動的 cache の並びは控えるだけ）。"""
+        """投機 round の巻戻し用 checkpoint（backend 状態・位置・観測・pool。動的 cache の並びは控えるだけ）。
+
+        backend が軽い checkpoint（`snapshot_light`、E-H12c）を持てばそれを使う（KV・状態を複製しない）。持たない backend（MLX）は
+        従来の snapshot（複製）。
+        """
+        light = getattr(self.backend, "snapshot_light", None)
+        if callable(light):
+            return _RoundCheckpoint(light(self.state), self.position, self.observed_tokens, self.pool.snapshot(), light=True)
         return _RoundCheckpoint(self.backend.snapshot(self.state), self.position, self.observed_tokens, self.pool.snapshot())
 
     def _restore_round(self, snap: _RoundCheckpoint) -> None:
@@ -434,7 +447,10 @@ class Executor:
         D1 の並び（`set_order`）を伴う。戻すと毎 round 決め直して LRU の使用順を D1 の並びで上書きし、投機なしの decode と
         block 規則の参照からずれる（E-F3c の index 9 の原因）。
         """
-        self.backend.restore(self.state, snap.state)
+        if snap.light:
+            getattr(self.backend, "restore_light")(self.state, snap.state)  # noqa: B009  # snapshot_light を持つ backend だけが通る
+        else:
+            self.backend.restore(self.state, snap.state)
         self.position, self.observed_tokens = snap.position, snap.observed
         _phase, _current, _decode, mass, _loaded = snap.pool
         self.pool.mass = {k: v.copy() for k, v in mass.items()}
