@@ -87,6 +87,25 @@ def device_plan(ids: Tensor, weights: Tensor, slots: Tensor) -> DevicePlan:
     return DevicePlan(index=index, weights=folded, n_blocks=n_blocks, experts=experts, blocks=pairs)
 
 
+def tier_rows(slots: Tensor, row_table: Tensor) -> Tensor:
+    """E-H13 (2): 層の slot の表（int64[512]、非常駐は −1）を 2 段 cache の device の row へ引き直す（host 読出しなし）。
+
+    row_table は `DeviceSlotMirror.row_table`（物理 slot → GPU 段の row、RAM 段は −1）。戻りは int64[512]（GPU 段の row、
+    RAM 段・非常駐は −1）。`device_plan` へ slot の表の代わりに渡すと、計画の行は GPU 段の buffer の行になる。
+    """
+    return torch.where(slots >= 0, row_table[slots.clamp(min=0)], -1)
+
+
+def tier_counts(experts: Tensor, rows: Tensor) -> Tensor:
+    """E-H13 (2): 計画の expert（`DevicePlan.experts`、未使用は 512）のうち RAM 段（row < 0）と GPU 段の数 int64[2]＝[n_ram, n_gpu]。
+
+    host の計画（`plan_routed` の experts）を `DeviceSlotMirror.is_gpu` で分けた数と同じ（device の計画の expert の集合は host と同じ）。
+    """
+    valid = experts < EXPERTS
+    gpu = rows[experts.clamp(max=EXPERTS - 1)] >= 0
+    return torch.stack([(valid & ~gpu).sum(), (valid & gpu).sum()]).to(torch.int64)
+
+
 def slot_globals(buffer: Tensor, offsets: tuple[int, int, int]) -> Tensor:
     """device slot の buffer 全体（uint8[S, bytes]）から、gate・up・down の global（FP32[S, 3]）を作る（行 = 物理 slot）。
 
@@ -130,4 +149,4 @@ def emulate_planned(x: Tensor, plan: DevicePlan, layout: Layout, buffer: Tensor)
     return bf(acc)
 
 
-__all__ = ["DevicePlan", "device_plan", "slot_globals"]
+__all__ = ["DevicePlan", "device_plan", "slot_globals", "tier_counts", "tier_rows"]

@@ -74,9 +74,11 @@ def test_cuda_defaults_use_fla_fused_hc_graphs_and_the_fused_routed_path() -> No
     assert b.hooks.resolve("gdn_fla") == "registered"
     legacy = TorchDeviceBackend("cuda:0", gdn_kernel="reference", hc_kernel="torch", cuda_graphs=False, fused_routed=False)
     assert (legacy.gdn_kernel, legacy.hc_kernel, legacy.cuda_graphs, legacy.fused_routed) == ("reference", "torch", False, False)
-    # E-H12d: CUDA graph ありの既定は device routing の check（graph）、graph なし・2 段 cache の既定は host routing
+    # E-H12d: CUDA graph ありの既定は device routing の check（graph）、graph なしの既定は host routing
+    # E-H13 (2): 2 段 cache も CUDA graph ありなら check（RAM 段のある層は host の計画）
     assert (b.routing_choice.routing, b.routing_choice.source, b.routing_choice.graphs, b.device_routing) == (
         "device_check", "default", True, "check")
     assert (legacy.routing_choice.routing, legacy.routing_choice.source, legacy.device_routing) == ("host", "default", None)
     two_tier = TorchDeviceBackend("cuda:0", gpu_slots=0)
-    assert (two_tier.routing_choice.routing, two_tier.routing_choice.source, two_tier.device_routing) == ("host", "default", None)
+    assert (two_tier.routing_choice.routing, two_tier.routing_choice.source, two_tier.device_routing) == (
+        "device_check", "default", "check")

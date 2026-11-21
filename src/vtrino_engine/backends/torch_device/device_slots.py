@@ -126,6 +126,12 @@ class DeviceSlotMirror:
         self.issued_async = 0
         self.promoted = 0  # 選び直しで GPU 段へ入れた件数（累計）
         self.demoted = 0  # 選び直しで RAM 段へ戻した件数（累計、device から host へ読み戻した bytes）
+        # E-H13 (2): 2 段 cache の slot → row の device の表（GPU 段の外は −1）。層の routing の graph が計画の行を引く
+        # （`device_plan.tier_rows`）ので、アドレスは固定（作り直さない）。更新は計算と同じ stream に積む（host 同期なし）。
+        self.row_table: torch.Tensor | None = None
+        if segment is not None:
+            self.row_table = torch.full((resident.physical_slots,), -1, dtype=torch.int64, device=stage.buffer.device)
+        self._table_batch = False  # retier の最中は 1 件ずつ書かず、最後に一括で書く
         resident._place = self._place  # 既存の口（DynamicResident の hook）
         resident._vacate = self._vacate
         resident._settle = self.settle  # 入替えの終わりに、置き場の copy を host で完了させる
@@ -158,11 +164,31 @@ class DeviceSlotMirror:
         self._free_rows.sort()
         return self._free_rows.pop(0)
 
+    def _set_row(self, slot: int, row: int | None) -> None:
+        """slot の row を host の対応（`_row_of`）と device の表（2 段 cache）の両方へ書く。None は外す。"""
+        if row is None:
+            self._row_of.pop(slot, None)
+        else:
+            self._row_of[slot] = row
+        if self.row_table is not None and not self._table_batch:
+            self.row_table[slot] = -1 if row is None else row
+
+    def _write_table(self) -> None:
+        """device の row の表を host の対応から一括で書く（retier の終わり。1 回の H2D）。"""
+        if self.row_table is None:
+            return
+        table = torch.full((int(self.row_table.shape[0]),), -1, dtype=torch.int64)
+        if self._row_of:
+            slots = torch.tensor(list(self._row_of.keys()), dtype=torch.int64)
+            table[slots] = torch.tensor(list(self._row_of.values()), dtype=torch.int64)
+        self.row_table.copy_(table)
+
     def _release_row(self, slot: int) -> int | None:
         """slot の row を外す（未完了の copy は待つ）。row を空きへ戻す。row が無ければ None。"""
-        row = self._row_of.pop(slot, None)
+        row = self._row_of.get(slot)
         if row is None:
             return None
+        self._set_row(slot, None)
         event = self._pending.pop(row, None)
         if event is not None:
             self.stage.lane.wait(event)
@@ -205,7 +231,7 @@ class DeviceSlotMirror:
         self._key_of[slot] = key
         if self._tier(slot, key) != "gpu":
             return
-        self._row_of[slot] = self._take_row(slot)
+        self._set_row(slot, self._take_row(slot))
         self.issue(key, slot)
 
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
@@ -287,17 +313,22 @@ class DeviceSlotMirror:
         occupied = sorted(self.resident.occupied_slots())
         demote = [s for s in occupied if s in self._row_of and segment.tier_of(self._key_of[s]) != "gpu"]
         promote = [s for s in occupied if s not in self._row_of and segment.tier_of(self._key_of[s]) == "gpu"]
-        for slot in demote:
-            row = self._row_of[slot]
-            event = self._pending.pop(row, None)
-            if event is not None:
-                self.stage.lane.wait(event)
-            if isinstance(self.resident._values[slot], OnDevice):
-                self.resident._values[slot] = self._read_back(row)
-            self._release_row(slot)
-        for slot in promote:
-            self._row_of[slot] = self._take_row(slot)
-            self.issue(self._key_of[slot], slot)
+        self._table_batch = True
+        try:
+            for slot in demote:
+                row = self._row_of[slot]
+                event = self._pending.pop(row, None)
+                if event is not None:
+                    self.stage.lane.wait(event)
+                if isinstance(self.resident._values[slot], OnDevice):
+                    self.resident._values[slot] = self._read_back(row)
+                self._release_row(slot)
+            for slot in promote:
+                self._set_row(slot, self._take_row(slot))
+                self.issue(self._key_of[slot], slot)
+        finally:
+            self._table_batch = False
+            self._write_table()  # E-H13 (2): device の row の表を 1 回で書く
         self.settle()
         self.promoted += len(promote)
         self.demoted += len(demote)

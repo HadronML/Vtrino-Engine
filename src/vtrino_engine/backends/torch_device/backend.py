@@ -138,27 +138,30 @@ class RoutingChoice:
 def resolve_routing(requested: str | None, *, cuda_graphs: bool, two_tier: bool) -> RoutingChoice:
     """routing の経路を決める（E-H12d、親の決定・ユーザー承認 2026-11-21）。
 
-    既定（requested=None）: 2 段 cache（gpu_slots）は host routing（device routing は未配線。既定で BLOCK を踏まない）。
-    それ以外は、CUDA graph が有効なら device routing の check（graph で再生）、無ければ host routing（eager の device routing は
-    host より遅いので既定にしない）。明示（"host"・"check"・"optimistic"）はそのまま使い、2 段 cache と device routing の明示は
-    BLOCK（未配線の組合せ）。語彙外は BLOCK。
+    既定（requested=None）: CUDA graph が有効なら device routing の check（graph で再生）、無ければ host routing（eager の device
+    routing は host より遅いので既定にしない）。E-H13 (2): 2 段 cache（gpu_slots）も同じ規則（3060 で一致と速さを確かめた。全て GPU 段の
+    層は graph の計画、RAM 段のある層は E-H10 の host の計画）。明示（"host"・"check"・"optimistic"）はそのまま使う。2 段 cache と
+    optimistic は BLOCK。語彙外は BLOCK。
     """
     if requested is not None and (type(requested) is not str or requested not in ROUTING_REQUESTS):
         raise BlockError(f"BLOCK device_routing must be None (default), 'host', 'check' or 'optimistic': {requested!r}")
     if requested is None:
-        if two_tier:
-            return RoutingChoice("host", "default", False,
-                                 "two-tier cache (gpu_slots) is not wired for device routing: host routing is the default")
+        if cuda_graphs and two_tier:
+            return RoutingChoice("device_check", "default", True,
+                                 "CUDA graphs are on: device routing (check) is the default "
+                                 "(two-tier cache: RAM-tier layers use the host plan)")
         if cuda_graphs:
             return RoutingChoice("device_check", "default", True, "CUDA graphs are on: device routing (check) is the default")
         return RoutingChoice("host", "default", False,
                              "CUDA graphs are off: host routing is the default (eager device routing is explicit only)")
     if requested == "host":
         return RoutingChoice("host", "explicit", False, "device_routing='host' was requested")
-    if two_tier:
-        raise BlockError("BLOCK device routing is not wired for the two-tier cache (gpu_slots) yet")
+    if two_tier and requested == "optimistic":
+        raise BlockError("BLOCK optimistic device routing is not wired for the two-tier cache "
+                         "(RAM-tier experts need the host every layer); use device_routing='check'")
     eager = "" if cuda_graphs else " (eager: CUDA graphs are off)"
-    return RoutingChoice(f"device_{requested}", "explicit", cuda_graphs, f"device_routing={requested!r} was requested{eager}")
+    tier = " (two-tier cache: RAM-tier layers use the host plan)" if two_tier else ""
+    return RoutingChoice(f"device_{requested}", "explicit", cuda_graphs, f"device_routing={requested!r} was requested{eager}{tier}")
 
 
 def expert_tiles(experts: list[int], *, tile: int) -> list[list[int]]:
@@ -200,7 +203,8 @@ class TorchDeviceBackend(ReferenceBackend):
         `DeviceDynamicRouting` を作る）。"optimistic" は forward の途中で host へ読み出さず、読込みが要れば token をやり直す。
         "check" は層ごとに読込みの数を読む。"host" は従来の host の routing。
         E-H12d: None は構成から決まる既定（`resolve_routing`）: CUDA graph が有効なら "check"（graph で再生）、cuda_graphs off・
-        CPU・2 段 cache（gpu_slots）は host の routing。決まった経路は `routing_choice`（receipt）に残す。
+        CPU は host の routing（E-H13 (2): 2 段 cache も同じ規則。2 段 cache と "optimistic" は BLOCK）。決まった経路は
+        `routing_choice`（receipt）に残す。
         """
         spec = parse_device(device)
         super().__init__(spec.torch_device)
@@ -234,7 +238,7 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError(f"BLOCK ram_tier_kernel must be 'native' or 'torch': {ram_tier_kernel!r}")
         if type(ram_tier_cpu_max_tokens) is not int or ram_tier_cpu_max_tokens < 1:
             raise BlockError("BLOCK ram_tier_cpu_max_tokens must be a positive integer")
-        # E-H12d: 経路の既定は構成から決める（CUDA graph あり → device の check、無し・2 段 cache → host）。明示はそのまま。
+        # E-H12d: 経路の既定は構成から決める（CUDA graph あり → device の check、無し → host。E-H13 (2) で 2 段 cache も同じ）。明示はそのまま。
         self.routing_choice = resolve_routing(device_routing, cuda_graphs=cuda_graphs, two_tier=gpu_slots is not None)
         self.device_routing = self.routing_choice.mode  # Engine が DeviceDynamicRouting を作る方式（host routing は None）
         self._dev_routing: Any = None  # E-H12: Engine が結ぶ DeviceDynamicRouting（融合 routed の計画を device で作る）
@@ -262,6 +266,9 @@ class TorchDeviceBackend(ReferenceBackend):
         # 2 段 cache の段ごとの expert の計算件数（累計、E-H10）。gpu は GPU 段（device の row）、ram は RAM 段（host の bytes）。
         self.tier_counts: dict[str, int] = {"gpu": 0, "ram": 0}
         self.tier_moves: dict[str, int] = {"turns": 0, "promoted": 0, "demoted": 0}  # turn の始まりの選び直しの累計
+        # E-H13 (2): device routing の検証 block の中の 2 段 cache の層を、graph の計画（device）と E-H10 の host の計画のどちらで
+        # 計算したかの累計（host routing では数えない）
+        self.two_tier_plans: dict[str, int] = {"device": 0, "host": 0}
         self._ram_pinned: Tensor | None = None  # RAM 段の pair 出力を device へ送る pinned buffer（再利用）
         self._ram_event: Any = None  # 上の buffer の直前の copy の完了 event（上書きの前に待つ）
         # expert 単位の読みの観測（request の dynamic_cache に出す）。device_slot_reads は device slot を直接読んだ件数、
@@ -739,19 +746,28 @@ class TorchDeviceBackend(ReferenceBackend):
         attach = getattr(routing, "attach", None)
         if callable(attach):
             plan_fn = self._graph_plan if (self.fused_routed and self._transfers is not None) else None
-            attach(graphs=self._graphs, plan_fn=plan_fn)
+            if self._segment is not None and plan_fn is not None:
+                attach(graphs=self._graphs, plan_fn=plan_fn, tiers=True)  # E-H13 (2): 段の数を check の読出しに載せる
+            else:
+                attach(graphs=self._graphs, plan_fn=plan_fn)
 
     def _graph_plan(self, ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tensor, ...]:
         """E-H12c: 層の routing の graph の中で作る融合 routed の計画（`device_plan` の index・畳んだ重み）と、slot の buffer 全体の
-        global（`slot_globals`）。戻りの順は `_device_routed_planned` が読む順（index の 6 個・重み・global）。"""
-        from vtrino_engine.backends.torch_device.device_plan import device_plan, slot_globals
+        global（`slot_globals`）。戻りの順は `_device_routed_planned` が読む順（index の 6 個・重み・global）。
+
+        E-H13 (2): 2 段 cache は slot の表を row の表で引き直し（`tier_rows`、buffer の行は GPU 段の row）、末尾に段の数
+        （`tier_counts`、[n_ram, n_gpu]）を足す（`DeviceDynamicRouting` が check の読出しに載せて外す）。"""
+        from vtrino_engine.backends.torch_device.device_plan import device_plan, slot_globals, tier_counts, tier_rows
 
         assert self._transfers is not None
-        plan = device_plan(ids, weights.float(), slots)
+        table = self._transfers.row_table
+        rows = slots if table is None else tier_rows(slots, table)
+        plan = device_plan(ids, weights.float(), rows)
         layout = self._fused_layout()
         globals_ = slot_globals(self._transfers.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         i = plan.index
-        return (i.blk_row, i.blk_tok, i.blk_pair, i.slot_index, i.pair_tok, i.pair_row, plan.weights, globals_)
+        out = (i.blk_row, i.blk_tok, i.blk_pair, i.slot_index, i.pair_tok, i.pair_row, plan.weights, globals_)
+        return out if table is None else (*out, tier_counts(plan.experts, rows))
 
     def dynamic_read_counts(self) -> dict[str, int]:
         """expert 単位の読みの累計（コピー）。request ごとの差分は呼出側（DynamicRouting）が取る。"""
@@ -785,7 +801,10 @@ class TorchDeviceBackend(ReferenceBackend):
         ids = check_tensor(route.ids, "route ids", self.device)
         rw = check_handle(route.weights, "route weights", self.device)
         guard = self._guard
-        if guard is not None and self._segment is None and select_route(int(xt.shape[0]), self.policy) == "device":
+        # E-H13 (2): 2 段 cache の層で、層の routing の graph が計画を作った（全て GPU 段・読込みなし）なら device の計画で計算する
+        two_planned = self._segment is not None and self._two_tier_graph_plan(int(xt.shape[0]), ids, layer)
+        deferred = two_planned or (self._segment is None and select_route(int(xt.shape[0]), self.policy) == "device")
+        if guard is not None and deferred:
             guard.check(xt, "routed input")
             guard.check(rw, "route weights")
         else:
@@ -796,6 +815,14 @@ class TorchDeviceBackend(ReferenceBackend):
             staged = int(xt.shape[0]) > self.ram_tier_cpu_max_tokens
             two: RoutedKind = "two_tier_staged" if staged else "two_tier"
             self.route_counts[two] += 1
+            if two_planned:
+                tiers = self._dev_routing.layer_tiers
+                self.tier_counts["gpu"] += tiers[2]
+                self.read_counts["device_slot_reads"] += tiers[2]  # host の計画の経路と同じ数え方（GPU 段の expert の行の読み）
+                self.two_tier_plans["device"] += 1
+                return RoutedResult(self._device_routed_planned(xt, ids, rw, layer=layer), two)
+            if self._dev_routing is not None and self._dev_routing.block_open:
+                self.two_tier_plans["host"] += 1
             return RoutedResult(self._two_tier_routed(xt, ids, rw, layer=layer, staged=staged), two)
         kind = select_route(int(xt.shape[0]), self.policy)
         self.route_counts[kind] += 1
@@ -806,6 +833,19 @@ class TorchDeviceBackend(ReferenceBackend):
                                  hidden=int(xt.shape[1]), inter=self._inter())
             return RoutedResult(out.to(self.device), "cpu")
         return RoutedResult(self._device_routed(xt, ids, rw, layer=layer), "device")
+
+    def _two_tier_graph_plan(self, n: int, ids: Tensor, layer: int) -> bool:
+        """E-H13 (2): 2 段 cache の層を device の計画で計算できるか（融合あり・検証 block の中・token 数 ≤ PLAN_BM・層の routing の
+        graph がこの ids の計画を返し、check の読出しで RAM 段も読込みも無かった層）。それ以外は E-H10 の host の計画。"""
+        routing = self._dev_routing
+        if not (self.fused_routed and routing is not None and routing.block_open and n <= PLAN_BM):
+            return False
+        if routing.planned_for(layer, ids) is None:
+            return False
+        tiers = getattr(routing, "layer_tiers", None)
+        if tiers is None or tiers[0] != layer or tiers[1] != 0:
+            raise BlockError(f"BLOCK two-tier device plan for layer {layer} has no tier count from the check read")
+        return True
 
     def _inter(self) -> int:
         """中間幅（常駐 pool の layout から決める）。pool が無ければ BLOCK。"""
@@ -907,6 +947,9 @@ class TorchDeviceBackend(ReferenceBackend):
             blocks = int(blk_row.shape[0])
             self.graph_planned_calls += 1
         else:
+            if self._segment is not None:
+                # E-H13 (2): 2 段 cache の buffer の行は GPU 段の row（slot ではない）。slot の表で引くと別の行を読むので止める
+                raise BlockError("BLOCK the two-tier cache uses the device plan only from the routing graph (rows are not slots)")
             experts = int(self._dev_routing.lru.experts)
             slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
             plan = device_plan(ids.to(self.device), rw.to(self.device).float(), slots)

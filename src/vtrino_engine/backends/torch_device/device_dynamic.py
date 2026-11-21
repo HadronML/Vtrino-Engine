@@ -192,16 +192,27 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._layer_ids = torch.arange(resident.layers, dtype=torch.int64, device=self.device)
         self._plan: tuple[int, Tensor, tuple[Tensor, ...] | None] | None = None  # 直前の層の (層, compute ids, 計画)
         self.route_steps: dict[str, int] = {"graph": 0, "eager": 0}  # 層の routing を graph の口・eager で走らせた回数
+        # E-H13 (2): 2 段 cache の段の数（plan_fn の戻りの末尾）を check の読出しに載せるか、直前の層の (層, n_ram, n_gpu)
+        self._tiers = False
+        self.layer_tiers: tuple[int, int, int] | None = None
         self.stats = _Recorder(self._records)  # type: ignore[assignment]
         self._forward = _Sink()  # type: ignore[assignment]
 
-    def attach(self, *, graphs: Any = None, plan_fn: PlanFn | None = None) -> None:
+    def attach(self, *, graphs: Any = None, plan_fn: PlanFn | None = None, tiers: bool = False) -> None:
         """E-H12c: 層の routing を再生する graph の表（`OpGraphs`、None は eager）と、融合 routed の計画を同じ graph の中で作る口
-        （backend の `_graph_plan`、None は計画を作らない）を結ぶ。block が開いている間は BLOCK。"""
+        （backend の `_graph_plan`、None は計画を作らない）を結ぶ。block が開いている間は BLOCK。
+
+        E-H13 (2): tiers=True（2 段 cache）は、plan_fn の戻りの末尾を段の数（int64[2]＝[n_ram, n_gpu]）として扱う。check の層ごとの
+        読出し（1 回）に載せ、RAM 段のある層は計画を返さない（backend は E-H10 の host の計画へ）。optimistic は BLOCK
+        （RAM 段の計算は層ごとに host が要り、forward の途中で読み出さない前提と両立しない）。
+        """
         if self._dblock is not None:
             raise BlockError("BLOCK device routing graphs cannot be attached while a verify block is open")
+        if tiers and (plan_fn is None or self.miss_mode != "check"):
+            raise BlockError("BLOCK the two-tier cache needs check device routing with a plan (optimistic is not wired)")
         self._graphs = graphs
         self._plan_fn = plan_fn
+        self._tiers = tiers
 
     def planned_for(self, layer: int, ids: Tensor) -> tuple[Tensor, ...] | None:
         """直前の層の routing の graph が作った融合 routed の計画（backend が使う）。層と compute ids の tensor が同じ時だけ返す。
@@ -426,8 +437,9 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                         optimistic=optimistic, plan_fn=plan_fn)
         layer_t = self._layer_ids[layer:layer + 1]
         graphs = self._graphs
+        tiered = self._tiers and plan_fn is not None
         if graphs is not None:
-            key = ("p2t_route", db.size, db.semantics, db.count_forced_in_used, optimistic, plan_fn is not None)
+            key = ("p2t_route", db.size, db.semantics, db.count_forced_in_used, optimistic, plan_fn is not None, tiered)
             out = graphs.run(key, fn, (inputs, layer_t))
             self.route_steps["graph"] += 1
         else:
@@ -435,12 +447,24 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             self.route_steps["eager"] += 1
         ids, weights = out[0], out[1]
         plan = tuple(out[2:]) if plan_fn is not None else None
+        tiers_t: Tensor | None = None
+        if tiered and plan is not None:
+            plan, tiers_t = plan[:-1], plan[-1]
         block.layers_done += 1
         self._plan = (layer, ids, plan)
+        self.layer_tiers = None
         if optimistic:
             return _ComputeRoute(ids=ids, weights=weights)
         stacks = db.stacks
-        n = int(stacks.fields["n_loads"][layer].to("cpu"))
+        if tiers_t is None:
+            n = int(stacks.fields["n_loads"][layer].to("cpu"))
+        else:
+            # E-H13 (2): 読込みの数と段の数を 1 回で読む（読出しの回数は 1 段 cache と同じ）
+            vals = torch.cat([stacks.fields["n_loads"][layer].reshape(1).to(torch.int64), tiers_t]).to("cpu").tolist()
+            n = int(vals[0])
+            self.layer_tiers = (layer, int(vals[1]), int(vals[2]))
+            if vals[1]:
+                self._plan = (layer, ids, None)  # RAM 段のある層は host の計画（E-H10 の 2 段 cache の経路）
         self._read("layer_checks")
         if n:
             keys: list[Key] = [(layer, int(e)) for e in torch.nonzero(stacks.fields["loads"][layer]).flatten().to("cpu").tolist()]

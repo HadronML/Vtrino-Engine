@@ -48,10 +48,17 @@ def test_default_without_cuda_graphs_is_host_routing() -> None:
     assert "CUDA graphs are off" in c.reason and "explicit" in c.reason
 
 
-@pytest.mark.parametrize("graphs", [True, False])
-def test_default_with_the_two_tier_cache_is_host_routing_not_a_block(graphs: bool) -> None:
-    c = resolve_routing(None, cuda_graphs=graphs, two_tier=True)
+def test_default_with_the_two_tier_cache_without_graphs_is_host_routing() -> None:
+    c = resolve_routing(None, cuda_graphs=False, two_tier=True)
     assert (c.routing, c.source, c.graphs, c.mode) == ("host", "default", False, None)
+    assert "CUDA graphs are off" in c.reason
+
+
+def test_default_with_the_two_tier_cache_and_graphs_is_device_check() -> None:
+    """E-H13 (2): 一致（tf_parity_real 336 行・logits）と速さ（5 条件の全てで host 以下）を示したので、2 段 cache でも CUDA graph が
+    有効なら既定は device routing の check（RAM 段のある層は host の計画）。"""
+    c = resolve_routing(None, cuda_graphs=True, two_tier=True)
+    assert (c.routing, c.source, c.graphs, c.mode) == ("device_check", "default", True, "check")
     assert "two-tier cache" in c.reason
 
 
@@ -75,10 +82,16 @@ def test_explicit_host_routing_with_the_two_tier_cache_is_allowed() -> None:
     assert (c.routing, c.source) == ("host", "explicit")
 
 
-@pytest.mark.parametrize("requested", ["check", "optimistic"])
-def test_explicit_device_routing_with_the_two_tier_cache_blocks(requested: str) -> None:
-    with pytest.raises(BlockError, match="two-tier cache"):
-        resolve_routing(requested, cuda_graphs=True, two_tier=True)
+def test_explicit_check_with_the_two_tier_cache_is_allowed() -> None:
+    """E-H13 (2): 2 段 cache と check の明示は通る（RAM 段の層は host の計画）。"""
+    c = resolve_routing("check", cuda_graphs=True, two_tier=True)
+    assert (c.routing, c.source, c.graphs) == ("device_check", "explicit", True)
+    assert "two-tier cache" in c.reason
+
+
+def test_explicit_optimistic_with_the_two_tier_cache_blocks() -> None:
+    with pytest.raises(BlockError, match="use device_routing='check'"):
+        resolve_routing("optimistic", cuda_graphs=True, two_tier=True)
 
 
 @pytest.mark.parametrize("bad", ["device", "Check", "", 1, True])
@@ -109,12 +122,14 @@ def test_cpu_backend_explicit_routing(requested: str, mode: str | None) -> None:
     assert b.device_routing == mode
 
 
-def test_backend_with_the_two_tier_cache_defaults_to_host_and_blocks_explicit_device_routing() -> None:
+def test_backend_with_the_two_tier_cache_defaults_to_host_and_takes_explicit_check() -> None:
     b = TorchDeviceBackend("cpu", gpu_slots=0, device_slots=True)
-    assert (b.routing_choice.routing, b.routing_choice.source) == ("host", "default")
-    assert "two-tier cache" in b.routing_choice.reason and b.device_routing is None
+    assert (b.routing_choice.routing, b.routing_choice.source) == ("host", "default")  # CPU は CUDA graph が無い
+    assert "CUDA graphs are off" in b.routing_choice.reason and b.device_routing is None
+    c = TorchDeviceBackend("cpu", gpu_slots=0, device_slots=True, device_routing="check")
+    assert c.device_routing == "check" and c.routing_choice.source == "explicit"
     with pytest.raises(BlockError, match="two-tier cache"):
-        TorchDeviceBackend("cpu", gpu_slots=0, device_slots=True, device_routing="check")
+        TorchDeviceBackend("cpu", gpu_slots=0, device_slots=True, device_routing="optimistic")
 
 
 # ---- Engine の receipt（起動の記録・request・log の文） ----------------------------------------------

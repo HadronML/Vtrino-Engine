@@ -2302,6 +2302,8 @@ class _RouteSwitch:
         self.host.start_request()
         self.graphs = backend._graphs
         self.plan_fn = backend._graph_plan if (backend.fused_routed and backend.dynamic_transfers() is not None) else None
+        # E-H13 (2): 2 段 cache は段の数を check の読出しに載せる（optimistic は 2 段 cache と組めない）
+        self.tiers = backend.gpu_segment() is not None and self.plan_fn is not None
         if self.graphs is None:
             raise SystemExit("BLOCK the alternating stages need CUDA graphs on the backend (EA_GRAPH must not be 0)")
 
@@ -2312,11 +2314,13 @@ class _RouteSwitch:
             self.ex.dynamic = self.host
             res._fresh()  # device が先に進めた並び（全 hit の touch）を host へ戻す
             return
+        if self.tiers and mode != "check":
+            raise SystemExit(f"BLOCK the two-tier cache alternates host and check only: {mode!r}")
         self.dev.miss_mode = "check" if mode == "check" else "optimistic"
         if mode == "optimistic_eager":
             self.dev.attach(graphs=None, plan_fn=None)
         else:
-            self.dev.attach(graphs=self.graphs, plan_fn=self.plan_fn)
+            self.dev.attach(graphs=self.graphs, plan_fn=self.plan_fn, tiers=self.tiers)
         self.ex.dynamic = self.dev
         self.dev._push_if_changed()  # host が変えた並び・常駐・slot を device へ写す
 
@@ -2325,20 +2329,31 @@ class _RouteSwitch:
         d, b = self.dev, self.backend
         return {"redos": int(d.redos), "graph_steps": int(d.route_steps["graph"]), "eager_steps": int(d.route_steps["eager"]),
                 "planned": int(b.planned_routed_calls), "graph_planned": int(b.graph_planned_calls),
-                "graph_replays": int(self.graphs.stats["replays"]) if self.graphs is not None else 0}
+                "graph_replays": int(self.graphs.stats["replays"]) if self.graphs is not None else 0,
+                "layer_checks": int(d.host_reads["layer_checks"]),
+                "two_tier_device_plans": int(b.two_tier_plans["device"]), "two_tier_host_plans": int(b.two_tier_plans["host"]),
+                "tier_gpu": int(b.tier_counts["gpu"]), "tier_ram": int(b.tier_counts["ram"])}
 
 
-def _alt_engine(device: str, *, budget: int, max_verify_block: int | None) -> Any:
-    """交互測定の Engine（device routing は optimistic で作り、方式は `_RouteSwitch` が切り替える）。"""
+def _alt_engine(device: str, *, budget: int | None, max_verify_block: int | None, gpu_slots: int | None = None) -> Any:
+    """交互測定の Engine（device routing は optimistic で作り、方式は `_RouteSwitch` が切り替える）。
+
+    E-H13 (2): 2 段 cache（gpu_slots、または EA_GPU_SLOTS）は check で作る（optimistic は 2 段 cache と組めない）。budget None は
+    配布の既定（5,500）。
+    """
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
     from vtrino_engine.engine import Engine, EngineConfig
 
     root, sha = _real_root()
     kwargs = _h9_backend_kwargs()
-    kwargs["device_routing"] = "optimistic"
+    if gpu_slots is not None:
+        kwargs["gpu_slots"] = gpu_slots
+    kwargs["device_routing"] = "check" if kwargs.get("gpu_slots") is not None else "optimistic"
     backend = TorchDeviceBackend(device, policy=HybridPolicy(device_min_tokens=1), **kwargs)
-    kw: dict[str, Any] = {"speculative": None, "p2t_budget_slots": budget}
+    kw: dict[str, Any] = {"speculative": None}
+    if budget is not None:
+        kw["p2t_budget_slots"] = budget
     if max_verify_block is not None:
         kw["max_verify_block"] = max_verify_block
     return Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(**kw), backend=backend, procedural_routed=True)
@@ -2620,7 +2635,9 @@ def stage_two_tier_12gb(device: str) -> None:
     root, sha = _real_root()
     _reset_peaks(device)
     t0 = time.perf_counter()
-    backend = TorchDeviceBackend(device, gpu_slots=gpu_slots)
+    # E-H13 (2): 2 段 cache の既定は CUDA graph ありで device routing（check）になった。この段の合成 logits の差し替えは host の
+    # routing の口（`_block_route_fn`）なので、E-H10 の基準として host routing を明示する（device routing との比較は alt_two_tier）
+    backend = TorchDeviceBackend(device, gpu_slots=gpu_slots, device_routing="host")
     config = EngineConfig(speculative=None, max_verify_block=8)
     eng = Engine.from_distribution(root, manifest_sha256=sha, config=config, backend=backend, procedural_routed=True)
     created = time.perf_counter() - t0
@@ -2731,6 +2748,149 @@ def stage_two_tier_12gb(device: str) -> None:
 
 
 STAGES["two_tier_12gb"] = stage_two_tier_12gb
+
+
+def stage_alt_two_tier(device: str) -> None:
+    """E-H13 (2): 2 段 cache（12GB 構成）の検証 block の 1 step を、同じ process の中で host routing と device routing（check、
+    graph）を交互に替えて測る（`alt_verify` の 1 step と `two_tier_12gb` の GPU 段の選び方の組合せ）。
+
+    - Engine は 1 つ（gpu_slots＝EA_TT_GPU_SLOTS 既定 1,040、動的 cache は既定の 5,500、device routing は check）。経路は
+      `_RouteSwitch`（host・check）。全層で expert 0..74 を常駐にし、routing の入力は層ごとの合成（`_windows`）。
+    - 条件（frac × B×D）ごとに GPU 段を `_segment_utility` で選び直し（時間の外）、warm EA_ALT_WARM・EA_ALT_ROUNDS round の中央値。
+      round ごとに経路の順をずらす。経路の間の logits の差（max_logit_diff）、段ごとの expert の計算件数（hit）、device の計画で
+      計算した層の数（two_tier_device_plans）も出す。
+    環境変数: EA_REAL_ROOT、EA_TT_GPU_SLOTS、EA_TT_FRACS（既定 "0,0.5,1"）、EA_TT_CASES（既定 "1x10,8x10"）、EA_ALT_MODES
+    （既定 host,check）、EA_ALT_ROUNDS（既定 15）、EA_ALT_WARM（既定 2）、EA_ALT_PROFILE。
+    """
+    if not device.startswith("cuda"):
+        raise SystemExit("BLOCK alt_two_tier needs a cuda device")
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.engine import _to_numpy_fp32
+
+    os.environ.setdefault("EA_ALT_MODES", "host,check")
+    modes = _alt_modes()
+    gpu_slots = int(os.environ.get("EA_TT_GPU_SLOTS", "1040"))
+    fracs = [float(v) for v in os.environ.get("EA_TT_FRACS", "0,0.5,1").split(",")]
+    cases = [tuple(int(p) for p in c.split("x")) for c in os.environ.get("EA_TT_CASES", "1x10,8x10").split(",")]
+    rounds, warm = int(os.environ.get("EA_ALT_ROUNDS", "15")), int(os.environ.get("EA_ALT_WARM", "2"))
+    profile_on = _env_flag("EA_ALT_PROFILE", "0")
+    dmax = 75
+    _reset_peaks(device)
+    t0 = time.perf_counter()
+    eng = _alt_engine(device, budget=None, max_verify_block=8, gpu_slots=gpu_slots)
+    created = time.perf_counter() - t0
+    backend = eng.backend
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    res = eng.generate([{"role": "user", "content": "hi"}], sampling=greedy, max_tokens=3, stop=(), request_id="alttt")
+    natural = _tier_stats(backend)
+    conv = eng._conversation
+    if conv is None:
+        raise SystemExit("BLOCK alt_two_tier: no conversation executor after generate")
+    ex = conv.executor
+    resident = eng.residency
+    loaded = resident.pool_loader(None, tuple(tuple(range(dmax)) for _ in range(48)))
+    for layer in (0, 23, 47):
+        if not set(range(dmax)) <= set(resident.resident_ids(layer)):
+            raise SystemExit(f"BLOCK layer {layer} resident set does not contain 0..{dmax - 1}")
+    sw = _RouteSwitch(eng, ex)
+    synth: dict[str, Any] = {}
+    real_host_fn = sw.host._block_route_fn
+
+    def host_route_fn(inputs: Any, resident_ids: Any, used: Any, policy: Any, **kw: Any) -> Any:
+        """host の routing の入力を、その層の合成 logits（device に置いたもの）に差し替える（routing の演算は本物）。"""
+        return real_host_fn(synth["logits"][int(sw.host._block.layers_done)], resident_ids, used, policy, **kw)
+
+    sw.host._block_route_fn = host_route_fn
+    real_dev_block = sw.dev.route_block_layer
+
+    def dev_route_block(layer: int, inputs: Any) -> Any:
+        """device の routing の入力を合成 logits へ差し替える（routing の演算は本物）。"""
+        del inputs
+        return real_dev_block(layer, synth["logits"][layer])
+
+    sw.dev.route_block_layer = dev_route_block  # type: ignore[method-assign]
+    ex.observer = lambda _layer, logits: _to_numpy_fp32(logits)
+    snap = ex.snapshot()
+    token = int(res.generated[-1])
+    table: list[dict[str, Any]] = []
+    try:
+        for frac in fracs:
+            for b, d in cases:
+                if d > 10 * b:
+                    continue
+                wins = _windows(d, b)
+                base = torch.full((b, 512), -4.0)
+                for j, w in enumerate(wins):
+                    for rank, idx in enumerate(w):
+                        base[j, idx] = 6.0 - 0.05 * rank
+                synth["logits"] = [base.clone().to(device) for _ in range(48)]
+                ex.restore(snap)
+                sw.use("host")
+                backend.end_gpu_turn()
+                moved = backend.begin_gpu_turn(_segment_utility(48, 512, used=d, frac=frac, resident=dmax))
+                sync(device)
+                times: dict[str, list[float]] = {m: [] for m in modes}
+                diffs: dict[str, float] = {m: 0.0 for m in modes}
+                spent: dict[str, dict[str, int]] = {m: dict.fromkeys(sw.counters(), 0) for m in modes}
+                last: dict[str, dict[str, int]] = {}
+
+                def one(mode: str, *, b: int = b, spent: dict[str, dict[str, int]] = spent,
+                        last: dict[str, dict[str, int]] = last) -> tuple[float, Any]:
+                    ex.restore(snap)
+                    sw.use(mode)
+                    sync(device)
+                    c0 = sw.counters()
+                    t_a = time.perf_counter()
+                    step = ex._verify_redoable((token,) * b, last_only=False, snap=None)
+                    rows = cast(Any, step.logits).float().cpu()
+                    ex.commit_verify(b)
+                    sync(device)
+                    t_c = time.perf_counter()
+                    c1 = sw.counters()
+                    last[mode] = {k: c1[k] - c0[k] for k in c0}
+                    for k in c0:
+                        spent[mode][k] += c1[k] - c0[k]
+                    return t_c - t_a, rows
+
+                for r in range(warm + rounds):
+                    first: Any = None
+                    for mode in _rotated(modes, r):
+                        total, rows = one(mode)
+                        if first is None:
+                            first = rows
+                        else:
+                            diffs[mode] = max(diffs[mode], float((rows - first).abs().max()))
+                        if r >= warm:
+                            times[mode].append(total)
+                launches: dict[str, Any] = {}
+                if profile_on:
+                    for mode in modes:
+                        launches[mode] = _profiled(device, lambda mode=mode: one(mode))
+                row: dict[str, Any] = {"frac": frac, "block": b, "distinct_target": d, "rounds": rounds, "retier": moved}
+                for mode in modes:
+                    calls = last[mode]
+                    hit = calls["tier_gpu"] / max(1, calls["tier_gpu"] + calls["tier_ram"])
+                    row[mode] = {"step_median_s": _median(times[mode]), "step_sorted_s": [round(v, 4) for v in sorted(times[mode])],
+                                 "max_logit_diff": diffs[mode], "hit_rate_calls": round(hit, 4), "last_step": calls,
+                                 "counters_total": spent[mode], "launches": launches.get(mode)}
+                host_med = row["host"]["step_median_s"] if "host" in modes else None
+                if host_med:
+                    row["ratio_to_host"] = {m: round(float(row[m]["step_median_s"]) / host_med, 3) for m in modes if m != "host"}
+                table.append(row)
+                print(json.dumps({"progress": {k: v for k, v in row.items() if k in ("frac", "block", "distinct_target", "ratio_to_host")}
+                                  | {m: [row[m]["step_median_s"], row[m]["hit_rate_calls"], row[m]["max_logit_diff"]] for m in modes}}),
+                      file=sys.stderr, flush=True)
+    finally:
+        sw.host._block_route_fn = real_host_fn
+        sw.dev.route_block_layer = real_dev_block  # type: ignore[method-assign]
+    out("alt_two_tier", device=device, modes=modes, gpu_slots=gpu_slots, budget=eng.config.p2t_budget_slots,
+        engine_create_s=round(created, 2), tokens=list(res.generated), natural_turn=natural, fill_loaded=loaded,
+        options=_h9_options(backend), table=table, memory=_memory_peaks(device),
+        note="同じ process・同じ Engine で host routing と device routing（check）を交互に替えた 2 段 cache の検証 block の 1 step"
+             "（forward_verify＋logits 取出し＋commit）。frac は GPU 段の選択（two_tier_12gb と同じ）。")
+
+
+STAGES["alt_two_tier"] = stage_alt_two_tier
 
 
 def main(argv: list[str]) -> int:
