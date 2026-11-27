@@ -14,7 +14,7 @@ import pytest
 
 from vtrino_engine.backends.base import Capabilities
 from vtrino_engine.backends.reference.ops import ReferenceBackend
-from vtrino_engine.engine import Engine, EngineConfig
+from vtrino_engine.engine import EngineConfig, _require_p2t_backend
 from vtrino_engine.errors import BlockError
 
 mx = pytest.importorskip("mlx.core")
@@ -27,7 +27,7 @@ def test_unimplemented_mlx_dynamic_is_still_blocked(tmp_path: Path, monkeypatch:
     backend = ReferenceBackend()
     monkeypatch.setattr(backend, "capabilities", lambda: Capabilities("mlx", (), "bf16", 262144))
     with pytest.raises(BlockError, match="dynamic.*MLX"):
-        Engine.from_distribution(tmp_path, manifest_sha256="0" * 64, config=EngineConfig(speculative=None), backend=backend)
+        _require_p2t_backend(backend, EngineConfig(speculative=None))
 
 
 @metal_only

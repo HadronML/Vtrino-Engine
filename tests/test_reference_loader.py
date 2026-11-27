@@ -47,7 +47,7 @@ def _fp8(w: Any) -> tuple[Any, Any]:
     return e4m3_encode(w.float() / expanded), grid.to(BF)
 
 
-def _write_distribution(root: Path, g: Geometry) -> tuple[dict[str, Any], str]:
+def _write_distribution(root: Path, g: Geometry, *, budget: int = 5500, policy: Any = None) -> tuple[dict[str, Any], str]:
     """合成モデルから期待重みを作り、配布物を書き出す。(期待する実行器の重み, manifest SHA) を返す。"""
     model = synthetic_model(g)
     config = hf_config(g)
@@ -125,7 +125,16 @@ def _write_distribution(root: Path, g: Geometry) -> tuple[dict[str, Any], str]:
 
     (root / "chat_template.jinja").write_bytes(BUNDLED_CHAT_TEMPLATE.read_bytes())
     build_byte_tokenizer(root / "tokenizer.json")
-    manifest = {"schema_version": 1, "files": files}
+    from dataclasses import asdict
+
+    from vtrino_engine.dist.io import file_pin
+    from vtrino_engine.routed.dynamic_types import DynamicPolicy
+
+    files = {p.relative_to(root).as_posix(): file_pin(p) for p in root.rglob("*") if p.is_file()}
+    manifest = {"schema_version": 2, "format": "vtrino.dist.v2", "origin": "toy", "plan_sha256": "a" * 64,
+                "budget": budget,
+                "routing_policy": asdict(DynamicPolicy() if policy is None else policy), "dense_fp8_components": list(DENSE_FP8_COMPONENTS),
+                "materials": {}, "transformations": [], "precision_changes": {}, "files": files}
     raw = json.dumps(manifest).encode()
     (root / "vtrino-manifest.json").write_bytes(raw)
     for k, v in model.kv_scale.items():
@@ -202,6 +211,17 @@ def test_manifest_pin_mismatch_is_blocked(tmp_path: Path) -> None:
     del sha
 
 
+def _repin_distribution(root: Path) -> str:
+    """意図的なpayload負例を新しい外部pinへ束縛し、内容のvalidatorまで到達させる。"""
+    from vtrino_engine.dist.io import file_pin
+
+    path = root / "vtrino-manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["files"] = {p.relative_to(root).as_posix(): file_pin(p) for p in root.rglob("*") if p.is_file() and p != path}
+    path.write_text(json.dumps(manifest))
+    return file_pin(path)["sha256"]
+
+
 def test_ngram_hash_arrays_must_match_the_formula(tmp_path: Path) -> None:
     g = Geometry.toy()
     _, sha = _write_distribution(tmp_path, g)
@@ -214,6 +234,7 @@ def test_ngram_hash_arrays_must_match_the_formula(tmp_path: Path) -> None:
     bad[name] = DistTensor(tensors[name].spec, lambda o, n: struct.pack("<qqq", 1, 3, 5)[o:o + n])
     path.unlink()
     write_tensors(path, bad, chunk_bytes=1 << 16)
+    sha = _repin_distribution(tmp_path)
     with pytest.raises(BlockError, match="layer_multipliers"):
         load_distribution(tmp_path, manifest_sha256=sha)
 
@@ -234,6 +255,7 @@ def test_engine_from_distribution_checks_template_before_loading(tmp_path: Path)
     _, sha = _write_distribution(tmp_path, Geometry.toy())
     (tmp_path / "chat_template.jinja").write_text("{{ messages }}")
     (tmp_path / "tokenizer.json").write_text("{}")
+    sha = _repin_distribution(tmp_path)
     with pytest.raises(BlockError, match="chat.template"):
         Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
 
@@ -244,5 +266,6 @@ def test_distribution_without_d1_is_blocked(tmp_path: Path) -> None:
 
     _, sha = _write_distribution(tmp_path, Geometry.toy())
     shutil.rmtree(tmp_path / "prouter" / "D1")
+    sha = _repin_distribution(tmp_path)
     with pytest.raises(BlockError, match="PromptRouter-D1 "):
         load_distribution(tmp_path, manifest_sha256=sha)

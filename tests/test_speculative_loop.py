@@ -53,7 +53,7 @@ def test_config_is_explicit_only_and_default_is_none() -> None:
     assert EngineConfig(speculative=None).speculative is None
     cfg = EngineConfig(speculative=SpeculativeConfig(block=4))
     assert cfg.speculative is not None and cfg.max_verify_block == 4
-    assert cfg.reserve_slots == (16 + 48) * 4
+    assert cfg.reserve_slots == (96 + 48) * 4
     with pytest.raises(BlockError):
         EngineConfig(speculative=SpeculativeConfig(block=8), p2t_mode="fixed")
     with pytest.raises(BlockError):

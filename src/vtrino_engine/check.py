@@ -19,9 +19,9 @@ APPLE_METAL_WORKING_SET: dict[str, int] = {"apple-32gb": 26_800_603_136, "apple-
 # 全schema項目へ同じ命名でCLIを提供する。型・値域の正本はPydantic schema。
 _CLI_OPTIONS: dict[str, str] = {name: "--vtrino-" + name.replace("_", "-") for name in VtrinoSettings.model_fields}
 _STRING_OPTIONS = frozenset({"backend", "routed_all", "prompt_pool", "token_active", "ngram", "nvme_dir", "kv_mode",
-                             "kv_placement", "decode_miss_compute", "prefill_compute"})
-_FLOAT_OPTIONS = frozenset({"gpu_memory_utilization", "workspace_reserve_gib", "host_reserve_gib"})
-_BOOL_OPTIONS = frozenset({"pool_resident_all"})
+                             "kv_placement", "decode_miss_compute", "prefill_compute", "p2t_selection", "device"})
+_FLOAT_OPTIONS = frozenset({"gpu_memory_utilization", "workspace_reserve_gib", "host_reserve_gib", "p2t_threshold"})
+_BOOL_OPTIONS = frozenset({"pool_resident_all", "allow_legacy_policy"})
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -130,7 +130,11 @@ def run(argv: list[str] | None = None) -> int:
             hw = load_hardware_json(args.hardware_json) if args.hardware_json else detect_hardware(
                 nvme_dir=settings.nvme_dir, backend=settings.backend)
         result["hardware"] = asdict(hw)
-        plan = compute_plan(settings, geometry, hw)
+        from vtrino_engine.config.resolved import ResolvedExecutionPlan
+
+        execution = ResolvedExecutionPlan.from_settings(settings)
+        result["execution"] = execution.document()
+        plan = compute_plan(settings, geometry, hw, execution=execution)
         result["plan"] = _plan_dict(plan)
         result["warnings"] += list(plan.warnings)
         require_fits(plan)

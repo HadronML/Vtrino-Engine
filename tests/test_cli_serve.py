@@ -156,11 +156,11 @@ def test_toy_serve_default_speculation_is_a_reasoned_block(capsys: pytest.Captur
     assert "speculative=auto" in capsys.readouterr().err
 
 
-def test_mlx_serve_default_speculation_is_a_block_that_names_the_off_switch(capsys: pytest.CaptureFixture[str]) -> None:
-    """MLX で既定（auto）の投機は明示 BLOCK。エラー文に `--speculative off` を示す（E-G 以降）。"""
+def test_mlx_serve_checks_pin_before_backend_capabilities(capsys: pytest.CaptureFixture[str]) -> None:
+    """MLXも先に外部pinを検査し、autoを理由に固定の入口BLOCKへ落とさない。"""
     rc = main(["serve", "--root", "/nonexistent-root-for-check", "--backend", "mlx", "--manifest-sha256", "0" * 64])
     assert rc != 0
-    assert "--speculative off" in capsys.readouterr().err
+    assert "vtrino-manifest.json" in capsys.readouterr().err
 
 
 def test_speculative_option_maps_auto_off_and_blocks() -> None:

@@ -66,7 +66,8 @@ def _mlx_backend() -> object:
     return MLXBackend()
 
 
-def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None) -> Any:
+def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None,
+                      settings: Any = None, execution: Any = None) -> Any:
     """MLX の起動前容量判定（方針 A: pool を全部常駐）。配布 config の寸法と実機の Metal 上限で計算し、足りなければ BLOCK。
 
     manifest の SHA を外部 pin と照合してから config を読む（loader と同じ順序。pin 前に配布物を読まない）。
@@ -80,18 +81,74 @@ def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None) -
 
     if file_pin(safe_path(Path(root), "vtrino-manifest.json"))["sha256"] != manifest_sha256:
         raise BlockError("BLOCK distribution manifest SHA does not match external pin")
-    settings = load_settings(None, {"backend": "mlx", "pool_resident_all": True})
+    settings = load_settings(None, {"backend": "mlx", "pool_resident_all": True}) if settings is None else settings
     geometry = geometry_from_config(read_json(safe_path(Path(root), "config.json")))
     hw = (detect or detect_hardware)(backend="mlx")
-    plan = compute_plan(settings, geometry, hw)
+    plan = compute_plan(settings, geometry, hw, execution=execution)
     require_fits(plan)
     return plan
+
+
+def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: str, device: str | None,
+                                speculative: Any, settings_path: Path | None = None,
+                                overrides: dict[str, Any] | None = None, history_pool: str = "c",
+                                p2t_mode: str = "dynamic", speculative_explicit: bool = True) -> tuple[Any, EngineConfig]:
+    """配布pinを先に検査し、config/CLI/配布の値を共通planへ解決する。"""
+    from dataclasses import replace
+
+    from vtrino_engine.config import _load_file, load_settings
+    from vtrino_engine.config.resolved import ResolvedExecutionPlan, distribution_policy
+    from vtrino_engine.dist.drafter_manifest import normalize_drafter_item
+    from vtrino_engine.dist.preflight import preflight
+    from vtrino_engine.speculative import SpeculativeConfig
+
+    verified = preflight(root, manifest_sha256=manifest_sha256)
+    manifest = verified.manifest
+    values = {} if settings_path is None else _load_file(settings_path)
+    values.update({k: v for k, v in (overrides or {}).items() if v is not None})
+    values.update(backend="mlx" if backend == "mlx" else "torch", device=device if backend == "torch" else ("cpu" if backend == "reference" else None))
+    if backend == "mlx":
+        values.setdefault("pool_resident_all", True)
+    settings = load_settings(None, values)
+    if backend == "mlx" and not settings.pool_resident_all:
+        raise BlockError("BLOCK MLX serve partial residency is not wired; specify pool_resident_all=True explicitly")
+    policy = distribution_policy(manifest, allow_legacy=settings.allow_legacy_policy)
+    explicit = settings.model_fields_set
+    fields = {"p2t_threshold": policy.threshold, "p2t_token_cap": policy.token_cap, "p2t_layer_cap": policy.layer_cap,
+              "p2t_prefill_cap": policy.prefill_cap, "p2t_selection": policy.selection, "p2t_budget_slots": manifest["budget"]}
+    defaults = {k: v for k, v in fields.items() if k not in explicit}
+    settings = load_settings(None, {**settings.model_dump(), **defaults})
+    if settings.dynamic_policy != policy or settings.p2t_budget_slots != manifest["budget"]:
+        raise BlockError("BLOCK config policy/budget differs from the distribution")
+    if not speculative_explicit and "speculative_block" in explicit:
+        block = settings.speculative_block
+    elif speculative == "auto":
+        if "drafter" not in manifest:
+            raise BlockError("BLOCK distribution has no DFlash2 drafter; use --speculative off explicitly")
+        block = normalize_drafter_item(manifest["drafter"])["block"]
+    elif speculative is None:
+        block = 0
+    else:
+        block = speculative.block
+    if block not in (0, 1):
+        SpeculativeConfig(block=block)  # B2 metadata is not runtime qualification
+    settings = load_settings(None, {**settings.model_dump(), "speculative_block": 0 if block == 1 else block})
+    plan = ResolvedExecutionPlan.from_settings(settings)
+    d1 = manifest.get("materials", {}).get("decode_router", {})
+    pin = manifest["files"].get("prouter/D1/model.safetensors", {})
+    plan = replace(plan, d1_identity=tuple(sorted({"repo_id": d1.get("repo_id", "toy/D1"),
+                                                  "revision": d1.get("revision", "toy"), "sha256": pin.get("sha256", "")}.items())))
+    config = EngineConfig.from_execution_plan(plan, allow_legacy_policy=settings.allow_legacy_policy,
+                                               history_pool=history_pool, p2t_mode=p2t_mode)
+    return settings, config
 
 
 def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port: int, max_queue: int,
                             request_timeout: float, history_pool: str = "c", expert_cache_bytes: int = 2**30,
                             backend: str = "reference", device: str | None = None, p2t_mode: str = "dynamic",
-                            speculative: Any = None, gpu_slots: int | None = None) -> int:
+                            speculative: Any = None, gpu_slots: int | None = None,
+                            settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
+                            speculative_explicit: bool = True) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -101,6 +158,13 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     from vtrino_engine.errors import BlockError
 
     try:
+        settings, engine_config = resolve_distribution_config(Path(root), manifest_sha256=manifest_sha256,
+                                                              backend=backend, device=device, speculative=speculative,
+                                                              settings_path=settings_path, overrides=settings_overrides,
+                                                              history_pool=history_pool, p2t_mode=p2t_mode,
+                                                              speculative_explicit=speculative_explicit)
+        if gpu_slots is None and "p2t_gpu_slots" in settings.model_fields_set and settings.p2t_gpu_slots > 0:
+            gpu_slots = settings.p2t_gpu_slots
         chosen: Any = None
         if gpu_slots is not None and backend != "torch":
             raise BlockError("BLOCK gpu_slots (two-tier cache) is only for backend=torch")
@@ -111,16 +175,15 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 raise BlockError("BLOCK backend=torch requires device")
             chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots)
         elif backend == "mlx":
-            if p2t_mode == "dynamic":
-                raise BlockError("BLOCK dynamic P2T routing is not supported by MLX; specify --p2t-mode fixed for comparison")
             chosen = _mlx_backend()
-            plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256)
+            plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,
+                                     settings=settings, execution=engine_config.execution_plan)
             print(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})",
                   file=sys.stderr)
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
-                                          config=EngineConfig(history_pool=history_pool, p2t_mode=p2t_mode, speculative=speculative),
+                                          config=engine_config,
                                           expert_cache_bytes=expert_cache_bytes, backend=chosen)
-    except BlockError as exc:
+    except (BlockError, OSError, ValueError) as exc:
         print(f"{exc}", file=sys.stderr)
         return 2
     label = {"reference": "CPU reference backend (slow; numerical reference for verification)", "mlx": "MLX backend (Metal; correctness version)"}.get(

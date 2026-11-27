@@ -96,13 +96,13 @@ def test_detect_hardware_mlx_uses_wired_limit_when_set(monkeypatch: pytest.Monke
 
 
 def test_check_apple36_defaults_to_whole_pool_and_reports_sysctl(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """apple-36gb の既定は 5,500 slot の全部常駐（方針 A）。上限 28.6GB では PASS し、上限が足りなければ sysctl の値を示す（6,300 明示）。"""
+    """apple-36gbの既定B8は設計Metal上限27GBを超えてBLOCK。注入28.6GBでは理論PASSする。"""
     from vtrino_engine.check import run
 
     code = run(["--target", "apple-36gb", "--json"])
     out = json.loads(capsys.readouterr().out)
     assert out["settings"]["pool_resident_all"] is True and out["plan"]["resident_pool_slots"] == 5500
-    assert code == 0 and out["capacity_status"] == "PASS"
+    assert code != 0 and out["capacity_status"] == "BLOCK"
     short = tmp_path / "short.json"
     short.write_text(json.dumps({"gpu_total_bytes": 36 * GiB, "gpu_free_bytes": 36 * GiB, "host_ram_bytes": 36 * GiB,
                                  "nvme_free_bytes": 0, "unified": True, "device_name": "M6 (short limit)",
@@ -146,14 +146,11 @@ def test_pool_resident_all_uses_measured_reserves_unless_explicit() -> None:
     assert (partial.workspace_reserve_gib, partial.pool_resident_bytes) == (1.0, 9 * GiB)  # 部分常駐の既定は従来どおり
 
 
-def test_m6_32gib_default_fits_and_legacy_6300_is_blocked_by_total_memory(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """M6 32GiB（apple-32gb）の既定 5,500 は Metal 推奨上限（24.96GiB）内で PASS する（余裕 約 1.46GiB、理論値）。
-
-    旧の 6,300 は Metal の上限だけでなく統合メモリの総量（32GiB）も超えるため、sysctl を上げても PASS しない（実測 2026-11-16）。
-    """
+def test_m6_32gib_final_policy_and_legacy_6300_are_blocked(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """最終B8の5,500もApple32の総量/Metal上限を超える。wired limitだけでは解決しない。"""
     from vtrino_engine.check import run
 
-    assert run(["--target", "apple-32gb", "--json"]) == 0
+    assert run(["--target", "apple-32gb", "--json"]) != 0
     out = json.loads(capsys.readouterr().out)
     assert out["settings"]["pool_resident_all"] is True and out["plan"]["resident_pool_slots"] == 5500
     hw = tmp_path / "m6.json"
@@ -165,4 +162,4 @@ def test_m6_32gib_default_fits_and_legacy_6300_is_blocked_by_total_memory(tmp_pa
     out_legacy = json.loads(capsys.readouterr().out)
     reason = out_legacy["capacity_block_reason"]
     assert "unified RAM (total)" in reason  # 統合メモリの総量が超過（sysctl では解決しない）
-    assert run(["--target", "apple-32gb", "--hardware-json", str(hw), "--json"]) == 0  # 既定 5,500 は同じ実機で PASS
+    assert run(["--target", "apple-32gb", "--hardware-json", str(hw), "--json"]) != 0  # 総量超過はsysctlで直らない

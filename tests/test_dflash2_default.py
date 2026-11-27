@@ -100,14 +100,14 @@ def test_kv_reuse_turn_blocks_when_the_retained_tap_window_is_short(byte_tokeniz
 
 
 def test_capacity_counts_the_verify_reserve_and_tap_window_at_real_dimensions() -> None:
-    """実寸法（hidden 2560・window 2048・5,500 slot・block 8）で、予備 slot 512 と tap の窓 50 MiB を計上する。"""
+    """実寸法（hidden 2560・window 2048・5,500 slot・block 8）で、予備 slot 1,152 と tap の窓 50 MiB を計上する。"""
     from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
     settings = load_settings(None, {"backend": "cuda", "speculative_block": 8, "drafter_window_rows": 2048})
     plan = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-8gb"))
     items = {i.name: i for i in plan.items}
     reserve_slots = (DynamicPolicy().token_cap + 48) * 8
-    assert reserve_slots == 512
+    assert reserve_slots == 1152
     assert items["verify_reserve"].bytes == reserve_slots * target_geometry().expert_nvfp4_bytes
     assert items["drafter_tap_window"].bytes == 2048 * 5 * 2560 * 2  # window × 5 層 × hidden × BF16
 
@@ -115,7 +115,7 @@ def test_capacity_counts_the_verify_reserve_and_tap_window_at_real_dimensions() 
 def test_capacity_over_the_limit_is_a_reasoned_block() -> None:
     """予備の slot と tap 窓を含めた容量が搭載量を超えたら、理由付き BLOCK（黙って縮めない）。
 
-    搭載量は注入する（GPU 容量 1 GiB の synthetic）。予備 slot と tap 窓は計上され、投機なし（block 0）なら計上されない。
+    搭載量は注入する（GPU 容量 1 GiB の synthetic）。投機なしも検証B1の予備を持つがtap窓は持たない。
     """
     from vtrino_engine.config.hardware import GiB, HardwareInfo
     from vtrino_engine.config.memory import require_fits
@@ -131,7 +131,9 @@ def test_capacity_over_the_limit_is_a_reasoned_block() -> None:
     assert "verify_reserve" in {i.name for i in plan.items}
     no_spec = load_settings(None, {"backend": "cuda", "speculative_block": 0, "os_reserve_bytes": 0,
                                    "pool_resident_bytes": 0})
-    assert "verify_reserve" not in {i.name for i in compute_plan(no_spec, target_geometry(), tiny).items}
+    no_spec_items = {i.name: i for i in compute_plan(no_spec, target_geometry(), tiny).items}
+    assert no_spec_items["verify_reserve"].bytes == 144 * target_geometry().expert_nvfp4_bytes
+    assert "drafter_tap_window" not in no_spec_items
 
 
 # ---- MLX・未解決の既定 --------------------------------------------------------------------------
@@ -193,7 +195,7 @@ def test_torch_device_speculative_tokens_match_the_reference(tmp_path: Path) -> 
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
 
-    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4)
+    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4, budget=FULL)
     sha = _sha_of_root(tmp_path)
     ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_budget_slots=FULL))
     dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_budget_slots=FULL),

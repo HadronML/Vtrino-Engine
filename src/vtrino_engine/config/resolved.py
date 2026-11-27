@@ -1,0 +1,79 @@
+"""実効policy・長さ・予備を共通化する。deviceの実装資格や実測peakは表さない。"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.dynamic_types import DynamicPolicy
+
+if TYPE_CHECKING:
+    from vtrino_engine.config import VtrinoSettings
+
+POLICY_KEYS = frozenset({"threshold", "token_cap", "layer_cap", "prefill_cap", "selection"})
+
+
+def policy_from_document(value: Any) -> DynamicPolicy:
+    """完全なpolicy文書だけを読む。欠落・未知項目を既定で補わない。"""
+    if not isinstance(value, dict) or set(value) != POLICY_KEYS:
+        raise BlockError("BLOCK routing policy schema mismatch")
+    return DynamicPolicy(**value)
+
+
+def distribution_policy(manifest: dict[str, Any], *, allow_legacy: bool) -> DynamicPolicy:
+    """旧配布は明示許可だけで読む。旧既定へ戻したことを実効planにも保持する。"""
+    if "routing_policy" not in manifest:
+        if not allow_legacy:
+            raise BlockError("BLOCK legacy distribution has no routing policy; explicit allow_legacy_policy is required")
+        return DynamicPolicy(threshold=.005, token_cap=16)
+    policy = policy_from_document(manifest["routing_policy"])
+    if policy != DynamicPolicy() and not allow_legacy:
+        raise BlockError("BLOCK legacy routing policy requires explicit allow_legacy_policy")
+    return policy
+
+
+@dataclass(frozen=True)
+class ResolvedExecutionPlan:
+    """同じ値をEngine・容量・receiptへ渡す不変の解決結果。block=0は投機off。"""
+
+    policy: DynamicPolicy = field(default_factory=DynamicPolicy)
+    budget: int = 5500
+    speculative_block: int = 8
+    max_total_tokens: int = 262144
+    max_output_tokens: int = 65536
+    prefill_chunk_tokens: int = 1680
+    d1_identity: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        """曖昧な型や長さ・block・予算を拒否する。B2はschemaだけで実利用は別gate。"""
+        if not isinstance(self.policy, DynamicPolicy):
+            raise BlockError("BLOCK resolved policy must be DynamicPolicy")
+        for name in ("budget", "max_total_tokens", "max_output_tokens", "prefill_chunk_tokens"):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+                raise BlockError(f"BLOCK resolved {name} must be a positive integer")
+        if not 480 <= self.budget <= 24576 or self.max_output_tokens > self.max_total_tokens:
+            raise BlockError("BLOCK resolved budget/length mismatch")
+        if type(self.speculative_block) is not int or self.speculative_block not in (0, 1, 2, 4, 8):
+            raise BlockError("BLOCK resolved speculative block schema")
+        if self.speculative_block == 1:
+            object.__setattr__(self, "speculative_block", 0)  # 公開の1=offを一意に正規化する
+
+    @property
+    def reserve_slots(self) -> int:
+        """offでもdecodeの検証1が使う予備を確保する。"""
+        return (self.policy.token_cap + 48) * max(1, self.speculative_block)
+
+    @classmethod
+    def from_settings(cls, settings: VtrinoSettings) -> ResolvedExecutionPlan:
+        """検査済みsettingsから同じ実効値を取り出す。"""
+        return cls(policy=settings.dynamic_policy, budget=settings.p2t_budget_slots,
+                   speculative_block=settings.speculative_block, max_total_tokens=settings.max_total_tokens,
+                   max_output_tokens=settings.max_output_tokens, prefill_chunk_tokens=settings.prefill_chunk_tokens)
+
+    def document(self) -> dict[str, Any]:
+        """観測用schema。実測値や実機資格を捏造しない。"""
+        return {"schema_version": 1, "policy": asdict(self.policy), "budget": self.budget,
+                "block": max(1, self.speculative_block), "speculative": self.speculative_block > 0,
+                "reserve_slots": self.reserve_slots, "d1_identity": dict(self.d1_identity),
+                "max_total_tokens": self.max_total_tokens, "max_output_tokens": self.max_output_tokens,
+                "prefill_chunk_tokens": self.prefill_chunk_tokens}

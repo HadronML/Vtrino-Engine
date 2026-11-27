@@ -73,11 +73,11 @@ def add_drafter_to_manifest(root: Path, *, block: int | None, revision: str | No
 
 
 def write_distribution_with_drafter(root: Path, g: Geometry, *, block: int, shape: DrafterShape | None = None,
-                                    weights: dict[str, torch.Tensor] | None = None, revision: str = REVISION) -> str:
+                                    weights: dict[str, torch.Tensor] | None = None, revision: str = REVISION, budget: int = 480) -> str:
     """toy 配布（geometry g）に drafter を入れ、manifest の SHA を返す。shape・weights は既定で g の寸法の乱数。"""
     from tests.test_reference_loader import _write_distribution
 
-    _, sha = _write_distribution(root, g)
+    _, sha = _write_distribution(root, g, budget=budget)
     del sha
     use_shape = shape if shape is not None else drafter_shape(hidden=g.hidden, vocab=g.vocab)
     use_weights = weights if weights is not None else random_weights(use_shape)

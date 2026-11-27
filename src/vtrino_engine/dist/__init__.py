@@ -59,23 +59,20 @@ PINS: dict[str, tuple[str, str | None]] = {
     "routed": ("brulee-1/Qwen3.8-Flash-Next-self-mse-nvfp4-cache-v1", "8eb273f44ed1e35d025e5a3e60649acb23cd7026"),
     "recovery": ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION),
     "router": ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION),
-    # decode の PromptRouter-D1 export の来歴。配布の D1 の revision はまだ固定していない（None は BLOCK）。
-    "decode_router": ("HadronML/PromptRouter-D1", None),
+    # decode の PromptRouter-D1 export。hf-prouter/pins.json と同じ固定revision。
+    "decode_router": ("HadronML/PromptRouter-D1", "da254c3236bad0f07ce866db59ce283c92c3f9ce"),
 }
 FORMAT = "vtrino.dist.v2"
 
 
 def pinned_drafter_identity() -> tuple[str, str]:
-    """production の DFlash2 drafter の固定来歴（repo・revision）。revision が未確定なので、production の配布は BLOCK する（fail-closed）。
-
-    toy の配布は manifest に書いた revision をそのまま使う（検査用）。production の revision は学習側と合わせて固定するまで None。
-    """
+    """既存学習済みdrafterの固定来歴。Engine形式への実再梱包・実機資格とは分離する。"""
     if DRAFTER_PIN is None:
         raise BlockError("BLOCK pinned DFlash2 drafter revision not fixed (production distribution cannot be verified)")
     return DRAFTER_PIN
 
 
-DRAFTER_PIN: tuple[str, str] | None = None
+DRAFTER_PIN: tuple[str, str] | None = ("HadronML/Vtrino-V1-Flash-Recovery-Checkpoints", "711b499284f9ba64b940945db99aed18021a5bc3")
 
 
 def pinned_identity(role: str) -> tuple[str, str]:
@@ -120,6 +117,7 @@ class BuildPlan(StrictModel):
     budget: int = Field(gt=0)
     dense_fp8_components: list[str]
     materials: dict[str, Material]
+    drafter: dict[str, Any] | None = None
 
     def components(self) -> tuple[str, ...]:
         """検査済みの成分集合（昇順）。"""
@@ -132,8 +130,18 @@ def _plan(path: Path, expected_sha256: str) -> BuildPlan:
         raise BlockError("external plan SHA mismatch")
     plan = BuildPlan.model_validate(read_json(path))
     plan.components()
-    if set(plan.materials) != ROLES:
+    expected_roles = ROLES | ({"drafter"} if plan.drafter is not None else set())
+    if set(plan.materials) != expected_roles:
         raise BlockError("missing or extra material roles")
+    if plan.drafter is not None:
+        from vtrino_engine.dist.drafter_manifest import normalize_drafter_item
+
+        item = normalize_drafter_item(plan.drafter)
+        material = plan.materials["drafter"]
+        if (material.repo_id, material.revision) != (item["repo_id"], item["revision"]):
+            raise BlockError("BLOCK drafter material identity mismatch")
+        if plan.origin == "production" and (material.repo_id, material.revision) != pinned_drafter_identity():
+            raise BlockError("BLOCK production drafter material identity mismatch")
     if plan.origin == "production":
         if set(plan.dense_fp8_components) != set(DENSE_FP8_COMPONENTS):
             raise BlockError("production dense FP8 requires all three components (lm_head, in_proj_z, hc_low_rank)")
@@ -310,7 +318,9 @@ def _router_parts(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: 
     """
     rc = read_json(_path(plan, "router", "router_config.json"))
     if (rc.get("schema_version") != "vtrino.train.gb2-combined-router.v1"
-            or rc.get("family", {}).get("prefill") != "P1s" or rc.get("budget") != plan.budget):
+            or rc.get("family", {}).get("prefill") != "P1s"
+            or type(rc.get("budget")) is not int
+            or (rc["budget"] != plan.budget and not (plan.origin == "production" and rc["budget"] == 6300 and plan.budget == 5500))):
         raise BlockError("final combined router prefill family/budget/schema mismatch")
     data = read_tensors(_path(plan, "router", "model.safetensors"),
                         expected_identity=plan.materials["router"]._identities["model.safetensors"])
@@ -333,9 +343,9 @@ def _router_parts(plan: BuildPlan, config: dict[str, Any], *, max_router_bytes: 
     if extra:
         raise BlockError("extra combined router tensor outside prefill/decode")
     if plan.origin == "production":
-        # 学習側 parameter_digest は prefill＋decode（D1H）の二段で計算されており、decode を配布から外した今は再現できない。
-        # 照合できない digest を黙って通さず、production の build を BLOCK する（toy は digest を持たない）。
-        raise BlockError("production combined router parameter digest cannot be verified without the D1H decode part (fail-closed)")
+        from vtrino_engine.dist.router_digest import check_combined_router
+
+        check_combined_router(data, rc, layers=t["num_hidden_layers"], experts=t["num_experts"])
     return out, configs
 
 
@@ -507,7 +517,11 @@ def _produce_asset(path: Path, *, source: Path, buffer_bytes: int) -> None:
 
 def _vtrino_config(plan: BuildPlan) -> dict[str, Any]:
     """vLLM configから独立した配布metadataを返す。実行設定とは混同しない。"""
-    return {"schema_version": 1, "format": FORMAT, "origin": plan.origin, "budget": plan.budget,
+    from dataclasses import asdict
+    from vtrino_engine.routed.dynamic_types import DynamicPolicy
+
+    return {"schema_version": 2, "format": FORMAT, "origin": plan.origin, "budget": plan.budget,
+            "routing_policy": asdict(DynamicPolicy()),
             "routed_offsets": "routed/expert-offsets.json", "ngram_manifest": "ngram/ngram-manifest.json",
             "p1s": "prouter/P1s", "d1": "prouter/D1", "kv_scales": "kv/k-scales.safetensors",
             "kv_policy": "kv/kv-policy.json", "routed_activation": "W4A16_NVFP4"}
@@ -574,7 +588,17 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
     for name in sorted(ASSETS):
         source = _path(plan, "assets", name)
         writer.emit(name, partial(_produce_asset, source=source, buffer_bytes=buffer_bytes))
-    manifest = {"schema_version": 1, "format": FORMAT, "origin": plan.origin,
+    if plan.drafter is not None:
+        from vtrino_engine.dist.drafter_manifest import validate_drafter_payload
+
+        material = plan.materials["drafter"]
+        if set(material.files) != {"config.json", "model.safetensors"}:
+            raise BlockError("BLOCK drafter repack material files must be config.json and model.safetensors")
+        validate_drafter_payload(Path(material.root), hidden=t["hidden_size"])
+        for name in ("config.json", "model.safetensors"):
+            writer.emit("drafter/" + name, partial(_produce_asset, source=_path(plan, "drafter", name), buffer_bytes=buffer_bytes))
+    manifest = {"schema_version": 2, "format": FORMAT, "origin": plan.origin,
+                "routing_policy": _vtrino_config(plan)["routing_policy"],
                 "plan_sha256": expected_sha256, "budget": plan.budget, "dense_fp8_components": list(comps),
                 "materials": {role:{"repo_id":m.repo_id, "revision":m.revision,
                                     "files":{n:p.model_dump() for n,p in m.files.items()}} for role,m in plan.materials.items()},
@@ -583,6 +607,15 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
                                     "FP8 codes stored as-is (same as publication; bit-identical to the BF16 QDQ values of the evaluation snapshot)"],
                 "precision_changes": precision_changes(config, comps),
                 "files": {n:p for n,p in writer.state["files"].items() if n != "vtrino-manifest.json"}}
+    rc = read_json(_path(plan, "router", "router_config.json"))
+    manifest["router_provenance"] = {"source_budget": rc["budget"], "output_budget": plan.budget,
+                                     "parameter_digest": rc.get("parameter_digest"),
+                                     "source_config_pin": plan.materials["router"].files["router_config.json"].model_dump()}
+    writer.emit("provenance/router-config.json", partial(_produce_asset, source=_path(plan, "router", "router_config.json"),
+                                                        buffer_bytes=buffer_bytes))
+    manifest["files"] = {n:p for n,p in writer.state["files"].items() if n != "vtrino-manifest.json"}
+    if plan.drafter is not None:
+        manifest["drafter"] = plan.drafter
     writer.document("vtrino-manifest.json", manifest)
     return verify(output, manifest_sha256=file_pin(safe_path(output, "vtrino-manifest.json"))["sha256"],
                   max_router_bytes=max_router_bytes)
@@ -603,7 +636,10 @@ def _file_names(root: Path) -> set[str]:
 
 
 def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**20) -> dict[str, Any]:
-    """全SHA・独立期待集合・offset・A/C loader・K校正を検査する。"""
+    """同じ外部pin前段を通し、全SHA・独立期待集合・offset・A/C loader・K校正を検査する。"""
+    from vtrino_engine.dist.preflight import preflight
+
+    preflight(root, manifest_sha256=manifest_sha256)
     if not 1 <= max_router_bytes <= 512*CHUNK:
         raise BlockError("router load payload limit must be 1B to 512MiB")
     if re.fullmatch("[0-9a-f]{64}", manifest_sha256) is None:
@@ -611,9 +647,11 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
     if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
         raise BlockError("external manifest SHA mismatch")
     manifest = read_json(safe_path(root, "vtrino-manifest.json"))
-    if (set(manifest) != {"schema_version", "format", "origin", "plan_sha256", "budget", "dense_fp8_components", "materials",
-                          "transformations", "precision_changes", "files"}
-            or manifest["schema_version"] != 1 or manifest["format"] != FORMAT or manifest["origin"] not in ("toy", "production")):
+    from vtrino_engine.dist.preflight import BASE_KEYS, OPTIONAL_KEYS
+
+    if (not BASE_KEYS <= set(manifest) or set(manifest) - BASE_KEYS - OPTIONAL_KEYS
+            or manifest["schema_version"] not in (1, 2) or manifest["format"] != FORMAT
+            or manifest["origin"] not in ("toy", "production")):
         raise BlockError("distribution manifest schema mismatch")
     comps = normalize_components(manifest["dense_fp8_components"])
     files = manifest["files"]
@@ -633,10 +671,15 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         "prouter/D1/model.safetensors", "prouter/D1/config.json", "model.safetensors.index.json", "config.json",
         "vtrino_config.json", "provenance/source-config.json", "routed/expert-offsets.json", "ngram/ngram-manifest.json",
         "kv/k-calibration.json", "kv/kv-policy.json", "kv/k-scales.safetensors"})
+    if manifest["schema_version"] == 2:
+        wanted_files.add("provenance/router-config.json")
+    if "drafter" in manifest:
+        wanted_files.update({"drafter/config.json", "drafter/model.safetensors"})
     if set(files) != wanted_files:
         raise BlockError("distribution layout has missing or extra files")
     materials = manifest["materials"]
-    if not isinstance(materials, dict) or set(materials) != ROLES:
+    expected_roles = ROLES | ({"drafter"} if "drafter" in manifest else set())
+    if not isinstance(materials, dict) or set(materials) != expected_roles:
         raise BlockError("manifest material role mismatch")
     for role, m in materials.items():
         Material.model_validate({**m, "root": "/not-used"})
@@ -702,6 +745,36 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
     vc = read_json(safe_path(root, "vtrino_config.json"))
     if vc.get("origin") != manifest["origin"] or vc.get("budget") != manifest["budget"]:
         raise BlockError("Vtrino distribution config mismatch")
+    if manifest["schema_version"] == 2:
+        from vtrino_engine.config.resolved import policy_from_document
+
+        policy_from_document(manifest["routing_policy"])
+        if vc.get("routing_policy") != manifest["routing_policy"]:
+            raise BlockError("BLOCK distribution policy/config mismatch")
+        rcpath = safe_path(root, "provenance/router-config.json")
+        rc = read_json(rcpath)
+        if rc["budget"] != manifest["budget"] and not (
+                manifest["origin"] == "production" and rc["budget"] == 6300 and manifest["budget"] == 5500):
+            raise BlockError("BLOCK router source/output budget mapping is not approved")
+        provenance = {"source_budget": rc["budget"], "output_budget": manifest["budget"],
+                      "parameter_digest": rc.get("parameter_digest"), "source_config_pin": file_pin(rcpath)}
+        if (manifest.get("router_provenance") != provenance
+                or provenance["source_config_pin"] != materials["router"]["files"]["router_config.json"]):
+            raise BlockError("BLOCK source/output router budget provenance mismatch")
+        if manifest["origin"] == "production" and (not isinstance(rc.get("parameter_digest"), str)
+                                                   or re.fullmatch("[0-9a-f]{64}", rc["parameter_digest"]) is None):
+            raise BlockError("BLOCK source router digest provenance missing")
+    if "drafter" in manifest:
+        from vtrino_engine.dist.drafter_manifest import check_drafter_item, validate_drafter_payload
+
+        checked = check_drafter_item(root, manifest, files)
+        assert checked is not None
+        if (materials["drafter"]["repo_id"], materials["drafter"]["revision"]) != (checked["repo_id"], checked["revision"]):
+            raise BlockError("BLOCK drafter material provenance mismatch")
+        for name in ("config.json", "model.safetensors"):
+            if files["drafter/" + name] != materials["drafter"]["files"].get(name):
+                raise BlockError("BLOCK drafter repack material/output pin mismatch")
+        validate_drafter_payload(safe_path(root, "drafter"), hidden=text(config)["hidden_size"])
     return {"status": "toy-verified" if manifest["origin"] == "toy" else "verified-files-runtime-pending",
             "origin": manifest["origin"], "files": len(files)+1, "parameters": len(combined),
             "manifest_sha256": manifest_sha256, "gpu_verified": False}

@@ -40,7 +40,7 @@ def _mlx_engine(root: Path, *, capacity: int, speculative: object) -> Engine:
 @metal_only
 def test_mlx_speculation_tokens_match_mlx_nonspeculative_when_fully_resident(tmp_path: Path) -> None:
     """(a) 全常駐で、MLX の投機の生成列が MLX の投機なし（speculative=None）と一致する。"""
-    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4)
+    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4, budget=FULL)
     plain = _mlx_engine(tmp_path, capacity=FULL, speculative=None)
     want = plain.generate(MSGS, sampling=GREEDY, max_tokens=6, stop=(), request_id="plain",
                           template_kwargs=NO_THINK).generated
@@ -55,7 +55,7 @@ def test_mlx_speculation_matches_reference_speculation_with_normal_capacity(tmp_
     """(b) 通常容量で、MLX の投機の生成列が reference の投機の生成列と一致する（読込み数は観測のみ）。"""
     from vtrino_engine.backends.reference.ops import ReferenceBackend  # noqa: F401  (reference は既定の backend)
 
-    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4)
+    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4, budget=FULL)
     ref_cfg = EngineConfig(p2t_budget_slots=FULL, speculative="auto")
     ref = Engine.from_distribution(tmp_path, manifest_sha256=_sha(tmp_path), config=ref_cfg)
     a = ref.generate(MSGS, sampling=GREEDY, max_tokens=6, stop=(), request_id="ref", template_kwargs=NO_THINK)
@@ -71,7 +71,7 @@ def test_mlx_speculation_matches_reference_speculation_with_normal_capacity(tmp_
 @metal_only
 def test_mlx_speculation_kv_reuse_two_turns_matches_no_reuse(tmp_path: Path) -> None:
     """(d) KV 再利用の 2 turn（F4 と同じ検査）: 2 turn 目の生成列が、同じ prompt を KV 再利用なしで投機した場合と一致する。"""
-    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4)
+    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4, budget=FULL)
     turn1 = [{"role": "user", "content": "hi"}]
     turn2 = turn1 + [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "again"}]
     reuse = _mlx_engine(tmp_path, capacity=FULL, speculative="auto")

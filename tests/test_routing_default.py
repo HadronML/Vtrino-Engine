@@ -161,7 +161,8 @@ def test_engine_receipt_names_the_routing_actually_built(tmp_path: Path, request
     assert res.p2t.routing == routing  # request の receipt にも経路名
     assert completion_body("r", res, None)["x_vtrino"]["routing"] == routing  # type: ignore[arg-type]  # 応答の観測（x_vtrino）にも出す
     line = routing_log_line(receipt)
-    assert line == f"routing={routing} ({source}, CUDA graphs: off): {receipt['reason']}"
+    assert line.startswith(f"routing={routing} ({source}, CUDA graphs: off): {receipt['reason']}")
+    assert "execution=" in line and "reserve_slots" in line
 
 
 def test_engine_receipt_for_the_cpu_reference_backend_is_host(tmp_path: Path) -> None:
@@ -170,7 +171,8 @@ def test_engine_receipt_for_the_cpu_reference_backend_is_host(tmp_path: Path) ->
     _, sha = _write_distribution(tmp_path, toy_geometry())
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None), backend=ReferenceBackend())
     assert eng.routing_receipt == {"p2t_mode": "dynamic", "routing": "host", "source": "default", "graphs": False,
-                                   "reason": "the backend has no device routing: host routing"}
+                                   "reason": "the backend has no device routing: host routing",
+                                   "execution": eng.execution_plan.document()}
 
 
 def test_engine_receipt_for_the_fixed_pool(tmp_path: Path) -> None:

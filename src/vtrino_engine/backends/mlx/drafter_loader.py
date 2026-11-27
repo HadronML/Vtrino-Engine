@@ -28,6 +28,9 @@ def load_mlx_drafter(root: Path, manifest: dict[str, Any], files: dict[str, Any]
     checked = check_drafter_item(root, manifest, files)
     if checked is None:
         return None
+    from vtrino_engine.dist.drafter_manifest import validate_drafter_payload
+
+    validate_drafter_payload(safe_path(root, "drafter"), hidden=hidden)
     doc = drafter_shape_doc(read_json(safe_path(root, "drafter/config.json")))
     try:
         shape = MLXDrafterShape(hidden=doc["hidden"], layers=doc["layers"], heads=doc["heads"], kv_heads=doc["kv_heads"],

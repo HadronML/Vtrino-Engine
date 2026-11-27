@@ -274,7 +274,7 @@ def test_overlap_and_sync_pick_the_same_routes_caps_and_rescues(policy: DynamicP
 def _device_engine(root: Path, trace: Trace, *, mode: str, sha: str | None = None) -> tuple[Engine, TorchDeviceBackend, str]:
     """偽 lane の device slot 付き engine（toy 配布）。sha が無ければ配布を書く。"""
     if sha is None:
-        _, sha = _write_distribution(root, toy_geometry())
+        _, sha = _write_distribution(root, toy_geometry(), budget=960)
     backend = TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=1), device_slots=True,
                                  stage_factory=stage_factory(trace))
     eng = Engine.from_distribution(root, manifest_sha256=sha, config=EngineConfig(dynamic_overlap=mode, speculative=None,
@@ -348,7 +348,7 @@ def test_engine_sync_waits_on_the_host_and_never_on_the_compute_stream(tmp_path:
 
 def test_overlap_and_sync_give_bit_identical_outputs_and_record_the_overlap(tmp_path: Path) -> None:
     """(d) sync と overlap の routed 出力は bit 一致（偽 lane・engine の全 token）。重なりの観測は overlap だけに出る。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=960)
     runs: dict[str, tuple[Any, list[Tensor]]] = {}
     for mode in ("sync", "overlap"):
         trace = Trace()
@@ -379,7 +379,7 @@ def test_overlap_and_sync_give_bit_identical_outputs_and_record_the_overlap(tmp_
 def test_device_slots_stay_consistent_with_host_bytes_across_turns(tmp_path: Path) -> None:
     """(e2e) 複数 turn（cache 外の読込み・splice の checkpoint 復元）の後も、常駐の各 slot は host の bytes と一致する。"""
     trace = Trace()
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=48 * 10 + 960)
     backend = TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=1), device_slots=True,
                                  stage_factory=stage_factory(trace))
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(

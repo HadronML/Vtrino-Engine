@@ -37,8 +37,8 @@ class DynamicPolicy:
       drop（比較用、明示時だけ）: 元の top-10 のうち使えない lane を捨てて残りで再正規化する（2026-11-20 までの既定）。
     """
 
-    threshold: float = 0.005
-    token_cap: int = 16
+    threshold: float = 0.01
+    token_cap: int = 96
     layer_cap: int = 2
     prefill_cap: int = 8
     selection: str = "refill"

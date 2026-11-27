@@ -28,6 +28,7 @@ import numpy as np
 from vtrino_engine.backends.base import Backend, Geometry, Sampling
 from vtrino_engine.chat.parse import Delta, StreamParser, ToolCall, stop_cut, stop_holdback
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, IncrementalDecoder
+from vtrino_engine.config.resolved import ResolvedExecutionPlan
 from vtrino_engine.errors import BlockError
 from vtrino_engine.model.executor import Executor
 from vtrino_engine.model.pool import TwoPhasePool
@@ -65,7 +66,7 @@ class EngineConfig:
     """engine の設定。動的 cache が既定、fixed は比較用。読込みの既定は GPU token 記録で再調整する仮置き。"""
 
     p2t_mode: str = "dynamic"
-    dynamic_policy: DynamicPolicy = field(default_factory=DynamicPolicy)  # 0.5%・16/2・prefill8。GPU token 記録で再検証する。
+    dynamic_policy: DynamicPolicy = field(default_factory=DynamicPolicy)  # 最終policy .01/96/2/8/refill。
     dynamic_overlap: str = "sync"  # 読込みと計算の重なり（sync 既定。overlap は shared expert と読込みを重ねる口）。
     p2t_budget_slots: int = 5500  # 合計 5,500 slot の全部動的 cache（決定 2026-11-16）
     max_verify_block: int = 1  # 検証 block の最大 token 数（予備の物理 slot を決める。decode は 1）
@@ -77,11 +78,34 @@ class EngineConfig:
     # 投機的デコード（E-F4 で既定化）。"auto" は配布の drafter の block（manifest の必須項目）で解決する（from_distribution だけ）。
     # SpeculativeConfig は明示の block、None は投機なし（比較用・`--speculative off`）。
     speculative: SpeculativeConfig | None | str = SPECULATIVE_AUTO
+    allow_legacy_policy: bool = False
+    execution_plan: ResolvedExecutionPlan | None = None
+
+    @classmethod
+    def from_execution_plan(cls, plan: ResolvedExecutionPlan, **kwargs: Any) -> EngineConfig:
+        """共通の解決結果をEngineの設定へ写す。B2実利用はSpeculativeConfigが拒否する。"""
+        return cls(dynamic_policy=plan.policy, p2t_budget_slots=plan.budget,
+                   speculative=None if plan.speculative_block in (0, 1) else SpeculativeConfig(block=plan.speculative_block),
+                   max_total_tokens=plan.max_total_tokens, max_output_tokens=plan.max_output_tokens,
+                   prefill_chunk_tokens=plan.prefill_chunk_tokens, execution_plan=plan, **kwargs)
+
+    def resolved_execution(self) -> ResolvedExecutionPlan:
+        """直接構築した設定にも同じ実効planを作る。autoは配布で先に解決する。"""
+        block = 0 if self.speculative is None else self.speculation_block
+        if block is None:
+            block = self.max_verify_block
+        plan = ResolvedExecutionPlan(policy=self.dynamic_policy, budget=self.p2t_budget_slots,
+                                     speculative_block=block, max_total_tokens=self.max_total_tokens,
+                                     max_output_tokens=self.max_output_tokens, prefill_chunk_tokens=self.prefill_chunk_tokens,
+                                     d1_identity=() if self.execution_plan is None else self.execution_plan.d1_identity)
+        if self.execution_plan is not None and plan != self.execution_plan:
+            raise BlockError("BLOCK Engine config and resolved execution plan mismatch")
+        return plan
 
     @property
     def reserve_slots(self) -> int:
-        """検証 block の予備の物理 slot 数（最悪 1 block の読込み = 16×B ＋ 救済 48×B）。E-F2c の決定（物理 slot ＝ 容量 C ＋ 予備 R）。"""
-        return (self.dynamic_policy.token_cap + LAYERS) * self.max_verify_block
+        """実効blockの予備物理slotを返す。offも検証B1を通る。"""
+        return self.resolved_execution().reserve_slots
 
     @property
     def speculation_block(self) -> int | None:
@@ -327,7 +351,8 @@ class Engine:
                                               reads=read_counts)
         elif isinstance(residency, DynamicResident):
             raise BlockError("BLOCK fixed mode cannot use DynamicResident")
-        self.routing_receipt = _routing_receipt(backend, config, self.dynamic)
+        self.execution_plan = config.resolved_execution()
+        self.routing_receipt = {**_routing_receipt(backend, config, self.dynamic), "execution": self.execution_plan.document()}
         self.tool_call_malformed_total = 0  # E-H13: 崩れた tool call を本文で返した回数（process の累計）
         self.kv_scale = kv_scale
         self.params = params
@@ -367,13 +392,26 @@ class Engine:
         from vtrino_engine.dist.assets import check_chat_template
 
         chosen: Backend = ReferenceBackend() if backend is None else backend
-        _require_p2t_backend(chosen, config)
         root = Path(root)
+        from vtrino_engine.config.resolved import distribution_policy
+        from vtrino_engine.dist.preflight import preflight
+
+        verified = preflight(root, manifest_sha256=manifest_sha256)
+        _require_p2t_backend(chosen, config)
+        declared_policy = distribution_policy(verified.manifest, allow_legacy=config.allow_legacy_policy)
+        if declared_policy != config.dynamic_policy or verified.manifest["budget"] != config.p2t_budget_slots:
+            raise BlockError("BLOCK distribution policy/budget does not match the explicit Engine config")
         check_chat_template(root / "chat_template.jinja")
         tokenizer = ChatTokenizer(root / "tokenizer.json")
         template = ChatTemplate((root / "chat_template.jinja").read_text(encoding="utf-8"))
         # auto の投機は配布の drafter の block で決まり、その block で予備の物理 slot を作る（先に解決しないと予備が 1 block 分になる）。
         config = _with_resolved_block(config, root, manifest_sha256)
+        d1_material = verified.manifest.get("materials", {}).get("decode_router", {})
+        d1_pin = verified.manifest["files"].get("prouter/D1/model.safetensors", {})
+        d1_identity = tuple(sorted({"repo_id": d1_material.get("repo_id", "toy/D1"),
+                                    "revision": d1_material.get("revision", "toy"), "sha256": d1_pin.get("sha256", "")}.items()))
+        effective = replace(config.resolved_execution(), d1_identity=d1_identity)
+        config = replace(config, execution_plan=effective)
         # backend が常駐の置き場を持つ（MLX）なら、RAM の numpy 置き場（ResidentPool）を作らず backend の置き場だけを持つ。
         # 動的 cache は dynamic_factory（MLX の動的置き場）、固定 pool は resident_factory を使う。
         factory = getattr(chosen, "make_resident_pool", None)
@@ -385,7 +423,8 @@ class Engine:
                                    dynamic=dynamic,
                                    dynamic_factory=dyn_factory if dynamic and callable(dyn_factory) else None,
                                    reserve_slots=config.reserve_slots,
-                                   procedural_routed=procedural_routed)
+                                   procedural_routed=procedural_routed, allow_legacy_policy=config.allow_legacy_policy,
+                                   verified=verified)
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T requires {LAYERS} layers ×{EXPERTS} experts fixed (distribution uses {loaded.cfg.layers}×{loaded.cfg.experts})")
         attach = getattr(chosen, "attach_residency", None)
@@ -1094,7 +1133,9 @@ def _routing_receipt(backend: Backend, config: EngineConfig, dynamic: Any) -> di
 def routing_log_line(receipt: Mapping[str, Any]) -> str:
     """起動の log の 1 行（英語、利用者向け）。例: ``routing=device_check (default, CUDA graphs: on): <reason>``。"""
     graphs = "on" if receipt["graphs"] else "off"
-    return f"routing={receipt['routing']} ({receipt['source']}, CUDA graphs: {graphs}): {receipt['reason']}"
+    execution = receipt.get("execution", {})
+    return (f"routing={receipt['routing']} ({receipt['source']}, CUDA graphs: {graphs}): {receipt['reason']}"
+            f"; execution={execution}")
 
 
 def _check_history_pool(value: object) -> str:
@@ -1117,9 +1158,12 @@ def _with_resolved_block(config: EngineConfig, root: Path, manifest_sha256: str)
     if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
         raise BlockError("BLOCK distribution manifest SHA does not match external pin")
     item = read_json(safe_path(root, "vtrino-manifest.json")).get("drafter")
-    if not isinstance(item, dict) or type(item.get("block")) is not int:
-        return config  # 後段（_load_drafter・_resolve_speculation）が理由付きで BLOCK する
-    return replace(config, speculative=SpeculativeConfig(block=item["block"]))
+    from vtrino_engine.dist.drafter_manifest import normalize_drafter_item
+
+    if item is None:
+        return config  # 後段がdrafter欠損を明示BLOCKする
+    checked = normalize_drafter_item(item)
+    return replace(config, speculative=None if checked["block"] == 1 else SpeculativeConfig(block=checked["block"]))
 
 
 def is_mlx_backend(backend: Any) -> bool:
@@ -1174,8 +1218,6 @@ def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, A
     weights は実行器が使う重み（device へ置いた後の値）。drafter の embed・lm_head は同じ値を使う。
     MLX の投機は E-G 以降（`_require_p2t_backend` で別途 BLOCK）。
     """
-    from vtrino_engine.backends.reference.draft_source import DFlashDraftSource
-
     spec = config.speculative
     if spec is None:
         return None, None
@@ -1185,8 +1227,9 @@ def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, A
                          "use --speculative off explicitly for a comparison run without speculation")
     if isinstance(spec, SpeculativeConfig) and spec.block != drafter.block:
         raise BlockError(f"BLOCK speculative block {spec.block} does not match the distribution drafter block {drafter.block}")
-    source = DFlashDraftSource(weights=drafter.weights, shape=drafter.shape,
-                               embed=weights["embed.weight"], lm_head=weights["lm_head.weight"])
+    from vtrino_engine.backends.reference.distribution_drafter import distribution_drafter
+
+    source = distribution_drafter(weights=drafter.weights, shape=drafter.shape, target_weights=weights)
     return SpeculativeConfig(block=drafter.block), source
 
 

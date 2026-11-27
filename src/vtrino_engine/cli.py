@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 from typing import Any
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
@@ -29,6 +30,18 @@ def main(argv: list[str] | None = None) -> int:
 def _serve(arguments: list[str]) -> int:
     """serve の引数を検査して起動する（--root は配布物、--toy は検査用の合成モデル）。"""
     parser = argparse.ArgumentParser(prog="vtrino serve", description="Start the OpenAI-compatible API (loopback by default)")
+    parser.add_argument("--config", type=Path, default=None, help="execution settings JSON/YAML; explicit CLI values take precedence")
+    parser.add_argument("--allow-legacy-policy", action="store_true", default=None,
+                        help="explicit compatibility mode for an old distribution policy (no silent fallback)")
+    parser.add_argument("--p2t-threshold", type=float, default=None)
+    parser.add_argument("--p2t-token-cap", type=int, default=None)
+    parser.add_argument("--p2t-layer-cap", type=int, default=None)
+    parser.add_argument("--p2t-prefill-cap", type=int, default=None)
+    parser.add_argument("--p2t-selection", choices=["refill", "drop"], default=None)
+    parser.add_argument("--p2t-budget-slots", type=int, default=None)
+    parser.add_argument("--max-total-tokens", type=int, default=None)
+    parser.add_argument("--max-output-tokens", type=int, default=None)
+    parser.add_argument("--prefill-chunk-tokens", type=int, default=None)
     parser.add_argument("--root", help="distribution root (vtrino-engine distribution; an external pin via --manifest-sha256 is required)")
     parser.add_argument("--manifest-sha256", help="SHA-256 of the distribution vtrino-manifest.json (external pin; does not start on mismatch)")
     parser.add_argument("--expert-cache-bytes", type=int, default=2**30, help="CPU cache limit for routed experts (bytes)")
@@ -44,21 +57,17 @@ def _serve(arguments: list[str]) -> int:
                         help="P2T selection mode (default: dynamic; fixed: comparison mode)")
     parser.add_argument("--history-pool", choices=["a", "b", "c"], default="c",
                         help="prefill pool for conversations without KV (a: reproduce own conversation; b: one pool for all; c: P pool per turn; default c)")
-    parser.add_argument("--speculative", default="auto", choices=["auto", "off", "4", "8"],
+    parser.add_argument("--speculative", default=None, choices=["auto", "off", "1", "4", "8"],
                         help="speculative decoding (DFlash2). auto (default): the distribution's drafter block; "
-                             "off: no speculation (comparison; required for MLX); 4 or 8: explicit block (must match the drafter)")
+                             "off/1: no speculation (comparison); 4 or 8: explicit block (must match the drafter)")
     parser.add_argument("--gpu-slots", type=int, default=None,
                         help="two-tier expert cache for backend=torch on CUDA: number of GPU-tier experts kept in VRAM "
                              "(e.g. 1040 for the 12GB target); the rest of the dynamic cache is the RAM tier computed on the CPU. "
                              "Default: every cache slot on the device")
     args = parser.parse_args(arguments)
-    speculative = _speculative_option(args.speculative)
+    speculative = _speculative_option(args.speculative or "auto")
     if args.gpu_slots is not None and args.backend != "torch":
         print("BLOCK --gpu-slots can only be specified with --backend torch.", file=sys.stderr)
-        return 2
-    if args.backend == "mlx" and args.speculative == "auto":
-        print("BLOCK --backend mlx: speculative decoding (DFlash2) is not supported on MLX yet (E-G). "
-              "Pass --speculative off explicitly.", file=sys.stderr)
         return 2
     if args.root is not None and args.toy:
         print("BLOCK --root and --toy cannot be specified together (the start mode must not be ambiguous).", file=sys.stderr)
@@ -94,7 +103,12 @@ def _serve(arguments: list[str]) -> int:
                                        max_queue=args.max_queue, request_timeout=args.request_timeout,
                                        history_pool=args.history_pool, expert_cache_bytes=args.expert_cache_bytes,
                                        backend=args.backend, device=args.device, p2t_mode=args.p2t_mode,
-                                       speculative=speculative, gpu_slots=args.gpu_slots)
+                                       speculative=speculative, speculative_explicit=args.speculative is not None,
+                                       gpu_slots=args.gpu_slots, settings_path=args.config,
+                                       settings_overrides={name: getattr(args, name) for name in
+                                                           ("p2t_threshold", "p2t_token_cap", "p2t_layer_cap", "p2t_prefill_cap",
+                                                            "p2t_selection", "p2t_budget_slots", "max_total_tokens", "max_output_tokens",
+                                                            "prefill_chunk_tokens", "allow_legacy_policy") if getattr(args, name) is not None})
     from vtrino_engine.serve import run_toy_server
 
     return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=args.request_timeout,
@@ -106,7 +120,7 @@ def _speculative_option(value: str) -> Any:
     from vtrino_engine.engine import SPECULATIVE_AUTO
     from vtrino_engine.speculative import SpeculativeConfig
 
-    if value == "off":
+    if value in ("off", "1"):
         return None
     if value == "auto":
         return SPECULATIVE_AUTO

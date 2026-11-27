@@ -30,7 +30,7 @@ from vtrino_engine.dist.contract import ngram_geometry
 from vtrino_engine.dist.drafter_manifest import DRAFTER_BLOCKS as DRAFTER_BLOCKS_SHARED
 from vtrino_engine.dist.drafter_manifest import check_drafter_item, drafter_shape_doc
 from vtrino_engine.dist.io import Tensor as DistTensor
-from vtrino_engine.dist.io import file_pin, read_json, read_tensors, safe_path
+from vtrino_engine.dist.io import read_json, read_tensors, safe_path
 from vtrino_engine.errors import BlockError
 from vtrino_engine.p2t import P2TParams, load_hf_d1, load_hf_p1s
 from vtrino_engine.routed.dynamic import DynamicResident, SourceDynamicResident
@@ -268,7 +268,8 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
                       resident_slots: int | None = None,
                       resident_factory: ResidentFactory | None = None, dynamic: bool = False,
                       dynamic_factory: ResidentFactory | None = None, reserve_slots: int = 0,
-                      procedural_routed: bool = False) -> LoadedModel:
+                      procedural_routed: bool = False, allow_legacy_policy: bool = False,
+                      verified: Any = None) -> LoadedModel:
     """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
 
     resident_slots を与えると pool を常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
@@ -287,9 +288,14 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     if resident_factory is not None and resident_slots is None:
         raise BlockError("BLOCK a resident factory requires resident_slots (the pool budget)")
     root = Path(root)
-    if file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"] != manifest_sha256:
-        raise BlockError("BLOCK distribution manifest SHA does not match external pin")
-    manifest = read_json(safe_path(root, "vtrino-manifest.json"))
+    from vtrino_engine.config.resolved import distribution_policy
+    from vtrino_engine.dist.preflight import preflight
+
+    verified = preflight(root, manifest_sha256=manifest_sha256) if verified is None else verified
+    if verified.root != root or verified.manifest_sha256 != manifest_sha256:
+        raise BlockError("BLOCK verified distribution root/pin mismatch")
+    manifest = verified.manifest
+    distribution_policy(manifest, allow_legacy=allow_legacy_policy)
     config = read_json(safe_path(root, "config.json"))
     cfg = geometry_from_hf(config)
     files: dict[str, Any] = manifest.get("files", {})
@@ -383,6 +389,9 @@ def _load_drafter(root: Path, manifest: dict[str, Any], files: dict[str, Any], c
     checked = check_drafter_item(root, manifest, files)
     if checked is None:
         return None
+    from vtrino_engine.dist.drafter_manifest import validate_drafter_payload
+
+    validate_drafter_payload(safe_path(root, "drafter"), hidden=cfg.hidden)
     shape_doc = read_json(safe_path(root, "drafter/config.json"))
     shape = _drafter_shape(shape_doc)
     if shape.hidden != cfg.hidden or shape.layers != len(shape.layer_ids):

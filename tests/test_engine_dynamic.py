@@ -154,7 +154,7 @@ def test_engine_decode_matches_direct_routing_then_moe(byte_tokenizer: ChatToken
 
 def test_engine_decode_caps_rescue_and_lru(byte_tokenizer: ChatTokenizer, monkeypatch: pytest.MonkeyPatch) -> None:
     """gate のみを制御し、実 Engine の decode で token16・層2 と全廃棄救済を起こす。"""
-    eng = make_engine(byte_tokenizer)
+    eng = make_engine(byte_tokenizer, dynamic_policy=DynamicPolicy(threshold=.005, token_cap=16))
     linear = eng.backend.linear
     state = {"decode": False}
     original = eng.dynamic.route_block_layer
@@ -195,7 +195,7 @@ def test_distribution_engine_runs_dynamic_turns_with_byte_residency(tmp_path: Pa
     from vtrino_engine.engine import Engine, EngineConfig, toy_geometry
     from vtrino_engine.routed.dynamic import SourceDynamicResident
 
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=48 * 10 + 960)
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(
         p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=8192, max_output_tokens=4, speculative=None))
     assert isinstance(eng.residency, SourceDynamicResident)
@@ -220,8 +220,10 @@ def test_mlx_dynamic_blocks_before_load(tmp_path: Path, monkeypatch: pytest.Monk
     from vtrino_engine.backends.reference.ops import ReferenceBackend
     backend = ReferenceBackend()
     monkeypatch.setattr(backend, "capabilities", lambda: Capabilities("mlx", (), "bf16", 262144))
+    from vtrino_engine.engine import _require_p2t_backend
+
     with pytest.raises(BlockError, match="dynamic.*MLX"):
-        Engine.from_distribution(tmp_path, manifest_sha256="0" * 64, config=EngineConfig(speculative=None), backend=backend)
+        _require_p2t_backend(backend, EngineConfig(speculative=None))
 
 
 def test_refill_is_the_default_selection_and_drop_is_explicit(byte_tokenizer: ChatTokenizer) -> None:

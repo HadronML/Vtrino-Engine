@@ -234,7 +234,7 @@ def test_engine_two_tier_check_matches_host_routing(tmp_path: Path, gpu_slots: i
     from tests.test_device_dynamic_engine import GREEDY
     from vtrino_engine.engine import toy_geometry
 
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=BUDGET)
     host = _engine(tmp_path, sha, gpu_slots, "host")
     dev = _engine(tmp_path, sha, gpu_slots, "check")
     assert dev.routing_receipt["routing"] == "device_check"

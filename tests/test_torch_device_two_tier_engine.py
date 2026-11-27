@@ -61,7 +61,7 @@ def _two_tier(gpu_slots: int, kernel: str = "torch") -> TorchDeviceBackend:
 
 def test_any_gpu_segment_size_gives_the_same_tokens_and_bit_identical_routed_outputs(tmp_path: Path) -> None:
     """GPU 段の割合 0・20%・50%・100% の全てで、routed の出力（全層・全 forward）が reference（CPU 参照）と bit 一致する。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=BUDGET)
     ref_tokens, ref_outs, _ = _run(tmp_path, sha, ReferenceBackend())
     runs = {k: _run(tmp_path, sha, _two_tier(k)) for k in (0, BUDGET // 5, BUDGET // 2, BUDGET)}
     for k, (tokens, outs, eng) in runs.items():
@@ -84,7 +84,7 @@ def test_any_gpu_segment_size_gives_the_same_tokens_and_bit_identical_routed_out
 
 def test_device_rows_are_only_the_segment_and_gpu_tier_bytes_leave_the_host(tmp_path: Path) -> None:
     """device の row は GPU 段の容量だけ。GPU 段の常駐 expert は host に bytes を持たず（OnDevice）、row の bytes は配布の bytes。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=BUDGET)
     k = BUDGET // 5
     _tokens, _outs, eng = _run(tmp_path, sha, _two_tier(k))
     backend = eng.backend
@@ -110,7 +110,7 @@ def test_device_rows_are_only_the_segment_and_gpu_tier_bytes_leave_the_host(tmp_
 
 def test_the_c_kernel_ram_tier_runs_end_to_end_and_stays_close_to_the_emulation(tmp_path: Path) -> None:
     """RAM 段を C kernel（native）にした end-to-end。decode は two_tier、prefill は two_tier_staged。出力は模倣と近い（C の積和順の差）。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=BUDGET)
     _, emu_outs, _ = _run(tmp_path, sha, _two_tier(BUDGET // 2, "torch"))
     _, nat_outs, eng = _run(tmp_path, sha, _two_tier(BUDGET // 2, "native"))
     backend = eng.backend

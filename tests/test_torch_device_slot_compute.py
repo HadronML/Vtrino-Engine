@@ -139,7 +139,7 @@ def routed_direct(backend: TorchDeviceBackend, eng: Engine, x: Tensor, logits: T
 @pytest.mark.parametrize("lane", ["recording", "cpu"])
 def test_slot_routed_is_bit_identical_to_reference_and_host_staged(tmp_path: Path, lane: str) -> None:
     """device slot 版の routed 出力は、reference・host staging 版と bit 一致する（複数層・複数 token・追い出しあり）。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=480)
     trace = Trace()
     slot_be = backend_for(device_slots=True, lane=lane, trace=trace)
     host_be = backend_for(device_slots=False, lane="cpu")
@@ -169,7 +169,7 @@ def test_routed_refuses_to_read_a_slot_whose_copy_is_not_awaited(tmp_path: Path)
 
     非同期の偽 lane（命令を実行せず積むだけ）で検査する。CPU の代用 lane は copy を発行時に同期で行うため、未完了が起きない。
     """
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=480)
     backend = backend_for(device_slots=True, lane="recording", trace=Trace())
     eng = engine_for(tmp_path, sha, backend, mode="overlap", budget=480)
     eng.dynamic.begin_token(1)
@@ -186,7 +186,7 @@ def test_routed_refuses_to_read_a_slot_whose_copy_is_not_awaited(tmp_path: Path)
 @pytest.mark.parametrize("mode", ["sync", "overlap"])
 def test_engine_turns_match_reference_tokens_and_host_staged_outputs(tmp_path: Path, mode: str) -> None:
     """複数 turn（splice の checkpoint 復元を含む）の token 列は reference と一致し、routed 出力は host staging と bit 一致する。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=480)
     msgs: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
     think = {"enable_thinking": False}
 
@@ -232,7 +232,7 @@ def test_engine_turns_match_reference_tokens_and_host_staged_outputs(tmp_path: P
 @pytest.mark.parametrize("mode", ["sync", "overlap"])
 def test_slot_reads_are_awaited_and_evicted_slots_are_copied_after_their_last_read(tmp_path: Path, mode: str) -> None:
     """偽 lane の trace: 読む slot は全て完了済み、追い出し後の copy は直前の読みの guard の後（再利用の順序）。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=480)
     trace = Trace()
     backend = backend_for(device_slots=True, lane="recording", trace=trace)
     eng = engine_for(tmp_path, sha, backend, mode=mode, budget=480)
@@ -253,7 +253,7 @@ def test_slot_reads_are_awaited_and_evicted_slots_are_copied_after_their_last_re
 
 def test_dynamic_cache_doc_separates_device_slot_reads_from_host_staging(tmp_path: Path) -> None:
     """request の dynamic_cache に、device slot の読み・host staging・CPU の host 読みを分けて出し、request ごとに数える。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=480)
     backend = backend_for(device_slots=True, lane="cpu")
     eng = engine_for(tmp_path, sha, backend, budget=480)
     msgs = [{"role": "user", "content": "hi"}]
@@ -269,7 +269,7 @@ def test_dynamic_cache_doc_separates_device_slot_reads_from_host_staging(tmp_pat
 
 def test_default_policy_reports_cpu_host_reads_and_no_slot_reads(tmp_path: Path) -> None:
     """既定の経路（device を使わない）は routed を CPU の host bytes から読み、slot 読みは 0（観測で分かる）。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=480)
     backend = TorchDeviceBackend("cpu", device_slots=True, stage_factory=ordered_stage_factory(Trace()))
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_budget_slots=480, speculative=None), backend=backend)
     result = eng.generate([{"role": "user", "content": "hi"}], sampling=GREEDY, max_tokens=2, stop=(), request_id="obs-cpu")
@@ -280,7 +280,7 @@ def test_default_policy_reports_cpu_host_reads_and_no_slot_reads(tmp_path: Path)
 
 def test_reference_backend_documents_no_read_counts(tmp_path: Path) -> None:
     """参照 backend は観測の口を持たない（黙って 0 を出さない。キーは出ない）。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=480)
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_budget_slots=480, speculative=None))
     result = eng.generate([{"role": "user", "content": "hi"}], sampling=GREEDY, max_tokens=1, stop=(), request_id="obs-ref")
     assert result.p2t.dynamic is not None and "device_slot_reads" not in result.p2t.dynamic

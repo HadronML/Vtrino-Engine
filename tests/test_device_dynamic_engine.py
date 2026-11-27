@@ -36,8 +36,9 @@ def test_engine_decode_with_device_routing_matches_the_host_routing(tmp_path: Pa
     """toy 配布では毎 token に読込みがある（D1 の pool と toy の routing が重ならず、救済の読込みが毎 token 起きる）ので、
     Engine の toy は「読込みのある token」の経路（optimistic のやり直し・host の反映）の一致を見る。全 hit の token の経路
     （device の touch の反映、forward 途中の読出し 0）は `test_device_dynamic_executor.py` の全常駐の検査が見る。"""
-    _, sha = _write_distribution(tmp_path, toy_geometry())
-    config = EngineConfig(speculative=None, dynamic_policy=DynamicPolicy(selection=selection, threshold=threshold))
+    _, sha = _write_distribution(tmp_path, toy_geometry(), policy=DynamicPolicy(selection=selection, threshold=threshold))
+    config = EngineConfig(speculative=None, dynamic_policy=DynamicPolicy(selection=selection, threshold=threshold),
+                          allow_legacy_policy=True)
     host = _engine(tmp_path, sha, config, "host")  # E-H12d: 比べる相手は host の routing を明示（既定は構成で決まる）
     dev = _engine(tmp_path, sha, config, mode)
     msgs = [{"role": "user", "content": "hi"}]

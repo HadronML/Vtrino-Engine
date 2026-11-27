@@ -13,8 +13,8 @@ from typing import Any, Literal
 
 from vtrino_engine.config import VtrinoSettings
 from vtrino_engine.config.hardware import GiB, HardwareInfo, unified_capacity
+from vtrino_engine.config.resolved import ResolvedExecutionPlan
 from vtrino_engine.errors import BlockError
-from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
 Location = Literal["gpu", "cpu", "nvme", "unified"]
 
@@ -24,7 +24,6 @@ _NVFP4_GLOBAL_PER_TENSOR = 4  # PackedNVFP4.nbytes の +4（phase0.py:64）
 _EXPERT_TENSORS = 3  # gate / up / down
 _QSA_TYPES = frozenset({"full_attention", "qwen_sparse_attention"})
 _GDN_TYPE = "linear_attention"
-_DYNAMIC_TOKEN_CAP = DynamicPolicy().token_cap  # 予備 slot の式 (token_cap + 48)×B に使う（DynamicPolicy の既定と常に同じ値）
 DRAFTER_TAP_LAYERS = (5, 15, 25, 35, 45)  # drafter が読む target の層（0 始まり。学習側 5/15/25/35/45）
 
 
@@ -391,9 +390,15 @@ def _capacity_constraints(
     return result
 
 
-def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo) -> MemoryPlan:
+def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,
+                 execution: ResolvedExecutionPlan | None = None) -> MemoryPlan:
     """配置別の理論peakを計算する。backend実行可否の検査や設定の縮小をしない。"""
     s, g = settings, geometry
+    resolved = ResolvedExecutionPlan.from_settings(s) if execution is None else execution
+    if (resolved.policy != s.dynamic_policy or resolved.budget != s.p2t_budget_slots
+            or resolved.speculative_block != (0 if s.speculative_block == 1 else s.speculative_block) or resolved.max_total_tokens != s.max_total_tokens
+            or resolved.max_output_tokens != s.max_output_tokens or resolved.prefill_chunk_tokens != s.prefill_chunk_tokens):
+        raise BlockError("BLOCK capacity settings and resolved execution plan mismatch")
     apple = s.backend == "mlx"
     rows: list[MemoryItem] = []
 
@@ -434,12 +439,12 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo)
     add("router (P1s prefill + D1 decode)", "cpu", s.router_reserve_bytes)
     add("drafter", "gpu", s.drafter_reserve_bytes)
     # DFlash2（E-F4）: 検証 block の予備の物理 slot（(token_cap + 48) × B 個の expert）と、drafter の tap 窓（window × 5 層 × hidden × BF16）。
-    # 投機なし（speculative_block=0）は計上しない。予備は expert の NVFP4 bytes で計上する（容量 C とは別の物理 slot）。
+    # offもdecodeの検証B1を使う。予備は容量Cとは別のNVFP4物理slot。
     # 予備は動的 cache と同じ物理 slot の集合から取る（E-F2c の対応表）ので、置き場は prompt_pool と同じ（RAM に cache を置く
     # 構成では予備も RAM）。GPU に固定すると 8GB 構成で過大に BLOCK する。
-    if s.speculative_block > 0:
-        reserve_slots = (_DYNAMIC_TOKEN_CAP + g.num_layers) * s.speculative_block
-        add("verify_reserve", pool_place, reserve_slots * expert)
+    # decodeも検証B1を通るためoffでも予備を計上する。実配置の資格は別gate。
+    add("verify_reserve", pool_place, resolved.reserve_slots * expert)
+    if resolved.speculative_block > 0:
         add("drafter_tap_window", "gpu", s.drafter_window_rows * len(DRAFTER_TAP_LAYERS) * g.hidden * 2)
     # NVMe cacheのpayload/metadata/gatherを分離し、設計枠を超える指定は独立制約で拒否する。
     ngram_required = 0

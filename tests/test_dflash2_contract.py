@@ -122,10 +122,10 @@ def test_f1_fixture_drafter_is_written_in_the_distribution_format_and_reads_back
         assert torch.equal(got[name], value.float()), name
 
 
-def test_production_drafter_revision_is_not_fixed_and_fails_closed() -> None:
-    """production の drafter の revision は未固定（None）。固定されるまで production の配布は BLOCK する。"""
-    with pytest.raises(BlockError, match="drafter"):
-        pinned_drafter_identity()
+def test_production_drafter_revision_is_pinned() -> None:
+    """既存の学習済みdrafterの来歴を固定する（再梱包の実artifactとは別）。"""
+    assert pinned_drafter_identity() == (
+        "HadronML/Vtrino-V1-Flash-Recovery-Checkpoints", "711b499284f9ba64b940945db99aed18021a5bc3")
 
 
 def test_engine_default_speculation_without_drafter_is_blocked(tmp_path: Path) -> None:
@@ -141,7 +141,7 @@ def test_engine_explicit_off_loads_a_distribution_without_drafter(tmp_path: Path
     """明示の投機なし（speculative=None）は drafter 無しの配布で読める（比較用）。"""
     from tests.test_reference_loader import _write_distribution
 
-    _, sha = _write_distribution(tmp_path, toy_geometry())
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=480)
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None, p2t_budget_slots=480))
     assert eng.config.speculative is None
 
