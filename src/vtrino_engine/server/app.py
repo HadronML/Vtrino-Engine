@@ -163,10 +163,18 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
                 self._json(200, {"status": "ok"})
             elif self.path == "/v1/models":
                 self._json(200, {"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "created": 0, "owned_by": "HadronML"}]})
+            elif self.path == "/v1/vtrino/memory":
+                # E-H16a: host の RSS の内訳（診断。census は Engine の object graph をたどるので重い。loopback だけで待ち受ける）
+                from vtrino_engine.diag.memory import memory_report
+
+                self._json(200, memory_report(app.engine, census=True))
             else:
                 self._error(404, "not_found", "not found")
 
         def do_POST(self) -> None:
+            if self.path in ("/v1/vtrino/profile/start", "/v1/vtrino/profile/stop"):
+                self._profile()
+                return
             if self.path != "/v1/chat/completions":
                 self._error(404, "not_found", "not found")
                 return
@@ -195,6 +203,29 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
                 self._drain(handle)
             finally:
                 app.forget(request_id)
+
+        def _profile(self) -> None:
+            """E-H17: decode の内訳の計測の開始・停止（診断。loopback だけで待ち受ける）。"""
+            from vtrino_engine.diag import profile as diag_profile
+
+            try:
+                body = self._read_body() if int(self.headers.get("Content-Length", "0")) > 0 else {}
+                if self.path.endswith("/start"):
+                    mode = body.get("mode", "layers") if isinstance(body, dict) else None
+                    if not isinstance(mode, str):
+                        raise ValueError("profile mode must be a string")
+                    diag_profile.start(app.engine, mode=mode)
+                    self._json(200, {"started": mode})
+                else:
+                    session = diag_profile.active()
+                    if session is None:
+                        self._error(409, "conflict", "no active profile session")
+                        return
+                    self._json(200, diag_profile.stop(session))
+            except BlockError as exc:
+                self._error(409, "conflict", str(exc))
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._error(400, "invalid_request", f"BLOCK {exc}")
 
         def _read_body(self) -> Any:
             if self.headers.get("Transfer-Encoding"):

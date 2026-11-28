@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -195,10 +196,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             # 配置の GPU 段は明示で渡す（TorchDeviceBackend の既定 None に任せない。E-H15-3 段 2・案 1）。
             # 明示の gpu_slots（引数・設定）は式より優先し、無ければ CUDA の式の値、CPU の torch は 0 にしない（従来の全 slot）。
             placement = _torch_placement(root=Path(root), settings=settings, device=device)
+            explicit_slots = gpu_slots is not None
             if gpu_slots is None and placement is not None:
                 gpu_slots = placement.gpu_slots
             if placement is not None:
-                print(f"vtrino serve: placement {placement.document()}", file=sys.stderr)
+                # 明示の gpu_slots は式より優先する。表示にも実際に使う値と出所を出す（E-H15-4 §5-4: 式の値だけが出ていた）
+                doc = {**placement.document(), "applied_gpu_slots": gpu_slots,
+                       "applied_source": "explicit" if explicit_slots else "formula"}
+                print(f"vtrino serve: placement {doc}", file=sys.stderr)
             chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots)
         elif backend == "mlx":
             chosen = _mlx_backend()
@@ -216,6 +221,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         backend, f"torch backend (device={device})")
     print(f"vtrino serve: {label}: loaded the distribution.", file=sys.stderr)
     print(f"vtrino serve: {routing_log_line(engine.routing_receipt)}", file=sys.stderr)  # E-H12d: 選ばれた routing の経路
+    from vtrino_engine.diag.memory import memory_report
+
+    # E-H16a: 読込み後・request 前の host の memory（census なし。内訳は GET /v1/vtrino/memory）
+    print(f"vtrino serve: memory {json.dumps(memory_report(engine, census=False), ensure_ascii=False)}", file=sys.stderr)
     server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
     print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
     try:
