@@ -41,7 +41,7 @@ def test_default_dynamic_and_fixed_opt_in(byte_tokenizer: ChatTokenizer) -> None
     assert doc["loaded_experts"] > 480 and doc["loaded_bytes"] > 0
     assert doc["evictions"] > 0 and 0 <= doc["hit_rate"] <= 1
     assert doc["tokens"] == len(out.prompt_ids) + 2
-    assert len(doc["forwards"]) == 3
+    assert len(doc["forwards"]) == 4  # prefill を見出し（B）で 2 forward に区切り（E-H16b）、decode は生成ぶん 2 回
     assert doc["loaded_experts"] == eng.residency.loads
     assert doc["loaded_bytes"] == eng.residency.load_bytes
     fixed = generate(make_engine(byte_tokenizer, p2t_mode="fixed"), [{"role": "user", "content": "q"}], "f1")

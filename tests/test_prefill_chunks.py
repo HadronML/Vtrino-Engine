@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer
-from vtrino_engine.engine import DEFAULT_PREFILL_CHUNK_TOKENS, Engine, EngineConfig
+from vtrino_engine.engine import DEFAULT_PREFILL_CHUNK_TOKENS, Engine, EngineConfig, generation_boundary
 from vtrino_engine.errors import BlockError
 from vtrino_engine.model import executor as executor_mod
 
@@ -109,11 +109,15 @@ def test_prefill_chunk_tokens_default_is_the_distribution_design() -> None:
 @pytest.mark.parametrize("chunk", [1, 7, 16, 17])
 def test_prefill_is_split_from_the_head_of_the_new_interval(tokenizer: ChatTokenizer, template: ChatTemplate,
                                                             prefill_calls: list[tuple[int, int]], chunk: int) -> None:
-    """新しい区間（KV の無い会話は 0）を先頭から chunk ずつ区切り、各区切りを 1 forward。最後は残り。receipt に区切りの列。"""
+    """新しい区間（KV の無い会話は 0）を先頭から chunk ずつ区切り、各区切りを 1 forward。最後は残り。receipt に区切りの列。
+
+    E-H16b（2026-11-29）: 生成の見出しの直後 B（会話の境界）でも区切る（receipt の boundary_position）。
+    """
     eng = _engine(tokenizer, template, chunk, [[*_ids("AB"), IM_END]])
     out = eng.generate([{"role": "user", "content": "こんにちは、区切りの検査です"}], sampling=None, max_tokens=None,
                        stop=(), request_id="r1", template_kwargs=NO_THINK)
-    expect = _grid(0, len(out.prompt_ids), chunk)
+    assert out.cache.boundary == "generation-heading" and 0 < out.cache.boundary_position < len(out.prompt_ids)
+    expect = _grid(0, len(out.prompt_ids), chunk, (out.cache.boundary_position,))
     assert out.p2t.prefill_chunks == expect
     assert [(s, n) for s, n in prefill_calls] == [(s, e - s) for s, e in expect]
     assert out.p2t.prefill_forward_tokens == len(out.prompt_ids)
@@ -123,12 +127,14 @@ def test_prefill_is_split_from_the_head_of_the_new_interval(tokenizer: ChatToken
 
 def test_default_chunk_keeps_a_short_prompt_in_one_forward(tokenizer: ChatTokenizer, template: ChatTemplate,
                                                            prefill_calls: list[tuple[int, int]]) -> None:
-    """既定（1,680）では短い prompt は従来どおり 1 forward。"""
+    """既定（1,680）では短い prompt は格子では切れず、生成の見出しの直後 B（E-H16b の会話の境界）だけで 2 forward に分かれる。"""
     eng = _engine(tokenizer, template, None, [[*_ids("AB"), IM_END]])
     out = eng.generate([{"role": "user", "content": "hi"}], sampling=None, max_tokens=None, stop=(), request_id="r1",
                        template_kwargs=NO_THINK)
-    assert out.p2t.prefill_chunks == ((0, len(out.prompt_ids)),)
-    assert prefill_calls == [(0, len(out.prompt_ids))]
+    b = out.cache.boundary_position
+    assert out.cache.boundary == "generation-heading" and 0 < b < len(out.prompt_ids)
+    assert out.p2t.prefill_chunks == ((0, b), (b, len(out.prompt_ids)))
+    assert prefill_calls == [(0, b), (b, len(out.prompt_ids) - b)]
 
 
 def test_reused_kv_chunks_start_at_the_new_interval(tokenizer: ChatTokenizer, template: ChatTemplate,
@@ -142,7 +148,9 @@ def test_reused_kv_chunks_start_at_the_new_interval(tokenizer: ChatTokenizer, te
     b = eng.generate(second, sampling=None, max_tokens=None, stop=(), request_id="t2", template_kwargs=NO_THINK)
     reused = b.cache.reused_tokens
     assert reused > 0
-    expect = _grid(reused, len(b.prompt_ids), 5)
+    heading = generation_boundary(eng.tokenizer, eng.template, second, None, NO_THINK, tuple(b.prompt_ids))
+    assert heading is not None and reused < heading
+    expect = _grid(reused, len(b.prompt_ids), 5, (heading,))  # E-H16b: この turn の見出しの直後でも区切る
     assert b.p2t.prefill_chunks == expect
     assert [(s, n) for s, n in prefill_calls] == [(s, e - s) for s, e in expect]
 
@@ -174,7 +182,12 @@ def test_history_pool_a_replay_chunks_each_past_prompt_interval(tokenizer: ChatT
     bounds = eng._history_bounds(msgs, None, NO_THINK, out.prompt_ids, strict=True)
     assert len(bounds) == 1
     (end, resp_end), = bounds
-    expect = (*_grid(0, end, 4), *_grid(resp_end, len(out.prompt_ids), 4))
+    # E-H16b: 過去 turn の区間は自前会話の見出しの直後、最後の区間はこの turn の見出しの直後でも区切る。
+    own = tuple(eng.tokenizer.encode(eng.template.render(msgs[:1], None, NO_THINK)))
+    past = generation_boundary(eng.tokenizer, eng.template, msgs[:1], None, NO_THINK, own)
+    last = generation_boundary(eng.tokenizer, eng.template, msgs, None, NO_THINK, tuple(out.prompt_ids))
+    assert past is not None and last is not None
+    expect = (*_grid(0, end, 4, (past,)), *_grid(resp_end, len(out.prompt_ids), 4, (last,)))
     assert out.p2t.prefill_chunks == expect
     assert [(s, n) for s, n in prefill_calls] == [(s, e - s) for s, e in expect]
 

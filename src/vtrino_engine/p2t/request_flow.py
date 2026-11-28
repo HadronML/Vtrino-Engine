@@ -16,12 +16,27 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 
 from vtrino_engine.errors import BlockError
 from vtrino_engine.p2t import EFFORTS, EXPERTS, LAYERS, MIN_K, HistoryTurn, P2TParams, causal_history, decode_pool_d1, prefill_pool
 from vtrino_engine.p2t.routing_observe import accumulate_top10
 from vtrino_engine.p2t.turn_store import LookupResult, TurnRecord, TurnStore, token_array
+
+
+@dataclass(frozen=True)
+class BoundaryObservation:
+    """会話の境界（position token 目まで）で保存する prefill の観測（E-H16b）。
+
+    mass は境界までの prefill の観測（mask 前の top-10 mass、FP64、48×512）。observed は境界までに観測した token 数。
+    KV の再利用（prompt-prefix）で同じ位置から始める request は、この値から観測を始める（記録の照合に頼らない）。
+    """
+
+    position: int
+    mass: np.ndarray
+    observed: int
 
 
 class RequestFlow:
@@ -38,11 +53,13 @@ class RequestFlow:
         cached_tokens: int,
         expects_past: bool,
         budget: int,
+        boundary: BoundaryObservation | None = None,
     ) -> None:
         """入力を検査し、P1s の prefill pool と過去 turn の照合を行う。
 
         cached_tokens は prefix cache で再利用する先頭 token 数（0 以上、prompt 長未満）。
         expects_past は会話に過去 turn があるはずのときだけ真（欠落の件数化に使う）。
+        boundary を与えたら、その観測（位置は cached_tokens と一致）から始め、記録の照合による累積は使わない。
         """
         if not request_id or not isinstance(request_id, str):
             raise BlockError("BLOCK request_id must be a non-empty string")
@@ -55,6 +72,12 @@ class RequestFlow:
         tokens = token_array(prompt)
         if not 0 <= cached_tokens < len(tokens):
             raise BlockError("BLOCK cached_tokens must be ≥ 0 and less than the prompt length (at least 1 token must be forwarded)")
+        if boundary is not None and (not isinstance(boundary, BoundaryObservation) or type(boundary.position) is not int
+                                     or boundary.position != cached_tokens or type(boundary.observed) is not int
+                                     or not 0 <= boundary.observed <= boundary.position
+                                     or not isinstance(boundary.mass, np.ndarray) or boundary.mass.shape != (LAYERS, EXPERTS)
+                                     or boundary.mass.dtype != np.float64 or not np.all(np.isfinite(boundary.mass))):
+            raise BlockError("BLOCK boundary observation must be saved at the reused position (schema, shape, finite)")
         self.request_id = request_id
         self.effort = effort
         self.budget = budget
@@ -78,7 +101,9 @@ class RequestFlow:
         seg_start = 0
         if matched is not None and self.lookup.found:
             n = len(matched.prefix)
-            if 0 < n <= len(tokens) and np.array_equal(tokens[:n], matched.prefix):
+            # 区間が空になる（記録の prefix が prompt 全体と同じ。直前の生成が 1 token で forward 済みの生成が無く、同じ prompt を
+            # 送り直した時）は、空の区間では P1s を作れないので prompt 全体を入力にする（p1s_source="full" と記録する）。
+            if 0 < n < len(tokens) and np.array_equal(tokens[:n], matched.prefix):
                 seg_start = n
         self.p1s_source: str = "segment" if seg_start > 0 else "full"
         self.p1s_input_tokens: int = len(tokens) - seg_start
@@ -86,15 +111,23 @@ class RequestFlow:
         self.prefill_pool: np.ndarray = prefill_pool(p1s_tokens, effort, params, budget=budget)
         self._record_prefix_tokens = 0
         observed = 0
-        # 履歴の鎖の完全性と、累積観測の完全性は独立に扱う。
-        # 部分累積を再計算と混ぜると欠落位置が不明なため、prefix 再計算時は得られる分を取り直す。
-        if matched is not None and (
+        self.observation_source: str = "none"
+        if boundary is not None:
+            # 会話の境界の保存値から始める（E-H16b）。境界の位置までは保存値、その後は新しい区間の観測。記録の累積は使わない。
+            self.prefill_mass[:] = boundary.mass
+            observed = boundary.observed
+            self.observation_source = "boundary"
+        elif matched is not None and (
+            # 履歴の鎖の完全性と、累積観測の完全性は独立に扱う。
+            # 部分累積を再計算と混ぜると欠落位置が不明なため、prefix 再計算時は得られる分を取り直す。
             matched.cumulative_observed_tokens == matched.cumulative_tokens or cached_tokens >= matched.cumulative_tokens
         ):
             self.prefill_mass[:] = matched.cumulative_mass
             self._record_prefix_tokens = matched.cumulative_tokens
             observed = matched.cumulative_observed_tokens
+            self.observation_source = "record"
         self._prefill_observed_tokens = observed + len(tokens) - max(cached_tokens, self._record_prefix_tokens)
+        self._observed_at_start = observed
         missing = len(tokens) - self._prefill_observed_tokens
         if missing:
             store.count_incomplete_prefill(request_id, missing)
@@ -119,6 +152,27 @@ class RequestFlow:
     def prefill_done(self) -> bool:
         """cache に無い token を全て prefill で観測し終えたか。"""
         return self._prefill_seen == self._new_tokens
+
+    def boundary_observation(self, position: int) -> BoundaryObservation:
+        """prefill が position（絶対位置・新しい区間の境界）まで終わった時点の観測を保存用に取る（E-H16b）。
+
+        観測は prompt 全体の prefill のうち position までの分（`_prefill_observed_tokens` 相当の累積）。
+        decode の観測と記録の累積（record）は含めない。position は cached_tokens 以上・prompt 長以下でなければ BLOCK。
+        """
+        self._check_open()
+        if self._in_forward or not 0 < position <= len(self.prompt):
+            raise BlockError("BLOCK boundary observation must be taken between forwards inside the prompt")
+        covered = self._cached_tokens + self._prefill_seen
+        if position != covered:
+            raise BlockError(f"BLOCK boundary position {position} is not the end of the forwarded prefill ({covered})")
+        return BoundaryObservation(position=position, mass=self.prefill_mass.copy(), observed=self._prefill_observed_before(position))
+
+    def _prefill_observed_before(self, position: int) -> int:
+        """position（絶対位置）までに観測した token 数。保存された基点（観測数）＋ position から基点の位置までの差分。
+
+        基点は cached_tokens（境界の保存値の位置）と一致する時だけ正しい（境界の観測は B までの分）。
+        """
+        return self._observed_at_start + (position - max(self._cached_tokens, self._record_prefix_tokens))
 
     def pool_for_forward(self) -> np.ndarray:
         """次（または進行中）の forward に使う pool。prefill は P1s、decode は D1。decode の pool は prefill 完了後に決まる。"""

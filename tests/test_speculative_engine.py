@@ -31,8 +31,10 @@ GREEDY = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, 
 class _ScriptedDrafter:
     """事前に決めた正解列（`truth`）から草案を切り出す偽 drafter。`mode` が 'right' なら正解、'wrong' なら必ず外す。
 
-    草案の位置は anchor の絶対位置（prompt 長＋生成上の index）で渡されるため、最初の observe（prefill の全位置）の行数を
+    草案の位置は anchor の絶対位置（prompt 長＋生成上の index）で渡されるため、最初の草案までに観測した行数（prefill の全位置）を
     prompt 長として覚え、生成上の index（position - prompt 長）で正解列を引く。
+    E-H16b（2026-11-29）: prefill の観測は会話の境界 B で 2 回に分かれる（B まで・B から末尾）ので、最初の観測だけでなく
+    最初の草案までの全観測の行数を数える。
     """
 
     def __init__(self, truth: list[int], mode: str, vocab: int) -> None:
@@ -42,11 +44,11 @@ class _ScriptedDrafter:
         self.vocab = vocab
         self.calls = 0
         self.prompt_len: int | None = None
+        self.observed = 0
 
     def observe_inputs(self, taps: Any) -> None:
-        """Engine の観測（最初は prefill の全位置）。最初の観測の行数を prompt 長として覚える。"""
-        if self.prompt_len is None:
-            self.prompt_len = len(taps)
+        """Engine の観測（prefill の位置は B で 2 回に分かれ得る）。最初の草案までの行数を prompt 長にする。"""
+        self.observed += len(taps)
 
     def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
         """anchor の後ろの B-1 個。right は正解列の続き（anchor の次から）、wrong は正解と必ず違う値。
@@ -55,7 +57,9 @@ class _ScriptedDrafter:
         """
         del anchor
         self.calls += 1
-        assert self.prompt_len is not None, "observe_inputs must come first (the prefill taps)"
+        if self.prompt_len is None:
+            self.prompt_len = self.observed
+        assert self.prompt_len > 0, "observe_inputs must come first (the prefill taps)"
         index = position - self.prompt_len
         out: list[int] = []
         for k in range(block - 1):

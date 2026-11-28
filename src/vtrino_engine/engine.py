@@ -43,7 +43,7 @@ from vtrino_engine.p2t import (
     prefill_pool,
     toy_params,
 )
-from vtrino_engine.p2t.request_flow import RequestFlow
+from vtrino_engine.p2t.request_flow import BoundaryObservation, RequestFlow
 from vtrino_engine.p2t.turn_store import TurnStore
 from vtrino_engine.routed.dynamic import DynamicLayer, DynamicResident
 from vtrino_engine.routed.dynamic_types import DynamicPolicy
@@ -51,6 +51,7 @@ from vtrino_engine.speculative import SpecStats, SpeculativeConfig, stop_index
 
 EOS_TOKENS: tuple[int, ...] = (248044, 248046)
 IM_END = 248046
+GENERATION_HEADING = "<|im_start|>assistant\n"  # 次の request が過去の assistant を始める見出し（E-H16b の会話の境界 B）
 SPECULATIVE_AUTO = "auto"  # 既定の投機: 配布の drafter の block（manifest）で解決する。drafter が無ければ BLOCK（`--speculative off` の明示だけ投機なし）
 DEFAULT_MAX_TOTAL_TOKENS = 262_144
 DEFAULT_MAX_OUTPUT_TOKENS = 65_536
@@ -165,12 +166,18 @@ class Usage:
 
 @dataclass(frozen=True)
 class CacheReport:
-    """KV 再利用の報告（観測・検査用）。"""
+    """KV 再利用の報告（観測・検査用）。
+
+    boundary は再利用の境界の種類（E-H16b）: "generation-heading"（生成の見出しの直後）・"prompt-end"（見出しが無い時の従来の位置）・
+    "none"（境界を使わない経路）。boundary_position はその位置（token 数）。
+    """
 
     reused_tokens: int
     forwarded_tokens: int
     discarded: bool
     path: str = "new"  # "splice"（生成 token 列をそのまま使う）・"prompt-prefix"・"new"
+    boundary: str = "none"
+    boundary_position: int = 0
 
 
 @dataclass(frozen=True)
@@ -203,6 +210,8 @@ class P2TReport:
     dynamic: dict[str, Any] | None = None
     # 検証 block（decode を含む）の routing の経路名（E-H12d、`Engine.routing_receipt` の routing。"host"・"device_check" 等）
     routing: str | None = None
+    # E-H16b: 観測の出所（"boundary"＝会話の境界の保存値から始めた・"record"＝過去 turn の記録・"none"＝無し）
+    observation_source: str = "none"
 
 
 @dataclass(frozen=True)
@@ -248,6 +257,9 @@ class _Conversation:
     draft_boundary: Any = None
     draft_terminal: Any = None  # 互換の項目。長期保存では常にNone（terminalのtapもlive）。
     draft_revision: tuple[int, int, int] | None = None
+    # E-H16b: 境界（boundary_position）までの prefill の P2T 観測。prompt-prefix の再利用で観測の基点にする。
+    boundary_position: int = 0
+    boundary_p2t: Any = None
     messages: list[dict[str, Any]] | None = None
     tools: list[dict[str, Any]] | None = None
     kwargs: dict[str, Any] | None = None
@@ -531,18 +543,28 @@ class Engine:
             raise BlockError("BLOCK no remaining length for output")
         if self.dynamic is not None:
             self.dynamic.start_request()
+        saved_p2t = self._conversation.boundary_p2t if self._conversation is not None and spliced is None else None
         executor, cache = self._prepare(prompt, spliced=spliced is not None, effort=_p2t_effort(kwargs))
+        # 生成の見出し B（E-H16b）: 全 turn の prefill は、新しい区間が見出しを含む時は経路（new・splice・prompt-prefix・方式 a の replay）に依らず B で区切る。
+        found = generation_boundary(self.tokenizer, self.template, messages, tools, kwargs, prompt)
+        if cache.path != "prompt-prefix":
+            # receipt: この turn の境界（見出しの直後）。見つからなければ prompt-end（従来の位置）。
+            cache = replace(cache, boundary="generation-heading" if found is not None else "prompt-end",
+                            boundary_position=found if found is not None else len(prompt))
         bounds = self._history_bounds(messages, tools, kwargs, prompt, strict=method == "a") if cache.path == "new" else []
         flow_cached = cache.reused_tokens
         prefill_chunks: list[tuple[int, int]] = []  # prefill の forward の receipt（実行順）
         if method == "a" and bounds:
             # 方式 a: 過去 turn を自前会話と同じ手順でたどり、KV・P2T 記録を作ってから最後の turn を始める。
+            # 過去 turn の区切りは自前会話の見出しの位置（native の各 turn と同じ位置）。
+            headings = self._history_headings(messages, tools, kwargs, prompt, bounds)
             try:
-                flow_cached = self._replay_history(prompt, bounds, executor, kwargs, request_id, prefill_chunks)
+                flow_cached = self._replay_history(prompt, bounds, executor, kwargs, request_id, prefill_chunks, headings=headings)
             except BaseException:
                 self._conversation = None
                 raise
-        p2t = self._begin_p2t(request_id, prompt, flow_cached, kwargs)
+        p2t = self._begin_p2t(request_id, prompt, flow_cached, kwargs,
+                              boundary=saved_p2t if cache.path == "prompt-prefix" else None)
         flow = p2t.flow
 
         def decide(_mass: np.ndarray) -> tuple[tuple[int, ...], ...]:
@@ -575,6 +597,14 @@ class Engine:
         stop_token: int | None = None
         boundary: Any = None
         draft_boundary: Any = None
+        # 会話の境界 B（E-H16b）: 生成の見出しの直後。新しい区間が B を含む時だけ区切り・観測を取る（経路に依らず同じ規則）。
+        # B が再利用の範囲内・末尾の外（無い）なら区切らない。B が無い prompt は prompt-end（従来の位置）。
+        boundary_pos = found if found is not None and flow_cached < found < len(prompt) else None
+        boundary_p2t: BoundaryObservation | None = None
+        boundary_taps: tuple[list[dict[int, Any]], int] | None = None  # B までの drafter の tap（窓）と観測数
+        if found is not None and found == flow_cached and saved_p2t is not None and saved_p2t.position == found:
+            # B が再利用の範囲の末尾（KV に既にある・保存済みの観測の位置と一致）なら、保存済みの観測をそのまま次の境界へ持ち越す。
+            boundary_p2t = saved_p2t
         try:
             # 再利用した分を除く新しい区間だけを prefill。最後の位置の logits で最初の token を決める。
             # 新しい区間は先頭（flow_cached）から prefill_chunk_tokens ずつ区切り、各区切りを 1 forward（E-H12b、配布の設計）。
@@ -587,7 +617,7 @@ class Engine:
                     p1s_input = prompt[-flow.p1s_input_tokens:] if end == len(prompt) else prompt[:end]
                     self.residency.set_order(p1s_utility(p1s_input, flow.effort, self.params))
                 executor.pool.swap_prefill(seg_pool)
-                for lo, hi in prefill_chunks_of(flow_cached, start, end, self.config.prefill_chunk_tokens):
+                for lo, hi in prefill_chunks_of(flow_cached, start, end, self.config.prefill_chunk_tokens, cut=boundary_pos):
                     chunk = prompt[lo:hi]
                     forward_flow.begin(chunk, phase_prefill=True)
                     prefill_step = executor.forward(chunk, phase="prefill", last_only=True)
@@ -598,8 +628,16 @@ class Engine:
                         prefill_tap_count += hi - lo
                         prefill_taps = _tap_window(prefill_taps + _tap_rows(prefill_step.taps, hi - lo),
                                                    window=_drafter_window(self.draft_source))
+                    if boundary_pos is not None and hi == boundary_pos:
+                        # 会話の境界（生成の見出しの直後）: KV・P2T 観測・drafter の tap を B で保存する（E-H16b・設計 §1.2）。
+                        boundary_p2t = flow.boundary_observation(boundary_pos)
+                        boundary = executor.snapshot_conversation()
+                        boundary_taps = (prefill_taps, prefill_tap_count)
+                        # B 以降の tap は別に積む（B 以前の行を二重に観測しない）。
+                        prefill_taps = []
                 segments.append(Segment(start, end, seg_pool))
-            boundary = executor.snapshot_conversation()
+            if boundary is None:
+                boundary = executor.snapshot_conversation()
             if self.config.speculative is not None:
                 if self.draft_source is None:
                     raise BlockError("BLOCK speculative decoding needs a draft source (DraftSource)")
@@ -609,8 +647,17 @@ class Engine:
                     raise BlockError("BLOCK speculative decoding needs the prefill taps of every newly forwarded prompt position")
                 if reused > 0:
                     self._restore_draft_for_reuse(cache)
-                _observe_prefill(self.draft_source, prefill_taps, prefill_tap_count)
-                draft_boundary = self._draft_snapshot(boundary)
+                if boundary_taps is not None:
+                    # 会話の境界 B の tap は B で観測して drafter の状態を B で保存し、残りの行だけを後で観測する（E-H16b・設計 §1.2）。
+                    # 窓の末尾（最後の窓行）が B 以降の行。B 以降の行数だけを末尾から取る（窓より前の行は観測数だけ進める）。
+                    b_rows, b_count = boundary_taps
+                    _observe_prefill(self.draft_source, b_rows, b_count)
+                    draft_boundary = self._draft_snapshot(boundary)
+                    # 残り（B 以降）の窓は prefill_taps（末尾の窓）。窓より前の行は _observe_prefill が観測数だけ進める。
+                    _observe_prefill(self.draft_source, prefill_taps, prefill_tap_count - b_count)
+                else:
+                    _observe_prefill(self.draft_source, prefill_taps, prefill_tap_count)
+                    draft_boundary = self._draft_snapshot(boundary)
                 finish, stop_token = self._speculative_decode(
                     logits=logits, limit=limit, executor=executor, forward_flow=forward_flow, sampling=sampling,
                     rng=rng, generated=generated, decoder=decoder, parser=parser, acc=acc, stop=stop,
@@ -661,7 +708,13 @@ class Engine:
             self.tool_call_malformed_total += 1
             logging.getLogger(__name__).warning("tool_call_malformed: request=%s reason=%r chars=%d total=%d", request_id,
                                                 parser.malformed, len(acc.content), self.tool_call_malformed_total)
-        self._commit(prompt, generated, executor, p2t, finish, request_id, stop_token, boundary, draft_boundary)
+        # 保存する境界の位置は、実際に保存した KV の印の位置（B で区切った時は B、区切らなかった時は prompt の末尾）と一致させる。
+        saved_at = boundary_pos if boundary_pos is not None else len(prompt)
+        if boundary_p2t is not None and boundary_p2t.position != saved_at:
+            # 観測の位置が保存する境界と一致しない時は持ち越さない（位置の食い違いを次 turn の BLOCK にしない）。
+            boundary_p2t = None
+        self._commit(prompt, generated, executor, p2t, finish, request_id, stop_token, boundary, draft_boundary,
+                     boundary_position=saved_at, boundary_p2t=boundary_p2t)
         if self._conversation is not None:
             conv = self._conversation
             conv.messages = [dict(m) for m in messages]
@@ -807,13 +860,19 @@ class Engine:
         return self.backend.sample(row, sampling, history, uniform=uniform)
 
     def _prepare(self, prompt: tuple[int, ...], *, spliced: bool = False, effort: str = DEFAULT_EFFORT) -> tuple[Executor, CacheReport]:
-        """splice なら生成の終わりの状態をそのまま使う。保持 prompt が先頭に一致すれば prompt 境界まで再利用。
+        """splice なら生成の終わりの状態をそのまま使う。prompt-prefix は前 turn の境界（生成の見出しの直後・E-H16b）まで一致で再利用。
 
+        境界が無い会話（保存時に見出しを特定できなかった）は前 prompt 全体の一致で再利用し、receipt に prompt-end と出す。
         どちらでもなければ保持を捨てて新しい実行器を作る。
         """
         conv = self._conversation
-        reuse = conv is not None and (spliced or (conv.prefix and len(prompt) > len(conv.prefix)
-                                                 and prompt[:len(conv.prefix)] == conv.prefix))
+        saved_head = 0
+        kind = "none"
+        if conv is not None:
+            saved_head = conv.boundary_position or len(conv.prefix)
+            kind = "generation-heading" if conv.boundary_position else "prompt-end"
+        reuse = conv is not None and (spliced or (conv.prefix and 0 < saved_head < len(prompt)
+                                                 and prompt[:saved_head] == conv.prefix[:saved_head]))
         if reuse:
             assert conv is not None
             mark = conv.terminal if spliced else conv.boundary
@@ -844,7 +903,9 @@ class Engine:
             executor.discard_conversation(release=False)
             conv.boundary = conv.terminal = conv.draft_boundary = conv.draft_terminal = None
             self._conversation = None
-            return executor, CacheReport(head, len(prompt) - head, False, "splice" if spliced else "prompt-prefix")
+            if spliced:
+                return executor, CacheReport(head, len(prompt) - head, False, "splice")
+            return executor, CacheReport(head, len(prompt) - head, False, "prompt-prefix", boundary=kind, boundary_position=head)
         discarded = conv is not None
         self._discard_conversation()
         reset = getattr(self.draft_source, "reset", None)
@@ -963,16 +1024,34 @@ class Engine:
             search = resp_end
         return out
 
+    def _history_headings(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None, kwargs: dict[str, Any],
+                          prompt: tuple[int, ...], bounds: list[tuple[int, int]]) -> list[int | None]:
+        """過去 assistant ごとの生成の見出しの直後の位置（E-H16b・方式 a の区切り）。
+
+        各過去 turn の自前会話の prompt（その assistant の直前までを生成プロンプト付きで描画）の見出しの直後。
+        見つからない時は None（区切らない）。bounds と同じ順・同じ個数。
+        """
+        out: list[int | None] = []
+        assistants = [i for i, m in enumerate(messages) if m.get("role") == "assistant"]
+        for (end, _resp_end), i in zip(bounds, assistants, strict=False):
+            own = tuple(self.tokenizer.encode(self.template.render(messages[:i], tools, kwargs)))
+            found = generation_boundary(self.tokenizer, self.template, messages[:i], tools, kwargs, own)
+            out.append(found if found is not None and found <= end else None)
+        return out
+
     def _replay_history(self, prompt: tuple[int, ...], bounds: list[tuple[int, int]], executor: Executor,
-                        kwargs: dict[str, Any], request_id: str, chunks: list[tuple[int, int]]) -> int:
+                        kwargs: dict[str, Any], request_id: str, chunks: list[tuple[int, int]],
+                        headings: list[int | None] | None = None) -> int:
         """方式 a: 過去 turn ごとに RequestFlow を作り、prompt 区間を P1s pool で prefill、応答を D1 pool で1 token ずつ
         decode として forward し、完了時に記録を登録する（自前会話と同じ手順）。KV の長さ（最後の応答の終わり）を返す。
 
         prompt 区間は、その区間の先頭から `prefill_chunk_tokens` ずつ区切って forward する（E-H12b）。区切りは chunks へ積む。
+        headings は過去 turn ごとの生成の見出しの直後の位置（E-H16b、None は区切らない）。ライブの会話の境界と同じ区切りにする。
         応答を1 token ずつ流すため、この経路の prefill は decode の速さになる（長い履歴では遅い）。
         """
         effort = _p2t_effort(kwargs)
         pos = 0
+        heads: list[int | None] = list(headings) if headings is not None else []
         for i, (end, resp_end) in enumerate(bounds):
             flow = RequestFlow(f"{request_id}#history{i}", self.store, self.params, prompt=prompt[:end], effort=effort,
                                cached_tokens=pos, expects_past=i > 0, budget=self.config.p2t_budget_slots)
@@ -992,7 +1071,9 @@ class Engine:
             executor.pool.start_turn(_allowed(flow.prefill_pool), decide)
             observed = _Observed(self, flow)
             executor.observer = observed.observe
-            for lo, hi in prefill_chunks_of(pos, pos, end, self.config.prefill_chunk_tokens):
+            # 自前会話の見出しの直後（E-H16b）で区切る: 過去 turn の prefill も、ライブの会話の境界と同じ区切りで計算する。
+            heading = heads[i] if i < len(heads) else None
+            for lo, hi in prefill_chunks_of(pos, pos, end, self.config.prefill_chunk_tokens, cut=heading):
                 chunk = prompt[lo:hi]
                 observed.begin(chunk, phase_prefill=True)
                 executor.forward(chunk, phase="prefill", last_only=True)
@@ -1006,8 +1087,12 @@ class Engine:
             pos = resp_end
         return pos
 
-    def _begin_p2t(self, request_id: str, prompt: tuple[int, ...], cached: int, kwargs: dict[str, Any]) -> _P2T:
-        """過去 turn の記録を引き、この request の RequestFlow を作る（記録が無ければ has=False）。"""
+    def _begin_p2t(self, request_id: str, prompt: tuple[int, ...], cached: int, kwargs: dict[str, Any],
+                   *, boundary: BoundaryObservation | None = None) -> _P2T:
+        """過去 turn の記録を引き、この request の RequestFlow を作る（記録が無ければ has=False）。
+
+        boundary（E-H16b）を与えたら、会話の境界の保存値から観測を始める（記録の照合による累積は使わない）。
+        """
         effort = _p2t_effort(kwargs)
         cached_for_flow = min(cached, len(prompt) - 1)
         flow = RequestFlow(
@@ -1017,15 +1102,18 @@ class Engine:
             prompt=prompt,
             effort=effort,
             cached_tokens=cached_for_flow,
-            expects_past=cached > 0,
+            expects_past=cached > 0 and boundary is None,
             budget=self.config.p2t_budget_slots,
+            boundary=boundary,
         )
         report = P2TReport(flow.has, flow.lookup.matched_turn_id, len(prompt) - cached_for_flow, flow._prefill_observed_tokens,
-                           p1s_source=flow.p1s_source, p1s_input_tokens=flow.p1s_input_tokens)
+                           p1s_source=flow.p1s_source, p1s_input_tokens=flow.p1s_input_tokens,
+                           observation_source=flow.observation_source)
         return _P2T(flow, report)
 
     def _commit(self, prompt: tuple[int, ...], generated: list[int], executor: Executor, p2t: _P2T, finish: str,
-                request_id: str, stop_token: int | None, boundary: Any, draft_boundary: Any = None) -> None:
+                request_id: str, stop_token: int | None, boundary: Any, draft_boundary: Any = None, *,
+                boundary_position: int = 0, boundary_p2t: BoundaryObservation | None = None) -> None:
         """完了時に会話の prefix を保持し、P2T の記録を登録する。
 
         次 turn の template 描画は、この turn の assistant を再描画する（生成の `<think>` 形とは一致しない場合がある）。
@@ -1042,7 +1130,8 @@ class Engine:
             raise BlockError("BLOCK conversation terminal drafter observation differs from live position")
         self._conversation = _Conversation(prefix=tuple(prompt), executor=executor, boundary=boundary,
                                            terminal=executor.snapshot_conversation(terminal=True), generated=forwarded, stop_token=stop_token,
-                                           draft_boundary=draft_boundary, draft_terminal=None, draft_revision=draft_revision)
+                                           draft_boundary=draft_boundary, draft_terminal=None, draft_revision=draft_revision,
+                                           boundary_position=boundary_position, boundary_p2t=boundary_p2t)
         if not generated:
             p2t.flow.fail("empty generation")
             return
@@ -1301,11 +1390,38 @@ def _allowed(rows: np.ndarray) -> tuple[tuple[int, ...], ...]:
     return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in rows)
 
 
-def prefill_chunks_of(head: int, start: int, end: int, size: int) -> list[tuple[int, int]]:
+def generation_boundary(tokenizer: ChatTokenizer, template: ChatTemplate, messages: list[dict[str, Any]],
+                        tools: list[dict[str, Any]] | None, kwargs: Mapping[str, Any], prompt: tuple[int, ...]) -> int | None:
+    """会話の境界 B（E-H16b）: 生成の見出し `<|im_start|>assistant\\n` の直後の token 位置。見つからなければ None。
+
+    次の request は過去の assistant を見出しで始め、その後は思考・本文で変わる。この位置までは token 列が一致する（07 で確認）。
+    B は prompt の末尾から決める: 生成の見出しの残り（`render(gen=True)` と `render(gen=False)` の差から見出しを除いた文字列、
+    思考ありは `<think>\\n`）を k token として B = len(prompt) − k。検査: prompt[B:] がその k token、prompt[B-3:B] が見出し。
+    描画の長さからは決めない（splice の prompt は思考込みの生成列で、描画と token 列が違うため。H16b のレビューで修正）。
+    どちらかを満たさなければ None（呼出側が prompt-end と出す）。
+    """
+    heading = tuple(tokenizer.encode(GENERATION_HEADING))
+    if not heading or len(prompt) < len(heading):
+        return None
+    base_text = template.render(messages, tools, kwargs, add_generation_prompt=False)
+    full_text = template.render(messages, tools, kwargs)
+    if not full_text.startswith(base_text) or not full_text[len(base_text):].startswith(GENERATION_HEADING):
+        return None
+    rest = tuple(tokenizer.encode(full_text[len(base_text) + len(GENERATION_HEADING):]))
+    boundary = len(prompt) - len(rest)
+    if boundary < len(heading) or tuple(prompt[boundary:]) != rest:
+        return None
+    if tuple(prompt[boundary - len(heading):boundary]) != heading:
+        return None
+    return boundary
+
+
+def prefill_chunks_of(head: int, start: int, end: int, size: int, *, cut: int | None = None) -> list[tuple[int, int]]:
     """prefill の区間 [start, end) を、新しい区間の先頭 head から size ずつの格子で区切った forward の列（E-H12b）。
 
     格子は head＋k×size（区間の内側の点だけ）。最後の区切りは残りの token。方式 c の区間（pool の切替え）は呼出側が
-    区間ごとに呼ぶので、区間の境界でも切れる。空の区間・head が区間より後・size が正の整数でないものは BLOCK。
+    区間ごとに呼ぶので、区間の境界でも切れる。cut（E-H16b の会話の境界 B）は区間の内側にあれば区切りに足す（外・端は足さない）。
+    空の区間・head が区間より後・size が正の整数でないものは BLOCK。
     """
     if type(size) is not int or size < 1:
         raise BlockError("BLOCK prefill_chunk_tokens must be a positive integer")
@@ -1313,8 +1429,10 @@ def prefill_chunks_of(head: int, start: int, end: int, size: int) -> list[tuple[
         raise BlockError(f"BLOCK prefill interval must be non-empty and start at or after the new-interval head: "
                          f"head={head} start={start} end={end}")
     first = start + (-(start - head)) % size  # start より後（または同じ）の最初の格子点
-    points = [start, *range(first if first > start else first + size, end, size), end]
-    return list(itertools.pairwise(points))
+    grid = [start, *range(first if first > start else first + size, end, size), end]
+    if cut is not None and start < cut < end:
+        grid = sorted({*grid, cut})
+    return list(itertools.pairwise(grid))
 
 
 def _tap_rows(taps: dict[int, Any], count: int) -> list[dict[int, Any]]:

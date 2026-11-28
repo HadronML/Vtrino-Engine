@@ -82,18 +82,23 @@ def test_length_budget_is_checked_against_context(tokenizer: ChatTokenizer, temp
 
 
 def test_second_turn_reuses_kv_prefix_and_forwards_only_the_new_span(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
-    """2 turn 目は1 turn 目の prompt（verbatim の prefix）の KV を再利用し、新しい区間だけを forward する。
+    """2 turn 目は1 turn 目の prompt の KV のうち、生成の見出し（境界 B）までを再利用し、残りを forward する（E-H16b）。
 
-    生成ぶんは次 turn の template 描画と一致しないため再利用しない（検査: 次 turn の prompt は前の prompt で始まる）。
+    生成ぶんは次 turn の template 描画と一致しないため再利用しない。再利用は B まで（見出しの直後）。
+    検査: 次 turn の prompt は前の prompt の B までで始まり、B は見出しの位置（独立に算出した値）と一致する。
     """
+    from vtrino_engine.engine import generation_boundary
+
     eng = _engine(tokenizer, template, lambda i, _: [65, EOS][min(i, 1)])
     first = eng.generate(_msgs(("user", "一問目")), sampling=None, max_tokens=None, stop=(), request_id="s1")
     assert first.cache.reused_tokens == 0
     turn2 = _msgs(("user", "一問目"), ("assistant", "A"), ("user", "二問目"))
     second = eng.generate(turn2, sampling=None, max_tokens=None, stop=(), request_id="s2")
-    assert second.prompt_ids[: len(first.prompt_ids)] == first.prompt_ids
-    assert second.cache.reused_tokens == len(first.prompt_ids)
-    assert second.cache.forwarded_tokens == len(second.prompt_ids) - len(first.prompt_ids)
+    boundary = generation_boundary(tokenizer, template, _msgs(("user", "一問目")), None, {"enable_thinking": True, "reasoning_effort": "xhigh"},
+                                   first.prompt_ids)
+    assert boundary is not None and second.cache.reused_tokens == boundary
+    assert second.prompt_ids[:boundary] == first.prompt_ids[:boundary]
+    assert second.cache.forwarded_tokens == len(second.prompt_ids) - boundary
     assert second.cache.discarded is False
 
 
@@ -123,8 +128,10 @@ def test_p2t_prefill_observes_only_the_forwarded_span(tokenizer: ChatTokenizer, 
     eng = _engine(tokenizer, template, lambda i, _: [65, EOS][min(i, 1)])
     eng.generate(_msgs(("user", "一問目")), sampling=None, max_tokens=None, stop=(), request_id="q1")
     second = eng.generate(_msgs(("user", "一問目"), ("assistant", "A"), ("user", "二問目")), sampling=None, max_tokens=None, stop=(), request_id="q2")
+    # 再利用は境界 B まで。P2T の観測は B までの保存値（境界）から始め、残りを forward した分だけ数え足す（E-H16b）。
     assert second.p2t.prefill_forward_tokens == len(second.prompt_ids) - second.cache.reused_tokens
-    assert second.p2t.prefill_observed_tokens == second.p2t.prefill_forward_tokens
+    assert second.p2t.observation_source == "boundary"
+    assert second.p2t.prefill_observed_tokens == len(second.prompt_ids)
     assert second.p2t.has is False
     assert second.p2t.matched_turn_id is None
 
