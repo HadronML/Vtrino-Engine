@@ -27,12 +27,16 @@ def test_runtime_path_is_the_serve_torch_path(capsys: pytest.CaptureFixture[str]
 
 
 def test_runtime_stays_block_for_the_real_remaining_gates(capsys: pytest.CaptureFixture[str]) -> None:
-    """黙って PASS にしない: NVMe の nvme_dir と k_fp8_v_nvfp4 の storage kernel は、実経路で残る未対応として BLOCK のまま。"""
+    """黙って PASS にしない: NVMe の nvme_dir は実経路で残る未対応として BLOCK のまま。
+
+    K FP8・V NVFP4 の KV の格納は torch の backend で実装済み（reference の演算と E-H14 の常駐 QSA、
+    `backends/torch_device/backend.py` の kv_append。2026-11-28 に RTX 3060 の実機で serve が動いた）なので理由に出さない。
+    """
     out = _run(capsys)
     assert out["runtime_status"] == "BLOCK"
     reason = str(out["runtime_block_reason"])
     assert "nvme_dir" in reason
-    assert "k_fp8_v_nvfp4" in reason
+    assert "k_fp8_v_nvfp4" not in reason
 
 
 def test_capacity_is_unaffected_by_the_runtime_path_fix(capsys: pytest.CaptureFixture[str]) -> None:

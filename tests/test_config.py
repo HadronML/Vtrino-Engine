@@ -144,12 +144,13 @@ def test_unsupported_suffix_is_blocked(tmp_path: Path) -> None:
 
 
 def test_default_kv_mode_is_blocked_until_part_d() -> None:
-    """既定の kv_mode（K FP8＋V NVFP4）は格納 kernel（部品D）が無いため BLOCK する。黙って BF16 へ戻さない。"""
+    """既定の kv_mode（K FP8＋V NVFP4）は、格納の実装が無い backend（既定の専用 cuda executor）では BLOCK する。
+    黙って BF16 へ戻さない。torch・mlx は格納を実装済みなので、その理由は出さない（tests/test_torch_device_config.py）。"""
     s = VtrinoSettings()
     assert s.kv_mode == "k_fp8_v_nvfp4"
     with pytest.raises(BlockError, match="kv_mode") as info:
         require_supported(s)
-    assert "component D" in str(info.value)
+    assert "has no storage implementation for this backend" in str(info.value)
 
 
 def test_bf16_kv_mode_does_not_enable_legacy_vllm_runtime() -> None:

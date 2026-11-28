@@ -13,9 +13,10 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
+if TYPE_CHECKING:  # core は torch を import しない（tests/test_package.py）。torch は関数の中で読む
+    import torch
 
 from vtrino_engine.dist.drafter_convert import match_header, read_header
 from vtrino_engine.dist.drafter_layout import file_layout, is_linear
@@ -114,6 +115,7 @@ def repack_drafter(src: Path, out: Path, *, hidden: int, globals_in: Mapping[str
     線形の全件に global が必要で、欠落・余剰・格子外は BLOCK。出力 file が既存なら BLOCK（上書きしない）。
     """
     import numpy as np
+    import torch
     from safetensors import safe_open
 
     from vtrino_engine.backends.reference.drafter_nvfp4 import file_tensors_from_qdq
@@ -158,6 +160,8 @@ def repack_drafter(src: Path, out: Path, *, hidden: int, globals_in: Mapping[str
 
 def _raw_bytes(dtype: str, t: torch.Tensor) -> bytes:
     """配布の dtype 名で raw bytes を作る（BF16・U8・F8_E4M3 の raw code・F32）。"""
+    import torch
+
     raw: bytes
     if dtype == "BF16":
         raw = t.to(torch.bfloat16).contiguous().view(torch.int16).numpy().tobytes()

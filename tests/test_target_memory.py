@@ -33,7 +33,8 @@ def test_target_cli_needs_neither_device_nor_model(
     assert out["status"] == "PASS" and out["capacity_status"] == "PASS"  # --target は capacity_only（check.py:83・144）で、status は容量の判定
     assert out["capacity_block_reason"] is None
     assert out["runtime_status"] == "BLOCK"
-    assert ("nvme_dir" in out["runtime_block_reason"]) if out["settings"]["backend"] == "mlx" else ("not implemented" in out["runtime_block_reason"])
+    # runtime の判定は serve の実経路（NVIDIA は torch・cuda:0、check.py の runtime_path）。どちらも残る理由は nvme_dir の未指定
+    assert "nvme_dir" in out["runtime_block_reason"]
     assert out["settings"]["backend"] == backend
     assert out["settings"]["p2t_budget_slots"] == 5500
     assert out["settings"]["max_total_tokens"] == 262144
