@@ -17,13 +17,25 @@ from vtrino_engine.backends.handles import StateHandle
 
 @dataclass
 class MLXState:
-    """単一 sequence の状態。`data` の配列（mx.array）と小さな Python 値（履歴・位置）を持つ。"""
+    """単一 sequence の状態。`data` の配列（mx.array）と小さな Python 値（履歴・位置）を持つ。
+
+    会話 boundary の失効用に、書込み世代（conversation_writes）・印（conversation_marks）・epoch を持つ（参照 RefState と同じ規則）。
+    """
 
     cfg: Geometry
     identity: str
     owner: object = field(default_factory=object)
     data: dict[str, object] = field(default_factory=dict)
     frozen: bool = False
+    conversation_epoch: int = 0
+    conversation_writes: int = 0
+    conversation_marks: dict[str, object] = field(default_factory=dict)
+
+    def retire_conversation(self) -> None:
+        """会話の印を全て失効させ、epoch を進める（全 KV の退避は起こさない）。"""
+        self.conversation_epoch += 1
+        self.conversation_writes += 1
+        self.conversation_marks.clear()
 
 
 def check_state(value: StateHandle) -> MLXState:

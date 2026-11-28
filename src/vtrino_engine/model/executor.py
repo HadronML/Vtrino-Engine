@@ -120,6 +120,27 @@ class ExecSnapshot:
     dynamic: tuple[Key, ...] | None = None
 
 
+@dataclass(frozen=True, eq=False)
+class ConversationSnapshot:
+    """会話の不透明印。boundaryだけが小状態/pool/LRUを持ち、terminalはliveの照合だけ。"""
+
+    owner: object
+    state_owner: int
+    cfg: Geometry
+    identity: str
+    position: int
+    observed: int
+    revision: tuple[object, ...]
+    terminal: bool
+    state: Any = None
+    pool: Any = None
+    dynamic: tuple[Key, ...] | None = None
+    dynamic_revision: int | None = None
+    pool_revision: tuple[int, int] | None = None
+    kind: str = "conversation"
+    version: int = 1
+
+
 @dataclass
 class Executor:
     """単一 sequence の実行器。全層の手順だけを持ち、tensor は backend の handle としてだけ扱う。"""
@@ -142,6 +163,9 @@ class Executor:
     _verify_tokens: int = field(default=0, init=False)
     _verify_positions: tuple[int, ...] = field(default=(), init=False)
     _pending_observe: list[tuple[int, Any, Any]] = field(default_factory=list, init=False)  # forward 中の mask 前観測（層順）
+    _conv_owner: object = field(default_factory=object, init=False, repr=False)
+    _conv_marks: dict[str, ConversationSnapshot] = field(default_factory=dict, init=False, repr=False)
+    _executing: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         """設定の整合（層数・QSA の K scale・expert の所在）を先に検査する。"""
@@ -199,6 +223,18 @@ class Executor:
                 self.observer(layer, logits)
 
     def forward(self, tokens: tuple[int, ...], *, phase: Phase, last_only: bool = False) -> StepResult:
+        """forwardの実行中は長期印を操作できず、失敗した会話の印は全失効する。"""
+        was_executing = self._executing
+        self._executing = True
+        try:
+            return self._forward(tokens, phase=phase, last_only=last_only)
+        except BaseException:
+            self.discard_conversation()
+            raise
+        finally:
+            self._executing = was_executing
+
+    def _forward(self, tokens: tuple[int, ...], *, phase: Phase, last_only: bool = False) -> StepResult:
         """token 列を 1 forward する。phase は pool の選択だけに使い、計算手順は同一。
 
         動的 cache の decode（phase=decode）は P2T v2 の block 規則（1 token の検証 block）で行う:
@@ -319,6 +355,20 @@ class Executor:
         return b.hc_combine(h, moe, inj_m, cfg)
 
     def forward_verify(self, tokens: tuple[int, ...], *, last_only: bool = False) -> StepResult:
+        """検証中の再入を拒否する。optimisticの内部やり直しは長期印を消費しない。"""
+        was_executing = self._executing
+        self._executing = True
+        try:
+            return self._forward_verify(tokens, last_only=last_only)
+        except _VerifyRedo:
+            raise
+        except BaseException:
+            self.discard_conversation()
+            raise
+        finally:
+            self._executing = was_executing
+
+    def _forward_verify(self, tokens: tuple[int, ...], *, last_only: bool = False) -> StepResult:
         """検証 forward: 多 token（B 位置）を 1 回の forward で通す。cache の反映は `commit_verify` で block 末に行う。
 
         動的 cache（`dynamic` の検証 block）が必要。層の手順は `forward` と同じで、routing だけが block 規則
@@ -517,8 +567,10 @@ class Executor:
             raise BlockError("BLOCK accepted tokens must be between 0 and the verify block size")
         if accepted == 0:
             self.dynamic.discard_block()
+            self._verify_tokens, self._verify_positions = 0, ()
             return 0
         installed = int(self.dynamic.commit_block(accepted))
+        self._verify_tokens, self._verify_positions = 0, ()
         self.position += accepted
         self.observed_tokens += accepted
         if self.dynamic is not None:
@@ -552,6 +604,120 @@ class Executor:
         moe = b.add(routed, shared)
         return b.hc_combine(h, moe, inj_m, cfg)
 
+    def _conversation_boundary(self) -> None:
+        """計算・観測・読込み・検証blockが閉じた境界だけを受ける。"""
+        if self._executing or self._verify_tokens or self._pending_observe or self.position != self.observed_tokens:
+            raise BlockError("BLOCK conversation checkpoint outside a completed forward boundary")
+        if self.dynamic is not None:
+            if self.dynamic.block_open or self.dynamic._pending:
+                raise BlockError("BLOCK conversation checkpoint while verify block or loads are pending")
+            self.dynamic.resident._no_block_open("conversation checkpoint")
+            transfers = self.dynamic.transfers
+            if transfers is not None and transfers.has_pending:
+                raise BlockError("BLOCK conversation checkpoint while transfers are pending")
+
+    def _conversation_hook(self, name: str) -> Any:
+        """能力不足をfull保存へfallbackせず拒否する。"""
+        hook = getattr(self.backend, name, None)
+        if not callable(hook):
+            raise BlockError(f"BLOCK backend has no conversation checkpoint capability: {name}")
+        return hook
+
+    def snapshot_conversation(self, *, terminal: bool = False) -> ConversationSnapshot:
+        """boundary1個＋live terminal1個。terminalは位置/owner/revisionのみでpayloadは持たない。"""
+        self._conversation_boundary()
+        if type(terminal) is not bool:
+            raise BlockError("BLOCK conversation terminal mode must be bool")
+        revision = self._conversation_hook("conversation_revision")(self.state, self.position)
+        state = pool = dynamic = dynamic_revision = None
+        if terminal:
+            if self.dynamic is not None:
+                dynamic_revision = self.dynamic.resident.mutations
+        else:
+            state = self._conversation_hook("snapshot_conversation")(self.state, self.position)
+            pool = self.pool.snapshot()
+            dynamic = None if self.dynamic is None else self.dynamic.resident.snapshot()
+            self._conv_marks.clear()
+        mark = ConversationSnapshot(self._conv_owner, id(self.state), self.cfg, self.identity, self.position,
+                                    self.observed_tokens, revision, terminal, state, pool, dynamic, dynamic_revision,
+                                    (id(self.pool), self.pool.revision) if terminal else None)
+        self._conv_marks["terminal" if terminal else "boundary"] = mark
+        return mark
+
+    def validate_conversation(self, mark: object) -> ConversationSnapshot:
+        """backend/pool/LRUをすべて事前検査し、loaderを一度も呼ばずに不正な印を拒否する。"""
+        self._conversation_boundary()
+        if not isinstance(mark, ConversationSnapshot):
+            raise BlockError("BLOCK conversation handle kind mismatch (not full/light)")
+        role = "terminal" if mark.terminal else "boundary"
+        if (self._conv_marks.get(role) is not mark or mark.owner is not self._conv_owner
+                or mark.state_owner != id(self.state) or mark.cfg != self.cfg or mark.identity != self.identity
+                or mark.kind != "conversation" or mark.version != 1):
+            raise BlockError("BLOCK conversation mark retired/branch-consumed or binding mismatch")
+        if type(mark.position) is not int or mark.position != mark.observed or not 0 <= mark.position <= self.position:
+            raise BlockError("BLOCK conversation saved position/observation mismatch")
+        revision = self._conversation_hook("conversation_revision")(self.state, self.position)
+        if mark.terminal:
+            if (mark.position != self.position or mark.observed != self.observed_tokens or mark.revision != revision
+                    or mark.state is not None or mark.pool is not None or mark.dynamic is not None
+                    or mark.pool_revision != (id(self.pool), self.pool.revision)
+                    or mark.dynamic_revision != (None if self.dynamic is None else self.dynamic.resident.mutations)):
+                raise BlockError("BLOCK conversation terminal no longer matches live (cannot restore a terminal copy)")
+            return mark
+        self._conversation_hook("validate_conversation")(self.state, mark.state, self.position)
+        if mark.state.position != mark.position:
+            raise BlockError("BLOCK conversation backend/Executor position mismatch")
+        try:
+            phase, current, decode, mass, loaded = mark.pool
+            if phase not in ("prefill", "decode") or type(loaded) is not int or loaded < 0:
+                raise ValueError("phase/loaded")
+            self.pool._check(current)
+            if decode is not None:
+                self.pool._check(decode)
+            if set(mass) != {"prefill", "decode"}:
+                raise ValueError("mass keys")
+            for arr in mass.values():
+                if (not isinstance(arr, np.ndarray) or arr.dtype != np.float64
+                        or arr.shape != (self.cfg.layers, self.cfg.experts) or not np.isfinite(arr).all()):
+                    raise ValueError("mass shape/dtype")
+            if (self.dynamic is None) != (mark.dynamic is None):
+                raise ValueError("dynamic mode")
+            if self.dynamic is not None:
+                if (not isinstance(mark.dynamic, tuple) or len(set(mark.dynamic)) != len(mark.dynamic)
+                        or len(mark.dynamic) > self.dynamic.resident.capacity):
+                    raise ValueError("LRU keys")
+                for key in mark.dynamic:
+                    self.dynamic.resident._check_key(key)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise BlockError("BLOCK conversation pool/LRU schema mismatch") from exc
+        return mark
+
+    def restore_conversation(self, mark: object) -> None:
+        """Bのみを戻して旧Tを消費する。Tはliveの検査のみでstate/LRU/tapを戻さない。"""
+        snap = self.validate_conversation(mark)
+        if snap.terminal:
+            return
+        try:
+            if self.dynamic is not None:
+                self.dynamic.resident.restore(snap.dynamic)
+                if self.dynamic.resident.snapshot() != snap.dynamic:
+                    raise BlockError("BLOCK conversation LRU restore readback mismatch")
+            self._conversation_hook("restore_conversation")(self.state, snap.state, self.position)
+            self.pool.restore(snap.pool)
+            self.position, self.observed_tokens = snap.position, snap.observed
+            self._conv_marks.pop("terminal", None)
+            self._conversation_hook("conversation_revision")(self.state, self.position)
+        except BaseException as exc:
+            self.discard_conversation()
+            raise BlockError("BLOCK conversation restore I/O/state failure; all marks retired") from exc
+
+    def discard_conversation(self, *, release: bool = True) -> None:
+        """印を全失効する。turn再利用の印消費だけなら共有live holderは解放しない。"""
+        self._conv_marks.clear()
+        hook = getattr(self.backend, "discard_conversation", None)
+        if callable(hook):
+            hook(self.state, release=release)
+
     def snapshot(self) -> ExecSnapshot:
         """forward 境界の checkpoint。block 検証の棄却後の復元に使う。"""
         dynamic = None if self.dynamic is None else self.dynamic.resident.snapshot()
@@ -559,6 +725,8 @@ class Executor:
 
     def restore(self, snap: ExecSnapshot) -> None:
         """同じ実行器の checkpoint だけを戻し、常駐集合と LRU の並びを readback する。"""
+        if not isinstance(snap, ExecSnapshot):
+            raise BlockError("BLOCK restore needs a full ExecSnapshot (not a conversation/light mark)")
         if (self.dynamic is None) != (snap.dynamic is None):
             raise BlockError("BLOCK dynamic cache snapshot mode mismatch")
         if self.dynamic is not None:
@@ -566,6 +734,7 @@ class Executor:
             if self.dynamic.resident.snapshot() != snap.dynamic:
                 raise BlockError("BLOCK dynamic cache snapshot restore mismatch (resident set or LRU order)")
         self.backend.restore(self.state, snap.state)
+        self._conv_marks.clear()
         self.position, self.observed_tokens = snap.position, snap.observed
         self.pool.restore(snap.pool)
 

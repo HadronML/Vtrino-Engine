@@ -49,16 +49,28 @@ def shape_document(shape: DrafterShape) -> dict[str, Any]:
     return doc
 
 
-def _f32(t: torch.Tensor) -> DistTensor:
-    raw = t.contiguous().numpy().tobytes()
-    return DistTensor(TensorSpec("F32", tuple(t.shape)), lambda o, n, raw=raw: raw[o:o + n])
+def _raw_tensor(dtype: str, t: torch.Tensor) -> DistTensor:
+    """配布の dtype 名（BF16・U8・F8_E4M3・F32）で raw bytes を持つ DistTensor。F8_E4M3 は uint8 の raw code。"""
+    if dtype == "BF16":
+        raw = t.to(torch.bfloat16).contiguous().view(torch.int16).numpy().tobytes()
+    elif dtype in ("U8", "F8_E4M3"):
+        raw = t.to(torch.uint8).contiguous().numpy().tobytes()
+    elif dtype == "F32":
+        raw = t.to(torch.float32).contiguous().numpy().tobytes()
+    else:
+        raise ValueError(f"unsupported test dtype {dtype}")
+    return DistTensor(TensorSpec(dtype, tuple(t.shape)), lambda o, n, raw=raw: raw[o:o + n])
 
 
 def write_drafter_files(root: Path, shape: DrafterShape, weights: dict[str, torch.Tensor]) -> None:
-    """drafter の 2 file を配布 root へ書く（safetensors・config.json）。"""
+    """drafter の 2 file を配布 root へ書く（NVFP4 の線形＋BF16 の配布形式・config.json）。weights は論理名の F32。"""
+    from vtrino_engine.backends.reference.drafter_nvfp4 import file_tensors
+
     (root / "drafter").mkdir(parents=True, exist_ok=True)
-    write_tensors(root / "drafter" / "model.safetensors", {n: _f32(t) for n, t in weights.items()}, chunk_bytes=1 << 16)
+    tensors = {name: _raw_tensor(dtype, value) for name, (dtype, value) in file_tensors(weights).items()}
+    write_tensors(root / "drafter" / "model.safetensors", tensors, chunk_bytes=1 << 16)
     (root / "drafter" / "config.json").write_bytes(json_bytes(shape_document(shape)))
+
 
 
 def add_drafter_to_manifest(root: Path, *, block: int | None, revision: str | None = REVISION) -> None:

@@ -26,3 +26,52 @@ def test_stage_runs_on_cpu(stage: str, capsys: pytest.CaptureFixture[str]) -> No
     if stage == "w4a16":
         assert set(lines[-1]["seconds"]) == {"1", "4", "16", "64", "256"} or set(lines[-1]["seconds"]) == {1, 4, 16, 64, 256}
         assert lines[-1]["expert_bytes"] == 2_764_812
+    if stage == "slot_compare":
+        assert set(lines[-1]["counters"]) == {"slot", "host"}
+        assert lines[-1]["counters"]["slot"]["device_slot_reads"] > 0
+        assert lines[-1]["counters"]["host"]["host_staged_reads"] > 0
+
+
+def test_toy_root_separates_explicit_budgets_and_reuses_the_pinned_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """480 の比較用配布を既定5,500と分離し、再読込み時は成功済み配布を作り直さない。"""
+    import gpu_check_ea
+
+    from vtrino_engine import engine
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.dist.preflight import preflight
+
+    monkeypatch.setattr(engine, "toy_geometry", Geometry.toy)
+    monkeypatch.setattr(gpu_check_ea, "_TOY_ROOT", tmp_path / "toy")
+    default_root, default_sha = gpu_check_ea._toy_root()
+    root, sha = gpu_check_ea._toy_root(budget=480)
+    assert root != default_root
+    assert preflight(default_root, manifest_sha256=default_sha).manifest["budget"] == 5500
+    assert preflight(root, manifest_sha256=sha).manifest["budget"] == 480
+    from tests import test_reference_loader
+
+    def no_rebuild(*args: object, **kwargs: object) -> None:
+        pytest.fail("成功済みの配布を再生成した")
+
+    monkeypatch.setattr(test_reference_loader, "_write_distribution", no_rebuild)
+    assert gpu_check_ea._toy_root(budget=480) == (root, sha)
+
+
+def test_toy_root_rejects_a_pinned_tree_with_a_different_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """外部SHAが合っても、別budgetの固定配布を480用として黙って使わない。"""
+    import gpu_check_ea
+
+    from vtrino_engine import engine
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.dist.io import file_pin
+    from vtrino_engine.errors import BlockError
+
+    monkeypatch.setattr(engine, "toy_geometry", Geometry.toy)
+    monkeypatch.setattr(gpu_check_ea, "_TOY_ROOT", tmp_path / "toy")
+    root, _ = gpu_check_ea._toy_root(budget=480)
+    path = root / "vtrino-manifest.json"
+    doc = json.loads(path.read_text())
+    doc["budget"] = 5500
+    path.write_text(json.dumps(doc))
+    root.with_name(root.name + ".sha256").write_text(file_pin(path)["sha256"] + "\n")
+    with pytest.raises(BlockError, match="budget"):
+        gpu_check_ea._toy_root(budget=480)

@@ -23,7 +23,7 @@ from vtrino_engine.backends.reference.draft_source import DFlashDraftSource
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer
 from vtrino_engine.config import load_settings
 from vtrino_engine.config.hardware import target_hardware
-from vtrino_engine.config.memory import compute_plan, target_geometry
+from vtrino_engine.config.memory import compute_plan, require_fits, target_geometry
 from vtrino_engine.engine import Engine, EngineConfig, toy_geometry
 from vtrino_engine.errors import BlockError
 from vtrino_engine.speculative import SpeculativeConfig
@@ -104,7 +104,7 @@ def test_capacity_counts_the_verify_reserve_and_tap_window_at_real_dimensions() 
     from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
     settings = load_settings(None, {"backend": "cuda", "speculative_block": 8, "drafter_window_rows": 2048})
-    plan = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-8gb"))
+    plan = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-12gb"))
     items = {i.name: i for i in plan.items}
     reserve_slots = (DynamicPolicy().token_cap + 48) * 8
     assert reserve_slots == 1152
@@ -219,10 +219,13 @@ def _sha_of_root(root: Path) -> str:
 def test_verify_reserve_lives_with_the_dynamic_cache_slots() -> None:
     """予備 slot は動的 cache と同じ物理 slot の集合（E-F2c）なので、置き場は prompt_pool と同じ。
 
-    回帰（親のレビュー）: 予備を GPU に固定して計上し、cache を RAM に置く 8GB 構成（nvidia-32gb-8gb）を過大に BLOCK していた。
+    回帰（親のレビュー）: 予備を GPU に固定して計上し、cache を RAM に置く構成を過大に BLOCK していた。
+    段c（E-H15-3b）で会話の予約を boundary 1 個分へ置換したため、12GB の 262K・投機 8 は容量 PASS（実測）。
+    置き場の一致は fits と独立に検査し、容量の判定は実測の値（fits=True、require_fits が通る）で固定する。
     """
     settings = load_settings(None, {"backend": "cuda", "speculative_block": 8, "drafter_window_rows": 2048})
-    plan = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-8gb"))
+    plan = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-12gb"))
     items = {i.name: i for i in plan.items}
-    assert items["verify_reserve"].declared == items["prompt_pool"].declared
+    assert items["verify_reserve"].declared == items["prompt_pool"].declared == "cpu"
     assert plan.fits
+    require_fits(plan)

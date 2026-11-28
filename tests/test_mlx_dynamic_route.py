@@ -156,3 +156,30 @@ def test_decode_and_prefill_equal_the_torch_reference_on_random_inputs(seed: int
     assert np.array_equal(mine_p.ids, want_p.ids.numpy())
     np.testing.assert_allclose(mine_p.weights, want_p.weights.numpy(), rtol=1e-6, atol=1e-7)
     assert mine_p.loads == want_p.loads and mine_p.kept == want_p.kept and mine_p.forced == want_p.forced
+
+
+@pytest.mark.parametrize("probability,expected_loads", [(0.01 - 1e-6, ()), (0.01 + 1e-6, (334,))])
+def test_final_policy_block_threshold_boundary_matches_torch(probability: float, expected_loads: tuple[int, ...]) -> None:
+    """H15-2fix: .01±1e-6で読込みは変わるが、同じ入力のtorch/numpyは完全に同じ判定。
+
+    常駐346をtop-1にして救済を避け、既使用38で新cap96を実際に使う（旧cap16なら読めない）。
+    境界を丸めたりepsilonで候補を補うのではなく、full-512 softmaxの>=を検査する。
+    """
+    torch = pytest.importorskip("torch")
+    from vtrino_engine.backends.mlx.dynamic_route import block_route
+    from vtrino_engine.backends.reference.dynamic_block_route import block_route as reference
+
+    raw = np.zeros((1, EXPERTS), dtype=np.float32)
+    raw[0, 346] = 4.0
+    # 他511個のexp和から、expert334のfull-softmax確率を作る。
+    raw[0, 334] = np.log(probability * (np.exp(4.0) + 510) / (1.0 - probability))
+    policy = DynamicPolicy()
+    assert (policy.threshold, policy.token_cap, policy.layer_cap, policy.prefill_cap) == (.01, 96, 2, 8)
+    kwargs = {"semantics": "union", "count_forced_in_used": True}
+    actual = block_route(raw, (346,), (38,), policy, **kwargs)
+    expected = reference(torch.from_numpy(raw), (346,), (38,), policy, **kwargs)
+    assert actual.loads == expected.loads == expected_loads
+    assert actual.used_out == expected.used_out == (38 + len(expected_loads),)
+    assert actual.forced == expected.forced == (False,)
+    assert np.array_equal(actual.ids, expected.ids.numpy())
+    np.testing.assert_allclose(actual.weights, expected.weights.numpy(), rtol=1e-6, atol=1e-7)

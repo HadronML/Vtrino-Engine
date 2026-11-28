@@ -59,15 +59,18 @@ class MLXDynamicStore:
     """MLX の動的 cache の置き場。`resident` は LRU（正本は DynamicResident）。値は slot 単位の block。"""
 
     def __init__(self, *, capacity: int, layers: int, experts: int, get_expert: ExpertGetter,
-                 block: int = RESIDENT_BLOCK, reserve_slots: int = 0) -> None:
+                 block: int = RESIDENT_BLOCK, reserve_slots: int = 0, expert_bytes: int = 0) -> None:
         """寸法を検査し、LRU の hook を結ぶ。block 配列は最初の書込みで作る（空の置き場は作らない）。
 
         物理 slot は capacity（常駐）＋ reserve_slots（検証 block の予備）。配列の寸法は物理 slot 数で作る。
+        expert_bytes は 1 expert の bytes（読込みの計上。0 は観測を捨てる既定で、loader は実寸を渡す）。
         """
         if type(block) is not int or block < 1:
             raise BlockError("BLOCK dynamic store block size must be a positive int")
         if type(capacity) is not int or capacity < 1:
             raise BlockError("BLOCK dynamic store capacity must be a positive int")
+        if type(expert_bytes) is not int or expert_bytes < 0:
+            raise BlockError("BLOCK dynamic store expert_bytes must be an integer ≥ 0")
         self.capacity, self.layers, self.experts = capacity, layers, experts
         self.reserve_slots = reserve_slots
         self.physical_slots = capacity + reserve_slots
@@ -79,7 +82,7 @@ class MLXDynamicStore:
         self._shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None = None
         self._loaded: Arrays | None = None  # loader が読んだ直後の値（place が slot へ書いたら消す）
         self.resident = DynamicResident(capacity, layers, experts, loader=self._read, place=self._place,
-                                        vacate=self._vacate, reserve_slots=reserve_slots)
+                                        vacate=self._vacate, reserve_slots=reserve_slots, expert_bytes=expert_bytes)
 
     def layer(self, layer: int) -> MLXDynamicLayer:
         """層の expert の view（Executor の `experts[layer]` に渡す）。計算は `routed_moe` が置き場から行う（ResidentLayer と同じ口）。"""

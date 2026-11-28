@@ -19,6 +19,11 @@ from vtrino_engine.errors import BlockError
 
 logger = logging.getLogger(__name__)
 
+# production drafter（学習側の寸法）の NVFP4 の実 bytes（線形 36 本の packed＋scale＋global＋残り BF16）。
+# dist.drafter_layout.production_drafter_nvfp4_bytes() と一致することを tests/test_h15_stage2.py で確かめる（循環 import を避けて定数で持つ）。
+PRODUCTION_DRAFTER_NVFP4_BYTES = 546_675_344
+
+
 DEFAULT_MAX_TOTAL_TOKENS = 262_144
 DEFAULT_MAX_OUTPUT_TOKENS = 65_536
 NATIVE_CONTEXT_LENGTH = 262_144
@@ -93,12 +98,15 @@ class VtrinoSettings(BaseModel):
     os_reserve_bytes: StrictInt = Field(default=6 * 2**30, ge=0)
     # router: P1s（119,975,680 B）＋D1（51,806,400 B）の配布 safetensors の実 byte の合計（2026-11-16 実測）。
     router_reserve_bytes: StrictInt = Field(default=119_975_680 + 51_806_400, ge=0)
-    # DFlash2 drafter（NVFP4）の予約。推定 0.32 GiB（後段で実測に置き換える）。
-    drafter_reserve_bytes: StrictInt = Field(default=int(0.32 * 2**30), ge=0)
+    # DFlash2 drafter（NVFP4）の予約。学習側 production の寸法から計算した NVFP4 の実 bytes（線形 36 本の packed＋scale＋global＋残り BF16）。
+    # 旧の 0.32 GiB 固定値（推定）は誤りで、E-H15-3 段 2a で置換した（report-H15-3.md 参照）。
+    drafter_reserve_bytes: StrictInt = Field(default=PRODUCTION_DRAFTER_NVFP4_BYTES, ge=0)
     # 容量計算用の投機の block（検証 block の token 数）と drafter の tap 窓（直近の行数）。0 は投機なし。
     # 実行時の block は配布の manifest の drafter 項目から取る（コードに既定値なし）。ここの 8 は許される最大の block で、
     # 容量を保守的に見積もるための値（block 4 の配布でも 8 で計上すれば収まる側に倒れる）。
-    speculative_block: StrictInt = Field(default=8, ge=0)
+    # 投機の容量計算用の block（暫定の既定 4。親の判断 4: 最終は 2026-11-17 の事前登録判定で決める）。
+    # 容量の予備 slot は (token_cap+48)×B で計上する。実行時の block は配布の manifest の drafter 項目から取る。
+    speculative_block: StrictInt = Field(default=4, ge=0)
     drafter_window_rows: StrictInt = Field(default=2048, ge=1)
     io_staging_bytes: StrictInt = Field(default=2**29, ge=0)
     cpu_tile_bytes: StrictInt = Field(default=2**28, ge=0)

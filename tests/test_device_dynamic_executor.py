@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.test_p2t_block import PREFILL, RESERVE, _toy48
+from tests.test_p2t_block import PREFILL, _toy48
 from vtrino_engine.backends.base import Sampling
 from vtrino_engine.backends.reference import ReferenceBackend
 from vtrino_engine.backends.reference.dynamic_runtime import DynamicRouting as TorchRouting
@@ -33,10 +33,12 @@ def _pair(capacity: int, mode: str, selection: str = "refill", *, graphs: bool =
     keys = [(layer, expert) for layer in range(cfg.layers) for expert in range(cfg.experts)]
     chosen = [keys[i] for i in np.random.default_rng(7).permutation(len(keys))[:capacity]]
     policy = DynamicPolicy(selection=selection)
+    # B4 の round を検証する。旧token_cap=16のB8用512 slotは新cap=96のB4に足りない。
+    reserve = (policy.token_cap + cfg.layers) * 4
     out = []
     for device in (False, True):
         res = DynamicResident(capacity, cfg.layers, cfg.experts, loader=lambda layer, expert: model.experts[layer][expert],
-                              expert_bytes=1, reserve_slots=RESERVE)
+                              expert_bytes=1, reserve_slots=reserve)
         res.fill(chosen)
         routing: Any = (DeviceDynamicRouting(res, policy, device="cpu", expert_bytes=1, miss_mode=mode) if device
                         else TorchRouting(res, policy, expert_bytes=1))
@@ -107,3 +109,15 @@ def test_partial_cache_decode_and_speculative_rounds_match_the_reference(mode: s
     assert ref.dynamic.document() == dev.dynamic.document()
     if mode == "optimistic":
         assert dev.dynamic.redos > 0
+
+
+def test_explicit_verify_block_capacity_rejects_a_larger_round_without_mutation() -> None:
+    """最終policyのB4予備576でB4を保証し、B5はforward前にBLOCK（LRU・位置・観測不変）。"""
+    from vtrino_engine.errors import BlockError
+
+    for ex in _pair(2400, "check"):
+        assert ex.max_verify_block() == 4
+        before = ex.dynamic.resident.snapshot(), ex.position, ex.observed_tokens
+        with pytest.raises(BlockError, match="larger than the verify block"):
+            ex.speculate_round(2, drafts=(3, 4, 5, 6), policy=GREEDY, histories=[()] * 5, rng=np.random.default_rng(0))
+        assert (ex.dynamic.resident.snapshot(), ex.position, ex.observed_tokens) == before

@@ -98,28 +98,82 @@ class DrafterShape:
 
 @dataclass(frozen=True)
 class DrafterWeights:
-    """checkpoint 名の重み表。名前と形状が 1 対 1 でなければ BLOCK する（欠落・余剰・形状違い・dtype 違い）。"""
+    """配布の drafter の重み表（E-H15-3 段 2a）。
+
+    線形 36 本は NVFP4（`<pre>.weight` U8 packed・`<pre>.weight_scale` F8_E4M3・`<pre>.weight_scale_2` F32）のまま保持し、
+    参照時（`__getitem__`）だけ既存の `ops.nvfp4_decode` で BF16 へ復元する（全展開を常駐させない）。
+    それ以外（norm・conv・selector・codebook）は元の dtype（BF16）のまま。名前・形・dtype は `dist.drafter_layout` と 1 対 1。
+    """
 
     tensors: Mapping[str, Tensor]
+    shape: DrafterShape | None = None
+    logical: bool = False  # True は論理名の F32 の表（参照・テスト用）。False は配布の形式（NVFP4 の線形 3 tensor＋BF16）。
+
+    def __getitem__(self, name: str) -> Tensor:
+        """論理名の F32 の値を返す。
+
+        - 論理の表（logical=True）: その値を返す。
+        - 配布の形式（logical=False）: 線形の論理名は `.weight`・`.weight_scale`・`.weight_scale_2` から既存の復元式で作る（保持はしない）。
+        """
+        from vtrino_engine.backends.reference.ops import nvfp4_decode
+        from vtrino_engine.dist.drafter_layout import is_linear
+
+        if self.logical:
+            return self.tensors[name]
+        if is_linear(name):
+            base = name.removesuffix(".weight")
+            global_ = self.tensors[base + ".weight_scale_2"].reshape(())
+            # 復元は BF16 の値（QDQ の格子）。計算の dtype は学習側の F32 に合わせ、値を FP32 へ厳密に上げる。
+            return nvfp4_decode(self.tensors[base + ".weight"], self.tensors[base + ".weight_scale"], global_).float()
+        return self.tensors[name].float()
 
     @classmethod
-    def from_tensors(cls, shape: DrafterShape, tensors: Mapping[str, Tensor]) -> DrafterWeights:
-        """検査して作る。float32 の重みだけを受理する（学習側 toy と同じ dtype）。"""
+    def from_logical(cls, shape: DrafterShape, tensors: Mapping[str, Tensor]) -> DrafterWeights:
+        """論理名の F32 の表を受ける（参照・テストの oracle 用）。名前と形状は shape と 1 対 1 でなければ BLOCK。"""
         expected = shape.tensor_shapes()
         missing = sorted(set(expected) - set(tensors))
         extra = sorted(set(tensors) - set(expected))
         if missing or extra:
+            raise ValueError(f"BLOCK drafter logical tensor names missing={missing[:3]} extra={extra[:3]}")
+        for name, want in expected.items():
+            if tuple(tensors[name].shape) != want:
+                raise ValueError(f"BLOCK drafter logical tensor shape {name}={tuple(tensors[name].shape)} expected {want}")
+        return cls({name: tensors[name].float() for name in expected}, shape, logical=True)
+
+    @classmethod
+    def from_tensors(cls, shape: DrafterShape, tensors: Mapping[str, Tensor]) -> DrafterWeights:
+        """配布の形式（NVFP4 の線形＋BF16）だけを受理する。F32 の通常の線形や欠落・余剰・形状違いは BLOCK。"""
+        from vtrino_engine.dist.drafter_layout import file_layout
+
+        logical = shape.tensor_shapes()
+        expected = file_layout(logical)
+        actual: dict[str, tuple[str, tuple[int, ...]]] = {}
+        for name, value in tensors.items():
+            # F8_E4M3 の scale は uint8 の raw code として保持する（名前で配布の dtype を決める）。
+            dtype = "F8_E4M3" if name.endswith(".weight_scale") else _dtype_name(value)
+            actual[name] = (dtype, tuple(value.shape))
+        missing = sorted(set(expected) - set(actual))
+        extra = sorted(set(actual) - set(expected))
+        if missing or extra:
             raise ValueError(f"BLOCK drafter tensor names missing={missing[:3]} extra={extra[:3]}")
         for name, want in expected.items():
-            value = tensors[name]
-            if tuple(value.shape) != want:
-                raise ValueError(f"BLOCK drafter tensor shape {name}={tuple(value.shape)} expected {want}")
-            if value.dtype != torch.float32:
-                raise ValueError(f"BLOCK drafter tensor dtype {name}={value.dtype} expected float32")
-        return cls(dict(tensors))
+            if actual[name] != want:
+                raise ValueError(f"BLOCK drafter tensor {name} is {actual[name]}, expected {want}")
+        return cls(dict(tensors), shape)
 
-    def __getitem__(self, name: str) -> Tensor:
-        return self.tensors[name]
+
+def _dtype_name(value: Tensor) -> str:
+    """torch の dtype を配布の dtype 名へ写す（検査用）。NVFP4 の raw code は U8 として扱う。"""
+    if value.dtype == torch.bfloat16:
+        return "BF16"
+    if value.dtype == torch.float32:
+        return "F32"
+    if value.dtype == torch.uint8:
+        return "U8"
+    if value.dtype == torch.float8_e4m3fn:
+        return "F8_E4M3"
+    return str(value.dtype)
+
 
 
 @dataclass(frozen=True)
@@ -361,7 +415,9 @@ def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor
     pred_hidden = hidden[1:]
     rank_hidden = F.linear(pred_hidden, weights["candidate_selector.hidden_projection.weight"])
     logits = (pred_hidden.to(lm_head.dtype) @ lm_head.T).float()
-    unary, cand = torch.topk(logits, shape.top_k, dim=-1)
+    # MLX と同じ降順・同点は token ID 昇順（topk の同点順序は未定義）。
+    cand = torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :shape.top_k]
+    unary = logits.gather(1, cand)
     scores = _selector_scores(torch.tensor([anchor_id], device=device), cand[None], unary[None], rank_hidden[None],
                               weights["candidate_selector.predecessor_codebook"].float(),
                               weights["candidate_selector.successor_codebook"].float())

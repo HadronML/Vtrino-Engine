@@ -82,14 +82,62 @@ def drafter_shape_doc(doc: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_drafter_payload(root: Path, *, hidden: int, max_bytes: int = 8 * 2**30) -> dict[str, Any]:
-    """再梱包済みF32材料の名前/形/有限性を共通検査する。未知のvLLM形式を推測変換しない。"""
-    import math
+    """drafter の payload を共通検査する（E-H15-3 段 2a）。線形 36 本は NVFP4（U8・F8_E4M3 group16・F32 global）、残りは BF16。
+
+    名前・形・dtype は `dist.drafter_layout` の形式と 1 対 1。scale の有限性・global の正値・payload 上限を検査する。
+    未知のvLLM形式を推測変換しない。
+    """
 
     import numpy as np
 
-    from vtrino_engine.dist.io import CHUNK, read_tensors
+    from vtrino_engine.dist.drafter_layout import check_file_form, file_layout
+    from vtrino_engine.dist.io import read_tensors
 
     shape = drafter_shape_doc(read_json(safe_path(root, "config.json")))
+    _check_geometry(shape, hidden)
+    logical = _logical_shapes(shape)
+    tensors = read_tensors(safe_path(root, "model.safetensors"))
+    actual = {name: (t.spec.dtype, tuple(t.spec.shape)) for name, t in tensors.items()}
+    check_file_form(file_layout(logical), actual)
+    if sum(t.spec.size for t in tensors.values()) > max_bytes:
+        raise BlockError("BLOCK drafter payload exceeds the size limit")
+    for name, tensor in tensors.items():
+        if tensor.spec.dtype == "BF16" and not name.endswith(".weight_scale"):
+            _check_finite_bf16(tensor, name)
+        if name.endswith(".weight_scale_2"):
+            glob = np.frombuffer(tensor.read(0, 4), dtype="<f4")
+            if not (np.isfinite(glob).all() and float(glob[0]) > 0):
+                raise BlockError(f"BLOCK NVFP4 global must be a finite positive FP32: {name}")
+        if name.endswith(".weight_scale"):
+            raw = np.frombuffer(tensor.read(0, tensor.spec.size), dtype=np.uint8)
+            if (raw & 127 == 127).any() or (raw & 128).any():
+                raise BlockError(f"BLOCK NVFP4 block scale must be a non-NaN E4M3 without a sign bit: {name}")
+    return shape
+
+
+def _check_finite_bf16(tensor: Any, name: str) -> None:
+    """BF16 の tensor の有限性（指数部が全 1 の値を拒否）。"""
+    import numpy as np
+
+    from vtrino_engine.dist.io import CHUNK
+
+    for offset in range(0, tensor.spec.size, CHUNK):
+        raw = np.frombuffer(tensor.read(offset, min(CHUNK, tensor.spec.size - offset)), dtype="<u2")
+        if ((raw & 0x7F80) == 0x7F80).any():
+            raise BlockError(f"BLOCK non-finite drafter tensor: {name}")
+
+
+def _logical_shapes(shape: dict[str, Any]) -> dict[str, tuple[int, ...]]:
+    """drafter の形状から論理名の表を作る（dist.drafter_layout が正本）。"""
+    from vtrino_engine.dist.drafter_layout import logical_shapes
+
+    return logical_shapes(shape)
+
+
+def _check_geometry(shape: dict[str, Any], hidden: int) -> None:
+    """形状の寸法の前提（hidden・層・head・group・taps・window）を検査する。"""
+    import math
+
     integers = set(DRAFTER_SHAPE_KEYS) - {"layer_ids", "rope_theta", "eps", "mask_id"}
     if any(type(shape[k]) is not int or shape[k] <= 0 for k in integers):
         raise BlockError("BLOCK drafter shape positive integer required")
@@ -102,31 +150,33 @@ def validate_drafter_payload(root: Path, *, hidden: int, max_bytes: int = 8 * 2*
         raise BlockError("BLOCK drafter hidden/layers/shape geometry mismatch")
     if any(type(shape[k]) not in (int, float) or not math.isfinite(shape[k]) or shape[k] <= 0 for k in ("rope_theta", "eps")):
         raise BlockError("BLOCK drafter rope/eps must be finite and positive")
-    h, rank, vocab = shape["hidden"], shape["rank"], shape["vocab"]
-    expected = {"fc.weight": (h, len(shape["layer_ids"]) * h), "hidden_norm.weight": (h,), "norm.weight": (h,),
-                "candidate_selector.hidden_projection.weight": (rank, h),
-                "candidate_selector.predecessor_codebook": (vocab, rank), "candidate_selector.successor_codebook": (vocab, rank)}
-    for layer in range(shape["layers"]):
-        p = f"layers.{layer}."
-        q, kv, inter = shape["heads"] * shape["head_dim"], shape["kv_heads"] * shape["head_dim"], shape["intermediate"]
-        expected.update({p + "input_layernorm.weight": (h,), p + "post_attention_layernorm.weight": (h,),
-                         p + "self_attn.q_proj.weight": (q, h), p + "self_attn.k_proj.weight": (kv, h),
-                         p + "self_attn.v_proj.weight": (kv, h), p + "self_attn.o_proj.weight": (h, q),
-                         p + "self_attn.q_norm.weight": (shape["head_dim"],), p + "self_attn.k_norm.weight": (shape["head_dim"],),
-                         p + "mlp.gate_proj.weight": (inter, h), p + "mlp.up_proj.weight": (inter, h), p + "mlp.down_proj.weight": (h, inter)})
-        for conv in ("attention_conv", "mlp_conv"):
-            expected[p + conv + ".base_kernel"] = (2, shape["taps"], h)
-            expected[p + conv + ".kernel_projection.weight"] = (2 * shape["taps"] * (h // shape["group"]), h)
-    tensors = read_tensors(safe_path(root, "model.safetensors"))
-    if (set(tensors) != set(expected) or sum(t.spec.size for t in tensors.values()) > max_bytes
-            or any(tensors[n].spec.dtype != "F32" or tensors[n].spec.shape != dims for n, dims in expected.items())):
-        raise BlockError("BLOCK drafter tensor names/shape/F32/payload limit mismatch")
-    for tensor in tensors.values():
-        for offset in range(0, tensor.spec.size, CHUNK):
-            if not np.isfinite(np.frombuffer(tensor.read(offset, min(CHUNK, tensor.spec.size - offset)), dtype="<f4")).all():
-                raise BlockError("BLOCK non-finite drafter tensor")
-    return shape
 
 
-__all__ = ["DRAFTER_BLOCKS", "DRAFTER_FILES", "DRAFTER_SHAPE_KEYS", "check_drafter_item", "drafter_shape_doc", "read_json", "safe_path",
-           "normalize_drafter_item", "validate_drafter_payload"]
+def nvfp4_drafter_bytes(*, hidden: int, layers: int, heads: int, kv_heads: int, head_dim: int, intermediate: int,
+                        taps: int, rank: int, vocab: int, layer_ids: tuple[int, ...] | None = None, group: int = 16) -> int:
+    """NVFP4 化した drafter の実 bytes（線形 36 tensor の packed＋scale＋global＋残りの BF16）。容量式の入力。
+
+    taps は畳み込みの幅（学習側 conv_kernel_size=2）。層の tap 数は layer_ids の長さ（既定は層数）。
+    """
+    from vtrino_engine.dist.drafter_layout import file_nvfp4_bytes, logical_shapes
+
+    ids: tuple[int, ...] = tuple(layer_ids) if layer_ids is not None else tuple(range(layers))
+    geom: dict[str, object] = {"hidden": hidden, "layers": layers, "heads": heads, "kv_heads": kv_heads,
+                               "head_dim": head_dim, "intermediate": intermediate, "vocab": vocab, "rank": rank,
+                               "taps": taps, "group": group, "layer_ids": ids}
+    return file_nvfp4_bytes(logical_shapes(geom))
+
+
+
+__all__ = [
+    "DRAFTER_BLOCKS",
+    "DRAFTER_FILES",
+    "DRAFTER_SHAPE_KEYS",
+    "check_drafter_item",
+    "drafter_shape_doc",
+    "normalize_drafter_item",
+    "nvfp4_drafter_bytes",
+    "read_json",
+    "safe_path",
+    "validate_drafter_payload",
+]

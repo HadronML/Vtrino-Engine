@@ -38,7 +38,7 @@ class ResolvedExecutionPlan:
 
     policy: DynamicPolicy = field(default_factory=DynamicPolicy)
     budget: int = 5500
-    speculative_block: int = 8
+    speculative_block: int = 4  # 暫定の既定（親の判断 4。最終は 2026-11-17 の事前登録判定）
     max_total_tokens: int = 262144
     max_output_tokens: int = 65536
     prefill_chunk_tokens: int = 1680
@@ -71,9 +71,14 @@ class ResolvedExecutionPlan:
                    max_output_tokens=settings.max_output_tokens, prefill_chunk_tokens=settings.prefill_chunk_tokens)
 
     def document(self) -> dict[str, Any]:
-        """観測用schema。実測値や実機資格を捏造しない。"""
+        """観測用schema。実測値や実機資格を捏造しない。
+
+        既定 block 4 は暫定（判断 4）。値が既定の時は provisional を出し、最終の判定（2026-11-17 の事前登録）まで仮と分かるようにする。
+        """
         return {"schema_version": 1, "policy": asdict(self.policy), "budget": self.budget,
                 "block": max(1, self.speculative_block), "speculative": self.speculative_block > 0,
                 "reserve_slots": self.reserve_slots, "d1_identity": dict(self.d1_identity),
                 "max_total_tokens": self.max_total_tokens, "max_output_tokens": self.max_output_tokens,
-                "prefill_chunk_tokens": self.prefill_chunk_tokens}
+                "prefill_chunk_tokens": self.prefill_chunk_tokens,
+                **({"provisional": {"speculative_block": 4, "reason": "The default speculative block 4 is provisional (final decision by the pre-registered check on 2026-11-17: compare B8 and B4 by the teacher KL of the DFlash2 state)"}}
+                   if self.speculative_block == 4 else {})}

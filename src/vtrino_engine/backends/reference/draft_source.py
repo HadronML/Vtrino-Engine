@@ -55,6 +55,7 @@ class DFlashDraftSource:
     lm_head: Tensor
     observed: int = 0
     _tail: deque[dict[int, Tensor]] = field(init=False)
+    _conversation_revision: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         """直近 window 行だけを保持する（文脈は window-1 行で足りる）。"""
@@ -62,6 +63,7 @@ class DFlashDraftSource:
 
     def observe_inputs(self, taps: Sequence[Mapping[int, Tensor]]) -> None:
         """入力の tap を位置の順に追加する（prefill の全位置、続いて採用された入力）。各行は層 → [H]（[1, H] も可）。"""
+        self._conversation_revision += 1
         for row in taps:
             if set(row) != set(self.shape.layer_ids):
                 raise BlockError("BLOCK drafter tap set must match the configured tap layers")
@@ -74,8 +76,20 @@ class DFlashDraftSource:
             self._tail.append(norm)
             self.observed += 1
 
+    def observe_skipped(self, count: int) -> None:
+        """窓より前の入力を、行を保持せずに観測数だけ進める（A10: 全 prompt の tap を持たない prefill の窓渡し）。
+
+        草案の位置の検査（position ≤ observed）と、位置から文脈の窓を決める式は観測の総数で決まるため、数は保つ。
+        行を持たないので、窓の外の行は草案に使えない（窓内の行は observe_inputs で別に渡すこと）。
+        """
+        if type(count) is not int or count < 0:
+            raise BlockError("BLOCK skipped drafter observations must be a non-negative integer")
+        self._conversation_revision += 1
+        self.observed += count
+
     def reset(self) -> None:
         """観測を空にする（新しい会話・KV を再利用しない request の最初）。"""
+        self._conversation_revision += 1
         self.observed = 0
         self._tail.clear()
 
@@ -90,6 +104,7 @@ class DFlashDraftSource:
             raise BlockError("BLOCK drafter context rows before the window were not retained (cannot restore the tap state)")
         if any(set(row) != set(self.shape.layer_ids) for row in state.tail):
             raise BlockError("BLOCK drafter tap set must match the configured tap layers")
+        self._conversation_revision += 1
         self.observed = state.observed
         self._tail = deque(state.tail, maxlen=self.shape.window)
 
@@ -109,4 +124,56 @@ class DFlashDraftSource:
         return out.draft_tokens
 
 
-__all__ = ["DFlashDraftSource", "DraftTapState"]
+@dataclass(frozen=True)
+class CompactDraftTapState:
+    """boundary用の層ごとの独立した窓。各行viewやprefill全体への参照を持たない。"""
+
+    observed: int
+    layers: dict[int, Tensor]
+    window: int
+
+
+def compact_snapshot(source: object, position: int, layers: tuple[int, ...], hidden: int) -> CompactDraftTapState | None:
+    """既存snapshotの観測契約を検査し、窓だけを独立stackへ詰める。"""
+    snapshot = getattr(source, "snapshot", None)
+    if not callable(snapshot):
+        return None
+    saved = snapshot()
+    shape = getattr(source, "shape", getattr(getattr(source, "inner", None), "shape", None))
+    window = getattr(shape, "window", 0)
+    if (not isinstance(saved, DraftTapState) or saved.observed != position or type(window) is not int or window < 1
+            or len(saved.tail) != min(position, window)):
+        raise BlockError("BLOCK conversation drafter tap observed/window schema")
+    if any(set(row) != set(layers) for row in saved.tail):
+        raise BlockError("BLOCK conversation drafter tap layer set")
+    for row in saved.tail:
+        if any(not isinstance(v, Tensor) or v.dtype != torch.bfloat16 or v.numel() != hidden
+               or v.device.type != "cpu" or not bool(torch.isfinite(v).all()) for v in row.values()):
+            raise BlockError("BLOCK conversation drafter tap dtype/shape/device")
+    return CompactDraftTapState(position, {layer: torch.stack([row[layer].reshape(hidden) for row in saved.tail])
+                                          for layer in layers}, window)
+
+
+def validate_compact(source: object, saved: object, position: int, layers: tuple[int, ...], hidden: int) -> CompactDraftTapState:
+    """復元前に窓・位置・層・dtypeを検査する（sourceをまだ変更しない）。"""
+    shape = getattr(source, "shape", getattr(getattr(source, "inner", None), "shape", None))
+    if (not isinstance(saved, CompactDraftTapState) or saved.observed != position
+            or saved.window != getattr(shape, "window", None) or set(saved.layers) != set(layers)):
+        raise BlockError("BLOCK conversation drafter compact tap binding/window")
+    for t in saved.layers.values():
+        if (not isinstance(t, Tensor) or t.dtype != torch.bfloat16 or t.shape != (min(position, saved.window), hidden)
+                or t.device.type != "cpu" or not bool(torch.isfinite(t).all())):
+            raise BlockError("BLOCK conversation drafter compact tap shape/dtype")
+    if not callable(getattr(source, "restore", None)):
+        raise BlockError("BLOCK the draft source cannot restore its tap state")
+    return saved
+
+
+def restore_compact(source: object, saved: CompactDraftTapState) -> None:
+    """既存restoreの行形式へadapterで渡す。保存tensorをliveへ貸さず、窓を独立に戻す。"""
+    copied = {layer: t.clone() for layer, t in saved.layers.items()}
+    rows = tuple({layer: t[i] for layer, t in copied.items()} for i in range(min(saved.observed, saved.window)))
+    getattr(source, "restore")(DraftTapState(saved.observed, rows))  # noqa: B009
+
+
+__all__ = ["CompactDraftTapState", "DFlashDraftSource", "DraftTapState"]

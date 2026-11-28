@@ -161,6 +161,22 @@ class Geometry:
         conv = channels * (self.gdn_conv_kernel - 1) * 2
         return self.gdn_layers * (recurrent + conv)
 
+    def conversation_boundary_gpu_bytes(self, *, speculative: bool, window: int) -> int:
+        """会話 boundary 1 個分の GPU 側（設計 §5.2）: G（GDN 小状態）＋P（PLE 畳込み）＋I（indexer の最大 tail）＋T（投機時の tap 窓）。
+
+        P = Lple×(Kple−1)×ngram_size×HC×H×2（PLE conv 状態の BF16）、I = Lq×(compress_ratio−1)×index_dim×2（最大 tail 行）。
+        T = window×tap_layers×H×2（投機 ON のみ。tap 窓の独立 BF16 コピー）。KV 本体と完成 group は live 側の既存項目。
+        """
+        ple = len(self.ple_layer_ids) * (self.ple_conv_kernel - 1) * self.ngram_size * self.hc_count * self.hidden * 2
+        tail = self.qsa_layers * (self.indexer_compress_ratio - 1) * self.indexer_head_dim * 2
+        tap = window * len(DRAFTER_TAP_LAYERS) * self.hidden * 2 if speculative else 0
+        return self.gdn_state_bytes_per_request() + ple + tail + tap
+
+    def conversation_boundary_cpu_bytes(self) -> int:
+        """会話 boundary 1 個分の CPU 側（設計 §5.2）: M（pool の FP64 mass）＋A（Python 構造の予約 2 MiB）。"""
+        mass = 2 * self.num_layers * self.routed_experts * 8
+        return mass + 2_097_152
+
     @property
     def ngram_head_count(self) -> int:
         """N-gram の head 数 = (ngram_size−1) × heads_per_ngram。"""
@@ -436,6 +452,15 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo,
         add("kv", "gpu", kv_bytes)
     add("kv_indexer", "gpu", s.max_num_seqs * g.indexer_bytes(s.max_total_tokens))
     add("gdn_state", "gpu", s.max_num_seqs * g.gdn_state_bytes_per_request())
+    # 会話の boundary 1 個分（E-H15-3b 段c、設計 §5.2）: 長さ・小状態・tail のコピーだけ。KV の全量コピーは持たない。
+    #   G（GDN 再帰・畳込み）＋P（PLE 畳込み）＋I（indexer の最大 tail）＋T（投機時の tap 窓）を GPU 側、M（pool mass）＋A（Python 構造）を CPU 側へ計上する。
+    #   置き場は旧式と同じ規則（ram_pinned は RAM、その他は GPU・unified）。terminal は live の照合だけで payload を持たない。
+    #   2 個ぶん（境界と終端）の旧式は廃止した。KV の live の塊は既存の kv / kv_indexer 項目で計上する。
+    boundary_gpu = g.conversation_boundary_gpu_bytes(speculative=resolved.speculative_block > 0, window=s.drafter_window_rows)
+    boundary_cpu = g.conversation_boundary_cpu_bytes()
+    snap_place: Literal["gpu", "cpu"] = "cpu" if s.kv_placement == "ram_pinned" else "gpu"
+    add("conversation_boundary", snap_place, boundary_gpu)
+    add("conversation_boundary_host", "cpu", boundary_cpu)
     add("router (P1s prefill + D1 decode)", "cpu", s.router_reserve_bytes)
     add("drafter", "gpu", s.drafter_reserve_bytes)
     # DFlash2（E-F4）: 検証 block の予備の物理 slot（(token_cap + 48) × B 個の expert）と、drafter の tap 窓（window × 5 層 × hidden × BF16）。

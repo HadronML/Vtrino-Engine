@@ -88,8 +88,9 @@ def load_hardware_json(path: Path) -> HardwareInfo:
 def target_hardware(target: str) -> HardwareInfo:
     """設計対象の容量だけを作る。実機照会・NVMe容量の仮定をしない。"""
     if target == "nvidia-32gb-8gb":
-        return HardwareInfo(8_000_000_000, 8_000_000_000, 32_000_000_000, 0, False,
-                            "design target NVIDIA RAM 32GB / VRAM 8GB (no hardware detected)", nvme_capacity_known=False)
+        # 退役（親の判断 3・ユーザー決定 2026-11-28: NVIDIA の最低は VRAM 12GB）。別名へ黙って写さず、案内付きで BLOCK する。
+        raise BlockError("BLOCK target nvidia-32gb-8gb is retired (NVIDIA minimum is VRAM 12GB). Use nvidia-32gb-12gb "
+                         "(RAM 32GB / VRAM 12GB); the 8GB target is not supported")
     if target == "nvidia-24gb-12gb":
         # 12GB 構成（E-H8、親の決定 2026-11-19）。VRAM は 3060 の実測（nvidia-smi 12288 MiB = 12 GiB）。RAM は推奨 32GB・最低 24GB。
         return HardwareInfo(12 * 2**30, 12 * 2**30, 24_000_000_000, 0, False,

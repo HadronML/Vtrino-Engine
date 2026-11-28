@@ -25,7 +25,8 @@ def distribution_drafter(*, weights: DrafterWeights, shape: DrafterShape,
         matrix = dense_matrix(local, name, local[name].device).to(torch.bfloat16)
         matrices[name] = matrix.to(device)
     placed = {name: value.to(device) for name, value in weights.tensors.items()}
-    if any(not bool(torch.isfinite(value).all()) for value in placed.values()):
+    # 有限性は浮動小数の tensor だけ検査する（NVFP4 の packed U8 と block code は有限性の対象外。scale の NaN は読込み時に検査済み）。
+    if any(value.is_floating_point() and not bool(torch.isfinite(value.float()).all()) for value in placed.values()):
         raise BlockError("BLOCK non-finite drafter weights")
-    checked = DrafterWeights.from_tensors(shape, placed)
+    checked = DrafterWeights.from_logical(shape, placed) if weights.logical else DrafterWeights.from_tensors(shape, placed)
     return DFlashDraftSource(weights=checked, shape=shape, embed=matrices["embed.weight"], lm_head=matrices["lm_head.weight"])

@@ -47,7 +47,8 @@ def _fixture() -> tuple[dict[str, Any], DrafterShape, DrafterWeights, dict[str, 
     meta = _meta()
     shape = _shape(meta)
     raw = load_file(str(FIXTURE_DIR / "drafter_toy.safetensors"))
-    weights = DrafterWeights.from_tensors(shape, {k.removeprefix("weights/"): v for k, v in raw.items() if k.startswith("weights/")})
+    # 学習側 golden の論理 F32 の表（参照）。配布の形式（NVFP4）とは別の受け口を使う。
+    weights = DrafterWeights.from_logical(shape, {k.removeprefix("weights/"): v for k, v in raw.items() if k.startswith("weights/")})
     return meta, shape, weights, raw
 
 
@@ -145,6 +146,23 @@ def test_draft_matches_training_side_fixture(case_name: str, block: int) -> None
     assert (out.logits - raw[f"{key}/logits"]).abs().max().item() <= tol["logits_max_abs"]
 
 
+def test_draft_candidates_break_logit_ties_by_token_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """同点の top-K は MLX と同じ ID 昇順にし、torch.topk の未定義順序に依存しない。"""
+    from vtrino_engine.backends.reference import drafter
+
+    _meta, shape, weights, raw = _fixture()
+    context = project_context(weights, shape, {k: raw[f"c0/tap{k}"] for k in shape.layer_ids}, anchor_pos=2)
+    hidden = torch.zeros(4, shape.hidden)
+    hidden[:, 0] = 1
+    monkeypatch.setattr(drafter, "backbone_forward", lambda *args: hidden)
+    head = torch.zeros_like(raw["lm_head"])
+    head[15, 0] = 2
+    head[[4, 11], 0] = 1
+    out = draft_block(weights, shape, context=context, anchor_id=7, embed=raw["embed"], lm_head=head, block=4)
+    assert out.logits[:, [15, 4, 11]].tolist() == [[2, 1, 1]] * 3
+    assert out.candidate_ids.tolist() == [[15, 4, 11]] * 3
+
+
 def test_draft_rejects_bad_block_and_anchor() -> None:
     _meta, shape, weights, raw = _fixture()
     context = project_context(weights, shape, {k: raw[f"c0/tap{k}"] for k in shape.layer_ids}, anchor_pos=11)
@@ -158,21 +176,22 @@ def test_draft_rejects_bad_block_and_anchor() -> None:
 
 
 def test_weights_missing_extra_or_misshaped_block() -> None:
+    """論理表（学習側 golden の名前・形）の検査は fail-closed。欠落・余剰・形状違い・dtype 違いは BLOCK。"""
     _meta, shape, _weights, raw = _fixture()
     named = {k.removeprefix("weights/"): v for k, v in raw.items() if k.startswith("weights/")}
     missing = dict(named)
     del missing["fc.weight"]
     with pytest.raises(ValueError, match="BLOCK"):
-        DrafterWeights.from_tensors(shape, missing)
+        DrafterWeights.from_logical(shape, missing)
     extra = dict(named, **{"unexpected.weight": torch.zeros(1)})
     with pytest.raises(ValueError, match="BLOCK"):
-        DrafterWeights.from_tensors(shape, extra)
+        DrafterWeights.from_logical(shape, extra)
     wrong = dict(named, **{"fc.weight": torch.zeros(shape.hidden, shape.hidden)})
     with pytest.raises(ValueError, match="BLOCK"):
-        DrafterWeights.from_tensors(shape, wrong)
-    half = {k: v.to(torch.bfloat16) for k, v in named.items()}
+        DrafterWeights.from_logical(shape, wrong)
+    # 配布の形式（NVFP4）として見ると、論理 F32 の表は名前が一致しないので BLOCK（取り違えを通さない）。
     with pytest.raises(ValueError, match="BLOCK"):
-        DrafterWeights.from_tensors(shape, half)
+        DrafterWeights.from_tensors(shape, named)
 
 
 def test_shape_rejects_invalid_geometry() -> None:
@@ -212,7 +231,7 @@ def test_executor_taps_feed_drafter_without_changing_target_logits() -> None:
     for name in list(random_named):
         if name.endswith("base_kernel"):
             random_named[name][:, 0] = 1.0
-    weights = DrafterWeights.from_tensors(shape, random_named)
+    weights = DrafterWeights.from_logical(shape, random_named)
     taps = {k: tapped.taps[k] for k in shape.layer_ids}
     context = project_context(weights, shape, taps, anchor_pos=3)
     out = draft_block(weights, shape, context=context, anchor_id=3, embed=model.weights["embed.weight"],

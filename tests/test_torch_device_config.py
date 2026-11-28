@@ -52,18 +52,23 @@ def test_torch_device_must_be_cpu_or_cuda_index() -> None:
         load_settings(None, {"backend": "torch", "device": "mps"})
 
 
-def test_32gb_8gb_default_budget_is_itemized_for_the_torch_device() -> None:
-    """torch の既定計上は cuda と同じ配置で、32GB/8GB の期待値（5,500 slot・router 0.16 GiB・drafter 0.32 GiB）と一致する。"""
+def test_32gb_12gb_default_budget_is_itemized_for_the_torch_device() -> None:
+    """torch の既定計上は cuda と同じ配置。12GB の期待は項目の式（予備・snapshot・NVFP4 drafter を含む）と一致し、262K は理由付き BLOCK。"""
     from vtrino_engine.config.hardware import target_hardware
-    from vtrino_engine.config.memory import compute_plan, target_geometry
+    from vtrino_engine.config.memory import compute_plan, require_fits, target_geometry
 
     s = load_settings(None, {"backend": "torch", "device": "cuda:0", "speculative_block": 0})  # 投機なしの既存の期待（既定の投機は別の検査）
-    plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-8gb"))
+    plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-12gb"))
+    items = {i.name: i for i in plan.items}
     cpu_used = sum(i.bytes for i in plan.items if i.location == "cpu")
     gpu_used = sum(i.bytes for i in plan.items if i.location == "gpu")
-    assert cpu_used / GiB == pytest.approx(25.6234, abs=0.002)
-    assert gpu_used / GiB == pytest.approx(6.3354, abs=0.002)
-    assert plan.fits
+    # 投機なしの予備 144 slot（CPU）、boundary（CPU・1 印ぶんの小状態）、NVFP4 drafter（GPU）を式で含める。
+    assert items["verify_reserve"].bytes == 144 * 2764812
+    assert cpu_used / GiB == pytest.approx(25.6234 + items["verify_reserve"].bytes / GiB + items["conversation_boundary"].bytes / GiB
+                                           + items["conversation_boundary_host"].bytes / GiB, abs=0.002)
+    assert gpu_used / GiB == pytest.approx(6.3354 - 0.32 + items["drafter"].bytes / GiB, abs=0.002)
+    assert plan.fits  # 段c の boundary 式で 12GB の 262K・B0 は容量内（実測）
+    require_fits(plan)
 
 
 def test_over_the_vram_budget_blocks_with_the_itemized_reason() -> None:

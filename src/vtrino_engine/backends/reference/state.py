@@ -160,6 +160,15 @@ class RefState:
     data: dict[str, object] = field(default_factory=dict)
     frozen: bool = False
     light: tuple[tuple[object, int, int], ...] | None = None
+    conversation_epoch: int = 0
+    conversation_writes: int = 0
+    conversation_marks: dict[str, object] = field(default_factory=dict, repr=False)
+
+    def retire_conversation(self) -> None:
+        """full復元・破棄で長期印だけを全失効する（短期lightの条件は変えない）。"""
+        self.conversation_epoch += 1
+        self.conversation_writes += 1
+        self.conversation_marks.clear()
 
 
 def check_state(value: StateHandle) -> RefState:

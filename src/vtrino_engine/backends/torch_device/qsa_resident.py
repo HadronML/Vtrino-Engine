@@ -115,6 +115,16 @@ def nvfp4_decode_trusted(data: Tensor, block: Tensor, global_: Tensor) -> Tensor
 # --- 常駐 buffer と view ---------------------------------------------------------------------------------
 
 
+@dataclass(eq=False)
+class QSAConversationGuard:
+    """長期印の鮮度だけ。buffer/tensor/stateへの強参照を持たない。"""
+
+    position: int
+    buffer_id: int = 0  # full復元の参照形では次のadoptまで未束縛
+    epoch: int = -1
+    stale_reason: str | None = None
+
+
 @dataclass
 class QSABuffers:
     """1 つの QSA 層の常駐 buffer。容量 capacity token。groups の最後の 1 行は P2 の graph の無効な書き先。"""
@@ -131,15 +141,38 @@ class QSABuffers:
     holder: Any = None  # 今の持ち主の state（弱参照）
     seq: int = 0  # 書込みの通し番号
     log: deque[tuple[int, str, int, int]] = field(default_factory=lambda: deque(maxlen=LOG_LIMIT))
+    conversation_guards: list[weakref.ReferenceType[QSAConversationGuard]] = field(default_factory=list, repr=False)
+
+    def watch_conversation(self, guard: QSAConversationGuard) -> None:
+        """層ごと最大2印。logの寿命と独立に通知する。"""
+        self.conversation_guards = [ref for ref in self.conversation_guards
+                                    if (g := ref()) is not None and g.stale_reason is None]
+        if len(self.conversation_guards) >= 2:
+            raise BlockError("BLOCK more than two QSA conversation guards")
+        guard.buffer_id, guard.epoch = id(self), self.epoch
+        self.conversation_guards.append(weakref.ref(guard))
+
+    def retire_conversation(self, reason: str) -> None:
+        """owner交代・破棄で長期通知を失効する。短期lightのlogは変えない。"""
+        for ref in self.conversation_guards:
+            if (guard := ref()) is not None:
+                guard.stale_reason = reason
+        self.conversation_guards.clear()
 
     def nbytes(self) -> int:
         """確保している bytes（容量の全体）。"""
         return sum(t.numel() * t.element_size() for t in (self.k, self.v, self.vs, self.vg, self.groups, self.ring))
 
-    def record(self, kind: str, start: int, end: int) -> None:
-        """書込みを記録する（kind は "kv" か "idx"、[start, end) は位置）。"""
+    def record(self, kind: str, start: int, end: int, *, preserved: QSAConversationGuard | None = None) -> None:
+        """短期logを従来どおり記録し、長期prefixの書直しを即時通知する。"""
         self.seq += 1
         self.log.append((self.seq, kind, start, end))
+        if self.holder is not None and (holder := self.holder()) is not None:
+            holder.conversation_writes += 1
+        for ref in self.conversation_guards:
+            guard = ref()
+            if guard is not None and guard is not preserved and end > start and start < guard.position:
+                guard.stale_reason = f"saved {kind} prefix overwritten"
 
 
 @dataclass(frozen=True)
@@ -349,6 +382,7 @@ class ResidentQSA:
         idx_len = 4 * g + len(tail_pos)
         holder = None if bufs is None or bufs.holder is None else bufs.holder()
         if holder is not None and holder is not st:
+            holder.retire_conversation()
             hv = holder.data.get(key)
             if isinstance(hv, QSAView):
                 holder.data.update(self.release_entries(hv, layer))
@@ -369,11 +403,17 @@ class ResidentQSA:
         for suffix in ("k", "v", "vs", "vg", "scale"):
             st.data.pop(f"{kv_key}.{suffix}", None)
         st.data.pop(f"idx.{layer}", None)
+        bufs.retire_conversation("resident owner/representation changed")
         bufs.epoch += 1
         bufs.holder = weakref.ref(st)
         view = QSAView(bufs, bufs.epoch, kv_len, idx_len, None if scale is None else float(scale),  # type: ignore[arg-type]
                        k is not None, idx is not None)
         st.data[key] = view
+        st.conversation_writes += 1
+        if st.conversation_marks:
+            from vtrino_engine.backends.torch_device.conversation import bind_pending
+
+            bind_pending(st, layer, bufs)
         self.stats["adopt"] += 1
         return view
 
@@ -675,7 +715,18 @@ class ResidentQSA:
         view = self.view(st, layer, st.cfg)
         if st.frozen or type(length) is not int or not 0 <= length <= view.kv_len:
             raise ValueError("invalid KV truncate length")
+        st.retire_conversation()
+        view.bufs.retire_conversation("resident KV truncated")
         st.data[f"qsa.{layer}"] = QSAView(view.bufs, view.epoch, length, view.idx_len, view.scale, view.has_kv, view.has_idx)
+
+    def discard(self, st: RefState, *, release: bool) -> None:
+        """印の消費とlive holderの解放を区別し、KVの退避は行わない。"""
+        for bufs in self.bufs.values():
+            if bufs.holder is not None and bufs.holder() is st:
+                bufs.retire_conversation("conversation discarded")
+                if release:
+                    bufs.epoch += 1
+                    bufs.holder = None
 
     # --- checkpoint ------------------------------------------------------------------------------------
 

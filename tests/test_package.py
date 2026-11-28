@@ -37,30 +37,47 @@ assert not {'torch', 'mlx', 'vllm'} & sys.modules.keys()
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("target", ["nvidia-32gb-8gb", "apple-32gb"])
+@pytest.mark.parametrize("target", ["nvidia-32gb-12gb", "apple-32gb"])
 def test_real_engine_cli_capacity(target: str) -> None:
-    """実entryとmoduleの両方で262Kの理論検査が動き、runtimeはBLOCKする（既定の投機 block 8 の予備 slot・tap 窓を含む）。"""
+    """実entryとmoduleの両方で262Kの理論検査が動く（段c の boundary 式・実測）。
+
+    nvidia-32gb-12gb は既定（投機 4）の容量 PASS・runtime BLOCK。apple-32gb は既定（全常駐 B8）の容量 BLOCK
+    （理由は Metal 推奨上限の超過。旧式の snapshot ではない）。長さは黙って縮めない。
+    """
     for prefix in ([sys.executable, "-m", "vtrino_engine"], [str(Path(sys.executable).parent / "vtrino")]):
         result = subprocess.run([*prefix, "check", "--target", target, "--json"], capture_output=True, text=True, check=False)
         out = json.loads(result.stdout)
         assert out["settings"]["max_total_tokens"] == 262144 and out["runtime_status"] == "BLOCK"
         if target == "apple-32gb":
-            # 5,500 slot の動的 cache（全部動的・LRU）は Metal の推奨上限（24.96GiB）に収まる（余裕 約 1.46GiB、2026-11-16 の決定）。
-            # 旧（6,300 の全部常駐）は超過して sysctl の値を示した。その BLOCK 経路は test_mlx_pool_residency で別途検査する。
-            assert result.returncode == 0, result.stdout + result.stderr
-            assert out["capacity_status"] == "PASS"
+            assert out["capacity_status"] == "BLOCK" and result.returncode == 1, result.stdout + result.stderr
+            assert "Metal limit is insufficient" in out["capacity_block_reason"]
+            assert "iogpu.wired_limit_mb=" in out["capacity_block_reason"]
         else:
-            assert result.returncode == 0, result.stdout + result.stderr
-            assert out["capacity_status"] == "PASS"
+            assert out["capacity_status"] == "PASS" and result.returncode == 0, result.stdout + result.stderr
+            assert out["capacity_block_reason"] is None
 
 
 def test_nvidia_capacity_with_default_speculation_counts_reserve_with_the_cache() -> None:
-    """既定の投機（block 8）の予備 slot と tap の窓を計上し、予備は cache と同じ置き場（8GB 構成では RAM）で容量 PASS。"""
+    """既定の投機（block 4）の予備 slot と tap の窓を計上し、予備は cache と同じ置き場（12GB 構成では RAM）。
+
+    262K は段c の boundary 式で容量 PASS（実測）。予備・窓の項目は内訳（stdout）に出る。
+    """
+    result = subprocess.run([sys.executable, "-m", "vtrino_engine", "check", "--target", "nvidia-32gb-12gb", "--json"],
+                            capture_output=True, text=True, check=False)
+    out = json.loads(result.stdout)
+    assert out["capacity_status"] == "PASS" and result.returncode == 0
+    assert "verify_reserve" in result.stdout and "drafter_tap_window" in result.stdout
+    assert out["capacity_block_reason"] is None
+
+
+def test_nvidia_8gb_target_is_retired_with_guidance() -> None:
+    """nvidia-32gb-8gb は退役。CLI は理由（12GB への案内）を出して非0で終わる（別名へ黙って写さない）。"""
     result = subprocess.run([sys.executable, "-m", "vtrino_engine", "check", "--target", "nvidia-32gb-8gb", "--json"],
                             capture_output=True, text=True, check=False)
     out = json.loads(result.stdout)
-    assert out["capacity_status"] == "PASS"
-    assert "verify_reserve" in result.stdout and "drafter_tap_window" in result.stdout
+    assert result.returncode == 1
+    assert out["capacity_status"] == "BLOCK"
+    assert "nvidia-32gb-12gb" in out["capacity_block_reason"] and "retired" in out["capacity_block_reason"]
 
 
 def test_serve_without_toy_is_refused_not_faked() -> None:

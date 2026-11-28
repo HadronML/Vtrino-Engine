@@ -111,15 +111,32 @@ def test_manifest_with_drafter_files_but_no_drafter_item_is_blocked(tmp_path: Pa
 
 
 def test_f1_fixture_drafter_is_written_in_the_distribution_format_and_reads_back_exactly(tmp_path: Path) -> None:
-    """F1 の fixture（学習側の式で作った drafter・hidden 32）を配布の drafter の file として書き、読み直して完全一致する。"""
+    """F1 の fixture（学習側の式で作った drafter・hidden 32）を配布の形式（NVFP4 の線形＋BF16）で書き、読み直して形式が一致する（E-H15-3 段 2a）。
+
+    論理値は読み直しの NVFP4 の復元と一致する（格子の値）。線形の値は学習側の論理値そのものではない（量子化の後の値）。
+    """
     from tests.test_dflash2_drafter import _fixture
+    from vtrino_engine.dist.drafter_layout import file_layout, logical_shapes
 
     _meta, shape, weights, _raw = _fixture()
     write_drafter_files(tmp_path, shape, dict(weights.tensors))
     got = load_file(str(tmp_path / "drafter" / "model.safetensors"))
-    assert set(got) == set(weights.tensors)
+    expected = file_layout(logical_shapes(
+        {"hidden": shape.hidden, "layers": shape.layers, "heads": shape.heads, "kv_heads": shape.kv_heads,
+         "head_dim": shape.head_dim, "intermediate": shape.intermediate, "vocab": shape.vocab, "rank": shape.rank,
+         "taps": shape.taps, "group": shape.group, "layer_ids": shape.layer_ids}))
+    assert set(got) == set(expected)
+    from vtrino_engine.dist.io import read_tensors
+
+    headers = read_tensors(tmp_path / "drafter" / "model.safetensors")
+    for name, (dtype, dims) in expected.items():
+        assert headers[name].spec.dtype == dtype, name
+        assert tuple(headers[name].spec.shape) == dims, name
+    # 非線形（norm・conv・selector・codebook）は学習側の値を BF16 に丸めたものと一致する（線形以外は量子化しない）。
     for name, value in weights.tensors.items():
-        assert torch.equal(got[name], value.float()), name
+        if name.endswith(("norm.weight", "base_kernel", "kernel_projection.weight", "hidden_projection.weight", "codebook")):
+            assert torch.equal(got[name].float(), value.to(torch.bfloat16).float()), name
+
 
 
 def test_production_drafter_revision_is_pinned() -> None:

@@ -249,6 +249,8 @@ def _gdn_scan(qf: mx.array, kf: mx.array, vf: mx.array, g: mx.array, beta: mx.ar
 class MLXBackend:
     """Metal 上の MLX 計算。Backend protocol の全操作を実装する（正しさの版）。"""
 
+    conversation_supported = True  # 段c: 長期会話印（boundary は小状態＋長さ、terminal は live 照合）を宣言する
+
     def __init__(self) -> None:
         """Metal GPU で動くことを確かめる（CPU へ黙って落ちない）。差し込み口は空（全て参照の式）。"""
         _metal_or_block()
@@ -283,12 +285,16 @@ class MLXBackend:
         """routed pool の常駐置き場を MLX 上に作る（loader の factory）。RAM の numpy 置き場は作らない（二重持ちを作らない）。"""
         return MLXResidentPool(store, get_expert)
 
-    def make_dynamic_store(self, store: SharedStore, get_expert: Callable[[int, int], Mapping[str, Any]]) -> Any:
-        """動的 cache の置き場を MLX 上に作る（loader の dynamic_factory）。LRU は DynamicResident が持つ（正本）。"""
+    def make_dynamic_store(self, store: SharedStore, get_expert: Callable[[int, int], Mapping[str, Any]],
+                           expert_bytes: int = 0) -> Any:
+        """動的 cache の置き場を MLX 上に作る（loader の dynamic_factory）。LRU は DynamicResident が持つ（正本）。
+
+        expert_bytes は 1 expert の bytes（loader が全 expert の同一寸法を検査して渡す）。読込みの計上に使う（A11）。
+        """
         from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
 
         return MLXDynamicStore(capacity=store.slots, layers=store.layers, experts=store.experts, get_expert=get_expert,
-                               reserve_slots=store.reserve)
+                               reserve_slots=store.reserve, expert_bytes=expert_bytes)
 
     def materialize(self, data: bytes, dtype: str, shape: tuple[int, ...]) -> mx.array:
         """検査済み範囲の生 bytes を元 dtype/shape の MLX 配列にする（byte 数の不一致は拒否）。"""
@@ -526,6 +532,7 @@ class MLXBackend:
         y = _bf(uf * mx.rsqrt(mx.mean(uf * uf, axis=-1, keepdims=True) + cfg.eps) * norm_w * mx.sigmoid(z))
         st.data[f"gdn.{layer}.ctx"] = new_ctx
         st.data[f"gdn.{layer}.S"] = state_s
+        st.conversation_writes += 1
         return self.linear(y.reshape(n, vh * vd), weights, p + "out_proj.weight")
 
     # --- QSA ----------------------------------------------------------------------------
@@ -619,6 +626,7 @@ class MLXBackend:
             "tail": comb_proj[4 * new_groups:],
             "tail_pos": tuple(comb_pos[4 * new_groups:]),
         }
+        st.conversation_writes += 1
         return mx.array(packed)
 
     def _qsa_topk(self, q: mx.array, keys_bf: mx.array, avail: np.ndarray, g_total: int, budget: int,
@@ -713,6 +721,7 @@ class MLXBackend:
         history = list(_as_list(st.data.get(hkey, [cfg.eos] * (cfg.ngram_size - 1))))
         rows, new_history = ngram_row_ids(cfg, tokens, history)
         st.data[hkey] = new_history
+        st.conversation_writes += 1
         ids = np.array(rows, dtype=np.int64).reshape(n * heads)
         table_rows = self.host_rows(weights[p + "table"], ids, "ple table")
         table_global = float(as_np(weights[p + "table.global"]).reshape(-1)[0])
@@ -741,6 +750,7 @@ class MLXBackend:
         conv = _bf(raw)
         out = _bf(_f(gated) + _silu(_f(conv)))
         st.data[f"ple.{layer}.conv"] = _bf(padded[-span:])
+        st.conversation_writes += 1
         return _bf(_f(h) + _f(out))
 
     # --- routing・MoE ---------------------------------------------------------------------
@@ -965,6 +975,7 @@ class MLXBackend:
             key = f"kv.{layer}.{suffix}"
             if key in st.data:
                 st.data[key] = _get(st, key)[:length]
+        st.conversation_writes += 1
 
     # --- sampling ------------------------------------------------------------------------
 
@@ -1009,6 +1020,77 @@ class MLXBackend:
             raise ValueError("state identity is empty")
         return MLXState(cfg, identity)
 
+    def snapshot_conversation(self, state: StateHandle, position: int) -> Any:
+        """会話 boundary（長さ＋小状態のコピー）。KV の全量コピーはしない。"""
+        from vtrino_engine.backends.mlx import conversation as conv
+
+        return conv.capture(check_state(state), position)
+
+    def validate_conversation(self, state: StateHandle, mark: object, position: int) -> None:
+        """LRU の I/O より前に印と live 全層の schema を照合する。"""
+        from vtrino_engine.backends.mlx import conversation as conv
+
+        conv.validate(check_state(state), mark, position)
+
+    def restore_conversation(self, state: StateHandle, mark: Any, position: int) -> None:
+        """live prefix を slice し、上書きされる小状態だけを戻す。"""
+        from vtrino_engine.backends.mlx import conversation as conv
+
+        conv.restore(check_state(state), mark, position)
+
+    def conversation_revision(self, state: StateHandle, position: int) -> tuple[object, ...]:
+        """terminal は live の照合だけ（tensor をコピーしない）。"""
+        from vtrino_engine.backends.mlx import conversation as conv
+
+        st = check_state(state)
+        conv.layout(st, position)
+        return st.conversation_epoch, st.conversation_writes, st.owner, st.cfg, st.identity
+
+    def discard_conversation(self, state: StateHandle, *, release: bool = True) -> None:
+        """長期印を失効する。MLX に共有 holder は無く、release=False も同じ印消費。"""
+        check_state(state).retire_conversation()
+
+    def snapshot_draft_conversation(self, source: object, position: int, layers: tuple[int, ...], hidden: int) -> object:
+        """drafter 境界を、窓だけの独立配列（MLX）へ保存する。"""
+        from vtrino_engine.backends.mlx.draft_source import compact_snapshot_mlx
+
+        return compact_snapshot_mlx(source, position, layers, hidden)
+
+    def validate_draft_conversation(self, source: object, saved: object, position: int, layers: tuple[int, ...], hidden: int) -> None:
+        """tap の schema を state・LRU の変更より前に照合する。"""
+        from vtrino_engine.backends.mlx.draft_source import validate_compact_mlx
+
+        validate_compact_mlx(source, saved, position, layers, hidden)
+
+    def restore_draft_conversation(self, source: object, saved: Any) -> None:
+        """検査済みの compact tap から drafter へ戻す。"""
+        from vtrino_engine.backends.mlx.draft_source import restore_compact_mlx
+
+        restore_compact_mlx(source, saved)
+
+    def draft_conversation_position(self, source: object) -> tuple[int, int, int] | None:
+        """terminal の tap は live の観測数・revision・owner だけ（コピーを作らない）。"""
+        target = getattr(source, "inner", source)
+        observed = getattr(target, "observed", None)
+        revision = getattr(target, "_conversation_revision", None)
+        return (observed, revision, id(target)) if type(observed) is int and type(revision) is int else None
+
+    def snapshot_light(self, state: StateHandle) -> MLXState:
+        """round の巻戻し用の軽い checkpoint（E-H12c の MLX 版）。配列は不変なので dict の浅い写しで足りる（値は複製しない）。
+
+        会話の印（boundary）には触れない。reference の snapshot_light と同じく、印の失効は full の restore だけが行う。
+        """
+        st = check_state(state)
+        return MLXState(st.cfg, st.identity, st.owner, clone_data(st.data), frozen=True)
+
+    def restore_light(self, state: StateHandle, checkpoint: StateHandle) -> None:
+        """snapshot_light を戻す（同じ owner・identity・geometry）。会話の印は消さず、書込み世代だけ進める。"""
+        st, ck = check_state(state), check_state(checkpoint)
+        if st.frozen or not ck.frozen or st.owner is not ck.owner or st.identity != ck.identity or st.cfg != ck.cfg:
+            raise ValueError("checkpoint binding mismatch")
+        st.conversation_writes += 1
+        st.data = clone_data(ck.data)
+
     def snapshot(self, state: StateHandle) -> MLXState:
         """不変 checkpoint（辞書の深いコピー。配列は不変なので共有）。"""
         st = check_state(state)
@@ -1020,6 +1102,7 @@ class MLXBackend:
         if st.frozen or not ck.frozen or st.owner is not ck.owner or st.identity != ck.identity or st.cfg != ck.cfg:
             raise ValueError("checkpoint binding mismatch")
         st.data = clone_data(ck.data)
+        st.retire_conversation()
 
     def state_bytes(self, state: StateHandle) -> int:
         """保持している tensor payload の byte 数。"""
@@ -1099,6 +1182,7 @@ def _append(st: MLXState, key: str, value: mx.array) -> None:
     """末尾へ連結する（新しい配列を作る。旧配列は checkpoint が参照し得るので書き換えない）。"""
     old = st.data.get(key)
     st.data[key] = value if old is None else mx.concatenate([old, value], axis=0)  # type: ignore[list-item]
+    st.conversation_writes += 1
 
 
 def _state_dict(value: object) -> dict[str, Any]:

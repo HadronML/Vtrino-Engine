@@ -12,7 +12,7 @@ H15-2 は production D1・combined digest・drafter再梱包の入口・共通�
 
 ```sh
 uv sync
-uv run vtrino check --target nvidia-32gb-8gb
+uv run vtrino check --target nvidia-32gb-12gb
 uv run vtrino check --target apple-32gb --json
 uv run python -m pytest -q
 uv run ruff check .
@@ -34,15 +34,16 @@ NVMe空きが未指定ならその検査は対象外と明示する。実環境�
 配布のpolicy/budgetと矛盾する指定はBLOCK。最終policyは `.01 / 96 / 2 / 8 / refill`、論理LRUは5,500。
 旧policyの配布は `--allow-legacy-policy` の明示互換経路だけで読み、新既定へ黙って変換しない。
 
-投機は未指定なら配布drafterの既定block（通常8）。`--speculative off` または `1` はoff（検証B1）。
+投機は未指定なら配布drafterの既定block。Engine の既定は暫定の 4（最終は 2026-11-17 の事前登録判定まで仮。receipt に provisional を出す）。`--speculative off` または `1` はoff（検証B1）。
 configの `speculative_block` はCLIで未指定の時だけ使う。新metadataは `default_block` と `supported_blocks` を分離するが、
 B2はschemaだけでruntimeはBLOCK、既存B4/B8の振る舞いを維持する。drafter無しのautoは理由付きBLOCK。
 MLXのauto/dynamicを入口で一律拒否せず、既存の能力検査と同じ実効planによる容量gateへ渡す。黙ったfixed/offへの退避はしない。
 
 起動logと `Engine.routing_receipt.execution` に実効policy・budget・D1のrepo/revision/SHA・block・reserve・長さを記録する。
 予備は `(token_cap + 48) × max(1, B)`、最終B8は1,152 slot、offは144 slot。容量式は理論計画であり、
-FP8 headのBF16全復元・drafter F32・全tap・会話snapshotの実peakと実配置資格はH15-3で確かめる。
-Apple32の既定B8は現式でも容量BLOCK。8GB/262KのCPU-pinned KV実配線は今回の範囲外。
+FP8 headのBF16全復元・drafter（暫定NVFP4、0.509 GiB）・全tap（窓渡しで有界）の実peakと実配置資格はH15-3で確かめる。会話の保存は boundary 1 個分（長さ・小状態のコピー、KV の全量コピーなし）を計上する（段c の式。旧 2 個ぶんの KV 式は廃止）。
+Apple32の既定B8は現式でも容量BLOCK（理由は Metal 推奨上限の超過）。nvidia-32gb-8gb は退役（VRAM 12GB が最低）し、案内付きで BLOCK する。
+nvidia-32gb-12gb の 262K 既定（投機 4・B1/B4/B8）は段c の式で容量 PASS（理論値。実配置の資格は別 gate、runtime は未実装で BLOCK）。長さを黙って縮めない。
 
 配布builderは `materials.drafter` と `drafter` metadataを任意で受け、Engine exact-name/F32 safetensorsと形状configの再梱包済み材料を
 build → verify → loaderへ同じ契約で渡す。未知のvLLM形式を推測変換しない。実artifactの変換完了を意味しない。
@@ -51,7 +52,7 @@ source budget6,300 → output5,500の来歴を保持する（実行のdecodeはD
 
 ## 既定配置（理論計画）
 
-| 項目 | NVIDIA RAM32GB＋VRAM8GB | Apple unified32GB |
+| 項目 | NVIDIA RAM32GB＋VRAM12GB（8GB は退役・BLOCK） | Apple unified32GB |
 |---|---|---|
 | backend | cuda | mlx（明示指定） |
 | routed_all / ngram | nvme / nvme | nvme / nvme |

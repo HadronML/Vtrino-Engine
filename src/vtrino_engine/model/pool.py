@@ -63,6 +63,7 @@ class TwoPhasePool:
     decode: Pool | None = field(default=None, init=False)
     loaded: int = field(default=0, init=False)
     mass: dict[str, np.ndarray] = field(init=False)
+    revision: int = field(default=0, init=False)  # live terminalの外部変更検出用。snapshotには保存/復元しない。
 
     def __post_init__(self) -> None:
         """入力 pool を検査する（層数・K>=10・範囲）。"""
@@ -80,6 +81,7 @@ class TwoPhasePool:
 
     def begin(self, phase: Phase) -> None:
         """forward の開始時に呼ぶ。prefill から decode への切替えで decode pool を決めて差分を読む。"""
+        self.revision += 1
         if phase == "decode" and self.phase == "prefill" and self.decode is None:
             self.decode = self.decide_decode(self.mass["prefill"])
             self._check(self.decode)
@@ -94,6 +96,7 @@ class TwoPhasePool:
         前 turn の phase・decode pool・観測 mass は引き継がない。
         """
         self._check(prefill)
+        self.revision += 1
         count = self.loader(self.current, prefill)
         self.loaded += count
         self.prefill, self.current, self.decide_decode = prefill, prefill, decide_decode
@@ -107,6 +110,7 @@ class TwoPhasePool:
         if self.phase != "prefill" or self.decode is not None:
             raise ValueError("can be replaced only during prefill")
         self._check(pool)
+        self.revision += 1
         count = self.loader(self.current, pool)
         self.loaded += count
         self.current = pool
@@ -123,6 +127,7 @@ class TwoPhasePool:
         arr = np.asarray(mass_rows, np.float64)
         if arr.ndim != 2 or arr.shape[1] != self.experts or not np.isfinite(arr).all():
             raise ValueError("invalid observed mass shape or finiteness")
+        self.revision += 1
         self.mass[self.phase][layer] += arr.sum(axis=0)
 
     def snapshot(self) -> tuple[Phase, Pool, Pool | None, dict[str, np.ndarray], int]:
@@ -132,5 +137,6 @@ class TwoPhasePool:
     def restore(self, snap: tuple[Phase, Pool, Pool | None, dict[str, np.ndarray], int]) -> None:
         """checkpoint の pool 状態へ戻す。"""
         phase, current, decode, mass, loaded = snap
+        self.revision += 1
         self.phase, self.current, self.decode, self.loaded = phase, current, decode, loaded
         self.mass = {k: v.copy() for k, v in mass.items()}

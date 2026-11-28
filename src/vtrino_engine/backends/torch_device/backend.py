@@ -181,6 +181,8 @@ HOST_RESIDENT_SUFFIXES: tuple[str, ...] = ("embed.weight", ".ple.table")
 class TorchDeviceBackend(ReferenceBackend):
     """指定 device 上で `ReferenceBackend` の全操作を実行する。routed MoE は hybrid（経路を記録する）。"""
 
+    conversation_supported = True  # 段b: 長期会話印を QSA 経路（resident/非resident）と GDN graph の対応として宣言する
+
     def __init__(self, device: str = "cpu", *, policy: HybridPolicy | None = None, device_slots: bool | None = None,
                  stage_factory: Any = None, fused_routed: bool | None = None, dense_prec: int = 1,
                  gdn_kernel: str | None = None, hc_kernel: str | None = None, cuda_graphs: bool | None = None,
@@ -488,7 +490,9 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError(f"BLOCK the FLA binding uses eps {kernels.eps}: {cfg.eps}")
         graphs = self._graphs
         if graphs is None or not isinstance(x, Tensor) or len(x) > graphs.max_tokens:
-            return gdn_fla.gdn_forward(self, kernels, x, weights, state, layer, cfg)
+            result = gdn_fla.gdn_forward(self, kernels, x, weights, state, layer, cfg)
+            check_state(state).conversation_writes += 1
+            return result
         return self._gdn_graphed(graphs, kernels, x, weights, state, layer, cfg)
 
     def _gdn_graphed(self, graphs: OpGraphs, kernels: Any, x: Tensor, weights: Mapping[str, TensorHandle], state: StateHandle,
@@ -516,6 +520,7 @@ class TorchDeviceBackend(ReferenceBackend):
             self._gdn_bufs[layer] = bufs
         holder = bufs.holder() if bufs.holder is not None else None
         if holder is not None and holder is not st:
+            holder.retire_conversation()
             for side in (0, 1):
                 for key, buf in ((ctx_key, bufs.ctx[side]), (s_key, bufs.recur[side])):
                     if holder.data.get(key) is buf:
@@ -548,6 +553,7 @@ class TorchDeviceBackend(ReferenceBackend):
         kernels.check()  # binding の検査（graph の再生では FLA の Python 側を通らないため、ここで毎回）
         result: Tensor = graphs.run(("gdn", layer, read), body, (x,))
         bufs.gen[write] += 1
+        st.conversation_writes += 1
         st.data[ctx_key] = dst_ctx
         st.data[s_key] = dst_s
         bufs.holder = weakref.ref(st)
@@ -606,6 +612,65 @@ class TorchDeviceBackend(ReferenceBackend):
             self._qsa.kv_truncate(state, layer, length)
             return
         super().kv_truncate(state, layer, length)
+
+    def snapshot_conversation(self, state: StateHandle, position: int) -> Any:
+        """両QSA経路のboundary。graphのGDNも独立smallへ保存し、fullへはfallbackしない。"""
+        from vtrino_engine.backends.reference import conversation as ref
+        from vtrino_engine.backends.torch_device import conversation as resident
+
+        st = check_state(state)
+        return ref.capture(st, position, self.device) if self._qsa is None else resident.capture(st, position, self._qsa)
+
+    def validate_conversation(self, state: StateHandle, mark: object, position: int) -> None:
+        """residentの通知と共通schemaを、LRU変更前に検査する。"""
+        from vtrino_engine.backends.reference import conversation as ref
+        from vtrino_engine.backends.torch_device import conversation as resident
+
+        st = check_state(state)
+        if self._qsa is None:
+            ref.validate(st, mark, position, self.device)
+        else:
+            resident.validate(st, mark, position, self._qsa)
+
+    def restore_conversation(self, state: StateHandle, mark: Any, position: int) -> None:
+        """長さとsmallだけを戻す。GDNは独立値から既存の面0ロード経路へ渡す。"""
+        from vtrino_engine.backends.reference import conversation as ref
+        from vtrino_engine.backends.torch_device import conversation as resident
+
+        st = check_state(state)
+        if self._qsa is None:
+            ref.restore(st, mark, position, self.device)
+        else:
+            resident.restore(st, mark, position, self._qsa)
+
+    def conversation_revision(self, state: StateHandle, position: int) -> tuple[object, ...]:
+        """terminalはliveのowner/長さ/書込み世代だけ。保存payloadを作らない。"""
+        from vtrino_engine.backends.reference import conversation as ref
+        from vtrino_engine.backends.torch_device import conversation as resident
+
+        st = check_state(state)
+        if self._qsa is None:
+            ref.layout(st, position, self.device)
+            version: tuple[object, ...] = (st.conversation_epoch, st.conversation_writes, st.owner, st.cfg, st.identity)
+        else:
+            version = resident.revision(st, position, self._qsa)
+        graphs = tuple((layer, tuple(b.gen)) for layer, b in self._gdn_bufs.items()
+                       if b.holder is not None and b.holder() is st)
+        return (*version, graphs)
+
+    def discard_conversation(self, state: StateHandle, *, release: bool = True) -> None:
+        """旧holderを明示解放し、別stateへの切替えで全KV/小状態の退避を起こさない。"""
+        st = check_state(state)
+        st.retire_conversation()
+        if self._qsa is not None:
+            self._qsa.discard(st, release=release)
+        if release:
+            for bufs in self._gdn_bufs.values():
+                if bufs.holder is not None and bufs.holder() is st:
+                    bufs.holder = None
+                    bufs.gen[0] += 1
+                    bufs.gen[1] += 1
+            st.data.clear()
 
     def snapshot(self, state: StateHandle) -> RefState:
         """full の snapshot。qsa_resident は常駐 buffer の生きている行だけを参照の形で写す（容量の全体を deepcopy しない）。"""

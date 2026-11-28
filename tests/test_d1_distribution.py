@@ -177,12 +177,45 @@ def test_build_blocks_wrong_decode_export(tmp_path: Path, case: str) -> None:
         build(plan, expected_sha256=digest, output=tmp_path / "out")
 
 
-def test_production_decode_router_revision_is_not_fixed_and_fails_closed() -> None:
-    """decode（PromptRouter-D1）の production revision は未固定。黙って古い値を使わず BLOCK する。"""
+def test_production_decode_router_revision_is_not_fixed_and_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未固定の production 来歴は黙って古い値を使わず BLOCK する（契約の検査）。
+
+    decode_router は現在 revision を固定済み（HEAD の PINS）。未固定の BLOCK は、同じ契約（revision None → BLOCK）を
+    monkeypatch で未固定にして検査する。固定の確認は test_production_decode_router_is_pinned_to_the_d1_revision。
+    """
+    from vtrino_engine import dist
     from vtrino_engine.dist import pinned_identity
 
+    monkeypatch.setitem(dist.PINS, "decode_router", ("HadronML/PromptRouter-D1", None))
     with pytest.raises(BlockError, match="decode_router"):
         pinned_identity("decode_router")
+
+
+def test_production_decode_router_is_pinned_to_the_d1_revision() -> None:
+    """decode（PromptRouter-D1）の production revision は固定済み（hf-prouter/pins.json と同じ値）。"""
+    from vtrino_engine.dist import pinned_identity
+
+    assert pinned_identity("decode_router") == ("HadronML/PromptRouter-D1", "da254c3236bad0f07ce866db59ce283c92c3f9ce")
+
+
+@pytest.mark.parametrize("field,bad", [("repo_id", "HadronML/PromptRouter-D1H"), ("revision", "0" * 40)])
+def test_production_plan_rejects_a_mismatched_decode_router_pin(tmp_path: Path, field: str, bad: str) -> None:
+    """固定D1の正例を実plan validatorで通し、repo/revisionの不一致だけで拒否されることを検査する。"""
+    from vtrino_engine.dist import PINS, _plan, pinned_identity
+    from vtrino_engine.dist.contract import DENSE_FP8_COMPONENTS
+
+    plan, _ = materials(tmp_path / "inputs")
+    doc = read_json(plan)
+    doc["origin"] = "production"
+    doc["dense_fp8_components"] = list(DENSE_FP8_COMPONENTS)
+    for role in PINS:
+        doc["materials"][role]["repo_id"], doc["materials"][role]["revision"] = pinned_identity(role)
+    put_json(plan, doc)
+    _plan(plan, file_pin(plan)["sha256"])
+    doc["materials"]["decode_router"][field] = bad
+    put_json(plan, doc)
+    with pytest.raises(BlockError, match="pinned material revision mismatch: decode_router"):
+        _plan(plan, file_pin(plan)["sha256"])
 
 
 def test_check_reports_the_decode_router_as_d1_not_d1h() -> None:
@@ -194,7 +227,7 @@ def test_check_reports_the_decode_router_as_d1_not_d1h() -> None:
 
     buffer = io.StringIO()
     with redirect_stdout(buffer):
-        run(["--target", "nvidia-32gb-8gb", "--json"])
+        run(["--target", "nvidia-32gb-12gb", "--json", "--vtrino-speculative-block", "0"])
     doc = json.loads(buffer.getvalue())
     names = [item["name"] for item in doc["plan"]["items"]]
     router = [n for n in names if "router" in n]

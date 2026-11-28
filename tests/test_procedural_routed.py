@@ -112,7 +112,16 @@ def _write_procedural(root: Path, g: Geometry) -> str:
 
     (root / "chat_template.jinja").write_bytes(BUNDLED_CHAT_TEMPLATE.read_bytes())
     build_byte_tokenizer(root / "tokenizer.json")
-    manifest = {"schema_version": 1, "files": files, "routed_source": PROCEDURAL_SOURCE}
+    from dataclasses import asdict
+
+    from vtrino_engine.dist.io import file_pin
+    from vtrino_engine.routed.dynamic_types import DynamicPolicy
+
+    files = {p.relative_to(root).as_posix(): file_pin(p) for p in root.rglob("*") if p.is_file()}
+    manifest = {"schema_version": 2, "format": "vtrino.dist.v2", "origin": "toy", "plan_sha256": "a" * 64,
+                "budget": 5500, "routing_policy": asdict(DynamicPolicy()),
+                "dense_fp8_components": list(DENSE_FP8_COMPONENTS), "materials": {},
+                "transformations": [], "precision_changes": {}, "files": files, "routed_source": PROCEDURAL_SOURCE}
     raw = json.dumps(manifest).encode()
     (root / "vtrino-manifest.json").write_bytes(raw)
     return hashlib.sha256(raw).hexdigest()
@@ -266,6 +275,17 @@ def test_engine_from_distribution_blocks_a_procedural_distribution_by_default(tm
     sha = _write_procedural(tmp_path, Geometry.toy())
     with pytest.raises(BlockError, match="synthetic-procedural"):
         Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
+
+
+def test_procedural_opt_in_still_checks_the_payload_pin(tmp_path: Path) -> None:
+    """正規fixtureはopt-inで読めるが、payloadの同サイズ改変も外部pin照合でBLOCKする。"""
+    sha = _write_procedural(tmp_path, Geometry.toy())
+    load_distribution(tmp_path, manifest_sha256=sha, procedural_routed=True)
+    path = tmp_path / "config.json"
+    raw = path.read_bytes()
+    path.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    with pytest.raises(BlockError, match="file SHA/size mismatch: config.json"):
+        load_distribution(tmp_path, manifest_sha256=sha, procedural_routed=True)
 
 
 def test_dense_precision_is_validated_and_defaults_to_tf32() -> None:

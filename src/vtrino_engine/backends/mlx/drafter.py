@@ -98,19 +98,63 @@ MLXWeights = dict[str, mx.array]
 
 
 def mlx_weights(shape: MLXDrafterShape, tensors: Mapping[str, Any]) -> MLXWeights:
-    """名前と形状が 1 対 1 でなければ BLOCK（欠落・余剰・形状違い）。値は FP32 の mx 配列にする。"""
-    expected = shape.tensor_shapes()
-    missing = sorted(set(expected) - set(tensors))
-    extra = sorted(set(tensors) - set(expected))
+    """配布の形式（NVFP4 の線形 36 本＋BF16）を検査し、論理名の mx 配列を作る（E-H15-3 段 2a）。
+
+    名前・形・dtype は `dist.drafter_layout` と 1 対 1（欠落・余剰・形状違い・dtype 違いは BLOCK）。
+    線形は既存の MLX の復元式（backends/mlx/quant.nvfp4_decode）で BF16 にし、計算の dtype は reference と同じ規則にそろえる。
+    """
+    from vtrino_engine.backends.mlx.quant import nvfp4_decode
+    from vtrino_engine.dist.drafter_layout import file_layout, is_linear
+
+    logical = shape.tensor_shapes()
+    expected = file_layout(logical)
+    actual: dict[str, tuple[str, tuple[int, ...]]] = {}
+    for name, value in tensors.items():
+        actual[name] = (_mlx_dtype_name(name, value), tuple(value.shape))
+    missing = sorted(set(expected) - set(actual))
+    extra = sorted(set(actual) - set(expected))
     if missing or extra:
         raise BlockError(f"BLOCK drafter tensor names missing={missing[:3]} extra={extra[:3]}")
-    out: MLXWeights = {}
     for name, want in expected.items():
-        value = mx.array(np.asarray(tensors[name], dtype=np.float32))
-        if tuple(value.shape) != want:
-            raise BlockError(f"BLOCK drafter tensor shape {name}={tuple(value.shape)} expected {want}")
-        out[name] = value
+        if actual[name] != want:
+            raise BlockError(f"BLOCK drafter tensor {name} is {actual[name]}, expected {want}")
+    out: MLXWeights = {}
+    for name in logical:
+        if is_linear(name):
+            base = name.removesuffix(".weight")
+            global_ = mx.array(np.asarray(tensors[base + ".weight_scale_2"], dtype=np.float32)).reshape(())
+            value = nvfp4_decode(mx.array(np.asarray(tensors[base + ".weight"])),
+                                 mx.array(np.asarray(tensors[base + ".weight_scale"])), global_)
+            out[name] = value.astype(mx.float32)
+        else:
+            out[name] = _as_f32(tensors[name])
+        if tuple(out[name].shape) != logical[name]:
+            raise BlockError(f"BLOCK drafter tensor shape {name}={tuple(out[name].shape)} expected {logical[name]}")
     return out
+
+
+def _as_f32(value: Any) -> mx.array:
+    """非線形の値を FP32 の mx 配列にする（BF16 の mx 配列は numpy を経由せず mx の astype で変換する）。"""
+    array = value if isinstance(value, mx.array) else mx.array(np.asarray(value))
+    return array.astype(mx.float32)
+
+
+def _mlx_dtype_name(name: str, value: Any) -> str:
+    """配布の dtype 名（検査用）。F8_E4M3 の scale は uint8 の raw code、BF16 の値は mx/numpy の dtype から判定する。
+
+    mx 配列と numpy 配列の両方を受ける（numpy の uint8 は U8、float32 は F32。BF16 は mx の dtype だけ）。
+    """
+    if name.endswith(".weight_scale"):
+        return "F8_E4M3"
+    dtype = getattr(value, "dtype", None)
+    if dtype == mx.bfloat16:
+        return "BF16"
+    if dtype == mx.float32 or (isinstance(value, np.ndarray) and dtype == np.float32):
+        return "F32"
+    if dtype == mx.uint8 or (isinstance(value, np.ndarray) and dtype == np.uint8):
+        return "U8"
+    return str(dtype)
+
 
 
 @dataclass(frozen=True)

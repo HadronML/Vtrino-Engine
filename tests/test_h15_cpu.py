@@ -27,7 +27,7 @@ def test_final_policy_and_resolved_capacity() -> None:
     plan = ResolvedExecutionPlan.from_settings(settings)
     assert plan.reserve_slots == (48 + 48) * 8
     assert EngineConfig.from_execution_plan(plan).reserve_slots == plan.reserve_slots
-    memory = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-8gb"), execution=plan)
+    memory = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-12gb"), execution=plan)
     assert next(i.bytes for i in memory.items if i.name == "verify_reserve") == plan.reserve_slots * 2764812
     off = ResolvedExecutionPlan.from_settings(VtrinoSettings(speculative_block=0))
     assert off.reserve_slots == 144
@@ -72,7 +72,7 @@ def test_fp8_drafter_head_is_restored_and_draft_matches_independent_reference() 
     from vtrino_engine.backends.reference.ops import e4m3_encode
 
     shape = drafter_shape(hidden=16, vocab=32)
-    weights = DrafterWeights.from_tensors(shape, random_weights(shape))
+    weights = DrafterWeights.from_logical(shape, random_weights(shape))
     gen = torch.Generator().manual_seed(42)
     embed = torch.randn(32, 16, generator=gen).to(torch.bfloat16)
     raw_head = torch.randn(32, 16, generator=gen).to(torch.bfloat16)

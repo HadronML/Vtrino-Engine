@@ -86,32 +86,42 @@ def _toy64_geometry() -> Any:
     return dataclasses.replace(toy_geometry(), hidden=64, intermediate=64)
 
 
-def _toy_root(variant: str = "toy") -> tuple[Path, str]:
+def _toy_root(variant: str = "toy", *, budget: int = 5500) -> tuple[Path, str]:
     """toy 配布を作る（検査用の合成重み。実重みは読まない）。
 
     --root を指定した時は固定パスに 1 回だけ作り、以後の段は再利用する（作成が約 105 秒かかるため）。
     manifest の SHA は配布の外（`<root>.sha256`）へ書く（配布の中へ余分なファイルを置かない）。
     既にある配布を作り直すのは --rebuild-root を明示した時だけ。SHA の無い既存配布は BLOCK（黙って作り直さない）。
     variant="toy64" は hidden・intermediate 64 の toy（融合 kernel の段）。--root の時は `<root>-toy64` に作る。
+    既定と違う budget は `<root>[-toy64]-slots<budget>` に分離し、成功済みの別budgetの配布は上書きしない。
     """
     from tests.test_reference_loader import _write_distribution
+    from vtrino_engine.dist.preflight import preflight
     from vtrino_engine.engine import toy_geometry
+    from vtrino_engine.errors import BlockError
 
     if variant not in ("toy", "toy64"):
         raise SystemExit(f"BLOCK toy variant must be toy|toy64: {variant!r}")
+    if type(budget) is not int or not 480 <= budget <= 24576:
+        raise BlockError("BLOCK toy distribution budget must be an integer in 480..24576")
     geometry = toy_geometry() if variant == "toy" else _toy64_geometry()
     if _TOY_ROOT is None:
         root = Path(tempfile.mkdtemp(prefix="ea-gpu-toy-")).resolve()  # repo の外（作業木を汚さない）
-        _, sha = _write_distribution(root, geometry)
+        _, sha = _write_distribution(root, geometry, budget=budget)
         return root, sha
     root = _TOY_ROOT if variant == "toy" else _TOY_ROOT.parent / (_TOY_ROOT.name + "-toy64")
+    if budget != 5500:
+        root = root.with_name(root.name + f"-slots{budget}")
     sidecar = root.parent / (root.name + ".sha256")
     if sidecar.exists():
-        return root, sidecar.read_text(encoding="utf-8").strip()
+        sha = sidecar.read_text(encoding="utf-8").strip()
+        if preflight(root, manifest_sha256=sha).manifest["budget"] != budget:
+            raise BlockError("BLOCK toy distribution budget does not match the requested stage budget")
+        return root, sha
     if root.exists() and any(root.iterdir()):
         raise RuntimeError(f"BLOCK toy root exists without its SHA sidecar: {root} (rebuild with --rebuild-root)")
     root.mkdir(parents=True, exist_ok=True)
-    _, sha = _write_distribution(root, geometry)
+    _, sha = _write_distribution(root, geometry, budget=budget)
     sidecar.write_text(sha + "\n", encoding="utf-8")
     return root, sha
 
@@ -353,7 +363,7 @@ def stage_slot_compare(device: str) -> None:
     from vtrino_engine.routed.dynamic import DynamicLayer
 
     greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
-    root, sha = _toy_root()
+    root, sha = _toy_root(budget=480)
     layer_s: dict[str, float] = {}
     toks: dict[str, float] = {}
     counts: dict[str, dict[str, Any]] = {}

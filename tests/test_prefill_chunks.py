@@ -214,23 +214,103 @@ def test_chunked_prefill_with_device_routing_matches_the_host_routing(tmp_path: 
     assert host.residency.snapshot() == dev.residency.snapshot()
 
 
-def test_chunked_prefill_on_mlx_matches_the_cpu_reference(tmp_path: Path) -> None:
-    """MLX（Metal）でも区切りの列は CPU 参照と同じで、greedy の token 列が一致する（Metal が無ければ skip）。"""
+def test_chunked_prefill_on_mlx_matches_the_cpu_reference(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Metalの区切り・自然生成を比較し、共通router入力ではroutingとgreedyの余裕まで検査する。
+
+    旧fixtureの既定system/xhigh（312 token）は第3出力がBF16同点付近だった。明示した41 tokenの入力を使う。
+    自然生成の完全一致は残し、同じrouter入力を観測にも渡す比較を追加する（Route自体はコピーしない）。
+    """
     mx = pytest.importorskip("mlx.core")
     if mx.default_device().type != mx.DeviceType.gpu:
         pytest.skip("MLX の既定 device が Metal GPU でない")
+    import numpy as np
+    import torch
+
     from tests.test_reference_loader import _write_distribution
     from vtrino_engine.backends.base import Sampling
     from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.backends.reference.dynamic_block_route import block_route as reference_block
+    from vtrino_engine.backends.reference.dynamic_route import dynamic_route as reference_route
     from vtrino_engine.engine import toy_geometry
+    from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
     sha = _write_distribution(tmp_path, toy_geometry())[1]
     cfg = EngineConfig(p2t_mode="dynamic", p2t_budget_slots=5500, speculative=None, prefill_chunk_tokens=5)
     ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=cfg)
-    mlx_eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=cfg, backend=MLXBackend())
-    msgs = [{"role": "user", "content": "hi"}]
+    tape: list[dict[str, Any]] = []
+
+    def array(value: Any) -> np.ndarray:
+        if isinstance(value, torch.Tensor):
+            return value.detach().float().numpy().copy()
+        return np.array(value.astype(mx.float32)) if isinstance(value, mx.array) else np.asarray(value)
+
+    def install(engine: Engine, mode: str) -> tuple[list[np.ndarray], list[int]]:
+        """実routing関数を包み、自然入力のoracle一致または共通入力の全選択一致を検査する。"""
+        dynamic = engine.dynamic
+        final_rows: list[np.ndarray] = []
+        calls = [0]
+
+        def wrapped(fn: Any, raw: Any, resident: tuple[int, ...], used: tuple[int, ...],
+                    policy: DynamicPolicy, **kwargs: Any) -> Any:
+            assert policy == cfg.dynamic_policy == DynamicPolicy()
+            out = fn(raw, resident, used, policy, **kwargs)
+            raw_array = array(raw)
+            if mode == "record":
+                tape.append({"raw": raw_array, "resident": resident, "used": used, "kwargs": kwargs, "out": out})
+            else:
+                if mode == "common":
+                    event = tape[calls[0]]
+                    assert resident == event["resident"] and used == event["used"] and kwargs == event["kwargs"]
+                    assert np.array_equal(raw_array, event["raw"])
+                    expected = event["out"]
+                else:
+                    oracle = reference_route if "phase" in kwargs else reference_block
+                    expected = oracle(torch.from_numpy(raw_array.copy()), resident, used, policy, **kwargs)
+                assert np.array_equal(array(out.ids), array(expected.ids))
+                for field in ("loads", "kept", "used_out", "added", "forced", "hits", "misses", "refilled"):
+                    assert getattr(out, field) == getattr(expected, field), (mode, calls[0], field)
+                np.testing.assert_allclose(array(out.weights), array(expected.weights), rtol=1e-6, atol=1e-7)
+            calls[0] += 1
+            return out
+
+        route, block = dynamic._route_fn, dynamic._block_route_fn
+        monkeypatch.setattr(dynamic, "_route_fn", lambda *args, **kwargs: wrapped(route, *args, **kwargs))
+        monkeypatch.setattr(dynamic, "_block_route_fn", lambda *args, **kwargs: wrapped(block, *args, **kwargs))
+        linear = engine.backend.linear
+
+        def observed_linear(x: Any, weights: Any, name: str) -> Any:
+            value: Any = linear(x, weights, name)
+            if mode == "common" and name.endswith(".mlp.gate.weight"):
+                # 観測→D1と動的routingの双方が同じ入力を見る。numpy側の判定・読込みは本物を通す。
+                value = mx.array(tape[calls[0]]["raw"]).astype(value.dtype)
+            if name == "lm_head.weight":
+                final_rows.append(array(value)[-1].copy())
+            return value
+
+        monkeypatch.setattr(engine.backend, "linear", observed_linear)
+        return final_rows, calls
+
+    rows, ref_calls = install(ref, "record")
+    msgs = [{"role": "system", "content": "test"}, {"role": "user", "content": "hi"}]
     greedy = Sampling(**GREEDY_KW)
-    a = ref.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="ref")
-    b = mlx_eng.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id="mlx")
-    assert a.p2t.prefill_chunks == b.p2t.prefill_chunks == _grid(0, len(a.prompt_ids), 5)
-    assert a.generated == b.generated
+
+    def generate(engine: Engine, request: str) -> Any:
+        assert engine.config.speculative is None and engine.draft_source is None
+        return engine.generate(msgs, sampling=greedy, max_tokens=3, stop=(), request_id=request, template_kwargs=NO_THINK)
+
+    a = generate(ref, "ref")
+    assert len(a.prompt_ids) == 41 and len(a.p2t.prefill_chunks) > 1
+    for mode in ("natural", "common"):
+        mlx_eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=cfg, backend=MLXBackend())
+        mlx_rows, calls = install(mlx_eng, mode)
+        b = generate(mlx_eng, mode)
+        assert a.generated == b.generated == (55642, 207905, 101555)
+        assert a.p2t.prefill_chunks == b.p2t.prefill_chunks == _grid(0, len(a.prompt_ids), 5)
+        assert calls[0] == ref_calls[0] == (len(a.p2t.prefill_chunks) + 2) * 48
+        if mode == "common":
+            assert len(mlx_rows) == len(rows)
+            for cpu_row, mlx_row in zip(rows[-3:], mlx_rows[-3:], strict=True):
+                top = np.sort(cpu_row)[-2:]
+                gap = float(top[1] - top[0])
+                error = float(np.max(np.abs(cpu_row - mlx_row)))
+                assert gap > 2 * error, (gap, error)  # 順位反転が不可能な余裕を要求（同点の免除ではない）。

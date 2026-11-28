@@ -30,7 +30,7 @@ from vtrino_engine.chat.parse import Delta, StreamParser, ToolCall, stop_cut, st
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, IncrementalDecoder
 from vtrino_engine.config.resolved import ResolvedExecutionPlan
 from vtrino_engine.errors import BlockError
-from vtrino_engine.model.executor import Executor
+from vtrino_engine.model.executor import SPEC_TAP_LAYERS, Executor
 from vtrino_engine.model.pool import TwoPhasePool
 from vtrino_engine.p2t import (
     EFFORTS,
@@ -246,7 +246,8 @@ class _Conversation:
     stop_token: int | None = None
     # 投機の drafter の tap 保持（境界 checkpoint と同じ位置。投機なしの会話は None）。E-F4。
     draft_boundary: Any = None
-    draft_terminal: Any = None
+    draft_terminal: Any = None  # 互換の項目。長期保存では常にNone（terminalのtapもlive）。
+    draft_revision: tuple[int, int, int] | None = None
     messages: list[dict[str, Any]] | None = None
     tools: list[dict[str, Any]] | None = None
     kwargs: dict[str, Any] | None = None
@@ -364,6 +365,8 @@ class Engine:
         self._initial_loaded = 0
         self.store = TurnStore(max_records=config.turn_store_max_records)
         self._conversation: _Conversation | None = None
+        self._active_executor: Executor | None = None
+        self._draft_reused_position: int | None = None
 
     @classmethod
     def toy(cls, *, tokenizer: ChatTokenizer, template: ChatTemplate, config: EngineConfig,
@@ -464,6 +467,36 @@ class Engine:
             hook()
 
     def generate(
+        self, messages: list[dict[str, Any]], *, sampling: Sampling | None, max_tokens: int | None,
+        stop: tuple[str, ...], request_id: str, tools: list[dict[str, Any]] | None = None,
+        template_kwargs: dict[str, Any] | None = None, seed: int | None = None,
+        check: Callable[[], None] | None = None, on_delta: Callable[[Delta], None] | None = None,
+        history_pool: str | None = None,
+    ) -> GenerationResult:
+        """全経路の失敗/cancelでlive会話を失効し、次requestへ壊れた印を渡さない。"""
+        try:
+            return self._generate(messages, sampling=sampling, max_tokens=max_tokens, stop=stop, request_id=request_id,
+                                  tools=tools, template_kwargs=template_kwargs, seed=seed, check=check,
+                                  on_delta=on_delta, history_pool=history_pool)
+        except BaseException:
+            self._discard_conversation()
+            if self._active_executor is not None:
+                self._active_executor.discard_conversation()
+            reset = getattr(self.draft_source, "reset", None)
+            if callable(reset):
+                reset()
+            raise
+        finally:
+            self._active_executor = None
+            self._draft_reused_position = None
+
+    def _discard_conversation(self) -> None:
+        """旧holderをKVの退避なしで手放す（backend固有の解放は段b/cで接続）。"""
+        if self._conversation is not None:
+            self._conversation.executor.discard_conversation()
+            self._conversation = None
+
+    def _generate(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -547,7 +580,8 @@ class Engine:
             # 新しい区間は先頭（flow_cached）から prefill_chunk_tokens ずつ区切り、各区切りを 1 forward（E-H12b、配布の設計）。
             # 方式 c の区間（pool の切替え）の境界でも切る（格子は新しい区間の先頭から）。区切りの routing は従来の 1 forward の規則。
             segments: list[Segment] = []
-            prefill_taps: list[dict[int, Any]] = []  # 投機の drafter 用（prompt 全位置の tap。区間は先頭から連続していること）
+            prefill_taps: list[dict[int, Any]] = []  # 投機の drafter 用。drafter の窓（直近 window 行）だけを保持する（A10）
+            prefill_tap_count = 0  # 投機の drafter 用の全位置の数（観測の総数の検査に使う。区間は先頭から連続していること）
             for start, end, seg_pool in self._prefill_plan(prompt, cache, method, flow, _p2t_effort(kwargs), bounds, flow_cached):
                 if self.dynamic is not None:
                     p1s_input = prompt[-flow.p1s_input_tokens:] if end == len(prompt) else prompt[:end]
@@ -561,24 +595,22 @@ class Engine:
                     forward_flow.end()
                     prefill_chunks.append((lo, hi))
                     if self.config.speculative is not None:
-                        prefill_taps.extend(_tap_rows(prefill_step.taps, hi - lo))
+                        prefill_tap_count += hi - lo
+                        prefill_taps = _tap_window(prefill_taps + _tap_rows(prefill_step.taps, hi - lo),
+                                                   window=_drafter_window(self.draft_source))
                 segments.append(Segment(start, end, seg_pool))
-            boundary = executor.snapshot()
+            boundary = executor.snapshot_conversation()
             if self.config.speculative is not None:
                 if self.draft_source is None:
                     raise BlockError("BLOCK speculative decoding needs a draft source (DraftSource)")
                 # KV を再利用した区間の tap は会話の保持（直近 window 行）から、新しい区間は prefill の tap から渡す。
                 reused = cache.reused_tokens
-                if len(prefill_taps) != len(prompt) - reused:
+                if prefill_tap_count != len(prompt) - reused:
                     raise BlockError("BLOCK speculative decoding needs the prefill taps of every newly forwarded prompt position")
                 if reused > 0:
                     self._restore_draft_for_reuse(cache)
-                else:
-                    reset = getattr(self.draft_source, "reset", None)
-                    if callable(reset):
-                        reset()
-                self.draft_source.observe_inputs(tuple(prefill_taps))
-                draft_boundary = self._draft_snapshot()
+                _observe_prefill(self.draft_source, prefill_taps, prefill_tap_count)
+                draft_boundary = self._draft_snapshot(boundary)
                 finish, stop_token = self._speculative_decode(
                     logits=logits, limit=limit, executor=executor, forward_flow=forward_flow, sampling=sampling,
                     rng=rng, generated=generated, decoder=decoder, parser=parser, acc=acc, stop=stop,
@@ -665,28 +697,19 @@ class Engine:
     # --- 内部 -----------------------------------------------------------------------------------
 
     def _restore_draft_for_reuse(self, cache: CacheReport) -> None:
-        """KV を再利用した会話の drafter の tap を、境界 checkpoint と同じ位置の保持から戻す（E-F4）。
+        """_prepareで先に復元済みのlive tapを確認する。旧会話をprefill後まで保持しない。"""
+        if self._draft_reused_position != cache.reused_tokens:
+            raise BlockError("BLOCK speculative reuse needs the drafter tap state at the reuse position")
 
-        戻す位置は、再利用した区間の末尾（cache の経路 splice は生成の終わり、prompt-prefix は prompt 境界）。
-        保持が無い・位置が違う・drafter が状態を持たない（snapshot を持たない）なら BLOCK（投機なしに落とさない）。
-        """
-        conv = self._conversation
-        if conv is None or conv.draft_boundary is None and conv.draft_terminal is None:
-            raise BlockError("BLOCK speculative decoding of a KV-reused turn needs the drafter tap state saved at the boundary")
-        restore = getattr(self.draft_source, "restore", None)
-        if not callable(restore):
-            raise BlockError("BLOCK the draft source cannot restore its tap state (KV-reused speculative turn)")
-        state = conv.draft_terminal if cache.path == "splice" else conv.draft_boundary
-        if state is None:
-            raise BlockError("BLOCK drafter tap state is missing at the reuse position")
-        restore(state)
-
-    def _draft_snapshot(self) -> Any:
-        """投機の drafter の tap 状態（snapshot を持つ drafter だけ）。投機なし・snapshot が無い drafter は None。"""
-        snapshot = getattr(self.draft_source, "snapshot", None)
-        if self.config.speculative is None or not callable(snapshot):
+    def _draft_snapshot(self, boundary: Any) -> Any:
+        """boundaryだけをcompact保存し、その印と束縛する。terminalはliveで保存しない。"""
+        if self.config.speculative is None:
             return None
-        return snapshot()
+        hook = getattr(self.backend, "snapshot_draft_conversation", None)
+        if not callable(hook):
+            raise BlockError("BLOCK backend cannot save conversation drafter taps")
+        saved = hook(self.draft_source, boundary.position, SPEC_TAP_LAYERS, self.cfg.hidden)
+        return None if saved is None else (boundary, saved)
 
     def _speculative_decode(self, *, logits: Any, limit: int, executor: Executor, forward_flow: _Observed,
                             sampling: Sampling, rng: np.random.Generator, generated: list[int],
@@ -789,20 +812,48 @@ class Engine:
         どちらでもなければ保持を捨てて新しい実行器を作る。
         """
         conv = self._conversation
-        if spliced:
-            assert conv is not None  # _splice が一致を確かめた時だけ真
-            head = len(conv.prefix) + len(conv.generated)
-            conv.executor.restore(conv.terminal)
-            return conv.executor, CacheReport(head, len(prompt) - head, False, "splice")
-        if conv is not None and conv.prefix and len(prompt) > len(conv.prefix) and prompt[: len(conv.prefix)] == conv.prefix:
-            # 再描画した生成ぶんは生成 token と一致しないので、prompt 境界の checkpoint へ戻す（位置も一致させる）。
-            conv.executor.restore(conv.boundary)
-            return conv.executor, CacheReport(len(conv.prefix), len(prompt) - len(conv.prefix), False, "prompt-prefix")
+        reuse = conv is not None and (spliced or (conv.prefix and len(prompt) > len(conv.prefix)
+                                                 and prompt[:len(conv.prefix)] == conv.prefix))
+        if reuse:
+            assert conv is not None
+            mark = conv.terminal if spliced else conv.boundary
+            executor = conv.executor
+            self._active_executor = executor
+            executor.validate_conversation(mark)
+            head = mark.position
+            if spliced and head != len(conv.prefix) + len(conv.generated):
+                raise BlockError("BLOCK conversation terminal position differs from the forwarded splice prefix")
+            saved_tap = None
+            if self.config.speculative is not None:
+                if spliced:
+                    observed = executor._conversation_hook("draft_conversation_position")(self.draft_source)
+                    if observed is None or observed[0] != head or observed != conv.draft_revision:
+                        raise BlockError("BLOCK conversation terminal drafter no longer matches live")
+                else:
+                    if conv.draft_boundary is None or conv.draft_boundary[0] is not mark:
+                        raise BlockError("BLOCK speculative reuse needs the drafter tap state saved at the boundary")
+                    saved_tap = conv.draft_boundary[1]
+                    executor._conversation_hook("validate_draft_conversation")(self.draft_source, saved_tap, head,
+                                                                               SPEC_TAP_LAYERS, self.cfg.hidden)
+            executor.restore_conversation(mark)
+            if saved_tap is not None:
+                executor._conversation_hook("restore_draft_conversation")(self.draft_source, saved_tap)
+            if self.config.speculative is not None:
+                self._draft_reused_position = head
+            # 旧turnの印/tapを新しいprefill/boundaryまで生かさない。Tはliveなのでコピー無し。
+            executor.discard_conversation(release=False)
+            conv.boundary = conv.terminal = conv.draft_boundary = conv.draft_terminal = None
+            self._conversation = None
+            return executor, CacheReport(head, len(prompt) - head, False, "splice" if spliced else "prompt-prefix")
         discarded = conv is not None
-        self._conversation = None
+        self._discard_conversation()
+        reset = getattr(self.draft_source, "reset", None)
+        if callable(reset):
+            reset()
         pool = self._new_pool(prompt, effort)
         executor = Executor(self.backend, self.cfg, self.weights, self.experts, pool, self.kv_scale,
                             identity="conversation", dynamic=self.dynamic)
+        self._active_executor = executor
         return executor, CacheReport(0, len(prompt), discarded)
 
     def _new_pool(self, prompt: tuple[int, ...], effort: str) -> TwoPhasePool:
@@ -985,9 +1036,13 @@ class Engine:
         del request_id, finish
         # 実行器は生成の終わりの状態のまま保持する（splice で再利用）。prompt 境界は boundary で戻せる。
         forwarded = tuple(generated) if stop_token is not None else ()
+        draft_revision = (None if self.config.speculative is None else
+                          executor._conversation_hook("draft_conversation_position")(self.draft_source))
+        if draft_revision is not None and draft_revision[0] != executor.position:
+            raise BlockError("BLOCK conversation terminal drafter observation differs from live position")
         self._conversation = _Conversation(prefix=tuple(prompt), executor=executor, boundary=boundary,
-                                           terminal=executor.snapshot(), generated=forwarded, stop_token=stop_token,
-                                           draft_boundary=draft_boundary, draft_terminal=self._draft_snapshot())
+                                           terminal=executor.snapshot_conversation(terminal=True), generated=forwarded, stop_token=stop_token,
+                                           draft_boundary=draft_boundary, draft_terminal=None, draft_revision=draft_revision)
         if not generated:
             p2t.flow.fail("empty generation")
             return
@@ -1275,6 +1330,42 @@ def _tap_rows(taps: dict[int, Any], count: int) -> list[dict[int, Any]]:
         for j in range(count):
             rows[j][layer] = value[j]
     return rows
+
+
+def _tap_window(rows: list[dict[int, Any]], *, window: int | None) -> list[dict[int, Any]]:
+    """prefill の tap のうち、drafter の文脈に要る直近 window 行だけを残す（A10）。
+
+    drafter（DFlashDraftSource）は直近 window 行しか保持しないため、全 prompt 分の tap を list で持つ必要はない。
+    window が None（窓を持たない draft source）は切らない（従来どおり全量）。観測の総数は呼出し側が別に数える。
+    """
+    if window is None:
+        return rows
+    if type(window) is not int or window < 1:
+        raise BlockError("BLOCK drafter window must be a positive integer")
+    return rows[-window:] if len(rows) > window else rows
+
+
+def _drafter_window(source: Any) -> int | None:
+    """draft source の文脈の窓（直近の行数）。shape を持たない source は None（窓で切らない）。"""
+    shape = getattr(source, "shape", None)
+    window = getattr(shape, "window", None)
+    return window if type(window) is int else None
+
+
+def _observe_prefill(source: Any, taps: list[dict[int, Any]], total: int) -> None:
+    """prefill の tap を draft source へ渡す。total は全位置の数、taps は末尾の窓（A10）。
+
+    窓で切った観測は observe_skipped（観測数だけ進める）と窓内の行の observe_inputs で渡し、観測の総数を保つ。
+    窓を持たない source は taps が全量（len(taps) == total）なので、従来の observe_inputs だけで渡す。
+    """
+    if total < len(taps):
+        raise BlockError("BLOCK prefill taps kept more rows than the observed positions")
+    if total > len(taps):
+        skip = getattr(source, "observe_skipped", None)
+        if not callable(skip):
+            raise BlockError("BLOCK the draft source must observe the full prefill (no window support)")
+        skip(total - len(taps))
+    source.observe_inputs(tuple(taps))
 
 
 def _to_numpy_fp32(value: Any) -> np.ndarray:

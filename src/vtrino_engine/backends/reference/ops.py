@@ -338,6 +338,7 @@ class ReferenceBackend:
         uf = u.float()
         norm_w = self._finite(weights[p + "norm.weight"], "gdn norm").float()
         y = bf(uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + cfg.eps) * norm_w * torch.sigmoid(z))
+        st.conversation_writes += 1
         st.data[f"gdn.{layer}.ctx"] = new_ctx
         st.data[f"gdn.{layer}.S"] = state_s.clone()
         return self.linear(y.reshape(n, vh * vd), weights, p + "out_proj.weight")
@@ -405,6 +406,7 @@ class ReferenceBackend:
                 raise ValueError("selected token count exceeds packed width")
             packed[row, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32, device=self.device)
             packed[row, -1] = len(tokens)
+        st.conversation_writes += 1
         st.data[key] = {
             "groups": torch.stack(groups) if groups else torch.empty(0, idim, dtype=BF, device=self.device),
             "tail": torch.stack(tail) if tail else torch.empty(0, idim, dtype=BF, device=self.device),
@@ -434,6 +436,7 @@ class ReferenceBackend:
         amax = vf.abs().amax(dim=-1, keepdim=True)
         global_ = torch.where(amax > 0, amax / NVFP4_GLOBAL_DIVISOR, torch.ones_like(amax))
         v_data, v_block = nvfp4_encode(vf, global_)
+        st.conversation_writes += 1
         _append(st, key + ".k", k_code)
         _append(st, key + ".v", v_data)
         _append(st, key + ".vs", v_block)
@@ -458,6 +461,7 @@ class ReferenceBackend:
         st = check_state(state)
         if st.frozen or type(length) is not int or not 0 <= length <= _kv_length(st, f"kv.{layer}"):
             raise ValueError("invalid KV truncate length")
+        st.retire_conversation()
         for suffix in ("k", "v", "vs", "vg"):
             key = f"kv.{layer}.{suffix}"
             if key in st.data:
@@ -536,6 +540,7 @@ class ReferenceBackend:
             raw = raw + padded[j * cfg.ngram_size:j * cfg.ngram_size + n] * conv_w[:, j]
         conv = bf(raw)
         out = bf(gated.float() + torch.nn.functional.silu(conv.float()))
+        st.conversation_writes += 1
         st.data[f"ple.{layer}.conv"] = bf(padded[-span:]).clone()
         return bf(h.float() + out.float())
 
@@ -624,6 +629,67 @@ class ReferenceBackend:
             raise ValueError("state identity is empty")
         return RefState(cfg, identity)
 
+    def _conversation_state(self, state: StateHandle) -> RefState:
+        """長期印の対応は派生が宣言する（reference と torch_device の QSA 経路）。未宣言の派生は BLOCK する。"""
+        if type(self) is not ReferenceBackend and not getattr(type(self), "conversation_supported", False):
+            raise BlockError("BLOCK conversation checkpoint is not declared for this backend (not implemented)")
+        return check_state(state)
+
+    def snapshot_conversation(self, state: StateHandle, position: int) -> Any:
+        """会話boundaryの長さと小状態だけを捕捉する（fullへのfallback無し）。"""
+        from vtrino_engine.backends.reference.conversation import capture
+
+        return capture(self._conversation_state(state), position)
+
+    def validate_conversation(self, state: StateHandle, mark: object, position: int) -> None:
+        """LRUのI/Oより前に境界印とlive全層のschemaを照合する。"""
+        from vtrino_engine.backends.reference.conversation import validate
+
+        validate(self._conversation_state(state), mark, position)
+
+    def restore_conversation(self, state: StateHandle, mark: Any, position: int) -> None:
+        """同じlive storeのprefixをsliceし、上書きされる小状態だけを戻す。"""
+        from vtrino_engine.backends.reference.conversation import restore
+
+        restore(self._conversation_state(state), mark, position)
+
+    def conversation_revision(self, state: StateHandle, position: int) -> tuple[object, ...]:
+        """terminalはliveの照合だけ。tensor/pool/LRUのコピーを作らない。"""
+        from vtrino_engine.backends.reference.conversation import layout
+
+        st = self._conversation_state(state)
+        layout(st, position)
+        return st.conversation_epoch, st.conversation_writes, st.owner, st.cfg, st.identity
+
+    def discard_conversation(self, state: StateHandle, *, release: bool = True) -> None:
+        """長期印を失効する。referenceに共有holderは無く、release=Falseも同じ印消費。"""
+        check_state(state).retire_conversation()
+
+    def snapshot_draft_conversation(self, source: object, position: int, layers: tuple[int, ...], hidden: int) -> object:
+        """drafter boundaryをbackend固有のcompact storageへ保存する。"""
+        from vtrino_engine.backends.reference.draft_source import compact_snapshot
+
+        return compact_snapshot(source, position, layers, hidden)
+
+    def validate_draft_conversation(self, source: object, saved: object, position: int, layers: tuple[int, ...], hidden: int) -> None:
+        """tapのschemaをstate/LRUの変更より前に照合する。"""
+        from vtrino_engine.backends.reference.draft_source import validate_compact
+
+        validate_compact(source, saved, position, layers, hidden)
+
+    def restore_draft_conversation(self, source: object, saved: Any) -> None:
+        """検査済みcompact tapから既存drafterへ戻す。"""
+        from vtrino_engine.backends.reference.draft_source import restore_compact
+
+        restore_compact(source, saved)
+
+    def draft_conversation_position(self, source: object) -> tuple[int, int, int] | None:
+        """terminalのtapはliveの観測数・revision・ownerだけ。snapshot/配列コピーを作らない。"""
+        target = getattr(source, "inner", source)
+        observed = getattr(target, "observed", None)
+        revision = getattr(target, "_conversation_revision", None)
+        return (observed, revision, id(target)) if type(observed) is int and type(revision) is int else None
+
     def snapshot(self, state: StateHandle) -> RefState:
         """独立した不変コピー（CPU 参照の小ケース専用。本番は有効長＋小状態だけを保存する）。"""
         st = check_state(state)
@@ -636,6 +702,7 @@ class ReferenceBackend:
             raise ValueError("checkpoint binding mismatch")
         if ck.light is not None:
             raise BlockError("BLOCK a light checkpoint must be restored with restore_light")
+        st.retire_conversation()
         st.data = clone_data(ck.data)
 
     def snapshot_light(self, state: StateHandle) -> RefState:
@@ -657,6 +724,7 @@ class ReferenceBackend:
             raise BlockError("BLOCK restore_light needs a light checkpoint (snapshot_light)")
         if self._light_stale(ck.light):
             raise BlockError("BLOCK the light checkpoint is stale (its resident GDN buffer was overwritten by a later forward)")
+        st.conversation_writes += 1
         st.data = dict(ck.data)
 
     def _light_guards(self, st: RefState) -> tuple[tuple[object, int, int], ...]:
@@ -757,6 +825,7 @@ def ngram_rows(cfg: Geometry, tokens: tuple[int, ...], st: RefState, layer: int,
     key = f"ngram.{layer}.history"
     history: list[int] = list(cast(list[int], st.data.get(key, [cfg.eos] * (cfg.ngram_size - 1))))
     rows, history = ngram_row_ids(cfg, tokens, history)
+    st.conversation_writes += 1
     st.data[key] = history
     heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
     return torch.tensor(rows, dtype=torch.int64, device=device).reshape(len(tokens), heads)

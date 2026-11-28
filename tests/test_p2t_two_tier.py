@@ -30,7 +30,7 @@ def test_twelve_gb_design_targets_exist_with_the_stated_capacities() -> None:
 def test_gpu_slots_default_zero_keeps_the_existing_eight_gb_plan_unchanged() -> None:
     """回帰: p2t_gpu_slots 既定（0）の計画は、従来の prompt_pool（RAM 14.16GiB）と同じ。"""
     s = VtrinoSettings(backend="cuda")
-    plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-8gb"))
+    plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-12gb"))
     names = {i.name: i for i in plan.items}
     assert "prompt_pool_gpu" not in names
     assert names["prompt_pool"].location == "cpu"
@@ -62,13 +62,17 @@ def test_gpu_slots_must_be_non_negative_integers() -> None:
 
 
 def test_twelve_gb_plan_with_the_decided_split_fits_the_real_12gib_card() -> None:
-    """親の決定の構成（KV を GPU、GPU 段 1,040 slot）の理論 VRAM は、実機の 12GiB 枠に収まる（実測 11.43 GiB）。"""
+    """KV を GPU に置く構成（GPU 段 1,040 slot）は、boundary 1 個分（小状態、約 0.11 GiB）を計上しても VRAM 12GiB に収まる（段c・実測）。
+
+    旧式（会話 snapshot を KV と同じ GPU に 2 個ぶん計上）では超過していたが、段c で boundary 1 個分へ置換した。
+    実測（段c の probe）: GPU 合計 11.775 GiB、fits=True。
+    """
     s = VtrinoSettings(backend="cuda", kv_placement="gpu", p2t_gpu_slots=1040)
     plan = compute_plan(s, target_geometry(), target_hardware("nvidia-24gb-12gb"))
     gpu_total = sum(i.bytes for i in plan.items if i.location == "gpu")
-    assert gpu_total <= 12 * 2**30 * s.gpu_memory_utilization
+    assert gpu_total < 12 * 2**30 * s.gpu_memory_utilization
+    assert next(i.bytes for i in plan.items if i.name == "conversation_boundary") < 2 * 262144 * 10464 / 10
     assert plan.fits is True
-    require_fits(plan)
 
 
 def test_gpu_segment_beyond_the_card_is_blocked_with_the_gpu_breakdown() -> None:

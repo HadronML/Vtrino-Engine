@@ -81,6 +81,8 @@ class LoadedModel:
 
 # 常駐の置き場を作る factory（`(置き場の寸法, expert 読み) → 置き場`）。expert 読みは (層, expert) → 9 tensor の dict。
 ResidentFactory = Callable[[SharedStore, Callable[[int, int], dict[str, Tensor]]], Any]
+# 動的 cache の置き場の factory。1 expert の bytes（全 expert 同一寸法を検査した値）を 3 つ目に渡す（A11: MLX の読込み計上）。
+DynamicFactory = Callable[[SharedStore, Callable[[int, int], dict[str, Tensor]], int], Any]
 
 
 def executor_name(name: str) -> str | None:
@@ -267,7 +269,7 @@ def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tens
 def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30,
                       resident_slots: int | None = None,
                       resident_factory: ResidentFactory | None = None, dynamic: bool = False,
-                      dynamic_factory: ResidentFactory | None = None, reserve_slots: int = 0,
+                      dynamic_factory: DynamicFactory | None = None, reserve_slots: int = 0,
                       procedural_routed: bool = False, allow_legacy_policy: bool = False,
                       verified: Any = None) -> LoadedModel:
     """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
@@ -339,8 +341,12 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
 
         if resident_slots is None:  # 上で検査済み
             raise BlockError("BLOCK a dynamic factory requires resident_slots (the cache capacity)")
+        # 1 expert の bytes は全 expert で同じ（既存の SourceDynamicResident と同じ検査）。MLX の置き場の読込み計上に使う（A11）。
+        sizes = {source.record(layer, expert).size for layer in range(cfg.layers) for expert in range(cfg.experts)}
+        if len(sizes) != 1:
+            raise BlockError("BLOCK routed expert bytes differ per expert (do not fit the dynamic cache)")
         store_obj = dynamic_factory(SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k, reserve=reserve_slots),
-                                    get_dynamic_expert)
+                                    get_dynamic_expert, sizes.pop())
         resident = store_obj.resident  # 動的置き場の LRU（DynamicResident）。値は factory の置き場が持つ。
         if not isinstance(resident, DynamicResident):
             raise BlockError("BLOCK dynamic factory must return a store whose resident is a DynamicResident")
@@ -396,7 +402,7 @@ def _load_drafter(root: Path, manifest: dict[str, Any], files: dict[str, Any], c
     shape = _drafter_shape(shape_doc)
     if shape.hidden != cfg.hidden or shape.layers != len(shape.layer_ids):
         raise BlockError(f"BLOCK drafter hidden/layers do not match the distribution (drafter hidden {shape.hidden}, model hidden {cfg.hidden})")
-    tensors = {name: _drafter_float(t, name) for name, t in read_tensors(safe_path(root, "drafter/model.safetensors")).items()}
+    tensors = {name: _drafter_tensor(t, name) for name, t in read_tensors(safe_path(root, "drafter/model.safetensors")).items()}
     try:
         weights = DrafterWeights.from_tensors(shape, tensors)
     except ValueError as exc:
@@ -421,10 +427,13 @@ _DRAFTER_SHAPE_KEYS = ("hidden", "layers", "heads", "kv_heads", "head_dim", "int
                        "rank", "top_k", "group", "taps", "window", "rope_theta", "eps")
 
 
-def _drafter_float(tensor: DistTensor, name: str) -> Tensor:
-    """drafter の重みは F32 だけを受ける（学習側と同じ dtype）。別の dtype は BLOCK。"""
-    if tensor.spec.dtype != "F32":
-        raise BlockError(f"BLOCK drafter tensor must be F32: {name} {tensor.spec.dtype}")
+def _drafter_tensor(tensor: DistTensor, name: str) -> Tensor:
+    """drafter の tensor を配布の dtype（BF16・U8・F8_E4M3 の raw code・F32）として読む。形式の照合は DrafterWeights.from_tensors。
+
+    それ以外の dtype は BLOCK（黙って変換しない）。
+    """
+    if tensor.spec.dtype not in ("BF16", "U8", "F8_E4M3", "F32"):
+        raise BlockError(f"BLOCK drafter tensor dtype is not in the distribution form: {name} {tensor.spec.dtype}")
     return _torch(tensor)
 
 

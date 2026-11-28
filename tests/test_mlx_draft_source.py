@@ -6,12 +6,29 @@ toy の tap（MLX と reference が同じ値を持つ）を観測し、位置を
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pytest
 
 mx = pytest.importorskip("mlx.core")
 _METAL = mx.default_device().type == mx.DeviceType.gpu
 metal_only = pytest.mark.skipif(not _METAL, reason="MLX の既定 device が Metal GPU でない")
+
+
+def _mx(value: object) -> Any:
+    """file_tensors の値（torch）を mx 配列にする。dtype を保つ（BF16 は mx.bfloat16、U8 は mx.uint8、F32 は mx.float32）。
+
+    MLX の検査は mx の dtype で配布名を判定する（mlx/drafter.py の `_mlx_dtype_name`）。numpy 経由で dtype を落とさない。
+    """
+    import torch
+
+    assert isinstance(value, torch.Tensor)
+    if value.dtype == torch.bfloat16:
+        return mx.array(value.float().numpy()).astype(mx.bfloat16)
+    if value.dtype == torch.uint8:
+        return mx.array(value.numpy()).astype(mx.uint8)
+    return mx.array(value.float().numpy()).astype(mx.float32)
 
 
 def _rand_taps(rng: np.random.Generator, shape: object, n: int) -> list[dict[int, np.ndarray]]:
@@ -32,6 +49,7 @@ def test_mlx_draft_source_matches_reference_draft_source_on_the_same_taps() -> N
     from vtrino_engine.backends.mlx.draft_source import MLXDraftSource
     from vtrino_engine.backends.reference.draft_source import DFlashDraftSource
     from vtrino_engine.backends.reference.drafter import DrafterWeights
+    from vtrino_engine.backends.reference.drafter_nvfp4 import file_tensors
 
     shape = drafter_shape(hidden=16, vocab=64)
     named = random_weights(shape)
@@ -40,10 +58,12 @@ def test_mlx_draft_source_matches_reference_draft_source_on_the_same_taps() -> N
     lm_head = (rng.standard_normal((64, 16)) * 0.2).astype(np.float32)
     taps = _rand_taps(rng, shape, 9)
 
-    ref = DFlashDraftSource(weights=DrafterWeights.from_tensors(shape, named), shape=shape,
+    ref = DFlashDraftSource(weights=DrafterWeights.from_tensors(shape, {n: v for n, (_d, v) in file_tensors(named).items()}),
+                            shape=shape,
                             embed=torch.from_numpy(embed).to(torch.bfloat16), lm_head=torch.from_numpy(lm_head).to(torch.bfloat16))
-    mlx_src = MLXDraftSource.from_tensors(shape, {k: v.numpy() for k, v in named.items()},
-                                          embed=embed, lm_head=lm_head)
+    # MLX と reference は同じ配布の形式（NVFP4 の線形＋BF16）から作る（同じ QDQ 格子の値を両方が使う）。
+    packed = {name: _mx(value) for name, (_dtype, value) in file_tensors(named).items()}
+    mlx_src = MLXDraftSource.from_tensors(shape, packed, embed=embed, lm_head=lm_head)
     for src, label in ((ref, "ref"), (mlx_src, "mlx")):
         del label
         src.observe_inputs(tuple({k: _as(src, v[k]) for k in shape.layer_ids} for v in taps))
@@ -69,13 +89,14 @@ def test_mlx_draft_source_snapshot_restore_round_trips_the_window() -> None:
     """KV 再利用（F4）: snapshot → 観測を進める → restore で、草案が snapshot 時点と一致する。"""
     from tests.dflash2_dist_support import drafter_shape, random_weights
     from vtrino_engine.backends.mlx.draft_source import MLXDraftSource
+    from vtrino_engine.backends.reference.drafter_nvfp4 import file_tensors
 
     shape = drafter_shape(hidden=16, vocab=64)
     rng = np.random.default_rng(11)
     embed = (rng.standard_normal((64, 16)) * 0.2).astype(np.float32)
     lm_head = (rng.standard_normal((64, 16)) * 0.2).astype(np.float32)
-    src = MLXDraftSource.from_tensors(shape, {k: v.numpy() for k, v in random_weights(shape).items()},
-                                      embed=embed, lm_head=lm_head)
+    packed = {name: _mx(value) for name, (_dtype, value) in file_tensors(random_weights(shape)).items()}
+    src = MLXDraftSource.from_tensors(shape, packed, embed=embed, lm_head=lm_head)
     first = _rand_taps(rng, shape, 6)
     src.observe_inputs(tuple({k: mx.array(r[k]).astype(mx.bfloat16) for k in shape.layer_ids} for r in first))
     state = src.snapshot()

@@ -93,8 +93,11 @@ def test_dynamic_cache_device_path_matches_reference_on_every_token(tmp_path: Pa
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
 
-    _, sha = _write_distribution(tmp_path, toy_geometry())
-    config = EngineConfig(speculative=None, dynamic_policy=DynamicPolicy(selection=selection))
+    config = EngineConfig(speculative=None, dynamic_policy=DynamicPolicy(selection=selection), allow_legacy_policy=selection == "drop")
+    _, sha = _write_distribution(tmp_path, toy_geometry(), policy=config.dynamic_policy)
+    if selection == "drop":
+        with pytest.raises(BlockError, match="policy/budget"):
+            Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None, allow_legacy_policy=True))
     ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=config)
     dev_backend = TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=1))
     dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=config, backend=dev_backend)

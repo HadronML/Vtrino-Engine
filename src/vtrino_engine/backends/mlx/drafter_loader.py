@@ -47,8 +47,11 @@ def load_mlx_drafter(root: Path, manifest: dict[str, Any], files: dict[str, Any]
         raise BlockError("BLOCK drafter file must hold named tensors")
     tensors: dict[str, mx.array] = {}
     for name, value in loaded.items():
-        if value.dtype != mx.float32:
-            raise BlockError(f"BLOCK drafter tensor must be F32: {name} {value.dtype}")
+        # 配布の形式（reference の loader と同じ規則）: 線形の U8（packed）・F8_E4M3 の scale（raw の uint8）・F32 の global・BF16 の残り。
+        # mx に F8 は無いので、scale は名前（.weight_scale）で uint8 の raw code として受ける。mlx_weights が形と名前を検査する。
+        ok = value.dtype in (mx.float32, mx.bfloat16) or (value.dtype == mx.uint8 and name.endswith(("weight", "weight_scale")))
+        if not ok:
+            raise BlockError(f"BLOCK drafter tensor has an unsupported dtype: {name} {value.dtype}")
         tensors[name] = value
     src = MLXDraftSource.from_tensors(shape, tensors, embed=embed, lm_head=lm_head)
     return checked, src

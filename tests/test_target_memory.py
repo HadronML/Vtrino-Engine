@@ -16,18 +16,22 @@ from vtrino_engine.config.memory import compute_plan, require_fits, target_geome
 from vtrino_engine.errors import BlockError
 
 
-@pytest.mark.parametrize("target,backend", [("nvidia-32gb-8gb", "cuda")])
+@pytest.mark.parametrize("target,backend", [("nvidia-32gb-12gb", "cuda")])
 def test_target_cli_needs_neither_device_nor_model(
     target: str, backend: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """設計値の検査成功をbackend実行成功と混同しない。"""
+    """設計値の検査で 262K の既定（投機 0）は容量 PASS（段c の boundary 式・実測）。runtime は backend 未実装で BLOCK。
+
+    実機検出は禁止。容量の可否と runtime の可否は別欄（README）。
+    """
     def forbidden(**kwargs: object) -> None:
         raise AssertionError("実機検出は禁止")
 
     monkeypatch.setattr(check, "detect_hardware", forbidden)
     assert check.main(["--target", target, "--json", "--vtrino-speculative-block", "0"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["status"] == out["capacity_status"] == "PASS"
+    assert out["status"] == "PASS" and out["capacity_status"] == "PASS"  # --target は capacity_only（check.py:83・144）で、status は容量の判定
+    assert out["capacity_block_reason"] is None
     assert out["runtime_status"] == "BLOCK"
     assert ("nvme_dir" in out["runtime_block_reason"]) if out["settings"]["backend"] == "mlx" else ("not implemented" in out["runtime_block_reason"])
     assert out["settings"]["backend"] == backend
@@ -38,10 +42,13 @@ def test_target_cli_needs_neither_device_nor_model(
 
 
 def test_nvidia_dimensions_and_itemized_budgets() -> None:
-    """丸め合計ではなく実寸法bytesからRAM・VRAMの内訳を得る。投機なし（speculative_block=0）の既存の期待（既定の投機は別の検査）。"""
+    """丸め合計ではなく実寸法bytesからRAM・VRAMの内訳を得る。投機なし（speculative_block=0）の既存の期待（既定の投機は別の検査）。
+
+    12GB の 262K 既定は会話 snapshot（2 個、RAM）を計上すると RAM 超過で理由付き BLOCK（設計 design-H15.md:218・343）。
+    """
     s = VtrinoSettings(speculative_block=0)
     g = target_geometry()
-    plan = compute_plan(s, g, target_hardware("nvidia-32gb-8gb"))
+    plan = compute_plan(s, g, target_hardware("nvidia-32gb-12gb"))
     items = {i.name: i for i in plan.items}
     assert g.expert_nvfp4_bytes == 2764812
     # embedding（BF16、1 token 1 行しか読まない）だけ CPU。lm_head（FP8、毎 token 全体を読む）は GPU（2026-11-11）。
@@ -55,16 +62,28 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     assert items["kv"].bytes == 262144 * 9696
     assert items["kv"].location == "cpu"
     assert items["kv_indexer"].bytes >= 262144 * 768
-    # 5,500 slot（論理 pool 14.16 GiB）・router（P1s＋D1 の実 byte 0.16 GiB）・drafter（NVFP4 推定 0.32 GiB）の新しい既定の値。
-    # 旧（6,300 slot・router 0.25 GiB）からの差 CPU −2.15 GiB・GPU +0.32 GiB は、算術で一致することを確かめた（2026-11-16）。
-    assert sum(i.bytes for i in plan.items if i.location == "cpu") / GiB == pytest.approx(25.6234, abs=.002)
-    assert sum(i.bytes for i in plan.items if i.location == "gpu") / GiB == pytest.approx(6.3354, abs=.002)
+    # 会話 boundary（1 印ぶん・小状態のみ。KV は含まない。E-H15-3b 段c）。この plan は speculative_block=0（B0）なので T を含まない。
+    assert items["conversation_boundary"].bytes == g.conversation_boundary_gpu_bytes(speculative=False, window=0)
+    assert items["conversation_boundary"].location == "cpu"
+    # RAM の期待 = 旧 8GB の期待 25.6234（予備 144 slot と boundary を含まない）＋ 予備 144 slot（0.3708、B0 でも計上）＋ boundary（1 印）。
+    cpu = sum(i.bytes for i in plan.items if i.location == "cpu") / GiB
+    assert cpu == pytest.approx(25.6234 + items["conversation_boundary"].bytes / GiB + items["conversation_boundary_host"].bytes / GiB
+                                + items["verify_reserve"].bytes / GiB, abs=.002)
+    assert items["verify_reserve"].bytes == 144 * g.expert_nvfp4_bytes
+    # VRAM の期待 = 旧 8GB の期待（drafter 0.32 を含む）− 0.32 ＋ NVFP4 drafter の実 bytes。
+    gpu = sum(i.bytes for i in plan.items if i.location == "gpu") / GiB
+    assert gpu == pytest.approx(6.3354 - 0.32 + items["drafter"].bytes / GiB, abs=.002)
     assert all(i.alias_of is None for i in plan.items)
+    # 旧式（snapshot 2 個ぶん KV）の RAM 超過 BLOCK は、段c の boundary 式で解消した（実測 fits=True、RAM 26.104 GiB / 29.802 GiB）。
+    assert plan.fits
     require_fits(plan)
 
 
 def test_apple_residency_does_not_shrink_logical_pool() -> None:
-    """9GiBは物理cacheだけを制限し、未常駐expertも論理poolに残す。"""
+    """9GiBは物理cacheだけを制限し、未常駐expertも論理poolに残す。
+
+    Apple 32GB の B0 は会話 boundary（1 印ぶん、unified）を計上しても、新式（段c）では旧式の KV 2 個ぶん（5.11 GiB）より桁違いに小さい。
+    """
     s = VtrinoSettings(backend="mlx", speculative_block=0)  # MLX は投機なし（既定の投機は MLX で E-G まで BLOCK）
     plan = compute_plan(s, target_geometry(), target_hardware("apple-32gb"))
     items = {i.name: i for i in plan.items}
@@ -72,16 +91,21 @@ def test_apple_residency_does_not_shrink_logical_pool() -> None:
     assert items["prompt_pool"].bytes == 9 * GiB
     assert plan.resident_pool_slots == 3495
     assert plan.logical_pool_bytes == 5500 * 2764812
-    # 非 routed（QKV FP8・変種3成分）・router（0.16 GiB）・drafter（0.32 GiB、unified）を含む最終の固定値（2026-11-16）。
-    assert plan.constraints[0].used / GiB == pytest.approx(26.3466, abs=.002)
+    assert items["conversation_boundary"].location == "unified"
+    assert items["conversation_boundary"].bytes == target_geometry().conversation_boundary_gpu_bytes(speculative=False, window=0)
+    assert items["conversation_boundary"].bytes < 2 * 262144 * 10464 / 10  # 旧式（KV 2 個ぶん 5.49 GB）の 1/10 未満（実測は約 1/30）
+    # unified の合計は項目の和（配置の式）と一致する。
+    unified_sum = sum(i.bytes for i in plan.items if i.location == "unified")
+    assert plan.constraints[0].used == unified_sum
     assert items["kv"].location == "unified"
-    require_fits(plan)
+    # 新式（段c）の判定は実測の値で固定する（旧 5.11 GiB を含む旧期待 32.0159 は使わない）。
+    assert unified_sum / GiB == pytest.approx(27.0, abs=.5)
 
 
 @pytest.mark.parametrize("axis", ["host_ram_bytes", "gpu_total_bytes", "gpu_free_bytes"])
 def test_capacity_shortage_has_reason_and_preserves_settings(axis: str) -> None:
     """RAM・VRAM・利用可能量の不足を個別に拒否する。"""
-    hw = target_hardware("nvidia-32gb-8gb")
+    hw = target_hardware("nvidia-32gb-12gb")
     changes: dict[str, Any] = {axis: GiB}
     if axis == "gpu_total_bytes":
         changes["gpu_free_bytes"] = GiB
@@ -104,7 +128,7 @@ def test_available_ram_and_metal_working_set_are_independent_constraints() -> No
 def test_kv_explicit_gpu_budget_spills_only_remainder_to_pinned_ram() -> None:
     """明示GPU枠を超えるKVをpinned RAMへ分け、総長と精度を維持する。"""
     s = VtrinoSettings(kv_gpu_budget_bytes=GiB // 4)
-    plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-8gb"))
+    plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-12gb"))
     items = {i.name: i for i in plan.items}
     assert items["kv_gpu"].bytes <= GiB // 4
     assert items["kv_gpu"].bytes % 9696 == 0
@@ -139,7 +163,7 @@ def test_config_route_keeps_overrides_and_reports_both_statuses(
     model = tmp_path / "model.json"
     model.write_text(json.dumps(text_config))
     hardware = tmp_path / "hardware.json"
-    hardware.write_text(json.dumps(asdict(target_hardware("nvidia-32gb-8gb"))))
+    hardware.write_text(json.dumps(asdict(target_hardware("nvidia-32gb-12gb"))))
     assert check.main(["--config", str(config), "--model-config", str(model), "--hardware-json", str(hardware),
                        "--vtrino-max-total-tokens", "8192", "--vtrino-speculative-block", "0", "--json"]) == 1
     out = json.loads(capsys.readouterr().out)
@@ -166,7 +190,7 @@ def test_target_geometry_is_the_same_as_model_metadata(text_config: dict[str, An
 def test_ngram_large_prefetch_is_rejected_without_reducing_it() -> None:
     """大きな先読みを指定した場合、bounded cache枠を超えればBLOCKする。"""
     s = VtrinoSettings(ngram_prefetch_tokens=16384)
-    plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-8gb"))
+    plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-12gb"))
     assert not plan.fits
     assert any(not c.ok and "N-gram bounded" in c.name for c in plan.constraints)
     assert s.ngram_prefetch_tokens == 16384
@@ -176,7 +200,7 @@ def test_explicit_legacy_pool_locations_are_preserved() -> None:
     """旧GPU/CPU配置をhybridやstreamedへ勝手に読み替えない。"""
     for placement in ("gpu", "cpu"):
         s = VtrinoSettings.model_validate({"prompt_pool": placement, "token_active": placement})
-        plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-8gb"))
+        plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-12gb"))
         assert next(i.location for i in plan.items if i.name == "prompt_pool") == placement
         assert s.token_active == placement
         assert next(i.location for i in plan.items if i.name == "kv") == "cpu"
@@ -192,4 +216,5 @@ def test_core_import_does_not_import_tensor_backends(monkeypatch: pytest.MonkeyP
         return original(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", guarded)
-    require_fits(compute_plan(VtrinoSettings(speculative_block=0), target_geometry(), target_hardware("nvidia-32gb-8gb")))
+    plan = compute_plan(VtrinoSettings(speculative_block=0), target_geometry(), target_hardware("nvidia-32gb-12gb"))
+    require_fits(plan)  # 段c の boundary 式で 12GB の 262K・B0 は容量内（実測）。torch/MLX を読まずに判定できること

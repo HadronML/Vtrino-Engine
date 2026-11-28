@@ -72,7 +72,7 @@ def _drafter_parts() -> tuple[DrafterShape, DrafterWeights, torch.Tensor, torch.
     for name in list(named):
         if name.endswith("base_kernel"):
             named[name][:, 0] = 1.0
-    weights = DrafterWeights.from_tensors(shape, named)
+    weights = DrafterWeights.from_logical(shape, named)
     return shape, weights, model.weights["embed.weight"], model.weights["lm_head.weight"]
 
 

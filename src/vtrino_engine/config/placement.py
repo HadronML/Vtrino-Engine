@@ -1,0 +1,97 @@
+"""配置の既定（CUDA の 2 段 cache の GPU 段の slot 数）。純粋な式で決め、margin は仮値を明示する。
+
+式（E-H15-3 段 2、設計 design-H15-3.md §2.2）:
+    gpu_slots_default = clamp(floor((V − margin − G_fixed) / E), 0, cap)
+  V: VRAM 総量（target は 12 GiB）。margin: allocator と作業領域の余裕（仮値 1 GiB。3060 で実測して決める）。
+  G_fixed: GPU 段の slot を除く GPU 常駐（planner の GPU 項目の合計）。E: 1 expert の NVFP4 bytes。
+  cap: 物理 slot の上限（C + R(B)）。
+
+明示の gpu_slots は式より常に優先する（黙って縮めず、黙って広げない）。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from vtrino_engine.config import VtrinoSettings
+from vtrino_engine.config.hardware import GiB, HardwareInfo
+from vtrino_engine.config.memory import Geometry, compute_plan
+from vtrino_engine.config.resolved import ResolvedExecutionPlan
+from vtrino_engine.errors import BlockError
+
+DEFAULT_MARGIN_BYTES = GiB  # 仮値（判断 7）。3060 の実測までの暫定。receipt・docs に仮値であることを残す。
+MARGIN_NOTE = "provisional: 1 GiB is a design placeholder; measure on RTX 3060 before fixing"
+
+
+def default_gpu_slots(*, vram_bytes: int, fixed_gpu_bytes: int, expert_bytes: int, cap: int,
+                      margin_bytes: int = DEFAULT_MARGIN_BYTES) -> int:
+    """式の既定値。負の余裕は 0（全部 RAM 段）、上限は cap。寸法が不正なら BLOCK（推測で補わない）。"""
+    for name, value in (("vram_bytes", vram_bytes), ("fixed_gpu_bytes", fixed_gpu_bytes), ("margin_bytes", margin_bytes)):
+        if type(value) is not int or value < 0:
+            raise BlockError(f"BLOCK placement {name} must be an integer ≥ 0")
+    if type(expert_bytes) is not int or expert_bytes <= 0:
+        raise BlockError("BLOCK placement expert_bytes must be a positive integer")
+    if type(cap) is not int or cap < 0:
+        raise BlockError("BLOCK placement cap must be an integer ≥ 0")
+    free = vram_bytes - margin_bytes - fixed_gpu_bytes
+    if free <= 0:
+        return 0
+    return min(cap, free // expert_bytes)
+
+
+@dataclass(frozen=True)
+class Placement:
+    """起動時の配置の表示と接続の値。serve・Engine・receipt が同じ値を読む。
+
+    gpu_slots は TorchDeviceBackend へ明示的に渡す値（None の既定に任せない）。
+    """
+
+    gpu_slots: int
+    gpu_slots_source: Literal["formula", "explicit", "none"]
+    formula_gpu_slots: int
+    margin_bytes: int
+    margin_provisional: bool
+    cap: int
+    fixed_gpu_bytes: int
+    expert_bytes: int
+    vram_bytes: int
+
+    def document(self) -> dict[str, object]:
+        """receipt・起動 log 用の表示（仮値を仮値と書く）。"""
+        return {
+            "gpu_slots": self.gpu_slots,
+            "source": self.gpu_slots_source,
+            "formula": self.formula_gpu_slots,
+            "cap": self.cap,
+            "vram_bytes": self.vram_bytes,
+            "fixed_gpu_bytes": self.fixed_gpu_bytes,
+            "expert_bytes": self.expert_bytes,
+            "margin": {"bytes": self.margin_bytes, "provisional": self.margin_provisional, "note": MARGIN_NOTE},
+        }
+
+
+def resolve_placement(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,
+                      execution: ResolvedExecutionPlan, backend: str) -> Placement:
+    """設定と hardware から配置を決める（CUDA の 2 段 cache の GPU 段の既定を式で決める）。
+
+    明示の p2t_gpu_slots（>0）は式より優先する。0 は「式で決める」ではなく、従来の既定（planner の全 slot RAM 扱い）。
+    よって 12GB の既定は、p2t_gpu_slots を明示しない時だけ式の値になる。
+    """
+    plan = compute_plan(settings, geometry, hw, execution=execution)
+    gpu_fixed = sum(i.bytes for i in plan.items if i.declared == "gpu" and i.name not in ("prompt_pool_gpu", "expert_cache"))
+    cap = execution.reserve_slots + 5500
+    expert = geometry.expert_nvfp4_bytes
+    formula = default_gpu_slots(vram_bytes=hw.gpu_total_bytes, fixed_gpu_bytes=gpu_fixed, expert_bytes=expert, cap=cap)
+    explicit = "p2t_gpu_slots" in settings.model_fields_set and settings.p2t_gpu_slots > 0
+    value: int
+    source: Literal["formula", "explicit", "none"]
+    if explicit:
+        value, source = settings.p2t_gpu_slots, "explicit"
+    elif backend == "cuda":
+        value, source = formula, "formula"
+    else:
+        value, source = 0, "none"
+    return Placement(gpu_slots=value, gpu_slots_source=source, formula_gpu_slots=formula, margin_bytes=DEFAULT_MARGIN_BYTES,
+                     margin_provisional=True, cap=cap, fixed_gpu_bytes=gpu_fixed, expert_bytes=expert,
+                     vram_bytes=hw.gpu_total_bytes)

@@ -27,7 +27,7 @@ def test_config_plan_capacity_engine_receipt(tmp_path: Path) -> None:
     plan = cfg.execution_plan
     assert plan is not None and plan.speculative_block == 8 and plan.reserve_slots == 1152
     assert plan.prefill_chunk_tokens == 48
-    capacity = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-8gb"), execution=plan)
+    capacity = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-12gb"), execution=plan)
     assert next(i.bytes for i in capacity.items if i.name == "verify_reserve") == 1152 * 2764812
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=cfg)
     assert eng.execution_plan == plan

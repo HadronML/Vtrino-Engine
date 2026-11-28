@@ -45,6 +45,7 @@ class MLXDraftSource:
     lm_head: mx.array
     observed: int = 0
     _tail: deque[dict[int, mx.array]] = field(init=False)
+    _conversation_revision: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
         """直近 window 行だけを保持する（文脈は window-1 行で足りる）。"""
@@ -72,11 +73,20 @@ class MLXDraftSource:
                 norm[k] = value.reshape(self.shape.hidden).astype(mx.bfloat16)
             self._tail.append(norm)
             self.observed += 1
+            self._conversation_revision += 1
+
+    def observe_skipped(self, count: int) -> None:
+        """窓より前の入力を、行を保持せずに観測数だけ進める（reference の DFlashDraftSource と同じ規則。A10）。"""
+        if type(count) is not int or count < 0:
+            raise BlockError("BLOCK skipped drafter observations must be a non-negative integer")
+        self.observed += count
+        self._conversation_revision += 1
 
     def reset(self) -> None:
         """観測を空にする（新しい会話・KV を再利用しない request の最初）。"""
         self.observed = 0
         self._tail.clear()
+        self._conversation_revision += 1
 
     def snapshot(self) -> MLXDraftTapState:
         """今の保持状態を返す（境界 checkpoint に保存する）。mx 配列は不変なので共有してよい。"""
@@ -91,6 +101,7 @@ class MLXDraftSource:
             raise BlockError("BLOCK drafter tap set must match the configured tap layers")
         self.observed = state.observed
         self._tail = deque(state.tail, maxlen=self.shape.window)
+        self._conversation_revision += 1
 
     def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
         """anchor（絶対位置 position）の後ろに続く block-1 個の草案。文脈は [lo, position) の tap（上流と同じ窓）。"""
@@ -108,4 +119,70 @@ class MLXDraftSource:
         return out.draft_tokens
 
 
-__all__ = ["MLXDraftSource", "MLXDraftTapState"]
+@dataclass(frozen=True)
+class MLXCompactDraftTapState:
+    """boundary 用の層ごとの独立した窓（MLX 版）。各行や prefill 全体への参照を持たない（reference の CompactDraftTapState と同じ規則）。"""
+
+    observed: int
+    layers: dict[int, mx.array]
+    window: int
+
+
+def _tap_shape(source: object) -> Any:
+    """source の drafter 形状（MLXDraftSource または wrapper の inner.shape）。"""
+    inner = getattr(source, "inner", source)
+    return getattr(inner, "shape", None)
+
+
+def compact_snapshot_mlx(source: object, position: int, layers: tuple[int, ...], hidden: int) -> MLXCompactDraftTapState | None:
+    """既存 snapshot の観測契約を検査し、窓だけを独立配列へ詰める（mx.positive＋eval で親の配列から切り離す）。"""
+    target = getattr(source, "inner", source)
+    snapshot = getattr(target, "snapshot", None)
+    if not callable(snapshot):
+        return None
+    saved = snapshot()
+    window = getattr(_tap_shape(source), "window", 0)
+    if (not isinstance(saved, MLXDraftTapState) or saved.observed != position or type(window) is not int or window < 1
+            or len(saved.tail) != min(position, window)):
+        raise BlockError("BLOCK conversation drafter tap observed/window schema")
+    if any(set(row) != set(layers) for row in saved.tail):
+        raise BlockError("BLOCK conversation drafter tap layer set")
+    for row in saved.tail:
+        for v in row.values():
+            if v.dtype != mx.bfloat16 or v.size != hidden:
+                raise BlockError("BLOCK conversation drafter tap dtype/shape")
+    layers_out: dict[int, mx.array] = {}
+    for layer in layers:
+        if saved.tail:
+            stacked = mx.stack([row[layer].reshape(hidden) for row in saved.tail], axis=0)
+        else:
+            stacked = mx.zeros((0, hidden), dtype=mx.bfloat16)
+        copied = mx.positive(stacked)  # 親の配列と独立な材料（boundary が親の storage を抱えない）
+        mx.eval(copied)
+        layers_out[layer] = copied
+    return MLXCompactDraftTapState(position, layers_out, window)
+
+
+def validate_compact_mlx(source: object, saved: object, position: int, layers: tuple[int, ...], hidden: int) -> MLXCompactDraftTapState:
+    """復元前に窓・位置・層・dtype を検査する（source をまだ変更しない）。"""
+    window = getattr(_tap_shape(source), "window", None)
+    if (not isinstance(saved, MLXCompactDraftTapState) or saved.observed != position
+            or saved.window != window or set(saved.layers) != set(layers)):
+        raise BlockError("BLOCK conversation drafter compact tap binding/window")
+    for t in saved.layers.values():
+        if t.dtype != mx.bfloat16 or tuple(t.shape) != (min(position, saved.window), hidden):
+            raise BlockError("BLOCK conversation drafter compact tap shape/dtype")
+    if not callable(getattr(getattr(source, "inner", source), "restore", None)):
+        raise BlockError("BLOCK the draft source cannot restore its tap state")
+    return saved
+
+
+def restore_compact_mlx(source: object, saved: MLXCompactDraftTapState) -> None:
+    """既存 restore の行形式へ渡す。保存配列を live へ貸さず、窓を独立に戻す。"""
+    target: Any = getattr(source, "inner", source)
+    rows = tuple({layer: t[i] for layer, t in saved.layers.items()} for i in range(min(saved.observed, saved.window)))
+    target.restore(MLXDraftTapState(saved.observed, rows))
+
+
+__all__ = ["MLXCompactDraftTapState", "MLXDraftSource", "MLXDraftTapState", "compact_snapshot_mlx",
+           "restore_compact_mlx", "validate_compact_mlx"]

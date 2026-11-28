@@ -27,8 +27,8 @@ _BOOL_OPTIONS = frozenset({"pool_resident_all", "allow_legacy_policy"})
 def _parser() -> argparse.ArgumentParser:
     """未指定CLI値はNoneとし、ファイルの明示値を保持する。"""
     p = argparse.ArgumentParser(prog="vtrino check", description="Vtrino-only engine config and theoretical capacity check (CPU-only)")
-    p.add_argument("--target", choices=["nvidia-32gb-8gb", "apple-32gb", "apple-36gb"],
-                   help="Design target. No model config or hardware detection. Exit code is the theoretical capacity verdict")
+    p.add_argument("--target", choices=["nvidia-32gb-12gb", "nvidia-32gb-8gb", "apple-32gb", "apple-36gb"],
+                   help="Design target (nvidia-32gb-8gb is retired and reports BLOCK with guidance). No model config or hardware detection. Exit code is the theoretical capacity verdict")
     p.add_argument("--config", type=Path, default=None, help="config file (JSON/YAML)")
     p.add_argument("--model-config", type=Path, default=None, help="existing model config path")
     p.add_argument("--hardware-json", type=Path, default=None, help="inject capacity; no hardware detection")

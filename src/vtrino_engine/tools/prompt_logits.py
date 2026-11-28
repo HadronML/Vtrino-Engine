@@ -95,10 +95,15 @@ def main(argv: list[str] | None = None) -> int:
         backend: Any = None
         if a.backend == "torch":
             from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+            from vtrino_engine.config import load_settings
+            from vtrino_engine.serve import _torch_placement
 
             if a.device is None:
                 raise BlockError("BLOCK backend=torch needs --device")
-            backend = TorchDeviceBackend(a.device)
+            # 配置の GPU 段は serve と同じ規則で明示する（TorchDeviceBackend の既定 None に任せない。取りこぼしの検査 E-H15-3 段 2）。
+            settings = load_settings(None, {"backend": "torch", "device": a.device})
+            placement = _torch_placement(root=a.root, settings=settings, device=a.device)
+            backend = TorchDeviceBackend(a.device, gpu_slots=None if placement is None else placement.gpu_slots)
         elif a.device is not None:
             raise BlockError("BLOCK --device is only for backend=torch")
         requests = json.loads(a.requests.read_text(encoding="utf-8"))

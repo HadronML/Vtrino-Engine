@@ -58,7 +58,7 @@ def test_turn_restores_exact_lru_checkpoint(byte_tokenizer: ChatTokenizer, monke
     conv = eng._conversation
     assert conv is not None
     snap = conv.terminal if path == "splice" else conv.boundary
-    assert snap.dynamic is not None
+    assert (snap.dynamic is None) == (path == "splice")  # terminalはliveの印だけでLRUコピーを持たない
     restored: list[Any] = []
     original = eng.residency.restore
 
@@ -68,13 +68,14 @@ def test_turn_restores_exact_lru_checkpoint(byte_tokenizer: ChatTokenizer, monke
         restored.append(value)
 
     monkeypatch.setattr(eng.residency, "restore", restore)
-    # checkpoint 後に触った並びも、復元の正本にはしない。
-    eng.residency.touch(eng.residency.order()[:3])
+    # boundaryは外部touch後も正本の並びを戻す。terminalはliveそのものなので外部touchは別テストでBLOCK。
+    if path == "prompt-prefix":
+        eng.residency.touch(eng.residency.order()[:3])
     msgs += [{"role": "assistant", "content": first.content if path == "splice" else "changed"},
              {"role": "user", "content": "next"}]
     before = eng.residency.loads
     out = generate(eng, msgs, "c2")
-    assert out.cache.path == path and len(restored) == 1
+    assert out.cache.path == path and len(restored) == (0 if path == "splice" else 1)
     assert out.p2t.dynamic is not None
     assert out.p2t.dynamic["loaded_experts"] == eng.residency.loads - before
     assert out.p2t.p1s_source == ("segment" if path == "splice" else "full")
@@ -85,10 +86,11 @@ def test_executor_restore_blocks_on_lru_mismatch(byte_tokenizer: ChatTokenizer, 
     generate(eng, [{"role": "user", "content": "q"}], "bad")
     conv = eng._conversation
     assert conv is not None
+    snap = conv.executor.snapshot()  # 既存full APIのLRU readback回帰は維持（会話印と混同しない）
     eng.residency.touch(eng.residency.order()[:1])
     monkeypatch.setattr(eng.residency, "restore", lambda _snap: None)
     with pytest.raises(BlockError, match="dynamic.*snapshot"):
-        conv.executor.restore(conv.boundary)
+        conv.executor.restore(snap)
 
 
 @pytest.mark.parametrize("method", ["a", "b", "c"])
