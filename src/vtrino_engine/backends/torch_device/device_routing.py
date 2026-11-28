@@ -236,21 +236,23 @@ class DeviceLRU:
         """host の常駐の並び（先頭が古い）・常駐の印・slot の対応表（常駐と予備）を device へ写す（host → device）。"""
         if resident.layers != self.layers or resident.experts != self.experts:
             raise BlockError("BLOCK device LRU geometry does not match the dynamic cache")
-        order = resident.order()
+        order = resident.order_slots()
         res = np.zeros(self.keys, dtype=bool)
         stamp = np.zeros(self.keys + 1, dtype=np.int64)
         slot = np.full(self.keys + 1, -1, dtype=np.int64)
-        for i, (layer, expert) in enumerate(order):
-            k = layer * self.experts + expert
-            res[k] = True
-            stamp[k] = i
-            slot[k] = resident.slot_of((layer, expert))
+        flat, slots = order
+        if flat.size and (int(flat.min()) < 0 or int(flat.max()) >= self.keys):
+            raise BlockError("BLOCK resident key out of the device LRU range")
+        # E-H17: 常駐（約 5,500）を Python の key ごとの slot_of で写していたのを、配列でまとめて写す（値は同じ）。
+        res[flat] = True
+        stamp[flat] = np.arange(flat.size, dtype=np.int64)
+        slot[flat] = slots
         for (layer, expert), s in resident.reserved_items():
             slot[layer * self.experts + expert] = s
         self.resident.copy_(torch.from_numpy(res.reshape(self.layers, self.experts)))
         self.stamp.copy_(torch.from_numpy(stamp))
         self.slot.copy_(torch.from_numpy(slot))
-        self.tail.fill_(len(order) - 1)
+        self.tail.fill_(int(flat.size) - 1)
         self.touches.zero_()
 
     def order(self) -> tuple[list[Key], int]:

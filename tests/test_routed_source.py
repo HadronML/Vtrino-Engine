@@ -131,3 +131,71 @@ def test_offsets_json_round_trip_is_stable() -> None:
     """表は JSON から読める（dist が書く形と同じ key）。"""
     doc = _table([4] * TENSORS)
     assert json.loads(json.dumps(doc))["offset_origin"] == "file-start"
+
+
+def test_read_into_fills_the_buffer_with_the_same_bytes_as_read(tmp_path: Path) -> None:
+    """E-H17: read_into は read と同じ byte 列を呼出側の buffer へ直接読む（bytes→bytearray の二重 copy をしない）。"""
+    import numpy as np
+
+    sizes = [5, 7, 3, 2, 4, 1, 6, 8, 9]
+    _write_files(tmp_path, sizes)
+    source = ExpertSource(tmp_path, parse_offsets(_table(sizes), layers=LAYERS, experts=EXPERTS, tensors_per_expert=TENSORS))
+    for layer in range(LAYERS):
+        for expert in range(EXPERTS):
+            out = np.full(source.record(layer, expert).size, 0xAA, dtype=np.uint8)
+            source.read_into(layer, expert, out)
+            assert out.tobytes() == source.read(layer, expert)
+
+
+def test_read_into_rejects_wrong_buffer_and_short_file(tmp_path: Path) -> None:
+    """buffer の大きさ・dtype・連続性が違う、file が短い場合は BLOCK（黙って一部だけ読まない）。"""
+    import numpy as np
+
+    sizes = [4] * TENSORS
+    _write_files(tmp_path, sizes)
+    source = ExpertSource(tmp_path, parse_offsets(_table(sizes), layers=LAYERS, experts=EXPERTS, tensors_per_expert=TENSORS))
+    size = source.record(0, 0).size
+    for bad in (np.empty(size - 1, np.uint8), np.empty(size, np.int16), np.empty(2 * size, np.uint8)[::2]):
+        with pytest.raises(BlockError):
+            source.read_into(0, 0, bad)
+    (tmp_path / "routed" / "layer-001.safetensors").write_bytes(b"\x00" * 10)
+    short = ExpertSource(tmp_path, parse_offsets(_table(sizes), layers=LAYERS, experts=EXPERTS, tensors_per_expert=TENSORS))
+    with pytest.raises(BlockError):
+        short.read_into(1, 0, np.empty(size, np.uint8))
+
+
+def test_reads_open_each_file_once_and_reject_a_symlinked_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """E-H17: file は最初の読みで 1 回だけ検査して開き、以後は同じ fd を pread で使う（読みごとの path 検査・open をしない）。
+
+    symlink の file は最初の open で BLOCK（従来の safe_path と同じ拒否）。
+    """
+    import os
+
+    import numpy as np
+
+    sizes = [4] * TENSORS
+    _write_files(tmp_path, sizes)
+    source = ExpertSource(tmp_path, parse_offsets(_table(sizes), layers=LAYERS, experts=EXPERTS, tensors_per_expert=TENSORS))
+    opened: list[str] = []
+    real_open = os.open
+
+    def counting(path: object, flags: int, *args: object) -> int:
+        opened.append(str(path))
+        return real_open(path, flags, *args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(os, "open", counting)
+    for _ in range(3):
+        for expert in range(EXPERTS):
+            source.read(0, expert)
+            source.read_into(0, expert, np.empty(source.record(0, expert).size, np.uint8))
+    assert len(opened) == 1
+    monkeypatch.undo()
+    target = tmp_path / "routed" / "layer-001.safetensors"
+    real = tmp_path / "real-001.bin"
+    target.rename(real)
+    target.symlink_to(real)
+    fresh = ExpertSource(tmp_path, parse_offsets(_table(sizes), layers=LAYERS, experts=EXPERTS, tensors_per_expert=TENSORS))
+    with pytest.raises(BlockError):
+        fresh.read(1, 0)
+    source.close()
+    fresh.close()

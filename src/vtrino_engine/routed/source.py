@@ -7,9 +7,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
+import stat
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import numpy as np
 
 from vtrino_engine.dist.io import safe_path
 from vtrino_engine.errors import BlockError
@@ -84,12 +90,20 @@ def parse_offsets(doc: dict[str, Any], *, layers: int, experts: int, tensors_per
 
 
 class ExpertSource:
-    """配布 dir の routed file から expert の連続範囲を読む（短読み・範囲外は BLOCK）。"""
+    """配布 dir の routed file から expert の連続範囲を読む（短読み・範囲外は BLOCK）。
+
+    E-H17: file は最初の読みで 1 回だけ検査（`safe_path`：公開相対 path・親を含む symlink の拒否、O_NOFOLLOW、通常 file）して開き、
+    以後は同じ fd を `os.pread`/`os.preadv` で使う（位置指定の読みなので thread 間で共有してよい）。読みごとの path 検査・open・seek を
+    しない（実機の decode は 1 token で約 67 expert を読み、従来は 1 読みごとに path 検査と open をしていた）。
+    開いた後に path が差し替わっても、読むのは検査した inode（従来の「読みの都度の検査」より差替えに強い）。
+    """
 
     def __init__(self, root: Path, table: dict[tuple[int, int], ExpertRecord]) -> None:
-        """表と配布 dir を受け取る。file は読み込まず、読む時に開く。"""
+        """表と配布 dir を受け取る。file は読み込まず、最初に読む時に開く。"""
         self._root = root
         self._table = table
+        self._fds: dict[str, int] = {}
+        self._lock = threading.Lock()
 
     def record(self, layer: int, expert: int) -> ExpertRecord:
         """(層, expert) の範囲を返す。範囲外は BLOCK。"""
@@ -98,16 +112,70 @@ class ExpertSource:
             raise BlockError(f"BLOCK expert out of range: layer={layer} expert={expert}")
         return record
 
-    def read(self, layer: int, expert: int) -> bytes:
-        """(層, expert) の連続 byte 列を1回の読みで返す。file が短い・読めない場合は BLOCK。"""
+    def _fd(self, name: str) -> int:
+        """file の読み取り専用 fd（最初の 1 回だけ検査して開く）。"""
+        fd = self._fds.get(name)
+        if fd is not None:
+            return fd
+        with self._lock:
+            fd = self._fds.get(name)
+            if fd is not None:
+                return fd
+            path = safe_path(self._root, name)
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+            except OSError as exc:
+                raise BlockError(f"BLOCK cannot read routed file: {name}: {exc}") from exc
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise BlockError(f"BLOCK routed file is not a regular file: {name}")
+            self._fds[name] = fd
+            return fd
+
+    def read_into(self, layer: int, expert: int, out: np.ndarray) -> None:
+        """(層, expert) の連続 byte 列を、呼出側の uint8 の連続 1 次元 buffer（大きさ = record.size）へ直接読む。
+
+        buffer の形が違う・file が短い・読めない場合は BLOCK（一部だけ読んだ buffer を返さない）。
+        """
         record = self.record(layer, expert)
-        path = safe_path(self._root, record.file)
+        if out.dtype != np.uint8 or out.ndim != 1 or out.shape[0] != record.size or not out.flags.c_contiguous or not out.flags.writeable:
+            raise BlockError(f"BLOCK read_into buffer must be a writable contiguous uint8[{record.size}]")
+        fd = self._fd(record.file)
+        view = memoryview(out).cast("B")
+        done = 0
         try:
-            with path.open("rb") as handle:
-                handle.seek(record.offset)
-                raw = handle.read(record.size)
+            while done < record.size:
+                got = os.preadv(fd, [view[done:]], record.offset + done)
+                if got <= 0:
+                    break
+                done += got
         except OSError as exc:
             raise BlockError(f"BLOCK cannot read routed file: {record.file}: {exc}") from exc
-        if len(raw) != record.size:
+        if done != record.size:
             raise BlockError(f"BLOCK routed file is too short (table range {record.offset}+{record.size} is not satisfied): {record.file}")
-        return raw
+
+    def read(self, layer: int, expert: int) -> bytes:
+        """(層, expert) の連続 byte 列を返す（`read_into` と同じ fd・同じ検査）。file が短い・読めない場合は BLOCK。"""
+        record = self.record(layer, expert)
+        out = np.empty(record.size, dtype=np.uint8)
+        self.read_into(layer, expert, out)
+        return out.tobytes()
+
+    def close(self) -> None:
+        """開いた fd を閉じる（以後の読みは再び検査して開く）。"""
+        with self._lock:
+            fds, self._fds = self._fds, {}
+        for fd in fds.values():
+            os.close(fd)
+
+    def __del__(self) -> None:
+        """回収時に fd を閉じる（interpreter の終了時などで閉じられなくても例外は投げない）。"""
+        with contextlib.suppress(Exception):
+            self.close()
+
+
+def read_expert_array(source: ExpertSource, layer: int, expert: int) -> np.ndarray:
+    """expert の bytes を新しい書込み可能な uint8 配列に 1 回で読む（`read_into`。bytes→bytearray の二重 copy をしない）。"""
+    out = np.empty(source.record(layer, expert).size, dtype=np.uint8)
+    source.read_into(layer, expert, out)
+    return out

@@ -37,7 +37,7 @@ from vtrino_engine.routed.dynamic import DynamicResident, SourceDynamicResident
 from vtrino_engine.routed.procedural import PROCEDURAL_SOURCE, ProceduralExpertSource
 from vtrino_engine.routed.resident import ResidentPool
 from vtrino_engine.routed.shared_slot import SharedStore
-from vtrino_engine.routed.source import ExpertRecord, ExpertSource, parse_offsets
+from vtrino_engine.routed.source import ExpertRecord, ExpertSource, parse_offsets, read_expert_array
 
 DRAFTER_BLOCKS: tuple[int, ...] = DRAFTER_BLOCKS_SHARED  # drafter が対応する block（dist.drafter_manifest の正本）
 
@@ -197,12 +197,12 @@ class RoutedExperts(Mapping[int, dict[str, Tensor]]):
             raw = self._resident.raw(self._layer, expert)
             if raw is None:
                 self._resident.misses += 1
-                raw = np.frombuffer(bytearray(self._source.read(self._layer, expert)), dtype=np.uint8)
+                raw = read_expert_array(self._source, self._layer, expert)
             return _split_expert(self._layer, expert, record, raw)
         hit = self._cache.get((self._layer, expert))
         if hit is not None:
             return hit
-        value = _split_expert(self._layer, expert, record, np.frombuffer(bytearray(self._source.read(self._layer, expert)), dtype=np.uint8))
+        value = _split_expert(self._layer, expert, record, read_expert_array(self._source, self._layer, expert))
         self._cache.reads += 1
         self._cache.put((self._layer, expert), record.size, value)
         return value
@@ -337,7 +337,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
         # 動的 cache の置き場は factory（MLX）が持つ。RAM の SourceDynamicResident と RoutedExperts は作らない（二重持ちを作らない）。
         def get_dynamic_expert(layer: int, expert: int) -> dict[str, Tensor]:
             record = source.record(layer, expert)
-            return _split_expert(layer, expert, record, np.frombuffer(bytearray(source.read(layer, expert)), dtype=np.uint8))
+            return _split_expert(layer, expert, record, read_expert_array(source, layer, expert))
 
         if resident_slots is None:  # 上で検査済み
             raise BlockError("BLOCK a dynamic factory requires resident_slots (the cache capacity)")
@@ -355,7 +355,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
         # 常駐の置き場は factory（MLX）が持つ。numpy の ResidentPool・expert の LRU は作らない（二重持ちを作らない）。
         def get_expert(layer: int, expert: int) -> dict[str, Tensor]:
             record = source.record(layer, expert)
-            return _split_expert(layer, expert, record, np.frombuffer(bytearray(source.read(layer, expert)), dtype=np.uint8))
+            return _split_expert(layer, expert, record, read_expert_array(source, layer, expert))
 
         if resident_slots is None:  # 上で検査済み（factory には寸法が要る）
             raise BlockError("BLOCK a resident factory requires resident_slots (the pool budget)")

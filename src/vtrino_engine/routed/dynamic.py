@@ -190,6 +190,15 @@ class DynamicResident:
         self._fresh()
         return list(self._lru.keys())
 
+    def order_slots(self) -> tuple[np.ndarray, np.ndarray]:
+        """LRU の並びの (層×expert の通し番号 int64[n], 物理 slot int64[n])（device の写しを配列でまとめて作るため）。"""
+        self._fresh()
+        n = len(self._lru)
+        experts = self.experts
+        flat = np.fromiter((layer * experts + expert for layer, expert in self._lru), dtype=np.int64, count=n)
+        slots = np.fromiter(self._lru.values(), dtype=np.int64, count=n)
+        return flat, slots
+
     def reserved_items(self) -> list[tuple[Key, int]]:
         """検証 block の予備の (key, 物理 slot) の列（予備を置いた順）。device の slot 表の写しに使う。"""
         return list(self._reserve.items())
@@ -480,5 +489,10 @@ class SourceDynamicResident(DynamicResident):
                          reserve_slots=store.reserve)
 
     def _read(self, layer: int, expert: int) -> np.ndarray:
-        """expert の連続 bytes を1回だけ読み、raw 計算と tensor view の両方に使う。"""
-        return np.frombuffer(bytearray(self.source.read(layer, expert)), dtype=np.uint8)
+        """expert の連続 bytes を1回だけ読み、raw 計算と tensor view の両方に使う。
+
+        E-H17: 確保した uint8 の配列へ直接読む（従来は file の bytes を作ってから bytearray へ写す 2 回の確保と copy）。値は同じ。
+        """
+        out = np.empty(self.expert_bytes, dtype=np.uint8)
+        self.source.read_into(layer, expert, out)
+        return out

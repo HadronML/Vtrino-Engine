@@ -150,6 +150,13 @@ class ProceduralExpertSource(ExpertSource):
             raise BlockError(f"BLOCK procedural expert size {len(raw)} does not match the offset table {record.size}")
         return raw
 
+    def read_into(self, layer: int, expert: int, out: np.ndarray) -> None:
+        """生成 bytes を呼出側の buffer へ写す（file は読まない。buffer の検査は `ExpertSource.read_into` と同じ）。"""
+        record = self.record(layer, expert)
+        if out.dtype != np.uint8 or out.ndim != 1 or out.shape[0] != record.size or not out.flags.c_contiguous or not out.flags.writeable:
+            raise BlockError(f"BLOCK read_into buffer must be a writable contiguous uint8[{record.size}]")
+        out[:] = np.frombuffer(self.read(layer, expert), dtype=np.uint8)
+
 
 _MEMO: dict[tuple[int, int, int, int], bytes] = {}
 _STATS: dict[str, float] = {"generation_seconds": 0.0, "generated": 0, "memo_hits": 0, "memo_bytes": 0}
