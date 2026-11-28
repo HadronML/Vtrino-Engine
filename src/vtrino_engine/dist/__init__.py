@@ -61,6 +61,9 @@ PINS: dict[str, tuple[str, str | None]] = {
     "router": ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION),
     # decode の PromptRouter-D1 export。hf-prouter/pins.json と同じ固定revision。
     "decode_router": ("HadronML/PromptRouter-D1", "da254c3236bad0f07ce866db59ce283c92c3f9ce"),
+    # E-H15-4 判断 8: K 校正と配布の assets は元 plan（s4a/dist-plan.json）と同じ Recovery repo の同じ revision。
+    "calibration": ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION),
+    "assets": ("HadronML/Vtrino-V1-Flash-Recovery", FINAL_RECOVERY_REVISION),
 }
 FORMAT = "vtrino.dist.v2"
 

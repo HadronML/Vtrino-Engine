@@ -98,6 +98,11 @@ def target_hardware(target: str) -> HardwareInfo:
     if target == "nvidia-32gb-12gb":
         return HardwareInfo(12 * 2**30, 12 * 2**30, 32_000_000_000, 0, False,
                             "design target NVIDIA RAM 32GB / VRAM 12GiB (RTX 3060 12288 MiB measured; no hardware detected)", nvme_capacity_known=False)
+    if target == "nvidia-12gb-5070":
+        # E-H15-4 判断 2（2026-11-28）: 5070 を許す。VRAM は実カードの小さい方（12,227MiB = 11.94GiB）。RAM は 3060 と同じ設計値（未確定）。
+        return HardwareInfo(12227 * 2**20, 12227 * 2**20, 32_000_000_000, 0, False,
+                            "design target NVIDIA RAM 32GB / VRAM 12,227MiB (RTX 5070 nominal; no hardware detected; RAM not measured)",
+                            nvme_capacity_known=False)
     if target == "apple-32gb":
         # M6 32GiB の実機の値（2026-11-12 担当者の mx.device_info: memory_size 34,359,738,368・recommended 26,800,603,136、
         # wired_limit_mb 0）。搭載量は GiB で数える（旧値 32e9 bytes は保守的すぎ、実機と合わない）。

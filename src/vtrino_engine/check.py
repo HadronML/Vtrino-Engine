@@ -27,7 +27,7 @@ _BOOL_OPTIONS = frozenset({"pool_resident_all", "allow_legacy_policy"})
 def _parser() -> argparse.ArgumentParser:
     """未指定CLI値はNoneとし、ファイルの明示値を保持する。"""
     p = argparse.ArgumentParser(prog="vtrino check", description="Vtrino-only engine config and theoretical capacity check (CPU-only)")
-    p.add_argument("--target", choices=["nvidia-32gb-12gb", "nvidia-32gb-8gb", "apple-32gb", "apple-36gb"],
+    p.add_argument("--target", choices=["nvidia-32gb-12gb", "nvidia-12gb-5070", "nvidia-32gb-8gb", "apple-32gb", "apple-36gb"],
                    help="Design target (nvidia-32gb-8gb is retired and reports BLOCK with guidance). No model config or hardware detection. Exit code is the theoretical capacity verdict")
     p.add_argument("--config", type=Path, default=None, help="config file (JSON/YAML)")
     p.add_argument("--model-config", type=Path, default=None, help="existing model config path")
@@ -106,8 +106,17 @@ def run(argv: list[str] | None = None) -> int:
         settings = load_settings(args.config, overrides)
         result["settings"] = settings.model_dump()
         result["warnings"] = list(settings_warnings(settings))
+        # runtime 判定は serve の実経路で行う（E-H15-4 段 3）。serve は --backend に cuda を持たず（cli.py:48）、
+        # NVIDIA の実行は backend=torch・device=cuda:N（serve.py:_torch_placement）。cuda は専用 executor の名前で、
+        # 実行に使わない。よって cuda の既定は torch・cuda:0 として判定し、その経路を結果に明記する。
+        runtime_settings = settings
+        if settings.backend == "cuda":
+            runtime_settings = settings.model_copy(update={"backend": "torch", "device": "cuda:0"})
+            result["runtime_path"] = "serve backend=torch device=cuda:0 (the NVIDIA serve path; the dedicated backend=cuda executor is not used)"
+        else:
+            result["runtime_path"] = f"serve backend={settings.backend}"
         try:
-            require_supported(settings)
+            require_supported(runtime_settings)
         except BlockError as exc:
             result["runtime_block_reason"] = str(exc)
         else:

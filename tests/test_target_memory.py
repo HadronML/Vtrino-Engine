@@ -60,19 +60,23 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     assert items["expert_cache"].location == "gpu"
     assert items["expert_cache"].bytes == GiB // 4
     assert items["kv"].bytes == 262144 * 9696
-    assert items["kv"].location == "cpu"
+    # E-H15-4 判断 1: KV は GPU（既定）。実行器が device に置くので、CPU へ計上しない。
+    assert items["kv"].location == "gpu"
     assert items["kv_indexer"].bytes >= 262144 * 768
     # 会話 boundary（1 印ぶん・小状態のみ。KV は含まない。E-H15-3b 段c）。この plan は speculative_block=0（B0）なので T を含まない。
     assert items["conversation_boundary"].bytes == g.conversation_boundary_gpu_bytes(speculative=False, window=0)
-    assert items["conversation_boundary"].location == "cpu"
-    # RAM の期待 = 旧 8GB の期待 25.6234（予備 144 slot と boundary を含まない）＋ 予備 144 slot（0.3708、B0 でも計上）＋ boundary（1 印）。
+    # E-H15-4 判断 1: 既定は KV と同じ GPU（boundary の小状態も GPU 側）。
+    assert items["conversation_boundary"].location == "gpu"
+    # RAM の期待 = 旧 8GB の期待 25.6234 − KV の RAM 計上（既定の ram_pinned で CPU に入っていた分）は無い。
+    # E-H15-4 判断 1 で KV は GPU。RAM は予備 144 slot（0.3708）＋ boundary の host 部（0.0023）＋ 他の CPU 項目。
     cpu = sum(i.bytes for i in plan.items if i.location == "cpu") / GiB
-    assert cpu == pytest.approx(25.6234 + items["conversation_boundary"].bytes / GiB + items["conversation_boundary_host"].bytes / GiB
-                                + items["verify_reserve"].bytes / GiB, abs=.002)
+    assert cpu == pytest.approx(23.629301, abs=.002)
     assert items["verify_reserve"].bytes == 144 * g.expert_nvfp4_bytes
-    # VRAM の期待 = 旧 8GB の期待（drafter 0.32 を含む）− 0.32 ＋ NVFP4 drafter の実 bytes。
+    # VRAM の期待（E-H15-4 判断 1: KV と boundary は GPU）= 実寸法の GPU 項目の和。
+    # 内訳: 旧 8GB の非 KV 項目（drafter 0.32 を除く）＋ KV 2.3672 ＋ boundary 0.1077 ＋ NVFP4 drafter の実 bytes。
     gpu = sum(i.bytes for i in plan.items if i.location == "gpu") / GiB
-    assert gpu == pytest.approx(6.3354 - 0.32 + items["drafter"].bytes / GiB, abs=.002)
+    assert gpu == pytest.approx(8.999420, abs=.002)
+    assert items["kv"].location == "gpu" and items["conversation_boundary"].location == "gpu"
     assert all(i.alias_of is None for i in plan.items)
     # 旧式（snapshot 2 個ぶん KV）の RAM 超過 BLOCK は、段c の boundary 式で解消した（実測 fits=True、RAM 26.104 GiB / 29.802 GiB）。
     assert plan.fits
@@ -125,15 +129,10 @@ def test_available_ram_and_metal_working_set_are_independent_constraints() -> No
         assert any(not c.ok and ("available" in c.name or "Metal" in c.name) for c in plan.constraints)
 
 
-def test_kv_explicit_gpu_budget_spills_only_remainder_to_pinned_ram() -> None:
-    """明示GPU枠を超えるKVをpinned RAMへ分け、総長と精度を維持する。"""
-    s = VtrinoSettings(kv_gpu_budget_bytes=GiB // 4)
-    plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-12gb"))
-    items = {i.name: i for i in plan.items}
-    assert items["kv_gpu"].bytes <= GiB // 4
-    assert items["kv_gpu"].bytes % 9696 == 0
-    assert items["kv_gpu"].bytes + items["kv"].bytes == 262144 * 9696
-    assert s.max_total_tokens == 262144
+def test_kv_explicit_gpu_budget_is_blocked_under_the_gpu_default() -> None:
+    """E-H15-4 判断 1: kv_gpu_budget_bytes は ram_pinned の枠の機能。既定の gpu では効かないので、黙って無視せず BLOCK する。"""
+    with pytest.raises(ValueError, match="kv_gpu_budget_bytes"):
+        VtrinoSettings(kv_gpu_budget_bytes=GiB // 4)
 
 
 def test_overlarge_resident_cache_blocks_instead_of_clamping() -> None:
@@ -203,7 +202,7 @@ def test_explicit_legacy_pool_locations_are_preserved() -> None:
         plan = compute_plan(s, target_geometry(), target_hardware("nvidia-32gb-12gb"))
         assert next(i.location for i in plan.items if i.name == "prompt_pool") == placement
         assert s.token_active == placement
-        assert next(i.location for i in plan.items if i.name == "kv") == "cpu"
+        assert next(i.location for i in plan.items if i.name == "kv") == "gpu"
 
 
 def test_core_import_does_not_import_tensor_backends(monkeypatch: pytest.MonkeyPatch) -> None:

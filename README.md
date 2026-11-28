@@ -114,3 +114,12 @@ VTRINO_P2T_HF_ROOT=/path/to/hf-prouter uv run python -m pytest -q tests/test_p2t
 
 実F全量の変換・全payload同値・実モデル実行・性能は未確認。重みの配布先予定は `HadronML/Vtrino-V1-Flash`。
 コードはApache-2.0。Qwen由来のモデル重みの条件は別。流用はMIT/Apache-2.0のみで、出典は `THIRD_PARTY_NOTICES`。
+
+## 12GB 級の閾値と host RAM（E-H15-4、設計値。実機は未測定）
+
+- VRAM の閾値: 最低 12,227 MiB（11.94 GiB）。target `nvidia-12gb-5070`（`config/hardware.py`）がこの値で、RTX 3060 の 12,288 MiB（12.00 GiB）の target `nvidia-32gb-12gb` と同じ計画式（`config/placement.py`）を使う。`nvidia-32gb-8gb` は退役（案内付き BLOCK）。
+  未満を機械的に BLOCK する検査は本段では追加していない（閾値は設計上の値）。
+- 実機の判定: gpu_slots は当日の `mem_get_info` の total で式を回す（`serve` の実経路）。margin（仮値 1 GiB）は当日の VRAM peak の実測で決める。
+- host RAM の閾値: 設計 target の RAM は 32,000,000,000 B（32 GB、約 29.80 GiB）。計画の CPU 合計は 23.63 GiB（約 25.37 GB、`kv_placement=gpu`・12GB 既定の計算値）で、設計上は 32 GB に収まる。
+- Vast の host の RAM は 47〜63 GB で、32 GB 構成を正確には再現できない。よって判定は host の RAM の大きさではなく、**Engine の RSS（プロセスの peak）が 32,000,000,000 B 以下に収まるか**で行う（実測・当日）。
+- 5070 の RAM（32 GB）は設計値で、未確定（`hardware.py` の注記）。

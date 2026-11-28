@@ -111,15 +111,15 @@ def test_default_block_document_marks_the_provisional_default() -> None:
 
 
 def test_full_conversation_snapshot_counts_one_boundary_piece_not_live_kv() -> None:
-    """A09（段c で更新）: 会話 boundary は 1 個ぶんの小状態のみ（live KV・indexer を含まない）。置き場は既定 ram_pinned は RAM、gpu は GPU。"""
-    ram = compute_plan(VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536), target_geometry(),
+    """A09（段c で更新・E-H15-4 判断 1 で既定を GPU へ）: 会話 boundary は 1 個ぶんの小状態のみ（live KV・indexer を含まない）。
+    既定の置き場は GPU（KV と同じ）。ram_pinned は BLOCK されるので、RAM へ置く経路は無い。"""
+    gpu = compute_plan(VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536), target_geometry(),
                        target_hardware("nvidia-32gb-12gb"))
-    snap = next(i for i in ram.items if i.name == "conversation_boundary")
-    assert snap.declared == "cpu"  # 既定の kv_placement=ram_pinned
+    snap = next(i for i in gpu.items if i.name == "conversation_boundary")
+    assert snap.declared == "gpu"  # 既定の kv_placement=gpu
     assert snap.bytes < 2 * 262144 * 10464 / 10  # 旧式（KV 2 個ぶん 5.49 GB）の 1/10 未満（実測は約 1/30）
-    gpu = compute_plan(VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536, kv_placement="gpu"),
-                       target_geometry(), target_hardware("nvidia-32gb-12gb"))
-    assert next(i for i in gpu.items if i.name == "conversation_boundary").declared == "gpu"
+    with pytest.raises(ValueError, match="ram_pinned"):
+        VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536, kv_placement="ram_pinned")
 
 
 # ---- (6) prefill tap の窓渡し --------------------------------------------------------------------

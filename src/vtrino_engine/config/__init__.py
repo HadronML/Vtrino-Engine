@@ -69,7 +69,8 @@ class VtrinoSettings(BaseModel):
     # 容量の設計検査だけならパスは不要。実行時検査で必須とする。
     nvme_dir: str | None = None
     kv_mode: Literal["k_fp8_v_nvfp4", "bf16"] = "k_fp8_v_nvfp4"
-    kv_placement: Literal["ram_pinned", "unified", "gpu"] = "ram_pinned"
+    # E-H15-4 判断 1（2026-11-28）: 既定は GPU（今の実行器は KV を device に置く）。ram_pinned は実行器が未対応なので BLOCK する。
+    kv_placement: Literal["ram_pinned", "unified", "gpu"] = "gpu"
     # 明示GPU枠だけを使い、残りはpinned RAM。既定は全KVをRAMに置く保守案。
     kv_gpu_budget_bytes: StrictInt = Field(default=0, ge=0)
     p2t_threshold: float = Field(default=0.01, ge=0, le=1, strict=True)
@@ -155,6 +156,12 @@ class VtrinoSettings(BaseModel):
             raise ValueError("pool_resident_all and pool_resident_bytes cannot be set together (all resident, or partial residency by bytes)")
         if self.p2t_gpu_slots > self.p2t_budget_slots:
             raise ValueError("p2t_gpu_slots must be ≤ p2t_budget_slots (the GPU segment is part of the dynamic cache)")
+        if self.kv_placement == "ram_pinned":
+            # E-H15-4 判断 1: 実行器（torch_device）は KV を device に置く。ram_pinned の容量だけを計上すると実配置と合わない（design-H15-3b §5.5）。
+            raise ValueError("BLOCK kv_placement=ram_pinned is not implemented by the executor (KV lives on the device); use kv_placement=gpu")
+        if self.kv_gpu_budget_bytes:
+            # kv_gpu_budget_bytes は ram_pinned の枠（GPU 枠の外は RAM）の機能。既定の gpu では効かないので黙って無視せず BLOCK する。
+            raise ValueError("BLOCK kv_gpu_budget_bytes applies only to kv_placement=ram_pinned (not implemented by the executor); remove it")
         if self.backend == "torch":
             if self.device is None or not _DEVICE_SYNTAX.fullmatch(self.device):
                 raise ValueError("backend=torch requires device (cpu or cuda:N)")
@@ -227,9 +234,10 @@ def require_supported(settings: VtrinoSettings) -> None:
         reasons.append("max_num_seqs must be 1; parallel requests are out of scope")
     if (settings.routed_all == "nvme" or settings.ngram == "nvme") and not settings.nvme_dir:
         reasons.append("NVMe execution requires nvme_dir (not needed for design-capacity calculation alone)")
-    if settings.kv_mode == "k_fp8_v_nvfp4" and settings.backend != "mlx":
-        # mlx は KV の格納式（K FP8・V NVFP4）を MLX の演算で実装済み（正しさの版。Metal 専用 kernel ではない）。
-        reasons.append("kv_mode=k_fp8_v_nvfp4 is a CPU reference only (component D). CUDA/Metal storage kernels are not implemented")
+    if settings.kv_mode == "k_fp8_v_nvfp4" and settings.backend not in ("mlx", "torch"):
+        # mlx と torch は KV の格納式（K FP8・V NVFP4）をそれぞれ MLX・torch の演算で実装済み（正しさの版。専用 kernel ではない）。
+        # torch は reference の演算（device 上）と E-H14 の常駐 QSA（backends/torch_device/backend.py の kv_append）で行う。
+        reasons.append("kv_mode=k_fp8_v_nvfp4 has no storage implementation for this backend (implemented for backend=torch and backend=mlx)")
     if not reasons:
         return
     raise BlockError("BLOCK " + "; ".join(reasons))

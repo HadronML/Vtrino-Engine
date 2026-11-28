@@ -21,13 +21,23 @@ def test_torch_backend_requires_an_explicit_device() -> None:
 
 
 def test_torch_backend_drops_only_the_backend_reason_from_the_gate() -> None:
-    """backend=torch は「backend 未実装」の理由を出さない。KV の格納 kernel など他の未対応の理由は残す（黙って通さない）。"""
+    """backend=torch は「backend 未実装」の理由を出さない。KV の K FP8・V NVFP4 の格納は torch の演算で実装済み
+    （reference の演算と E-H14 の常駐 QSA、`backends/torch_device/backend.py` の kv_append）なので理由に出さない。
+    NVMe の実行に要る nvme_dir の不足は理由として残す（黙って通さない）。"""
     s = load_settings(None, {"backend": "torch", "device": "cpu"})
     with pytest.raises(BlockError) as info:
         require_supported(s)
     message = str(info.value)
     assert "backend=torch is not implemented" not in message
-    assert "kv_mode=k_fp8_v_nvfp4 is a CPU reference only (component D)" in message
+    assert "kv_mode=k_fp8_v_nvfp4" not in message
+    assert "nvme_dir" in message
+    require_supported(load_settings(None, {"backend": "torch", "device": "cpu", "nvme_dir": "/not-read"}))
+
+
+def test_kv_storage_reason_remains_for_backends_without_an_implementation() -> None:
+    """K FP8・V NVFP4 の格納の実装が無い backend（cuda の専用 executor）では、その理由を残す。"""
+    with pytest.raises(BlockError, match="kv_mode=k_fp8_v_nvfp4 has no storage implementation"):
+        require_supported(load_settings(None, {"backend": "cuda", "nvme_dir": "/not-read"}))
 
 
 @pytest.mark.parametrize("backend", ["cuda"])
@@ -62,11 +72,12 @@ def test_32gb_12gb_default_budget_is_itemized_for_the_torch_device() -> None:
     items = {i.name: i for i in plan.items}
     cpu_used = sum(i.bytes for i in plan.items if i.location == "cpu")
     gpu_used = sum(i.bytes for i in plan.items if i.location == "gpu")
-    # 投機なしの予備 144 slot（CPU）、boundary（CPU・1 印ぶんの小状態）、NVFP4 drafter（GPU）を式で含める。
+    # 投機なしの予備 144 slot（CPU）と boundary の host 部（CPU）。E-H15-4 判断 1: KV と boundary（GPU 部）は GPU 側。
+    # NVFP4 drafter（GPU）を式で含める。CPU は実寸法の CPU 項目の和（KV を含まない）。
     assert items["verify_reserve"].bytes == 144 * 2764812
-    assert cpu_used / GiB == pytest.approx(25.6234 + items["verify_reserve"].bytes / GiB + items["conversation_boundary"].bytes / GiB
-                                           + items["conversation_boundary_host"].bytes / GiB, abs=0.002)
-    assert gpu_used / GiB == pytest.approx(6.3354 - 0.32 + items["drafter"].bytes / GiB, abs=0.002)
+    assert cpu_used / GiB == pytest.approx(23.629301, abs=0.002)
+    assert items["kv"].location == "gpu" and items["conversation_boundary"].location == "gpu"
+    assert gpu_used / GiB == pytest.approx(8.999420, abs=0.002)
     assert plan.fits  # 段c の boundary 式で 12GB の 262K・B0 は容量内（実測）
     require_fits(plan)
 

@@ -1,0 +1,99 @@
+"""E-H15-4 段 2a: 12GB の KV 配置（device・判断 1）と 5070 target（判断 2）の契約テスト（CPU のみ）。
+
+親の判断（request-H15-4-stage2.md）:
+1. 12GB の KV の置き場は device（GPU）。planner・gpu_slots の式・receipt を全部この配置に合わせる。
+   kv_placement=ram_pinned を明示した場合は、実行器が未対応なので理由付き BLOCK（設計 §5.5 の不一致を残さない）。
+2. 5070（12,227MiB = 11.94GiB）は許す。target の VRAM は実カードの小さい方 11.94GiB。gpu_slots は当日の total で式を回す。
+"""
+from __future__ import annotations
+
+import pytest
+
+from vtrino_engine.config import VtrinoSettings
+from vtrino_engine.config.hardware import GiB, target_hardware
+from vtrino_engine.config.memory import compute_plan, target_geometry
+from vtrino_engine.config.placement import default_gpu_slots, resolve_placement
+from vtrino_engine.config.resolved import ResolvedExecutionPlan
+from vtrino_engine.errors import BlockError
+
+
+def test_default_kv_placement_is_gpu() -> None:
+    """判断 1: 既定の KV の置き場は device（GPU）。ram_pinned は既定から外す。"""
+    assert VtrinoSettings().kv_placement == "gpu"
+
+
+def test_explicit_ram_pinned_is_blocked_with_reason() -> None:
+    """判断 1: 実行器は KV を device に置くので、ram_pinned の明示は理由付きで BLOCK（黙って読み替えない）。
+
+    設定の検査は既存の `_cross_check` と同じく ValueError（pydantic が ValidationError に包む）で出す。
+    """
+    with pytest.raises(ValueError, match="ram_pinned"):
+        VtrinoSettings(kv_placement="ram_pinned")
+
+
+def test_kv_is_counted_on_gpu_in_the_default_plan() -> None:
+    """既定の plan は KV を GPU の項目として計上する（CPU には KV を置かない）。"""
+    plan = compute_plan(VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536),
+                        target_geometry(), target_hardware("nvidia-32gb-12gb"))
+    kv = [i for i in plan.items if i.name == "kv"]
+    assert kv and all(i.location == "gpu" for i in kv)
+    assert not any(i.name == "kv" and i.location == "cpu" for i in plan.items)
+
+
+def test_gpu_slots_formula_uses_the_gpu_fixed_with_kv_on_device() -> None:
+    """判断 1: gpu_slots の式は KV を GPU に置いた後の G_fixed で出す（ram_pinned の G_fixed を使わない）。"""
+    settings = VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536)
+    execution = ResolvedExecutionPlan.from_settings(settings)
+    placement = resolve_placement(settings, target_geometry(), target_hardware("nvidia-32gb-12gb"),
+                                  execution=execution, backend="cuda")
+    plan = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-12gb"), execution=execution)
+    gpu_fixed = sum(i.bytes for i in plan.items if i.declared == "gpu"
+                    and i.name not in ("prompt_pool_gpu", "expert_cache"))
+    assert placement.fixed_gpu_bytes == gpu_fixed
+    assert any(i.name == "kv" and i.location == "gpu" for i in plan.items)
+    assert placement.formula_gpu_slots == default_gpu_slots(
+        vram_bytes=12 * GiB, fixed_gpu_bytes=gpu_fixed, expert_bytes=target_geometry().expert_nvfp4_bytes,
+        cap=execution.reserve_slots + 5500)
+
+
+def test_nvidia_12gb_formula_value_with_kv_on_device() -> None:
+    """判断 1 の見込み確認: 3060（12GiB）の式は KV 配置の G_fixed で出し直した値（親の見込み『約 700 前後』は
+    workspace・driver 等の計上込みで、式の値はそれより大きい。差は計上項目で説明できる）。"""
+    settings = VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536)
+    execution = ResolvedExecutionPlan.from_settings(settings)
+    placement = resolve_placement(settings, target_geometry(), target_hardware("nvidia-32gb-12gb"),
+                                  execution=execution, backend="cuda")
+    expert = target_geometry().expert_nvfp4_bytes
+    assert placement.formula_gpu_slots == (12 * GiB - GiB - placement.fixed_gpu_bytes) // expert
+
+
+def test_5070_target_is_the_card_minimum_11_94_gib() -> None:
+    """判断 2: 5070（12,227MiB）を target として許す。VRAM は 11.94GiB（小さい方の実カード）。"""
+    hw = target_hardware("nvidia-12gb-5070")
+    assert hw.gpu_total_bytes == 12227 * 2**20
+    assert round(hw.gpu_total_bytes / GiB, 2) == 11.94
+    assert hw.unified is False
+
+
+def test_3060_target_is_12_gib_exact() -> None:
+    """3060（12,288MiB）の target は 12GiB のまま。"""
+    assert target_hardware("nvidia-32gb-12gb").gpu_total_bytes == 12 * GiB
+
+
+def test_5070_formula_uses_its_own_total_not_12_gib() -> None:
+    """判断 2: gpu_slots は実機の total で式を回す。5070 の式は 3060 より小さい（同じ G_fixed）。"""
+    settings = VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536)
+    execution = ResolvedExecutionPlan.from_settings(settings)
+    p3060 = resolve_placement(settings, target_geometry(), target_hardware("nvidia-32gb-12gb"),
+                              execution=execution, backend="cuda")
+    p5070 = resolve_placement(settings, target_geometry(), target_hardware("nvidia-12gb-5070"),
+                              execution=execution, backend="cuda")
+    assert p5070.fixed_gpu_bytes == p3060.fixed_gpu_bytes
+    assert p5070.formula_gpu_slots < p3060.formula_gpu_slots
+    assert p5070.vram_bytes == 12227 * 2**20
+
+
+def test_retired_8gb_target_still_blocks() -> None:
+    """退役の 8GB target は引き続き BLOCK（案内付き）。"""
+    with pytest.raises(BlockError, match="nvidia-32gb-12gb"):
+        target_hardware("nvidia-32gb-8gb")

@@ -178,14 +178,17 @@ def test_full_conversation_snapshot_is_in_the_capacity() -> None:
 
 
 def test_nvidia_12gb_default_gpu_slots_is_the_formula_value() -> None:
-    """12GB構成の gpu_slots 既定は式で決まる（段 2b の対象）。"""
+    """12GB構成の gpu_slots 既定は式で決まる。E-H15-4 判断 1: G_fixed は KV を GPU に置いた後の計画から取る（8.3106 の固定値を使わない）。"""
     from vtrino_engine.config.placement import default_gpu_slots
 
+    settings = VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536)
+    plan = compute_plan(settings, target_geometry(), target_hardware("nvidia-32gb-12gb"))
+    fixed = sum(i.bytes for i in plan.items if i.declared == "gpu" and i.name not in ("prompt_pool_gpu", "expert_cache"))
     expert = target_geometry().expert_nvfp4_bytes
-    fixed = int(8.3106 * GiB)
     value = default_gpu_slots(vram_bytes=12 * GiB, fixed_gpu_bytes=fixed, expert_bytes=expert,
                               margin_bytes=GiB, cap=5500 + 576)
     assert value == (12 * GiB - GiB - fixed) // expert
+    assert any(i.name == "kv" and i.location == "gpu" for i in plan.items)
 
 
 def test_cli_check_retired_target_exits_with_guidance(capsys: pytest.CaptureFixture[str]) -> None:
