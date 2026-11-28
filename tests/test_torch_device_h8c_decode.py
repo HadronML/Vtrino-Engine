@@ -263,7 +263,8 @@ def test_cuda_qsa_attention_dispatches_to_the_head_batched_form_within_one_ulp()
     dev = "cuda:0"
     gen = torch.Generator().manual_seed(8)
     s, n, layer = 40, 2, 3
-    b = TorchDeviceBackend(dev)
+    # E-H14: CUDA の既定は QSA の常駐 buffer の経路。この検査は今の経路（参照の形の状態を参照 backend と共有する）を見るので明示で off
+    b = TorchDeviceBackend(dev, qsa_resident=False)
     st = b.new_state(cfg, "t")
     k = (torch.randn(s, cfg.kv_heads, cfg.head_dim, generator=gen) * 0.5).to(BF).to(dev)
     v = (torch.randn(s, cfg.kv_heads, cfg.head_dim, generator=gen) * 0.5).to(BF).to(dev)

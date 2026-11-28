@@ -1,0 +1,99 @@
+"""E-H14 P1: QSA の常駐 buffer の経路の CUDA の検査（GPU host で流す。CUDA が無ければ skip）。
+
+- 実寸法の head（24 q head・2 kv head・256 dim・indexer 4×128・budget 512、hidden だけ縮める）で、今の経路（`qsa_resident=False`、
+  参照の qsa_index・kv_append と qsa_attention_heads）と torch.equal。budget を超える文脈（2,048 token 超）まで流す。
+- QSA の 4 演算が host と同期しないこと（`torch.cuda.set_sync_debug_mode("error")`）。
+- 壊した選択が forward 末の flush で BLOCK になること。
+"""
+
+from __future__ import annotations
+
+import dataclasses
+
+import pytest
+import torch
+
+from tests.test_qsa_resident import LAYER, assert_same, drive, qsa_snapshot, qsa_weights
+from vtrino_engine.backends.base import Geometry
+from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+from vtrino_engine.errors import BlockError
+
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA が無い（GPU host で流す）")
+DEV = "cuda:0"
+BF = torch.bfloat16
+
+
+def _cfg(budget: int = 512) -> Geometry:
+    return dataclasses.replace(Geometry(), hidden=256, block_budget=budget)
+
+
+def _backend(resident: bool) -> TorchDeviceBackend:
+    # QSA だけを比べる（GDN・HC・graph・融合 routed は使わない。QSA の演算は linear と indexer・attention だけ）
+    return TorchDeviceBackend(DEV, gdn_kernel="reference", hc_kernel="torch", cuda_graphs=False, fused_routed=False,
+                              qsa_resident=resident)
+
+
+@needs_cuda
+def test_cuda_default_is_resident() -> None:
+    """CUDA の既定は常駐の経路（親の決定 2026-11-21）。"""
+    assert TorchDeviceBackend(DEV).qsa_resident is True
+
+
+@needs_cuda
+@pytest.mark.parametrize("budget", [512, 16])
+def test_cuda_resident_equals_the_current_path(budget: int) -> None:
+    """prefill の chunk（budget を超える文脈まで）→ decode → 検証 block の出力と状態が、今の CUDA の経路と torch.equal。"""
+    cfg = _cfg(budget)
+    w = qsa_weights(cfg, LAYER, seed=31, device=DEV)
+    old, new = _backend(False), _backend(True)
+    chunks = (1100, 1100, 1, 1, 4, 8, 1, 3) if budget == 512 else (70, 1, 4, 8, 1, 3)
+    so, sn = old.new_state(cfg, "o"), new.new_state(cfg, "n")
+    got_old = drive(old, so, chunks, cfg, w, seed=32)
+    got_new = drive(new, sn, chunks, cfg, w, seed=32)
+    for i, (a, b) in enumerate(zip(got_old, got_new, strict=True)):
+        assert_same(a, b, f"chunk {i}")
+    assert_same(qsa_snapshot(old, so), qsa_snapshot(new, sn), "state")
+    assert int(got_new[-1][2][-1, -1]) < sum(chunks)
+
+
+@needs_cuda
+@pytest.mark.parametrize("block", [1, 8])
+def test_cuda_resident_qsa_ops_do_not_synchronize(block: int) -> None:
+    """常駐の経路の QSA の 4 演算は host と同期しない（warm の後、sync debug mode を error にして通る）。"""
+    cfg = _cfg()
+    w = qsa_weights(cfg, LAYER, seed=33, device=DEV)
+    b = _backend(True)
+    st = b.new_state(cfg, "s")
+    drive(b, st, (3000, block), cfg, w, seed=34)  # 容量の確保・indexer の行列の準備・compile は warm で済ませる
+    pos = 3000 + block
+    gen = torch.Generator().manual_seed(35)
+    x = (torch.randn(block, cfg.hidden, generator=gen) * 0.5).to(BF).to(DEV)
+    positions = tuple(range(pos, pos + block))
+    torch.cuda.synchronize()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        q, k, v, gate = b.qsa_project(x, w, LAYER, positions, cfg)
+        b.kv_append(st, LAYER, k, v, k_scale=0.0625)
+        sel = b.qsa_index(x, w, st, LAYER, positions, cfg)
+        b.qsa_attention(q, gate, sel, st, LAYER, positions, cfg)
+    finally:
+        torch.cuda.set_sync_debug_mode("default")
+    b.finite_flush()
+
+
+@needs_cuda
+def test_cuda_corrupted_selection_blocks_at_the_flush() -> None:
+    """backend が出した選択を壊すと（範囲外の ID）、attention は範囲内で計算し、forward 末の flush で BLOCK する。"""
+    cfg = _cfg()
+    w = qsa_weights(cfg, LAYER, seed=36, device=DEV)
+    b = _backend(True)
+    st = b.new_state(cfg, "c")
+    drive(b, st, (40,), cfg, w, seed=37)
+    x = torch.zeros(1, cfg.hidden, dtype=BF, device=DEV)
+    q, k, v, gate = b.qsa_project(x, w, LAYER, (40,), cfg)
+    b.kv_append(st, LAYER, k, v, k_scale=0.0625)
+    sel = b.qsa_index(x, w, st, LAYER, (40,), cfg)
+    sel[0, 0] = 10 ** 6
+    b.qsa_attention(q, gate, sel, st, LAYER, (40,), cfg)
+    with pytest.raises(BlockError, match="QSA selection invariant"):
+        b.finite_flush()

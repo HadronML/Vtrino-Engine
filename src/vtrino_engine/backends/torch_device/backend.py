@@ -35,6 +35,8 @@ from vtrino_engine.backends.torch_device.fused_routed_triton import combine_cuda
 from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
 from vtrino_engine.backends.torch_device.op_graphs import OpGraphs
+from vtrino_engine.backends.torch_device.qsa_resident import CAPACITY_STEP as QSA_CAPACITY_STEP
+from vtrino_engine.backends.torch_device.qsa_resident import QSALight, ResidentQSA
 from vtrino_engine.backends.torch_device.routed_fused import (
     BM as PLAN_BM,
 )
@@ -183,7 +185,8 @@ class TorchDeviceBackend(ReferenceBackend):
                  stage_factory: Any = None, fused_routed: bool | None = None, dense_prec: int = 1,
                  gdn_kernel: str | None = None, hc_kernel: str | None = None, cuda_graphs: bool | None = None,
                  gpu_slots: int | None = None, segment_policy: SegmentPolicy | None = None, ram_tier_kernel: str = "native",
-                 ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS, device_routing: str | None = None) -> None:
+                 ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS, device_routing: str | None = None,
+                 qsa_resident: bool | None = None, qsa_capacity_step: int = QSA_CAPACITY_STEP) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         既定（E-H10）: CUDA は GDN を FLA・HC を融合・CUDA graph on・融合 routed on・routed は全 token を device 経路。
@@ -205,6 +208,9 @@ class TorchDeviceBackend(ReferenceBackend):
         E-H12d: None は構成から決まる既定（`resolve_routing`）: CUDA graph が有効なら "check"（graph で再生）、cuda_graphs off・
         CPU は host の routing（E-H13 (2): 2 段 cache も同じ規則。2 段 cache と "optimistic" は BLOCK）。決まった経路は
         `routing_choice`（receipt）に残す。
+        qsa_resident（E-H14 P1）: QSA の KV・圧縮 key を層ごとの常駐 buffer に置き、indexer・選択・attention を device だけで行う
+        （今の経路と bit 一致、forward の途中の host 同期なし）。None は既定（CUDA だけ on、CPU は明示の時だけ。親の決定 2026-11-21）。
+        qsa_capacity_step は KV の容量の単位（token、既定 8,192。検査用に小さくできる）。
         """
         spec = parse_device(device)
         super().__init__(spec.torch_device)
@@ -285,6 +291,11 @@ class TorchDeviceBackend(ReferenceBackend):
         self._gdn_kernels: Any = None
         self._graphs: OpGraphs | None = OpGraphs(self.device, self._guard) if cuda_graphs else None
         self._gdn_bufs: dict[int, _GDNBuffers] = {}
+        if qsa_resident is not None and type(qsa_resident) is not bool:
+            raise BlockError("BLOCK qsa_resident must be a bool or None")
+        self.qsa_resident = cuda if qsa_resident is None else qsa_resident
+        self._qsa: ResidentQSA | None = ResidentQSA(self, capacity_step=qsa_capacity_step) if self.qsa_resident else None
+        self.qsa_path = "resident" if self.qsa_resident else "reference"  # E-H14: QSA の経路（観測・receipt 用）
         if gdn_kernel == "fla":
             self._register_fla_gdn()
         if spec.kind == "cuda":
@@ -543,17 +554,70 @@ class TorchDeviceBackend(ReferenceBackend):
         return result
 
     def _light_guards(self, st: RefState) -> tuple[tuple[Any, int, int], ...]:
-        """E-H12c: 軽い checkpoint が指す GDN の面と、その時点の書込みの回数（restore_light で上書きされていないことを確かめる）。"""
+        """E-H12c: 軽い checkpoint が指す GDN の面と、その時点の書込みの回数（restore_light で上書きされていないことを確かめる）。
+
+        E-H14 P1: QSA の常駐 buffer の view も印にする（`QSALight`、長さ・書込みの通し番号）。
+        """
         guards: list[tuple[Any, int, int]] = []
         for layer, bufs in self._gdn_bufs.items():
             for side in (0, 1):
                 if st.data.get(f"gdn.{layer}.ctx") is bufs.ctx[side] or st.data.get(f"gdn.{layer}.S") is bufs.recur[side]:
                     guards.append((bufs, side, bufs.gen[side]))
+        if self._qsa is not None:
+            guards.extend(self._qsa.light_guards(st))
         return tuple(guards)
 
     def _light_stale(self, guards: tuple[tuple[Any, int, int], ...]) -> bool:
-        """軽い checkpoint の指す面が、その後に書かれたか（書かれていれば戻せない）。"""
-        return any(bufs.gen[side] != gen for bufs, side, gen in guards)
+        """軽い checkpoint の指す面が、その後に書かれたか（書かれていれば戻せない）。QSA は開いた group の ring・長さ未満の書き直し。"""
+        return any(bufs.stale() if isinstance(bufs, QSALight) else bufs.gen[side] != gen for bufs, side, gen in guards)
+
+    # --- E-H14 P1: QSA の常駐 buffer の経路（qsa_resident）。off なら今の経路（参照の式） -----------------------
+
+    def qsa_project(self, x: TensorHandle, weights: Mapping[str, TensorHandle], layer: int,
+                    positions: tuple[int, ...], cfg: Geometry) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Q/gate・K・V の射影と norm・RoPE（参照と同じ式）。qsa_resident は RoPE の位置を device の tensor にする（同期なし）。"""
+        if self._qsa is not None:
+            return self._qsa.qsa_project(x, weights, layer, positions, cfg)
+        return super().qsa_project(x, weights, layer, positions, cfg)
+
+    def kv_append(self, state: StateHandle, layer: int, k: TensorHandle, v: TensorHandle, *, k_scale: float) -> None:
+        """KV の追記（参照と同じ code）。qsa_resident は常駐 buffer の行へ書く（torch.cat をしない）。"""
+        if self._qsa is not None:
+            self._qsa.kv_append(state, layer, k, v, k_scale=k_scale)
+            return
+        super().kv_append(state, layer, k, v, k_scale=k_scale)
+
+    def qsa_index(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
+                  positions: tuple[int, ...], cfg: Geometry) -> Tensor:
+        """決定的 indexer（参照と同じ式）。qsa_resident は圧縮 key を常駐 buffer に置き、選択 ID を device で組む（host へ読まない）。"""
+        if self._qsa is not None:
+            return self._qsa.qsa_index(x, weights, state, layer, positions, cfg)
+        return super().qsa_index(x, weights, state, layer, positions, cfg)
+
+    def kv_gather(self, state: StateHandle, layer: int, ids: tuple[int, ...]) -> tuple[Tensor, Tensor]:
+        """選択 token の KV を BF16 に戻す（参照と同じ式）。qsa_resident は常駐 buffer から引く。"""
+        if self._qsa is not None:
+            return self._qsa.kv_gather(state, layer, ids)
+        return super().kv_gather(state, layer, ids)
+
+    def kv_truncate(self, state: StateHandle, layer: int, length: int) -> None:
+        """KV の有効長を縮める。qsa_resident は view の長さを縮める（書き直しは軽い checkpoint を古くする）。"""
+        if self._qsa is not None:
+            self._qsa.kv_truncate(state, layer, length)
+            return
+        super().kv_truncate(state, layer, length)
+
+    def snapshot(self, state: StateHandle) -> RefState:
+        """full の snapshot。qsa_resident は常駐 buffer の生きている行だけを参照の形で写す（容量の全体を deepcopy しない）。"""
+        if self._qsa is not None:
+            return self._qsa.snapshot(check_state(state))
+        return super().snapshot(state)
+
+    def state_bytes(self, state: StateHandle) -> int:
+        """保持している tensor payload の byte 数。qsa_resident の view は生きている行（length 比例）を数える。"""
+        if self._qsa is not None:
+            return self._qsa.state_bytes(check_state(state))
+        return super().state_bytes(state)
 
     def shared_expert(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> Tensor:
         """shared expert（参照と同じ式）。cuda_graphs（E-H9）は呼出し点（prefix）ごとの graph で再生する。"""
@@ -585,6 +649,10 @@ class TorchDeviceBackend(ReferenceBackend):
         if self.hooks.resolve("qsa_triton") == "registered":
             out: Tensor = self.hooks.call("qsa_triton", q, gate, selection, state, layer, positions, cfg)
             return out
+        if self._qsa is not None:
+            info = self._qsa.issued(selection, layer, positions)
+            if info is not None:  # E-H14 P1: backend が出した選択（count は host の値、ID は device のまま）
+                return self._qsa.qsa_attention(q, gate, selection, state, layer, positions, cfg, info)
         if self.device.type == "cuda":
             return self.qsa_attention_heads(q, gate, selection, state, layer, positions, cfg)
         return super().qsa_attention(q, gate, selection, state, layer, positions, cfg)
@@ -644,6 +712,11 @@ class TorchDeviceBackend(ReferenceBackend):
         if self.device.type == "cuda":
             # 読込み時の BF16 厳密性・NaN の検査を 1 回だけ行い、検査済みの FP8 重みを保持する（以後は検査しない）。
             self._fp8 = prepare_fp8_weights(placed, device=self.device)
+        if self._qsa is not None:
+            # E-H14 P1: indexer の射影の行列（FP32、層あたり 640×2,560×4 B = 6.55 MB）を配置時に 1 回だけ作る（親の決定: FP32 で常駐）
+            for name in placed:
+                if name.endswith(".self_attn.indexer.index_qk_proj.weight"):
+                    self._qsa.matrix(placed, name)
         return placed, kept
 
     def host_rows(self, table: TensorHandle, ids: Tensor, name: str) -> Tensor:

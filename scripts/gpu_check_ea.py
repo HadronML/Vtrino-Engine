@@ -1801,6 +1801,11 @@ def _h9_backend_kwargs() -> dict[str, Any]:
         if segment not in ("resident_half", "utility_alternate"):
             raise SystemExit(f"BLOCK EA_SEGMENT must be resident_half|utility_alternate: {segment!r}")
         kw["segment_policy"] = _SEGMENT_POLICY if segment == "resident_half" else _UtilityAlternatePolicy()
+    qsa = os.environ.get("EA_QSA")  # E-H14: resident|reference（無指定は backend の既定: CUDA は resident）
+    if qsa is not None:
+        if qsa not in ("resident", "reference"):
+            raise SystemExit(f"BLOCK EA_QSA must be resident|reference: {qsa!r}")
+        kw["qsa_resident"] = qsa == "resident"
     return kw
 
 
@@ -1843,7 +1848,7 @@ _SEGMENT_POLICY = _ResidentHalfPolicy()
 def _h9_options(backend: Any = None) -> dict[str, Any]:
     """経路の記録（環境変数の明示と、backend が実際に使う値）。"""
     opts: dict[str, Any] = {"env": {k: os.environ[k] for k in ("EA_GDN", "EA_HC", "EA_GRAPH", "EA_FUSED", "EA_GPU_SLOTS", "EA_RAM_KERNEL",
-                                                               "EA_SEGMENT", "EA_DEVICE_ROUTING") if k in os.environ}}
+                                                               "EA_SEGMENT", "EA_DEVICE_ROUTING", "EA_QSA") if k in os.environ}}
     if backend is not None:
         opts.update(gdn_kernel=backend.gdn_kernel, hc_kernel=backend.hc_kernel, cuda_graphs=backend.cuda_graphs,
                     fused_routed=backend.fused_routed, gpu_slots=getattr(backend, "gpu_slots", None),
@@ -1852,6 +1857,7 @@ def _h9_options(backend: Any = None) -> dict[str, Any]:
                     routing_choice=None if getattr(backend, "routing_choice", None) is None else backend.routing_choice.document(),
                     planned_routed_calls=getattr(backend, "planned_routed_calls", None),
                     graph_planned_calls=getattr(backend, "graph_planned_calls", None),
+                    qsa_path=getattr(backend, "qsa_path", None),  # E-H14: QSA の経路（resident・reference）
                     device_min_tokens=backend.policy.device_min_tokens)
         routing = getattr(backend, "_dev_routing", None)
         if routing is not None:  # E-H12b: device routing の観測（やり直し・反映・host 読出しの理由ごとの回数）
@@ -2507,6 +2513,148 @@ def stage_alt_verify(device: str) -> None:
 
 
 STAGES["alt_verify"] = stage_alt_verify
+
+
+class _QSASwitch:
+    """E-H14: 1 つの Engine の QSA の経路を、常駐 buffer の経路（resident）と今の経路（reference、参照の式）の間で切り替える。
+
+    状態の形の写し（view → 参照の形の値、参照の形 → buffer）は時間の外で済ませる（`use` の中）。
+    """
+
+    MODES = ("qsa_reference", "qsa_resident")
+
+    def __init__(self, backend: Any, ex: Any) -> None:
+        if getattr(backend, "_qsa", None) is None:
+            raise SystemExit("BLOCK alt_qsa needs the resident QSA path on the backend (EA_QSA must not be reference)")
+        self.backend, self.ex, self.res = backend, ex, backend._qsa
+        self.layers = [layer for layer in range(ex.cfg.layers) if ex.cfg.is_qsa(layer)]
+
+    def use(self, mode: str) -> None:
+        """mode の経路へ切り替え、executor の状態を経路の形へ写す（時間の外）。"""
+        from vtrino_engine.backends.torch_device.qsa_resident import QSAView
+
+        st, b = self.ex.state, self.backend
+        if mode == "qsa_reference":
+            for key in [k for k, v in st.data.items() if isinstance(v, QSAView)]:
+                view = st.data.pop(key)
+                st.data.update(self.res.release_entries(view, int(key.split(".")[1])))
+            b._qsa, b.qsa_path = None, "reference"
+            return
+        if mode != "qsa_resident":
+            raise SystemExit(f"BLOCK alt_qsa modes are {self.MODES}: {mode!r}")
+        b._qsa, b.qsa_path = self.res, "resident"
+        for layer in self.layers:
+            self.res.view(st, layer, self.ex.cfg)
+
+
+def stage_alt_qsa(device: str) -> None:
+    """E-H14: 検証 block（全 hit・読込み 0、routing は device check）の 1 step を、同じ process の中で QSA の経路を交互に替えて測る。
+
+    - 経路: qsa_reference（今の経路: 参照の qsa_index・kv_append と qsa_attention_heads）と qsa_resident（E-H14 の常駐 buffer）。
+      同じ値になるはずなので、logits の差（max_logit_diff）が 0.0 であることも見る。
+    - 文脈の長さは prompt の繰返し（EA_QSA_REPEAT、既定 0 は "hi"）。prefill は常駐の経路で流す（今の経路は 0.1 s/token と遅い）。
+    - 1 step の作り・合成の routing の入力・round の数え方は alt_verify と同じ。EA_ALT_PROFILE=1 で経路ごとに 1 回 profile
+      （起動・graph の再生・host 同期の API の回数）。
+    環境変数: EA_REAL_ROOT、EA_VB_DMAX（既定 25）、EA_QSA_REPEAT、EA_QSA_BLOCKS（既定 1,4,8）、EA_ALT_ROUNDS、EA_ALT_WARM、EA_ALT_PROFILE。
+    """
+    if not device.startswith("cuda"):
+        raise SystemExit("BLOCK alt_qsa needs a cuda device")
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.engine import _to_numpy_fp32
+
+    modes: list[str] = list(_QSASwitch.MODES)
+    dmax = int(os.environ.get("EA_VB_DMAX", "25"))
+    rounds, warm = int(os.environ.get("EA_ALT_ROUNDS", "7")), int(os.environ.get("EA_ALT_WARM", "2"))
+    profile_on = _env_flag("EA_ALT_PROFILE", "0")
+    repeat = int(os.environ.get("EA_QSA_REPEAT", "0"))
+    blocks = [int(v) for v in os.environ.get("EA_QSA_BLOCKS", "1,4,8").split(",") if v]
+    _reset_peaks(device)
+    t0 = time.perf_counter()
+    eng = _alt_engine(device, budget=48 * dmax, max_verify_block=8)
+    created = time.perf_counter() - t0
+    greedy = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    content = "hi" if repeat == 0 else " ".join(["alpha beta gamma delta"] * repeat)
+    t1 = time.perf_counter()
+    res = eng.generate([{"role": "user", "content": content}], sampling=greedy, max_tokens=3, stop=(), request_id="alt_qsa")
+    prefill_s = time.perf_counter() - t1
+    conv = eng._conversation
+    if conv is None:
+        raise SystemExit("BLOCK alt_qsa: no conversation executor after generate")
+    ex = conv.executor
+    eng.residency.pool_loader(None, tuple(tuple(range(dmax)) for _ in range(48)))
+    sw = _RouteSwitch(eng, ex)
+    qsw = _QSASwitch(eng.backend, ex)
+    synth: dict[str, Any] = {}
+    real_dev_block = sw.dev.route_block_layer
+
+    def dev_route_block(layer: int, inputs: Any) -> Any:
+        """device の routing の入力を合成 logits へ差し替える（routing の演算は本物）。"""
+        del inputs
+        return real_dev_block(layer, synth["logits"][layer])
+
+    sw.dev.route_block_layer = dev_route_block  # type: ignore[method-assign]
+    ex.observer = lambda _layer, logits: _to_numpy_fp32(logits)
+    snap = ex.snapshot()
+    token = int(res.generated[-1])
+    table: list[dict[str, Any]] = []
+    try:
+        for b in blocks:
+            d = min(10 * b, 10)
+            wins = _windows(d, b)
+            base = torch.full((b, 512), -4.0)
+            for j, w in enumerate(wins):
+                for rank, idx in enumerate(w):
+                    base[j, idx] = 6.0 - 0.05 * rank
+            synth["logits"] = [base.clone().to(device) for _ in range(48)]
+            times: dict[str, list[float]] = {m: [] for m in modes}
+            diffs: dict[str, float] = {m: 0.0 for m in modes}
+
+            def one(mode: str, *, b: int = b) -> tuple[float, Any]:
+                ex.restore(snap)
+                qsw.use(mode)
+                sw.use("check")
+                sync(device)
+                t_a = time.perf_counter()
+                step = ex._verify_redoable((token,) * b, last_only=False, snap=None)
+                rows = cast(Any, step.logits).float().cpu()
+                ex.commit_verify(b)
+                sync(device)
+                return time.perf_counter() - t_a, rows
+
+            for r in range(warm + rounds):
+                first: Any = None
+                for mode in _rotated(modes, r):
+                    total, rows = one(mode)
+                    if first is None:
+                        first = rows
+                    else:
+                        diffs[mode] = max(diffs[mode], float((rows - first).abs().max()))
+                    if r >= warm:
+                        times[mode].append(total)
+            launches: dict[str, Any] = {}
+            if profile_on:
+                for mode in modes:
+                    launches[mode] = _profiled(device, lambda mode=mode: one(mode))
+            row: dict[str, Any] = {"block": b, "distinct_target": d, "rounds": rounds}
+            for mode in modes:
+                row[mode] = {"step_median_s": _median(times[mode]), "step_sorted_s": [round(v, 4) for v in sorted(times[mode])],
+                             "max_logit_diff": diffs[mode], "launches": launches.get(mode)}
+            ref_med = row["qsa_reference"]["step_median_s"]
+            if ref_med:
+                row["ratio_resident_to_reference"] = round(float(row["qsa_resident"]["step_median_s"]) / ref_med, 3)
+            table.append(row)
+            print(json.dumps({"progress": {"block": b, "ratio": row.get("ratio_resident_to_reference"),
+                                           **{m: row[m]["step_median_s"] for m in modes}}}), file=sys.stderr, flush=True)
+    finally:
+        sw.dev.route_block_layer = real_dev_block  # type: ignore[method-assign]
+        qsw.use("qsa_resident")
+    out("alt_qsa", device=device, context=int(ex.position), prefill_s=round(prefill_s, 2), engine_create_s=round(created, 2),
+        tokens=list(res.generated), options=_h9_options(eng.backend), qsa_stats=dict(qsw.res.stats), table=table,
+        memory=_memory_peaks(device),
+        note="同じ process・同じ Engine で QSA の経路を交互に替えた 1 step（forward_verify＋logits 取出し＋commit）。全 hit・読込み 0。")
+
+
+STAGES["alt_qsa"] = stage_alt_qsa
 
 
 def stage_alt_decode(device: str) -> None:
