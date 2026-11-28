@@ -45,6 +45,18 @@ def build_assembly_plan(*, origin: str, budget: int, materials: dict[str, dict[s
         repo, revision = pinned_drafter_identity()
         if (drafter_item["repo_id"], drafter_item["revision"]) != (repo, revision):
             raise BlockError("BLOCK assembly plan drafter identity mismatch")
+        # 2026-11-28（実機で発見）: drafter の material（再梱包の出力の root と 2 file の pin）を materials から受けて束縛する。
+        # 以前は files を空にしており、build の allowlist 検査（dist/__init__.py の len(m.files)）で止まった。
+        material = materials.get("drafter")
+        if material is None:
+            raise BlockError("BLOCK assembly plan missing drafter material (repacked config.json and model.safetensors)")
+        if (material.get("repo_id"), material.get("revision")) != (repo, revision):
+            raise BlockError("BLOCK assembly plan drafter material identity mismatch")
+        files = material.get("files")
+        if not isinstance(files, dict) or set(files) != {"config.json", "model.safetensors"} or not material.get("root"):
+            raise BlockError("BLOCK assembly plan drafter material must pin root, config.json and model.safetensors")
         result["drafter"] = drafter
-        result["materials"]["drafter"] = {"repo_id": repo, "revision": revision, "root": drafter.get("root", ""), "files": {}}
+        result["materials"]["drafter"] = {"repo_id": repo, "revision": revision, "root": material["root"], "files": dict(files)}
+    elif "drafter" in materials:
+        raise BlockError("BLOCK assembly plan has a drafter material without a drafter item")
     return result

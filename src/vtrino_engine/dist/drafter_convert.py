@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -60,15 +61,16 @@ def _actual_form(header: dict[str, Any]) -> dict[str, tuple[str, tuple[int, ...]
     return out
 
 
-def match_header(header: dict[str, Any]) -> HeaderPlan:
-    """学習側の論理 layout（production 寸法）と header を 1 対 1 に照合する。
+def match_header(header: dict[str, Any], geometry: Mapping[str, Any] | None = None) -> HeaderPlan:
+    """学習側の論理 layout（既定は production 寸法）と header を 1 対 1 に照合する。
 
     論理名は学習側の名前（backbone. を外した形）で header と比べる。線形は NVFP4 の 3 tensor の形式、
     残りは BF16 の同形状として照合する。欠落・余剰・不一致は BLOCK（推測変換しない）。
+    geometry は drafter の形状の項目（再梱包は vLLM の config から作った寸法を渡す）。
     """
     from vtrino_engine.dist.drafter_layout import PRODUCTION_DRAFTER_GEOMETRY
 
-    logical = logical_shapes(PRODUCTION_DRAFTER_GEOMETRY)
+    logical = logical_shapes(PRODUCTION_DRAFTER_GEOMETRY if geometry is None else geometry)
     actual = _actual_form(header)
     expected_bf16 = {name: (BF16_DTYPE, dims) for name, dims in logical.items() if not is_linear(name)}
     expected_linear = file_layout({n: d for n, d in logical.items() if is_linear(n)})

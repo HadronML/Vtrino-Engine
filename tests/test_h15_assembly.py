@@ -42,6 +42,9 @@ def test_plan_builder_binds_the_external_pins_and_the_policy() -> None:
 
     materials = {role: {"root": f"/tmp/{role}", "repo_id": PINS[role][0], "revision": PINS[role][1] or "0" * 40,
                         "files": {}} for role in ("source", "recovery", "routed", "router", "decode_router", "calibration", "assets")}
+    drafter_files = {"config.json": {"sha256": "a" * 64, "size": 1}, "model.safetensors": {"sha256": "b" * 64, "size": 2}}
+    materials["drafter"] = {"root": "/tmp/drafter-repacked", "repo_id": pinned_drafter_identity()[0],
+                            "revision": pinned_drafter_identity()[1], "files": drafter_files}
     plan = build_assembly_plan(origin="production", budget=5500, materials=materials,
                                drafter={"repo_id": pinned_drafter_identity()[0], "revision": pinned_drafter_identity()[1],
                                         "default_block": 4, "supported_blocks": [4]},
@@ -50,6 +53,24 @@ def test_plan_builder_binds_the_external_pins_and_the_policy() -> None:
     assert plan["origin"] == "production"
     assert plan["drafter"]["default_block"] == 4
     assert set(plan["materials"]) == set(ROLES) | {"drafter"}
+    # 2026-11-28 実機で発見した不具合の回帰: drafter の material の root と 2 file の pin を落とさない
+    assert plan["materials"]["drafter"]["files"] == drafter_files
+    assert plan["materials"]["drafter"]["root"] == "/tmp/drafter-repacked"
+
+
+@pytest.mark.parametrize("files", [{}, {"config.json": {"sha256": "a" * 64, "size": 1}}, None])
+def test_plan_builder_blocks_a_drafter_material_without_both_pinned_files(files: object) -> None:
+    """drafter の material は再梱包の出力 2 file（config.json・model.safetensors）の pin を必須にする（空・欠落は BLOCK）。"""
+    from vtrino_engine.dist.assembly import build_assembly_plan
+
+    materials = {role: {"root": f"/tmp/{role}", "repo_id": PINS[role][0], "revision": PINS[role][1] or "0" * 40,
+                        "files": {}} for role in ("source", "recovery", "routed", "router", "decode_router", "calibration", "assets")}
+    item = {"repo_id": pinned_drafter_identity()[0], "revision": pinned_drafter_identity()[1], "default_block": 4, "supported_blocks": [4]}
+    if files is not None:
+        materials["drafter"] = {"root": "/tmp/d", "repo_id": item["repo_id"], "revision": item["revision"], "files": files}
+    with pytest.raises(BlockError, match="drafter material"):
+        build_assembly_plan(origin="production", budget=5500, materials=materials, drafter=item,
+                            dense_fp8_components=["hc_low_rank", "in_proj_z", "lm_head"])
 
 
 def test_plan_builder_blocks_a_budget_outside_the_policy() -> None:
