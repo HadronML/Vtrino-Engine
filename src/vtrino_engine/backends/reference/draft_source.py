@@ -133,6 +133,20 @@ class CompactDraftTapState:
     window: int
 
 
+def _tap_device(source: object) -> torch.device:
+    """tap の行が置かれるべき device（drafter の lm_head と同じ）。
+
+    2026-11-28 実機（RTX 3060）: 以前は CPU に固定して検査していたため、CUDA の torch_device で tap が GPU にあると
+    最初の会話の boundary 保存が BLOCK になった。tap は drafter の計算に使うので、lm_head と同じ device を要求する。
+    """
+    head = getattr(source, "lm_head", None)
+    if head is None:
+        head = getattr(getattr(source, "inner", None), "lm_head", None)
+    if not isinstance(head, Tensor):
+        raise BlockError("BLOCK conversation drafter tap device is unknown (no lm_head on the draft source)")
+    return head.device
+
+
 def compact_snapshot(source: object, position: int, layers: tuple[int, ...], hidden: int) -> CompactDraftTapState | None:
     """既存snapshotの観測契約を検査し、窓だけを独立stackへ詰める。"""
     snapshot = getattr(source, "snapshot", None)
@@ -146,9 +160,10 @@ def compact_snapshot(source: object, position: int, layers: tuple[int, ...], hid
         raise BlockError("BLOCK conversation drafter tap observed/window schema")
     if any(set(row) != set(layers) for row in saved.tail):
         raise BlockError("BLOCK conversation drafter tap layer set")
+    device = _tap_device(source)
     for row in saved.tail:
         if any(not isinstance(v, Tensor) or v.dtype != torch.bfloat16 or v.numel() != hidden
-               or v.device.type != "cpu" or not bool(torch.isfinite(v).all()) for v in row.values()):
+               or v.device != device or not bool(torch.isfinite(v).all()) for v in row.values()):
             raise BlockError("BLOCK conversation drafter tap dtype/shape/device")
     return CompactDraftTapState(position, {layer: torch.stack([row[layer].reshape(hidden) for row in saved.tail])
                                           for layer in layers}, window)
@@ -160,9 +175,10 @@ def validate_compact(source: object, saved: object, position: int, layers: tuple
     if (not isinstance(saved, CompactDraftTapState) or saved.observed != position
             or saved.window != getattr(shape, "window", None) or set(saved.layers) != set(layers)):
         raise BlockError("BLOCK conversation drafter compact tap binding/window")
+    device = _tap_device(source)
     for t in saved.layers.values():
         if (not isinstance(t, Tensor) or t.dtype != torch.bfloat16 or t.shape != (min(position, saved.window), hidden)
-                or t.device.type != "cpu" or not bool(torch.isfinite(t).all())):
+                or t.device != device or not bool(torch.isfinite(t).all())):
             raise BlockError("BLOCK conversation drafter compact tap shape/dtype")
     if not callable(getattr(source, "restore", None)):
         raise BlockError("BLOCK the draft source cannot restore its tap state")

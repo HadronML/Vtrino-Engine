@@ -12,18 +12,41 @@ from vtrino_engine.backends.reference.ops import dense_matrix
 from vtrino_engine.errors import BlockError
 
 
+def _bf16_head_on(target_weights: Mapping[str, Tensor], name: str, device: torch.device, *, rows_per_chunk: int = 16384) -> Tensor:
+    """FP8 の head を行の区切りごとに厳密復元し、BF16 で device に置く（FP32 の全量の一時領域を作らない）。
+
+    2026-11-28 実機（RTX 3060）で、全量を FP32 に戻す一時 2.37GiB で OOM した。区切りは FP8 の block（128 行）の倍数。
+    値は全量の `dense_matrix` と同じ（区切りは行方向だけで、各要素の式は変わらない）。
+    """
+    codes = target_weights[name]
+    if codes.dtype == torch.bfloat16:
+        return codes.to(device)
+    if rows_per_chunk % 128:
+        raise BlockError("BLOCK FP8 head restore chunk must be a multiple of the FP8 block (128 rows)")
+    scale = target_weights.get(name + ".scale")
+    if scale is None:
+        raise BlockError(f"BLOCK {name}: FP8 code has no block scale")
+    out = torch.empty(codes.shape, dtype=torch.bfloat16, device=device)
+    for r0 in range(0, codes.shape[0], rows_per_chunk):
+        r1 = min(r0 + rows_per_chunk, codes.shape[0])
+        local = {name: codes[r0:r1], name + ".scale": scale[r0 // 128:(r1 + 127) // 128]}
+        out[r0:r1] = dense_matrix(local, name, codes.device).to(torch.bfloat16).to(device)
+    return out
+
+
 def distribution_drafter(*, weights: DrafterWeights, shape: DrafterShape,
                           target_weights: Mapping[str, Tensor]) -> DFlashDraftSource:
-    """targetのheadのdeviceへdrafterと表をそろえる。codeをそのまま行列として使わない。"""
+    """targetのheadのdeviceへdrafterと表をそろえる。codeをそのまま行列として使わない。
+
+    embed は target の BF16 をそのまま参照する（複製しない。CUDA では host に置かれ、草案の数行だけ device へ送る）。
+    lm_head は行の区切りごとに BF16 へ厳密復元して head の device に置く（全量 FP32 の一時領域を作らない）。
+    """
     device = target_weights["lm_head.weight"].device
-    # 全headの復元は起動時だけ。追加BF16/一時FP32の実peakはH15-3の資格対象。
-    matrices: dict[str, Tensor] = {}
-    for name in ("embed.weight", "lm_head.weight"):
-        local = {name: target_weights[name]}
-        if name + ".scale" in target_weights:
-            local[name + ".scale"] = target_weights[name + ".scale"]
-        matrix = dense_matrix(local, name, local[name].device).to(torch.bfloat16)
-        matrices[name] = matrix.to(device)
+    embed = target_weights["embed.weight"]
+    if embed.dtype != torch.bfloat16 or "embed.weight.scale" in target_weights:
+        embed = dense_matrix({k: v for k, v in target_weights.items() if k.startswith("embed.weight")},
+                             "embed.weight", embed.device).to(torch.bfloat16)
+    matrices: dict[str, Tensor] = {"embed.weight": embed, "lm_head.weight": _bf16_head_on(target_weights, "lm_head.weight", device)}
     placed = {name: value.to(device) for name, value in weights.tensors.items()}
     # 有限性は浮動小数の tensor だけ検査する（NVFP4 の packed U8 と block code は有限性の対象外。scale の NaN は読込み時に検査済み）。
     if any(value.is_floating_point() and not bool(torch.isfinite(value.float()).all()) for value in placed.values()):

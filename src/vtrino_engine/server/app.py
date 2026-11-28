@@ -272,6 +272,15 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
     return ThreadingHTTPServer((config.host, config.port), Handler)
 
 
+def tool_call_id(request_id: str, index: int) -> str:
+    """tool 呼び出しの id。会話の履歴の中で一意にするため request の id を含める。
+
+    2026-11-28 実機（RTX 3060）: 以前は応答ごとに `call_{index}` を 0 から振っており、tool 呼び出しが 2 回ある会話を
+    送り返すと、次の request が `BLOCK duplicate tool_call.id`（chat/request.py）で拒否された（agent は履歴をそのまま返す）。
+    """
+    return f"call_{request_id.removeprefix('chatcmpl-')}_{index}"
+
+
 def completion_body(request_id: str, result: GenerationResult, req: NormalizedRequest) -> dict[str, Any]:
     """非 stream の応答（OpenAI chat.completion 形）。reasoning は reasoning_content に分ける。"""
     del req
@@ -280,7 +289,7 @@ def completion_body(request_id: str, result: GenerationResult, req: NormalizedRe
         message["reasoning_content"] = result.reasoning
     if result.calls:
         message["tool_calls"] = [
-            {"id": f"call_{i}", "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+            {"id": tool_call_id(request_id, i), "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
             for i, c in enumerate(result.calls)
         ]
     body: dict[str, Any] = {
@@ -327,7 +336,7 @@ def delta_events(request_id: str, created: int, delta: Delta) -> list[bytes]:
     if delta.content:
         events.append(chunk_event(request_id, created, {"content": delta.content}))
     for index, call in enumerate(delta.calls):
-        events.append(chunk_event(request_id, created, {"tool_calls": [{"index": index, "id": f"call_{index}", "type": "function",
+        events.append(chunk_event(request_id, created, {"tool_calls": [{"index": index, "id": tool_call_id(request_id, index), "type": "function",
                                                                           "function": {"name": call.name, "arguments": call.arguments}}]}))
     return events
 

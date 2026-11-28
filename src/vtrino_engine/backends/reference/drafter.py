@@ -408,7 +408,7 @@ def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor
         raise ValueError("BLOCK drafter anchor id outside vocabulary")
     device = context.device
     ids = torch.tensor(block_input_ids(anchor_id, shape.mask_id, block), dtype=torch.long, device=device)
-    block_embeds = embed[ids].to(torch.float32)
+    block_embeds = embed[ids.to(embed.device)].to(device=device, dtype=torch.float32)
     ctx = context.shape[0]
     positions = torch.arange(context_start, context_start + ctx + block, dtype=torch.long, device=device)
     hidden = backbone_forward(shape, weights, block_embeds, context, positions)
