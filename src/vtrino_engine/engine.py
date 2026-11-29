@@ -80,6 +80,9 @@ class EngineConfig:
     # SpeculativeConfig は明示の block、None は投機なし（比較用・`--speculative off`）。
     speculative: SpeculativeConfig | None | str = SPECULATIVE_AUTO
     allow_legacy_policy: bool = False
+    # E-H18（実験、既定 off）: 配布の routing_policy と違う policy（CLI の明示値）で動かすことを許す。速さ・読込みの比較用。
+    # 配布の品質の保証は配布の policy だけ。結果の dynamic_cache.policy に実際の値が出る。budget の一致は外さない。
+    policy_experiment: bool = False
     execution_plan: ResolvedExecutionPlan | None = None
 
     @classmethod
@@ -414,7 +417,8 @@ class Engine:
         verified = preflight(root, manifest_sha256=manifest_sha256)
         _require_p2t_backend(chosen, config)
         declared_policy = distribution_policy(verified.manifest, allow_legacy=config.allow_legacy_policy)
-        if declared_policy != config.dynamic_policy or verified.manifest["budget"] != config.p2t_budget_slots:
+        if verified.manifest["budget"] != config.p2t_budget_slots or (
+                declared_policy != config.dynamic_policy and not config.policy_experiment):
             raise BlockError("BLOCK distribution policy/budget does not match the explicit Engine config")
         check_chat_template(root / "chat_template.jinja")
         tokenizer = ChatTokenizer(root / "tokenizer.json")

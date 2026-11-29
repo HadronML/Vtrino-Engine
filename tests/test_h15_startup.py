@@ -57,6 +57,34 @@ def test_config_plan_capacity_engine_receipt(tmp_path: Path) -> None:
     assert legacy_cfg.dynamic_policy.threshold == .005 and legacy_cfg.dynamic_policy.token_cap == 16
 
 
+
+def test_policy_experiment_allows_only_explicit_policy_override(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """E-H18（実験、既定 off）: 配布と違う閾値は --p2t-policy-experiment を明示した時だけ通り、Engine・結果に実際の値が出る。
+
+    明示なしは従来どおり BLOCK。policy が同じなのに実験の印を付けるのも BLOCK（黙って実験扱いにしない）。budget の違いは常に BLOCK。
+    """
+    sha = write_distribution_with_drafter(tmp_path, toy_geometry(), block=8)
+    over = {"p2t_threshold": .03}
+    with pytest.raises(BlockError, match="policy/budget"):
+        resolve_distribution_config(tmp_path, manifest_sha256=sha, backend="reference", device=None, speculative=None, overrides=over)
+    _, cfg = resolve_distribution_config(tmp_path, manifest_sha256=sha, backend="reference", device=None, speculative=None,
+                                         overrides=over, policy_experiment=True)
+    assert cfg.policy_experiment is True and cfg.dynamic_policy.threshold == .03 and cfg.dynamic_policy.token_cap == 96
+    assert "EXPERIMENT routing policy" in capsys.readouterr().err
+    eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=cfg)
+    assert eng.dynamic.policy.threshold == .03
+    assert eng.dynamic.document()["policy"] == {"threshold": .03, "token_cap": 96, "layer_cap": 2, "prefill_cap": 8}
+    with pytest.raises(BlockError, match="needs a policy that differs"):
+        resolve_distribution_config(tmp_path, manifest_sha256=sha, backend="reference", device=None, speculative=None,
+                                    policy_experiment=True)
+    with pytest.raises(BlockError, match="policy/budget"):
+        resolve_distribution_config(tmp_path, manifest_sha256=sha, backend="reference", device=None, speculative=None,
+                                    overrides={**over, "p2t_budget_slots": 4000}, policy_experiment=True)
+    from dataclasses import replace as _replace
+    with pytest.raises(BlockError, match="distribution policy/budget"):
+        Engine.from_distribution(tmp_path, manifest_sha256=sha, config=_replace(cfg, policy_experiment=False, execution_plan=None))
+
+
 def test_mlx_entrance_uses_capabilities_not_blanket_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """実MLXをimportせず、解決済みB8/dynamicが能力検査へ到達する正例を通す。"""
     from vtrino_engine import serve
@@ -81,3 +109,20 @@ def test_mlx_entrance_uses_capabilities_not_blanket_block(tmp_path: Path, monkey
     with pytest.raises(BlockError, match="partial.*not wired"):
         resolve_distribution_config(tmp_path, manifest_sha256=sha, backend="mlx", device=None,
                                     speculative="auto", settings_path=config)
+
+
+def test_cli_passes_policy_experiment_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`vtrino serve --p2t-policy-experiment` が serve に渡る（既定 False）。"""
+    from vtrino_engine import cli, serve
+
+    got: dict[str, Any] = {}
+
+    def fake_run(**kwargs: Any) -> int:
+        got.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(serve, "run_distribution_server", fake_run)
+    base = ["serve", "--root", "/nonexistent", "--manifest-sha256", "0" * 64, "--backend", "reference"]
+    assert cli.main([*base, "--p2t-threshold", ".03", "--p2t-policy-experiment"]) == 0
+    assert got["policy_experiment"] is True and got["settings_overrides"]["p2t_threshold"] == .03
+    assert cli.main(base) == 0 and got["policy_experiment"] is False

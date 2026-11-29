@@ -38,6 +38,9 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--p2t-layer-cap", type=int, default=None)
     parser.add_argument("--p2t-prefill-cap", type=int, default=None)
     parser.add_argument("--p2t-selection", choices=["refill", "drop"], default=None)
+    parser.add_argument("--p2t-policy-experiment", action="store_true",
+                        help="experimental (E-H18): allow --p2t-* policy values that differ from the distribution's routing_policy "
+                             "(for speed/load comparison; quality is only qualified for the distribution policy)")
     parser.add_argument("--p2t-budget-slots", type=int, default=None)
     parser.add_argument("--max-total-tokens", type=int, default=None)
     parser.add_argument("--max-output-tokens", type=int, default=None)
@@ -115,6 +118,7 @@ def _serve(arguments: list[str]) -> int:
                                        speculative=speculative, speculative_explicit=args.speculative is not None,
                                        gpu_slots=args.gpu_slots, settings_path=args.config,
                                        qsa_prefill_batched=args.qsa_prefill_batched, malloc_policy=args.malloc,
+                                       policy_experiment=args.p2t_policy_experiment,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_token_cap", "p2t_layer_cap", "p2t_prefill_cap",
                                                             "p2t_selection", "p2t_budget_slots", "max_total_tokens", "max_output_tokens",

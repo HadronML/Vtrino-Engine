@@ -172,7 +172,9 @@ class DynamicRouting:
         doc.update(loaded_experts=self.resident.loads - loads, loaded_bytes=self.resident.load_bytes - size,
                    evictions=self.resident.evictions - evictions, routing_loaded_experts=self.stats.loads,
                    overlap=self.overlap_mode, overlap_window_layers=self.overlap_window_layers,
-                   async_copies=self.async_copies, selection=self.policy.selection)
+                   async_copies=self.async_copies, selection=self.policy.selection,
+                   policy={"threshold": self.policy.threshold, "token_cap": self.policy.token_cap,
+                           "layer_cap": self.policy.layer_cap, "prefill_cap": self.policy.prefill_cap})
         if self._reads is not None:
             now = self._reads()
             doc.update({k: now.get(k, 0) - self._reads_base.get(k, 0) for k in ("device_slot_reads", "host_staged_reads", "cpu_host_reads")})

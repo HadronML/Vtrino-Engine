@@ -112,9 +112,10 @@ def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None,
 def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: str, device: str | None,
                                 speculative: Any, settings_path: Path | None = None,
                                 overrides: dict[str, Any] | None = None, history_pool: str = "c",
-                                p2t_mode: str = "dynamic", speculative_explicit: bool = True) -> tuple[Any, EngineConfig]:
+                                p2t_mode: str = "dynamic", speculative_explicit: bool = True,
+                                policy_experiment: bool = False) -> tuple[Any, EngineConfig]:
     """配布pinを先に検査し、config/CLI/配布の値を共通planへ解決する。"""
-    from dataclasses import replace
+    from dataclasses import asdict, replace
 
     from vtrino_engine.config import _load_file, load_settings
     from vtrino_engine.config.resolved import ResolvedExecutionPlan, distribution_policy
@@ -138,8 +139,16 @@ def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: st
               "p2t_prefill_cap": policy.prefill_cap, "p2t_selection": policy.selection, "p2t_budget_slots": manifest["budget"]}
     defaults = {k: v for k, v in fields.items() if k not in explicit}
     settings = load_settings(None, {**settings.model_dump(), **defaults})
-    if settings.dynamic_policy != policy or settings.p2t_budget_slots != manifest["budget"]:
+    if settings.p2t_budget_slots != manifest["budget"]:
         raise BlockError("BLOCK config policy/budget differs from the distribution")
+    if settings.dynamic_policy != policy:
+        # E-H18 の実験（既定 off）: 明示した時だけ、配布と違う policy を許す。明示なしは従来どおり BLOCK
+        if not policy_experiment:
+            raise BlockError("BLOCK config policy/budget differs from the distribution")
+        print(f"vtrino serve: EXPERIMENT routing policy {asdict(settings.dynamic_policy)} differs from the distribution "
+              f"{asdict(policy)} (--p2t-policy-experiment; quality is only qualified for the distribution policy)", file=sys.stderr)
+    elif policy_experiment:
+        raise BlockError("BLOCK --p2t-policy-experiment needs a policy that differs from the distribution")
     if not speculative_explicit and "speculative_block" in explicit:
         block = settings.speculative_block
     elif speculative == "auto":
@@ -159,7 +168,8 @@ def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: st
     plan = replace(plan, d1_identity=tuple(sorted({"repo_id": d1.get("repo_id", "toy/D1"),
                                                   "revision": d1.get("revision", "toy"), "sha256": pin.get("sha256", "")}.items())))
     config = EngineConfig.from_execution_plan(plan, allow_legacy_policy=settings.allow_legacy_policy,
-                                               history_pool=history_pool, p2t_mode=p2t_mode)
+                                               history_pool=history_pool, p2t_mode=p2t_mode,
+                                               policy_experiment=settings.dynamic_policy != policy)
     return settings, config
 
 
@@ -169,7 +179,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             speculative: Any = None, gpu_slots: int | None = None,
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
-                            malloc_policy: str = "default") -> int:
+                            malloc_policy: str = "default", policy_experiment: bool = False) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -191,7 +201,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                                                               backend=backend, device=device, speculative=speculative,
                                                               settings_path=settings_path, overrides=settings_overrides,
                                                               history_pool=history_pool, p2t_mode=p2t_mode,
-                                                              speculative_explicit=speculative_explicit)
+                                                              speculative_explicit=speculative_explicit,
+                                                              policy_experiment=policy_experiment)
         if gpu_slots is None and "p2t_gpu_slots" in settings.model_fields_set and settings.p2t_gpu_slots > 0:
             gpu_slots = settings.p2t_gpu_slots
         chosen: Any = None
