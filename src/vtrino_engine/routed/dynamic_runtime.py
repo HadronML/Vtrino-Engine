@@ -66,7 +66,15 @@ class DynamicStats:
         dropped_mass は元の top-10 の正規化 mass のうち使えなかった（refill では置き換えた）分の合計。
         """
         total = self.hits + self.misses
+        by_phase: dict[str, dict[str, Any]] = {}
+        for f in self.forwards:  # A29 後の速さの測定: 読込みを prefill と decode（検証 block を含む）に分けて見る
+            row = by_phase.setdefault(str(f["phase"]), {"forwards": 0, "tokens": 0, "loaded_experts": 0, "loaded_bytes": 0,
+                                                        "hits": 0, "misses": 0, "dropped_mass": 0.0})
+            row["forwards"] += 1
+            for key in ("tokens", "loaded_experts", "loaded_bytes", "hits", "misses", "dropped_mass"):
+                row[key] += f[key]
         return {
+            "by_phase": by_phase,
             "loaded_experts": self.loads,
             "loaded_bytes": self.load_bytes,
             "forced_top1": self.forced,
@@ -175,6 +183,7 @@ class DynamicRouting:
         self._forward.evictions = self.resident.evictions - self._forward_evictions
         doc = self._forward.document()
         doc.pop("forwards")
+        doc.pop("by_phase")
         doc.update(phase=phase, per_token_loads=list(self._forward.per_token_loads),
                    per_layer_loads=list(self._forward.per_layer_loads))
         self.stats.forwards.append(doc)

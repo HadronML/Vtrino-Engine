@@ -163,3 +163,30 @@ def test_route_is_numpy_compatible_and_deterministic_for_the_same_input() -> Non
     ra = a.route_layer(0, logits, "decode")
     rb = b.route_layer(0, logits, "decode")
     assert torch.equal(ra.ids, rb.ids) and torch.equal(ra.weights, rb.weights)
+
+
+def test_document_splits_loads_by_phase_and_sums_to_the_total() -> None:
+    """A29 後の速さの測定: 読込みを prefill と decode に分けて出す。各 phase の合計は全体と一致し、forward の行には入れない。"""
+    routing, _ = _routing(capacity=300, policy=DynamicPolicy(threshold=0.005, token_cap=16, layer_cap=2, prefill_cap=3))
+    routing.start_request()
+    routing.begin_token(4)
+    logits = torch.zeros(4, EXPERTS)
+    logits[:, 400:404] = torch.tensor([4.0, 3.9, 3.8, 3.7])
+    for layer in range(LAYERS):
+        routing.route_layer(layer, logits, "prefill")
+    routing.end_forward("prefill")
+    for step in range(2):
+        routing.begin_token(1)
+        one = torch.zeros(1, EXPERTS)
+        one[0, 200 + 10 * step:210 + 10 * step] = torch.linspace(5.0, 4.0, 10)
+        for layer in range(LAYERS):
+            routing.route_layer(layer, one, "decode")
+        routing.end_forward("decode")
+    doc = routing.document()
+    phases = doc["by_phase"]
+    assert set(phases) == {"prefill", "decode"}
+    assert phases["prefill"]["forwards"] == 1 and phases["prefill"]["tokens"] == 4
+    assert phases["decode"]["forwards"] == 2 and phases["decode"]["tokens"] == 2
+    assert phases["prefill"]["loaded_experts"] > 0 and phases["decode"]["loaded_experts"] > 0
+    assert phases["prefill"]["loaded_experts"] + phases["decode"]["loaded_experts"] == doc["routing_loaded_experts"]
+    assert all("by_phase" not in f for f in doc["forwards"])

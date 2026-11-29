@@ -275,6 +275,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 forward.evictions = evictions
                 doc = forward.document()
                 doc.pop("forwards")
+                doc.pop("by_phase")
                 doc.update(phase=phase, per_token_loads=list(forward.per_token_loads), per_layer_loads=list(forward.per_layer_loads))
                 stats.forwards.append(doc)
         return stats
