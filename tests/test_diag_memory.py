@@ -186,3 +186,46 @@ def test_linux_process_and_malloc_are_available() -> None:
     """Linux（CI・実機）では /proc と mallinfo2 が読める。"""
     assert dm.process_memory()["available"] is True
     assert dm.malloc_stats()["available"] is True
+
+
+def test_census_counts_memmaps_as_file_backed_not_anon(tmp_path: Path) -> None:
+    """np.memmap（N-gram 表など）は file に結び付いた写像として別に数え、anon の合計（RssAnon と比べる値）に入れない。"""
+    f = tmp_path / "table.bin"
+    f.write_bytes(bytes(4096))
+
+    class Holder:
+        def __init__(self) -> None:
+            self.table = np.memmap(f, dtype=np.uint8, mode="r", shape=(4096,))
+            self.data = np.zeros(1000, dtype=np.uint8)
+
+    got = dm.engine_census(Holder(), min_bytes=1)
+    assert got["total_host_bytes"] == 1000 and got["by_root"] == {"data": 1000}
+    assert got["file_backed_bytes"] == 4096 and got["file_backed_by_root"] == {"table": 4096}
+
+
+def test_census_does_not_call_getitem_of_custom_mappings() -> None:
+    """dict 以外の Mapping（値を作る・読む __getitem__）は要素を引かず、属性だけを辿る（計測が状態に触れない）。"""
+    from collections.abc import Mapping
+
+    class Lazy(Mapping[int, int]):
+        def __init__(self) -> None:
+            self.calls = 0
+            self.store = np.zeros(256, dtype=np.uint8)
+
+        def __getitem__(self, key: int) -> int:
+            self.calls += 1
+            raise AssertionError("census must not read mapping values")
+
+        def __iter__(self):  # type: ignore[no-untyped-def]
+            return iter(range(3))
+
+        def __len__(self) -> int:
+            return 3
+
+    class Holder:
+        def __init__(self) -> None:
+            self.experts = Lazy()
+
+    h = Holder()
+    got = dm.engine_census(h, min_bytes=1)
+    assert h.experts.calls == 0 and got["by_root"] == {"experts": 256}

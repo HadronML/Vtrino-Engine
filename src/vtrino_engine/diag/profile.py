@@ -211,8 +211,11 @@ def stop(session: Session) -> dict[str, Any]:
             raise BlockError("BLOCK this profile session is not active")
         _restore(session)
         _ACTIVE.remove(session)
-    # decode の 1 token: forward(phase="decode") があればそれ、無ければ検証 forward の 1 token（入れ子の二重計上をしない）
-    decode = list(session.forwards.get("decode:1") or session.forwards.get("verify:1") or [])
+    # decode の forward: forward(phase="decode") があればそれ、無ければ検証 forward（投機の block の大きさ別、"verify:<B>"）を合わせる
+    # （入れ子の二重計上をしない。2026-11-29 実機: 投機 block 4 では "verify:4" だけが出て、"verify:1" を探して 0 件になっていた）
+    decode = [v for k, vs in session.forwards.items() if k.startswith("decode:") for v in vs]
+    if not decode:
+        decode = [v for k, vs in session.forwards.items() if k.startswith("verify:") for v in vs]
     report: dict[str, Any] = {
         "schema": SCHEMA,
         "mode": session.mode,

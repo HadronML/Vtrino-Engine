@@ -21,7 +21,6 @@ import sys
 import tempfile
 import time
 import types
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -200,8 +199,10 @@ def _is_tensor(obj: Any) -> bool:
 
 def _children(obj: Any) -> list[Any]:
     """辿る子（属性・要素・値）。buffer そのものと、module・class・関数・frame は辿らない。"""
-    if isinstance(obj, Mapping):
+    if isinstance(obj, dict):
         return [*obj.keys(), *obj.values()]
+    # dict 以外の Mapping（例 loader の RoutedExperts）は値を作る・読む __getitem__ を持つことがあるので、要素を引かずに属性だけ辿る
+    # （2026-11-29 実機: RoutedExperts の値を引いて OnDevice の expert を分割しようとして例外。計測が状態に触れないようにする）
     if isinstance(obj, list | tuple | set | frozenset):
         return list(obj)
     out: list[Any] = []
@@ -215,6 +216,29 @@ def _children(obj: Any) -> list[Any]:
     return out
 
 
+def _file_ranges() -> list[tuple[int, int]]:
+    """`/proc/self/maps` の file に結び付いた写像の (開始, 終了) の一覧（Linux 以外・読めない時は空）。"""
+    maps = _PROC / "maps"
+    if not maps.exists():
+        return []
+    out: list[tuple[int, int]] = []
+    for line in maps.read_text().splitlines():
+        parts = line.split(maxsplit=5)
+        if len(parts) == 6 and parts[4] != "0" and parts[5].startswith("/"):
+            lo, hi = (int(x, 16) for x in parts[0].split("-"))
+            out.append((lo, hi))
+    out.sort()
+    return out
+
+
+def _in_ranges(addr: int, ranges: list[tuple[int, int]]) -> bool:
+    """addr が file の写像の中にあるか（二分探索）。"""
+    import bisect
+
+    i = bisect.bisect_right(ranges, (addr, float("inf"))) - 1
+    return i >= 0 and ranges[i][0] <= addr < ranges[i][1]
+
+
 def engine_census(root: Any, *, min_bytes: int = _CENSUS_MIN_BYTES, priority: tuple[str, ...] = ()) -> dict[str, Any]:
     """root の属性ごとに object graph を深さ優先でたどり、host 上の buffer を data pointer で重複除去して合計する。
 
@@ -225,6 +249,8 @@ def engine_census(root: Any, *, min_bytes: int = _CENSUS_MIN_BYTES, priority: tu
     seen_obj: set[int] = {id(root)}
     seen_buf: dict[int, int] = {}
     by_root: dict[str, int] = {}
+    file_by_root: dict[str, int] = {}  # file に結び付いた写像（np.memmap 等。RssAnon ではなく RssFile・page cache に入る）
+    ranges = _file_ranges()
     pinned = 0
     objects = 0
     skipped = 0
@@ -238,15 +264,30 @@ def engine_census(root: Any, *, min_bytes: int = _CENSUS_MIN_BYTES, priority: tu
                 continue
             seen_obj.add(id(obj))
             objects += 1
+            if isinstance(obj, np.memmap):
+                # file の写像（mode r/c）。元の mmap object を辿らずに file 側として数える
+                base: np.ndarray = obj
+                while isinstance(base.base, np.ndarray):
+                    base = base.base
+                if base.base is not None:
+                    seen_obj.add(id(base.base))
+                key = int(base.__array_interface__["data"][0])
+                if base.nbytes >= min_bytes and seen_buf.get(key, -1) < base.nbytes:
+                    file_by_root[name] = file_by_root.get(name, 0) + base.nbytes - max(0, seen_buf.get(key, 0))
+                    seen_buf[key] = base.nbytes
+                continue
             span = _buffer_span(obj)
             if span is not None:
                 addr, size, is_pinned = span
                 if size >= min_bytes and seen_buf.get(addr, -1) < size:
                     extra = size - max(0, seen_buf.get(addr, 0))
                     seen_buf[addr] = size
-                    by_root[name] = by_root.get(name, 0) + extra
-                    if is_pinned:
-                        pinned += extra
+                    if isinstance(obj, np.memmap) or _in_ranges(addr, ranges):
+                        file_by_root[name] = file_by_root.get(name, 0) + extra
+                    else:
+                        by_root[name] = by_root.get(name, 0) + extra
+                        if is_pinned:
+                            pinned += extra
                 continue  # buffer の中身は辿らない
             if isinstance(obj, np.ndarray):
                 stack.append(obj.base)  # frombuffer の view は元の bytes・bytearray・mmap 側で数える
@@ -262,6 +303,7 @@ def engine_census(root: Any, *, min_bytes: int = _CENSUS_MIN_BYTES, priority: tu
             except RuntimeError:
                 skipped += 1  # 生成中に変わった dict・list（別 thread）。数えずに件数だけ出す
     return {"total_host_bytes": int(sum(by_root.values())), "pinned_bytes": int(pinned), "by_root": dict(sorted(by_root.items())),
+            "file_backed_bytes": int(sum(file_by_root.values())), "file_backed_by_root": dict(sorted(file_by_root.items())),
             "objects": objects, "skipped_changing": skipped, "min_bytes": min_bytes,
             "seconds": round(time.perf_counter() - start, 3)}
 
