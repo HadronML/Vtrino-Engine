@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import time
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -276,6 +277,10 @@ class TorchDeviceBackend(ReferenceBackend):
         self.route_counts: dict[str, int] = {"cpu": 0, "device": 0, "two_tier": 0, "two_tier_staged": 0}
         # 2 段 cache の段ごとの expert の計算件数（累計、E-H10）。gpu は GPU 段（device の row）、ram は RAM 段（host の bytes）。
         self.tier_counts: dict[str, int] = {"gpu": 0, "ram": 0}
+        # E-H18 M2・M3（観測だけ、値は不変）: 2 段 cache の層の呼出しを行数（1・2〜8・9 以上）で分け、GPU 段・RAM 段の expert 数と
+        # 位置（行）の数を数える（g = gpu / (gpu + ram)、u = (gpu + ram) / (10 × positions)）。RAM 段の C kernel の bytes と時間も数える。
+        self.tier_by_rows: dict[str, dict[str, int]] = {k: {"calls": 0, "positions": 0, "gpu": 0, "ram": 0} for k in ("1", "2-8", "9+")}
+        self.ram_tier_kernel_stats: dict[str, float] = {"calls": 0, "experts": 0, "bytes": 0, "seconds": 0.0}
         self.tier_moves: dict[str, int] = {"turns": 0, "promoted": 0, "demoted": 0}  # turn の始まりの選び直しの累計
         # E-H13 (2): device routing の検証 block の中の 2 段 cache の層を、graph の計画（device）と E-H10 の host の計画のどちらで
         # 計算したかの累計（host routing では数えない）
@@ -962,15 +967,24 @@ class TorchDeviceBackend(ReferenceBackend):
             staged = int(xt.shape[0]) > self.ram_tier_cpu_max_tokens
             two: RoutedKind = "two_tier_staged" if staged else "two_tier"
             self.route_counts[two] += 1
+            rows_n = int(xt.shape[0])
+            bucket = self.tier_by_rows["1" if rows_n == 1 else ("2-8" if rows_n <= 8 else "9+")]
+            bucket["calls"] += 1
+            bucket["positions"] += rows_n
             if two_planned:
                 tiers = self._dev_routing.layer_tiers
+                bucket["gpu"] += int(tiers[2])
                 self.tier_counts["gpu"] += tiers[2]
                 self.read_counts["device_slot_reads"] += tiers[2]  # host の計画の経路と同じ数え方（GPU 段の expert の行の読み）
                 self.two_tier_plans["device"] += 1
                 return RoutedResult(self._device_routed_planned(xt, ids, rw, layer=layer), two)
             if self._dev_routing is not None and self._dev_routing.block_open:
                 self.two_tier_plans["host"] += 1
-            return RoutedResult(self._two_tier_routed(xt, ids, rw, layer=layer, staged=staged), two)
+            before = (self.tier_counts["gpu"], self.tier_counts["ram"])
+            out_two = self._two_tier_routed(xt, ids, rw, layer=layer, staged=staged)
+            bucket["gpu"] += self.tier_counts["gpu"] - before[0]
+            bucket["ram"] += self.tier_counts["ram"] - before[1]
+            return RoutedResult(out_two, two)
         kind = select_route(int(xt.shape[0]), self.policy)
         self.route_counts[kind] += 1
         if kind == "cpu":
@@ -1184,7 +1198,13 @@ class TorchDeviceBackend(ReferenceBackend):
             moe = self._cpu_moe if self._cpu_moe is not None else NativeMoE.shared(threads=None)
             raws = [self._host_bytes(layer, e) for e in ram]  # 計算の間、bytes を生かしておく
             bases = np.array([r.ctypes.data for r in raws], dtype=np.uint64)
+            t0 = time.perf_counter()
             host = moe.routed_pairs_raw(x_host, bases, start, tok, pair, native_layout(layout), pairs=n * TOP_K)
+            stats = self.ram_tier_kernel_stats
+            stats["calls"] += 1
+            stats["experts"] += len(ram)
+            stats["bytes"] += sum(int(r.nbytes) for r in raws)
+            stats["seconds"] += time.perf_counter() - t0
             values = torch.from_numpy(host[pair]).to(BF)  # bf16 の値（C kernel が丸め済み。変換は厳密）
             del raws
         else:

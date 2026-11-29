@@ -118,3 +118,27 @@ def test_http_profile_endpoints(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_backend_counters_delta_gives_gpu_fraction_union_and_kernel_bandwidth() -> None:
+    """E-H18 M2・M3: 計測の開始〜停止の backend の counter の差から、GPU 段の割合・位置あたりの種類・C kernel の帯域を出す。"""
+    from types import SimpleNamespace
+
+    from vtrino_engine.diag import profile as prof
+
+    backend = SimpleNamespace(tier_by_rows={k: {"calls": 0, "positions": 0, "gpu": 0, "ram": 0} for k in ("1", "2-8", "9+")},
+                              ram_tier_kernel_stats={"calls": 0, "experts": 0, "bytes": 0, "seconds": 0.0},
+                              read_counts={"device_slot_reads": 0, "host_staged_reads": 0, "cpu_host_reads": 0})
+    backend.tier_by_rows["1"].update(calls=5, positions=5, gpu=10, ram=40)  # 開始前の値は差し引かれる
+    engine = SimpleNamespace(backend=backend)
+    session = prof.start(engine, mode="wall")
+    try:
+        backend.tier_by_rows["2-8"].update(calls=48, positions=192, gpu=600, ram=1800)
+        backend.ram_tier_kernel_stats.update(calls=48, experts=1800, bytes=2_000_000_000, seconds=0.5)
+    finally:
+        report = prof.stop(session)
+    t = report["tiers"]
+    assert t["1"]["gpu_fraction"] is None and t["1"]["calls"] == 0
+    assert t["2-8"]["gpu_fraction"] == 0.25 and t["2-8"]["experts_per_position_over_top10"] == 2400 / 1920
+    assert t["ram_tier_kernel"]["gb_per_s"] == 4.0
+    assert report["backend_counters"]["tier_by_rows"]["2-8"]["ram"] == 1800

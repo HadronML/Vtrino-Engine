@@ -44,6 +44,8 @@ class Session:
     forwards: dict[str, list[float]] = field(default_factory=dict)
     profiles: list[cProfile.Profile] = field(default_factory=list)
     started: float = field(default_factory=time.perf_counter)
+    counters: dict[str, Any] = field(default_factory=dict)  # 開始時の backend の観測の counter（E-H18 M2・M3）
+    backend: Any = None
     depth: threading.local = field(default_factory=threading.local)
 
 
@@ -155,6 +157,40 @@ def _wrap_generate(session: Session, engine: Any) -> None:
     cls.generate = profiled
 
 
+def _counters(backend: Any) -> dict[str, Any]:
+    """backend の観測の counter の写し（2 段 cache の段ごとの expert 数・位置、RAM 段の C kernel の bytes と時間）。無ければ空。"""
+    import copy
+
+    out: dict[str, Any] = {}
+    for name in ("tier_by_rows", "ram_tier_kernel_stats", "read_counts"):
+        value = getattr(backend, name, None)
+        if isinstance(value, dict):
+            out[name] = copy.deepcopy(value)
+    return out
+
+
+def _delta(now: Any, then: Any) -> Any:
+    """入れ子の dict の数値の差。"""
+    if isinstance(now, dict):
+        return {k: _delta(v, then.get(k, 0) if isinstance(then, dict) else 0) for k, v in now.items()}
+    return now - then
+
+
+def _derived(delta: dict[str, Any]) -> dict[str, Any]:
+    """差分から g（GPU 段の割合）・u（位置あたりの expert の種類 / 10）・C kernel の実効帯域を出す（分母 0 は None）。"""
+    out: dict[str, Any] = {}
+    for key, b in (delta.get("tier_by_rows") or {}).items():
+        experts = b["gpu"] + b["ram"]
+        out[key] = {"gpu_fraction": (b["gpu"] / experts) if experts else None,
+                    "experts_per_position_over_top10": (experts / (10 * b["positions"])) if b["positions"] else None,
+                    "calls": b["calls"], "positions": b["positions"]}
+    k = delta.get("ram_tier_kernel_stats") or {}
+    if k:
+        out["ram_tier_kernel"] = {"calls": k["calls"], "experts": k["experts"], "gb": k["bytes"] / 1e9, "seconds": k["seconds"],
+                                  "gb_per_s": (k["bytes"] / 1e9 / k["seconds"]) if k["seconds"] else None}
+    return out
+
+
 def start(engine: Any, *, mode: str) -> Session:
     """計測を始める。同時に 1 つだけ（開いていれば BLOCK）。mode が未知なら BLOCK。"""
     if mode not in MODES:
@@ -162,7 +198,8 @@ def start(engine: Any, *, mode: str) -> Session:
     with _LOCK:
         if _ACTIVE:
             raise BlockError("BLOCK a profile session is already active (stop it first)")
-        session = Session(mode=mode, sync=_sync_for(engine))
+        backend = getattr(engine, "backend", None)
+        session = Session(mode=mode, sync=_sync_for(engine), counters=_counters(backend), backend=backend)
         try:
             if mode == "layers":
                 for cls, name, label in _targets():
@@ -227,6 +264,9 @@ def stop(session: Session) -> dict[str, Any]:
         "note": ("layers: each wrapped call is synchronized before/after on CUDA and nested labels include their children; "
                  "use mode=wall for undisturbed speed"),
     }
+    delta = _delta(_counters(session.backend), session.counters)
+    report["backend_counters"] = delta
+    report["tiers"] = _derived(delta)
     if session.mode == "cprofile":
         if not session.profiles:
             report["top_cumulative"] = []

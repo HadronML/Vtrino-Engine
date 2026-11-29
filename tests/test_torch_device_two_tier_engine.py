@@ -80,6 +80,15 @@ def test_any_gpu_segment_size_gives_the_same_tokens_and_bit_identical_routed_out
             assert backend.tier_counts["gpu"] > 0
         else:
             assert backend.tier_counts["gpu"] > 0 and backend.tier_counts["ram"] > 0
+        # E-H18 M2・M3: 行数別の counter の合計は従来の段の counter と一致し、位置は呼出しの行数の合計
+        rows = backend.tier_by_rows
+        assert sum(b["gpu"] for b in rows.values()) == backend.tier_counts["gpu"]
+        assert sum(b["ram"] for b in rows.values()) == backend.tier_counts["ram"]
+        assert rows["1"]["calls"] > 0 and rows["1"]["positions"] == rows["1"]["calls"]
+        assert sum(b["calls"] for b in rows.values()) == backend.route_counts["two_tier"] + backend.route_counts["two_tier_staged"]
+        k_stats = backend.ram_tier_kernel_stats
+        if backend.ram_tier_kernel == "native" and backend.tier_counts["ram"] > 0:
+            assert k_stats["calls"] > 0 and k_stats["bytes"] > 0 and k_stats["seconds"] > 0
 
 
 def test_device_rows_are_only_the_segment_and_gpu_tier_bytes_leave_the_host(tmp_path: Path) -> None:
