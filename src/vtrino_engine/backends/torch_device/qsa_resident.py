@@ -55,6 +55,9 @@ from vtrino_engine.errors import BlockError
 
 RING = 12  # 未完の group の ring の容量（4＋検証 block の上限 8。学生 engine の QSA の ring と同じ容量）
 CAPACITY_STEP = 8192  # KV の容量の単位（token、親の決定 2026-11-21）
+BATCHED_MIN_ROWS = 9  # E-H17: 束ねた indexer を使う最小の行数（decode 1・検証 block ≤ 8 は従来の行ごとの計算のまま）
+BATCHED_ATTN_ROWS = 32  # 束ねた attention の 1 回の行数（[32, 2,052, 2, 256] の FP32 の K・V で各 134MB）
+BATCHED_SCORE_ROWS = 64  # 束ねた score の 1 回の行数（[G, 64×heads] の FP32 の一時領域を抑える。G=65,536 で 64MiB）
 LOG_LIMIT = 256  # 軽い checkpoint の鮮度の判定に使う書込みの記録の数
 ATTN_ROWS = 8  # attention の KV の gather・復元を束ねる行の数（B=8 の decode は 1 束。prefill は 8 行ずつで一時領域を抑える）
 
@@ -237,13 +240,17 @@ class _Issued:
 class ResidentQSA:
     """常駐 buffer の経路の本体（`TorchDeviceBackend` が 1 つ持つ）。"""
 
-    def __init__(self, backend: Any, *, capacity_step: int = CAPACITY_STEP) -> None:
-        """backend は有限検査（`_finite`）・linear・遅延の検査（`_guard`）を借りる。capacity_step は容量の単位（検査用に小さくできる）。"""
+    def __init__(self, backend: Any, *, capacity_step: int = CAPACITY_STEP, batched_prefill: bool = False) -> None:
+        """backend は有限検査（`_finite`）・linear・遅延の検査（`_guard`）を借りる。capacity_step は容量の単位（検査用に小さくできる）。
+
+        batched_prefill（E-H17、実験・既定 off）: BATCHED_MIN_ROWS 行以上の qsa_index を束ねて計算する（`_index_batched`）。
+        """
         if type(capacity_step) is not int or capacity_step < 1:
             raise BlockError("BLOCK qsa_capacity_step must be a positive integer")
         self.b = backend
         self.device: torch.device = backend.device
         self.capacity_step = capacity_step
+        self.batched_prefill = batched_prefill
         self.bufs: dict[int, QSABuffers] = {}
         self._issued: dict[int, _Issued] = {}
         self._mats: dict[str, tuple[Tensor, Tensor]] = {}  # indexer の射影の行列（名前 → (元の重み, FP32)）
@@ -507,27 +514,45 @@ class ResidentQSA:
         bufs = self._ensure(layer, cfg, start + n, view)
         pos = self.positions(positions)
         meta, counts = self.index_meta(positions, budget)
-        # 1. 行ごとの mv（参照の matmul_rows と同じ 1 行の mv）。BF16 化は束ねる
+        batched = self.batched_prefill and n >= BATCHED_MIN_ROWS
+        # 1. 行ごとの mv（参照の matmul_rows と同じ 1 行の mv）。BF16 化は束ねる。batched は 1 回の matmul（値は bit 一致しない）
         a32 = a.float()
-        proj32 = torch.empty(n, proj_w.shape[0], dtype=F32, device=self.device)
-        for row in range(n):
-            torch.mv(proj_w, a32[row], out=proj32[row])
+        if batched:
+            proj32 = a32 @ proj_w.T
+        else:
+            proj32 = torch.empty(n, proj_w.shape[0], dtype=F32, device=self.device)
+            for row in range(n):
+                torch.mv(proj_w, a32[row], out=proj32[row])
         proj = bf(proj32)
-        # 2. q の norm は行ごと（参照と同じ [1, ih, idim]）、RoPE は束ねる
-        qn = torch.cat([_norm_w1(proj[row, : ih * idim].reshape(1, ih, idim), q_w1, cfg.eps) for row in range(n)])
+        # 2. q の norm は行ごと（参照と同じ [1, ih, idim]）、RoPE は束ねる。batched は [n, ih, idim] で 1 回
+        if batched:
+            qn = _norm_w1(proj[:, : ih * idim].reshape(n, ih, idim), q_w1, cfg.eps)
+        else:
+            qn = torch.cat([_norm_w1(proj[row, : ih * idim].reshape(1, ih, idim), q_w1, cfg.eps) for row in range(n)])
         q32 = rope_at(qn, pos, cfg.rotary_dim, cfg.theta).float()
         # 3. この forward で完成する group（norm は group ごと、RoPE は束ねる）。ring の書込みの前に作る（巻いた slot を読まない）
         g0, g_end = start // 4, (start + n) // 4
         r0 = (3 - start) % 4
         ng = g_end - g0
         if ng:
-            normed: list[Tensor] = []
-            for r in range(r0, n, 4):
-                ps = start + r
-                src = [proj[q - start, -idim:] if q >= start else bufs.ring[q % RING] for q in range(ps - 3, ps + 1)]
-                pooled = bf(torch.stack(src).float().mean(dim=0))
-                normed.append(_norm_w1(pooled[None, None, :], k_w1, cfg.eps))
-            new_keys = rope_at(torch.cat(normed), pos[r0::4] - 3.0, cfg.rotary_dim, cfg.theta)[:, 0]
+            if batched:
+                # 位置 start−3..start−1 は ring、以降はこの forward の行。group の 4 行を index で集めて 1 回で平均・norm する
+                lead = [bufs.ring[q % RING] for q in range(max(0, start - 3), start)]
+                rows_all = torch.cat([torch.stack(lead), proj[:, -idim:]]) if lead else proj[:, -idim:]
+                offset = len(lead)
+                ends = torch.arange(r0, n, 4, device=self.device) + offset  # group の最後の行（rows_all の番号）
+                gather = ends[:, None] + torch.arange(-3, 1, device=self.device)[None, :]
+                pooled = bf(rows_all[gather].float().mean(dim=1))
+                normed_all = _norm_w1(pooled[:, None, :], k_w1, cfg.eps)
+            else:
+                normed: list[Tensor] = []
+                for r in range(r0, n, 4):
+                    ps = start + r
+                    src = [proj[q - start, -idim:] if q >= start else bufs.ring[q % RING] for q in range(ps - 3, ps + 1)]
+                    pooled = bf(torch.stack(src).float().mean(dim=0))
+                    normed.append(_norm_w1(pooled[None, None, :], k_w1, cfg.eps))
+                normed_all = torch.cat(normed)
+            new_keys = rope_at(normed_all, pos[r0::4] - 3.0, cfg.rotary_dim, cfg.theta)[:, 0]
             bufs.groups[g0:g_end].copy_(new_keys)
         keys32 = bufs.groups[:g_end].float()
         # 4. ring: 最後の min(n, 12) 行（位置 mod 12 の連続 slot、巻けば 2 つに分ける）
@@ -539,11 +564,14 @@ class ResidentQSA:
             bufs.ring[: k - k1].copy_(proj[n - k + k1:, -idim:])
         # 5. score と argsort は行ごと（参照と同じ shape）。選ばれた group の番号を order へ
         order = torch.zeros(n, budget, dtype=torch.int64, device=self.device)
-        for row, ps in enumerate(positions):
-            g = (ps + 1) // 4
-            if g:
-                score = torch.relu(keys32[:g] @ q32[row].T).sum(dim=1)
-                order[row, : min(g, budget)].copy_(torch.argsort(-score, stable=True)[:budget])
+        if batched:
+            self._order_batched(order, keys32, q32, positions, budget)
+        else:
+            for row, ps in enumerate(positions):
+                g = (ps + 1) // 4
+                if g:
+                    score = torch.relu(keys32[:g] @ q32[row].T).sum(dim=1)
+                    order[row, : min(g, budget)].copy_(torch.argsort(-score, stable=True)[:budget])
         # 6. 選択 ID の組立て（束ねる）: [group の 4 token × min(G, budget)] ＋ [tail 4G..p] ＋ −1
         m4, base, cnt = meta[0][:, None], meta[1][:, None], meta[2][:, None]
         col = self.columns(width - 1)
@@ -557,6 +585,28 @@ class ResidentQSA:
         if len(self._issued) > 64:
             self._issued = {key: v for key, v in self._issued.items() if v.ref() is not None}
         return packed
+
+    def _order_batched(self, order: Tensor, keys32: Tensor, q32: Tensor, positions: tuple[int, ...], budget: int) -> None:
+        """E-H17（実験）: 行の束ごとに score を 1 回の matmul で作り、行ごとの group 数 G より後を −inf にして並べる。
+
+        行ごとの計算（`relu(keys[:G] @ q.T).sum` の降順・安定）と同じ規則。matmul の束ね方で値は bit 一致しない。
+        各行は先頭 min(G, budget) 個だけを書く（残りは 0 のまま。行ごとの計算と同じ）。
+        """
+        gmax = int(keys32.shape[0])
+        if gmax == 0:
+            return
+        heads = int(q32.shape[1])
+        groups = torch.tensor([(ps + 1) // 4 for ps in positions], dtype=torch.int64, device=self.device)
+        col = torch.arange(gmax, device=self.device)
+        for r0 in range(0, len(positions), BATCHED_SCORE_ROWS):
+            r1 = min(len(positions), r0 + BATCHED_SCORE_ROWS)
+            q = q32[r0:r1].reshape((r1 - r0) * heads, -1)
+            score = torch.relu(keys32 @ q.T).reshape(gmax, r1 - r0, heads).sum(dim=2).T  # [rows, G]
+            score = torch.where(col[None, :] < groups[r0:r1, None], score, torch.full_like(score, float("-inf")))
+            ranked = torch.argsort(-score, dim=1, stable=True)[:, :budget]
+            take = min(gmax, budget)
+            keep = col[None, :take] < groups[r0:r1, None]
+            order[r0:r1, :take] = torch.where(keep, ranked[:, :take], torch.zeros_like(ranked[:, :take]))
 
     def norm_weight(self, weights: Mapping[str, TensorHandle], name: str, label: str) -> Tensor:
         """Gemma norm の (1 + w) の FP32（参照は毎回作る。値は同じ。重みの object が替われば作り直す）。"""
@@ -665,12 +715,23 @@ class ResidentQSA:
         out = None if heads else torch.zeros(n, cfg.query_heads, d, dtype=F32, device=self.device)
         qf = qt.float() if heads else qt
         flat_sel = sel.view(-1)
-        for r0 in range(0, n, ATTN_ROWS):
-            r1 = min(n, r0 + ATTN_ROWS)
+        batched = self.batched_prefill and n >= BATCHED_MIN_ROWS
+        step = BATCHED_ATTN_ROWS if batched else ATTN_ROWS
+        for r0 in range(0, n, step):
+            r1 = min(n, r0 + step)
             fb = self.flat_index(positions, info.counts, width, r0, r1)
             raw = flat_sel[fb[0]].long()
             flags.append(((raw < 0) | (raw > fb[1])).any())
             keys, values = self.gather(view, raw.clamp(0, max(view.kv_len - 1, 0)))
+            if batched:
+                # E-H17（実験）: 行の束を、最大の選択数に詰めた 1 回の einsum・mask つき softmax で計算する（bit 一致しない）
+                block = self._attention_batched(qt[r0:r1], keys, values, info.counts[r0:r1], cfg)
+                if heads:
+                    rows.extend(block.unbind(0))
+                else:
+                    assert out is not None
+                    out[r0:r1] = block.reshape(r1 - r0, cfg.query_heads, d).float()
+                continue
             kf, vf = (keys.float(), values.float()) if heads else (keys, values)
             o = 0
             for row in range(r0, r1):
@@ -696,6 +757,29 @@ class ResidentQSA:
         assert full is not None
         gated = bf(full * torch.sigmoid(gt.float()))
         return gated.reshape(n, cfg.query_heads * d)
+
+    def _attention_batched(self, q: Tensor, keys: Tensor, values: Tensor, counts: tuple[int, ...], cfg: Geometry) -> Tensor:
+        """E-H17（実験）: 行ごとの選択数 counts の KV（行の順に連結した [Σc, kv_heads, d]）を [R, cmax] に詰め、
+        行ごとの attention（logits・softmax・BF16 化・value との積）を 1 回で計算する。戻りは BF16 [R, kv_heads, group, d]。
+
+        式は行ごとの計算（`qsa_attention` の heads の経路）と同じで、詰めた列は −inf で softmax から外す。束ね方で値は bit 一致しない。
+        """
+        r = len(counts)
+        group = cfg.query_heads // cfg.kv_heads
+        d = cfg.head_dim
+        cmax = max(counts)
+        cnt = torch.tensor(counts, dtype=torch.int64, device=self.device)
+        starts = torch.cumsum(cnt, 0) - cnt
+        col = torch.arange(cmax, device=self.device)
+        valid = col[None, :] < cnt[:, None]  # [R, cmax]
+        idx = torch.where(valid, starts[:, None] + col[None, :], torch.zeros_like(col)[None, :].expand(r, cmax))
+        kp = keys.float()[idx]  # [R, cmax, kv_heads, d]
+        vp = values.float()[idx]
+        qq = q.float().reshape(r, cfg.kv_heads, group, d)
+        logits = torch.einsum("rhgd,rchd->rhgc", qq, kp) * d ** -0.5
+        logits = torch.where(valid[:, None, None, :], logits, torch.full_like(logits, float("-inf")))
+        prob = bf(torch.softmax(logits, dim=-1))
+        return bf(torch.einsum("rhgc,rchd->rhgd", prob.float(), vp))
 
     def _selection_flags(self, flags: list[Tensor], layer: int) -> None:
         """選択の不変条件（ID が 0 以上・位置以下）の印。CUDA は forward 末の flush で、CPU は即時に BLOCK する。"""

@@ -64,8 +64,14 @@ def _serve(arguments: list[str]) -> int:
                         help="two-tier expert cache for backend=torch on CUDA: number of GPU-tier experts kept in VRAM "
                              "(e.g. 1040 for the 12GB target); the rest of the dynamic cache is the RAM tier computed on the CPU. "
                              "Default: every cache slot on the device")
+    parser.add_argument("--qsa-prefill-batched", action="store_true",
+                        help="experimental (E-H17, default off): compute the QSA indexer and attention of prefill forwards "
+                             "(9 rows or more) in batches instead of row by row. Values are not bit-identical to the row-wise path")
     args = parser.parse_args(arguments)
     speculative = _speculative_option(args.speculative or "auto")
+    if args.qsa_prefill_batched and args.backend != "torch":
+        print("BLOCK --qsa-prefill-batched can only be specified with --backend torch.", file=sys.stderr)
+        return 2
     if args.gpu_slots is not None and args.backend != "torch":
         print("BLOCK --gpu-slots can only be specified with --backend torch.", file=sys.stderr)
         return 2
@@ -105,6 +111,7 @@ def _serve(arguments: list[str]) -> int:
                                        backend=args.backend, device=args.device, p2t_mode=args.p2t_mode,
                                        speculative=speculative, speculative_explicit=args.speculative is not None,
                                        gpu_slots=args.gpu_slots, settings_path=args.config,
+                                       qsa_prefill_batched=args.qsa_prefill_batched,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_token_cap", "p2t_layer_cap", "p2t_prefill_cap",
                                                             "p2t_selection", "p2t_budget_slots", "max_total_tokens", "max_output_tokens",

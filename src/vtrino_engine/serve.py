@@ -168,7 +168,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             backend: str = "reference", device: str | None = None, p2t_mode: str = "dynamic",
                             speculative: Any = None, gpu_slots: int | None = None,
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
-                            speculative_explicit: bool = True) -> int:
+                            speculative_explicit: bool = True, qsa_prefill_batched: bool = False) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -204,7 +204,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 doc = {**placement.document(), "applied_gpu_slots": gpu_slots,
                        "applied_source": "explicit" if explicit_slots else "formula"}
                 print(f"vtrino serve: placement {doc}", file=sys.stderr)
-            chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots)
+            chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots, qsa_prefill_batched=qsa_prefill_batched)
+            if qsa_prefill_batched:
+                print("vtrino serve: qsa_prefill_batched=on (experimental E-H17: prefill QSA is batched; not bit-identical to the row-wise path)",
+                      file=sys.stderr)
         elif backend == "mlx":
             chosen = _mlx_backend()
             plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,

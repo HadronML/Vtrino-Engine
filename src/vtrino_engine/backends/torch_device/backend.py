@@ -188,7 +188,8 @@ class TorchDeviceBackend(ReferenceBackend):
                  gdn_kernel: str | None = None, hc_kernel: str | None = None, cuda_graphs: bool | None = None,
                  gpu_slots: int | None = None, segment_policy: SegmentPolicy | None = None, ram_tier_kernel: str = "native",
                  ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS, device_routing: str | None = None,
-                 qsa_resident: bool | None = None, qsa_capacity_step: int = QSA_CAPACITY_STEP) -> None:
+                 qsa_resident: bool | None = None, qsa_capacity_step: int = QSA_CAPACITY_STEP,
+                 qsa_prefill_batched: bool = False) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         既定（E-H10）: CUDA は GDN を FLA・HC を融合・CUDA graph on・融合 routed on・routed は全 token を device 経路。
@@ -213,6 +214,8 @@ class TorchDeviceBackend(ReferenceBackend):
         qsa_resident（E-H14 P1）: QSA の KV・圧縮 key を層ごとの常駐 buffer に置き、indexer・選択・attention を device だけで行う
         （今の経路と bit 一致、forward の途中の host 同期なし）。None は既定（CUDA だけ on、CPU は明示の時だけ。親の決定 2026-11-21）。
         qsa_capacity_step は KV の容量の単位（token、既定 8,192。検査用に小さくできる）。
+        qsa_prefill_batched（E-H17、実験・既定 off）: prefill（9 行以上の forward）の QSA indexer の射影・q の norm・group の平均・score を
+        行ごとでなく束ねて計算する。値は行ごとの計算と bit 一致しない（選択の順位が近い同点で入れ替わり得る）。decode・検証 block は変えない。
         """
         spec = parse_device(device)
         super().__init__(spec.torch_device)
@@ -296,7 +299,13 @@ class TorchDeviceBackend(ReferenceBackend):
         if qsa_resident is not None and type(qsa_resident) is not bool:
             raise BlockError("BLOCK qsa_resident must be a bool or None")
         self.qsa_resident = cuda if qsa_resident is None else qsa_resident
-        self._qsa: ResidentQSA | None = ResidentQSA(self, capacity_step=qsa_capacity_step) if self.qsa_resident else None
+        if type(qsa_prefill_batched) is not bool:
+            raise BlockError("BLOCK qsa_prefill_batched must be a bool")
+        self.qsa_prefill_batched = qsa_prefill_batched  # E-H17（実験、既定 off）: prefill の QSA indexer を行ごとでなく束ねて計算する
+        self._qsa: ResidentQSA | None = (ResidentQSA(self, capacity_step=qsa_capacity_step, batched_prefill=qsa_prefill_batched)
+                                         if self.qsa_resident else None)
+        if qsa_prefill_batched and self._qsa is None:
+            raise BlockError("BLOCK qsa_prefill_batched needs the resident QSA path (qsa_resident)")
         self.qsa_path = "resident" if self.qsa_resident else "reference"  # E-H14: QSA の経路（観測・receipt 用）
         if gdn_kernel == "fla":
             self._register_fla_gdn()
