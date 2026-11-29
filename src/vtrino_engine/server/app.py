@@ -35,6 +35,7 @@ class ServerConfig:
     port: int = 18085
     max_queue: int = 4
     request_timeout: float = 600.0
+    trim_after_request: bool = False  # E-H16a: 各 request の終わりに malloc_trim(0)（解放済みの領域を OS に返す）
 
     def __post_init__(self) -> None:
         """待ち上限と期限の正値を検査する。"""
@@ -95,6 +96,10 @@ class _App:
                 break
             yield GenerationEvent(delta=item)
         worker.join()
+        if self.config.trim_after_request:
+            from vtrino_engine import runtime_malloc
+
+            runtime_malloc.trim()
         if "error" in box:
             raise box["error"]  # type: ignore[misc]
         job.result = box["result"]  # type: ignore[assignment]

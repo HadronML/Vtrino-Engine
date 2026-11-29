@@ -168,7 +168,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             backend: str = "reference", device: str | None = None, p2t_mode: str = "dynamic",
                             speculative: Any = None, gpu_slots: int | None = None,
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
-                            speculative_explicit: bool = True, qsa_prefill_batched: bool = False) -> int:
+                            speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
+                            malloc_policy: str = "default") -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -177,6 +178,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     """
     from vtrino_engine.errors import BlockError
 
+    if malloc_policy not in ("default", "fixed-trim"):
+        print(f"BLOCK unknown malloc policy: {malloc_policy}", file=sys.stderr)
+        return 2
+    if malloc_policy == "fixed-trim":
+        from vtrino_engine import runtime_malloc
+
+        # E-H16a: 読込み前に固定する（読込み中の解放で閾値が動的に上がる前に）
+        print(f"vtrino serve: malloc fixed-trim {json.dumps(runtime_malloc.configure())}", file=sys.stderr)
     try:
         settings, engine_config = resolve_distribution_config(Path(root), manifest_sha256=manifest_sha256,
                                                               backend=backend, device=device, speculative=speculative,
@@ -228,7 +237,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
 
     # E-H16a: 読込み後・request 前の host の memory（census なし。内訳は GET /v1/vtrino/memory）
     print(f"vtrino serve: memory {json.dumps(memory_report(engine, census=False), ensure_ascii=False)}", file=sys.stderr)
-    server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
+    server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout,
+                                              trim_after_request=malloc_policy == "fixed-trim"))
     print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
     try:
         server.serve_forever()
