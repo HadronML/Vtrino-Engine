@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import tempfile
@@ -179,7 +180,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             speculative: Any = None, gpu_slots: int | None = None,
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
-                            malloc_policy: str = "default", policy_experiment: bool = False) -> int:
+                            malloc_policy: str = "default", policy_experiment: bool = False, expert_prefetch: bool = False) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -203,6 +204,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                                                               history_pool=history_pool, p2t_mode=p2t_mode,
                                                               speculative_explicit=speculative_explicit,
                                                               policy_experiment=policy_experiment)
+        if expert_prefetch:
+            engine_config = dataclasses.replace(engine_config, expert_prefetch=True)
+            print("vtrino serve: expert_prefetch=on (E-H18 D2: read next-layer experts ahead; values unchanged)", file=sys.stderr)
         if gpu_slots is None and "p2t_gpu_slots" in settings.model_fields_set and settings.p2t_gpu_slots > 0:
             gpu_slots = settings.p2t_gpu_slots
         chosen: Any = None

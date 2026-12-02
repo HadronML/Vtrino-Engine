@@ -15,6 +15,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
+
 from vtrino_engine.backends.base import Route
 from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic import DynamicResident, Key
@@ -148,6 +150,7 @@ class DynamicRouting:
         self._forward = DynamicStats()
         self._baseline = (resident.loads, resident.load_bytes, resident.evictions)
         self._forward_evictions = resident.evictions
+        self._prefetch_last = LAYERS  # 先読みを出した最後の層（層が戻れば新しい forward）
 
     def start_request(self) -> None:
         """request の開始。checkpoint の再読込み・初期 pool も含めるため、prepare より前に呼ぶ。
@@ -178,6 +181,9 @@ class DynamicRouting:
         if self._reads is not None:
             now = self._reads()
             doc.update({k: now.get(k, 0) - self._reads_base.get(k, 0) for k in ("device_slot_reads", "host_staged_reads", "cpu_host_reads")})
+        prefetcher = getattr(self.resident, "prefetcher", None)
+        if prefetcher is not None:  # E-H18 D2（on の時だけ。process の累計: 出した・使われた・捨てた件数）
+            doc["prefetch_process_total"] = dict(prefetcher.stats)
         return doc
 
     def end_forward(self, phase: Phase) -> None:
@@ -201,6 +207,43 @@ class DynamicRouting:
         self._forward = DynamicStats(tokens=n)
         self._forward_evictions = self.resident.evictions
         self.stats.tokens += n
+
+    def prefetch_hint(self, layer: int, logits: Any, *, per_row: int = 4) -> int:
+        """層 layer の読込みを予測して先読みを出す（E-H18 D2）。logits は予測の router の出力（FP64 の numpy [token, 512]）。
+
+        各 token の上位 10 のうち、full-512 softmax の確率が閾値以上で、常駐にも予備にも無いものを、確率の高い順に per_row 個まで。
+        cache の状態と routing の結果は変えない（先読みは読む順番のヒントだけ。外れは捨てる）。発行した件数を返す。
+        置き場が先読みを持たない時は何もしない。layer より前の層の先読みは捨てる。
+        """
+        prefetcher = getattr(self.resident, "prefetcher", None)
+        if prefetcher is None:
+            return 0
+        if layer <= self._prefetch_last:
+            prefetcher.clear()  # 新しい forward（層が戻った）: 前の forward の使われなかった先読みを捨てる
+        self._prefetch_last = layer
+        prefetcher.drop_below(layer)
+        rows = np.asarray(logits, dtype=np.float64)
+        if rows.ndim != 2 or rows.shape[1] != EXPERTS:
+            raise BlockError("BLOCK prefetch logits must be [tokens, 512]")
+        shifted = rows - rows.max(axis=1, keepdims=True)
+        probs = np.exp(shifted)
+        probs /= probs.sum(axis=1, keepdims=True)
+        top = np.argsort(-rows, axis=1, kind="stable")[:, :TOP]
+        keys: list[Key] = []
+        seen: set[Key] = set()
+        for r in range(rows.shape[0]):
+            taken = 0
+            for e in top[r]:
+                if taken >= per_row:
+                    break
+                key = (layer, int(e))
+                if probs[r, e] < self.policy.threshold or self.resident.present(key):
+                    continue
+                taken += 1
+                if key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+        return int(prefetcher.hint(keys))
 
     def route_layer(self, layer: int, logits: Any, phase: Phase) -> Route:
         """1 層の routing と読込み。戻りは既存の routed_moe に渡す Route（ids・weights）。

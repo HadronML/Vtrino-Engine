@@ -69,6 +69,7 @@ class EngineConfig:
     p2t_mode: str = "dynamic"
     dynamic_policy: DynamicPolicy = field(default_factory=DynamicPolicy)  # 最終policy .01/96/2/8/refill。
     dynamic_overlap: str = "sync"  # 読込みと計算の重なり（sync 既定。overlap は shared expert と読込みを重ねる口）。
+    expert_prefetch: bool = False  # E-H18 D2: 次の層の expert の先読み（値は不変。既定 off、実機で効果を測ってから既定を決める）
     p2t_budget_slots: int = 5500  # 合計 5,500 slot の全部動的 cache（決定 2026-11-16）
     max_verify_block: int = 1  # 検証 block の最大 token 数（予備の物理 slot を決める。decode は 1）
     turn_store_max_records: int = 64
@@ -367,6 +368,11 @@ class Engine:
                                               reads=read_counts)
         elif isinstance(residency, DynamicResident):
             raise BlockError("BLOCK fixed mode cannot use DynamicResident")
+        if config.expert_prefetch:
+            enable = getattr(residency, "enable_prefetch", None)
+            if self.dynamic is None or not callable(enable):
+                raise BlockError("BLOCK expert_prefetch needs the dynamic cache with file-backed experts (SourceDynamicResident)")
+            enable()
         self.execution_plan = config.resolved_execution()
         self.routing_receipt = {**_routing_receipt(backend, config, self.dynamic), "execution": self.execution_plan.document()}
         self.tool_call_malformed_total = 0  # E-H13: 崩れた tool call を本文で返した回数（process の累計）
@@ -912,7 +918,7 @@ class Engine:
             reset()
         pool = self._new_pool(prompt, effort)
         executor = Executor(self.backend, self.cfg, self.weights, self.experts, pool, self.kv_scale,
-                            identity="conversation", dynamic=self.dynamic)
+                            identity="conversation", dynamic=self.dynamic, prefetch=self.config.expert_prefetch)
         self._active_executor = executor
         return executor, CacheReport(0, len(prompt), discarded)
 

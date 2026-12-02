@@ -156,6 +156,7 @@ class Executor:
     observer: Callable[[int, Any], None] | None = None
     dynamic: Any = None  # routed.dynamic_runtime.DynamicRouting（全部動的 cache の routing。None なら従来の pool）
     verify_semantics: str = "union"  # 検証 block の規則（既定は union。causal は比較用の明示指定）
+    prefetch: bool = False  # E-H18 D2: 次の層の router を今の層の入力に当てて expert を先読みする（値は不変、既定 off）
     state: StateHandle = field(init=False)
     position: int = field(default=0, init=False)
     observed_tokens: int = field(default=0, init=False)
@@ -181,6 +182,16 @@ class Executor:
     def _dynamic_logits(self, logits: Any) -> Any:
         """動的 cache の routing 用に logits を FP32 の torch tensor として渡す（backend の handle をそのまま使う）。"""
         return logits
+
+    def _prefetch_next(self, layer: int, mixed_m: TensorHandle) -> None:
+        """E-H18 D2: 層 layer+1 の router（gate の線形）を、今の層の MoE 入力 mixed_m に当てて、次の層で読みそうな expert を先読みする。
+
+        予測の logits は先読みの判断にだけ使い、routing・観測・出力には使わない（値は不変）。最後の層・無効時は何もしない。
+        """
+        if not self.prefetch or self.dynamic is None or layer + 1 >= self.cfg.layers:
+            return
+        predicted = self.backend.linear(mixed_m, self.weights, f"layers.{layer + 1}.mlp.gate.weight")
+        self.dynamic.prefetch_hint(layer + 1, _host_rows(predicted))
 
     def _defer_observe(self, layer: int, logits: TensorHandle) -> None:
         """mask 前の logits を層順に溜める（forward の終わりに `_flush_observe` で 1 回だけ取り出す）。
@@ -341,6 +352,7 @@ class Executor:
             # 動的 cache（全部動的・LRU・閾値＋上限）。読込みは置き場が行い、Route を既存の routed_moe へ渡す。
             # overlap 方針では、読込みの完了を routed 計算の直前まで遅らせ、その間に shared expert の計算を重ねる。
             route: Route = self.dynamic.route_layer(layer, self._dynamic_logits(logits), self._phase)
+            self._prefetch_next(layer, mixed_m)
             if self.dynamic.overlap_mode == "overlap":
                 shared = b.shared_expert(mixed_m, w, p + "mlp.")
                 self.dynamic.await_loads()
@@ -597,6 +609,7 @@ class Executor:
         logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
         self._defer_observe(layer, logits)
         routed_block = self.dynamic.route_block_layer(layer, logits)
+        self._prefetch_next(layer, mixed_m)
         self.dynamic.await_block_loads()  # 予備の発行を待つ（device slot の予備を計算に読む前に完了させる。decode の await と同じ順序）
         route = Route(ids=routed_block.ids, weights=routed_block.weights)
         routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})

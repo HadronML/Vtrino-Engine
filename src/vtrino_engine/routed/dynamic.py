@@ -27,6 +27,7 @@ from typing import Any
 import numpy as np
 
 from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.prefetch import ExpertPrefetcher
 from vtrino_engine.routed.shared_slot import SharedStore
 from vtrino_engine.routed.source import ExpertSource
 
@@ -220,6 +221,10 @@ class DynamicResident:
         if type(slot) is not int or not 0 <= slot < self.physical_slots:
             raise BlockError(f"BLOCK slot out of range: {slot}")
         return "gpu" if slot < self.gpu_slots else "ram"
+
+    def present(self, key: Key) -> bool:
+        """(層, expert) が常駐か予備にあるか（先読みの対象から外す判定。状態は変えない）。"""
+        return key in self._lru or key in self._reserve
 
     def contains(self, key: Key) -> bool:
         """(層, expert) が常駐しているか（予備は含まない）。"""
@@ -541,8 +546,25 @@ class SourceDynamicResident(DynamicResident):
         super().__init__(store.slots, store.layers, store.experts, loader=self._read, expert_bytes=sizes.pop(),
                          reserve_slots=store.reserve)
         self.set_parallel_reads(read_workers)
+        self.prefetcher: ExpertPrefetcher | None = None
+
+    def enable_prefetch(self, *, max_inflight: int = 64) -> ExpertPrefetcher:
+        """先読み（E-H18 D2）を有効にする。読みの thread 群（並列読み）と共有する。値は変わらない（`routed/prefetch.py` の規則）。"""
+        if self._read_pool is None:
+            raise BlockError("BLOCK prefetch needs parallel reads (read_workers ≥ 2)")
+        self.prefetcher = ExpertPrefetcher(self._read_file, self._read_pool, max_inflight=max_inflight)
+        return self.prefetcher
 
     def _read(self, layer: int, expert: int) -> np.ndarray:
+        """cache の読み（loader）。先読み済みならその bytes（同じ関数で同じ範囲を読んだもの）を使い、無ければ file を読む。"""
+        prefetcher = self.prefetcher
+        if prefetcher is not None:
+            got = prefetcher.take(layer, expert)
+            if got is not None:
+                return got  # type: ignore[no-any-return]
+        return self._read_file(layer, expert)
+
+    def _read_file(self, layer: int, expert: int) -> np.ndarray:
         """expert の連続 bytes を1回だけ読み、raw 計算と tensor view の両方に使う。
 
         E-H17: 確保した uint8 の配列へ直接読む（従来は file の bytes を作ってから bytearray へ写す 2 回の確保と copy）。値は同じ。
