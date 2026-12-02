@@ -10,8 +10,14 @@
 M2（16GB）の結果（2026-12-02、合成の重み・実寸）:
 - block 32（今の既定）: routed 1 token 1.9ms・8 token 6.5ms／1 層、expert 1 個の読込み 4.4ms、予備へ 3 個 14.3ms。
 - block 1: routed 1.5ms・6.8ms（出力は block 32 と bit 一致）、読込み 0.73ms、予備へ 3 個 0.73ms。
-- ただし block 1・2 は、`mx.set_cache_limit(64MiB)`（probe が設定する）の下で投機のテストが非決定的に NaN になった
-  （入力の slot の値は配布と一致、同じ入力の再計算で NaN の位置が変わる）。原因は未特定のため、既定は 32 のまま。
+- block 1・2 を既定にしない理由（2026-12-02 に原因を特定）:
+  (1) MLX 0.32.4 の `gather_qmm`（nvfp4・sorted_indices=True）は、配列の expert が 1 個で多くの行が同じ expert を使う時、
+      入力次元 16（scale の group が 1 個）だと scale 配列の末尾の先を読む。toy の寸法だけの問題で、末尾の先に E4M3 の NaN が
+      あると出力が NaN になる（cache 上限 64MiB の下で allocator が古い buffer を再利用した時に出た）。実寸（2560・640）では起きない。
+  (2) より重要: 1 回の呼出しの「expert 数あたりの行数」で kernel の経路が変わり、expert が 1 個の配列に 26 行を流すと
+      sorted と unsorted の結果が bit で一致しない（実寸でも）。expert 32 個の配列では一致する。つまり block の大きさを変えると、
+      多くの行が同じ expert を使う prefill の数値が変わりうる（decode の 1〜8 token では一致を確認済み）。
+  → block を変えるのは値が変わる変更として扱い、既定は 32 のまま。
 """
 
 from __future__ import annotations
