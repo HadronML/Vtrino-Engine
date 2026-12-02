@@ -142,3 +142,57 @@ def test_dynamic_store_batch_reads_place_each_expert_in_its_own_slot() -> None:
         for proj in ("gate", "up", "down"):
             assert np.array_equal(np.array(got[proj][0]), np.array(want[proj][0])), (key, proj)
             assert np.array_equal(np.array(got[proj][1]), np.array(want[proj][1])), (key, proj)
+
+
+def test_dynamic_store_deferred_rebuild_matches_eager_rebuild() -> None:
+    """block の作り直しをまとめても（E-H18）、値のある全 slot の中身が、置くたびに作り直す従来と bit で同じ。作り直しの回数は減る。"""
+    import random
+
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.backends.reference.synthetic import synthetic_model
+
+    model = synthetic_model(Geometry.toy())
+    cfg = model.cfg
+
+    def get(layer: int, expert: int) -> dict[str, Any]:
+        return model.experts[layer][expert]
+
+    def make() -> MLXDynamicStore:
+        return MLXDynamicStore(capacity=12, layers=cfg.layers, experts=cfg.experts, get_expert=get, block=4, reserve_slots=6)
+
+    eager, lazy = make(), make()
+    real_place = eager._place
+
+    def place_now(slot: int, layer: int, expert: int) -> None:
+        real_place(slot, layer, expert)
+        eager.flush()  # 置くたびに作り直す（従来の挙動）
+
+    eager.resident._place = place_now
+    rng = random.Random(5)
+    for store in (eager, lazy):
+        store.resident.fill([(0, e) for e in range(8)])
+    for step in range(30):
+        layer = 1 + step % 3
+        present = [k for k in lazy.resident.order() if k[0] == layer]
+        new = [(layer, e) for e in rng.sample(range(cfg.experts), 3) if not lazy.resident.present((layer, e))]
+        if step % 2 == 0:
+            for store in (eager, lazy):
+                store.resident.admit_many(new, protect=present[:2])
+        else:
+            for store in (eager, lazy):
+                store.resident.begin_reserve(6)
+                store.resident.reserve_keys(new)
+                for key in new[:1]:
+                    store.resident.install_reserved(key, at_head=False)
+                store.resident.end_reserve()
+        assert eager.resident.order() == lazy.resident.order()
+        # 計算が読むのは値のある slot の行だけ（使われていない行は、従来は古い値・まとめた後は 0 で、どちらも読まれない）
+        for slot in range(eager.physical_slots):
+            assert eager.resident.has_value(slot) == lazy.resident.has_value(slot)
+            if eager.resident.has_value(slot):
+                x, y = eager.slot_arrays(slot), lazy.slot_arrays(slot)
+                for proj in ("gate", "up", "down"):
+                    for k in range(3):
+                        assert np.array_equal(np.array(x[proj][k]), np.array(y[proj][k])), (step, slot, proj, k)
+    assert lazy.block_rebuilds < eager.block_rebuilds

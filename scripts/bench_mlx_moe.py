@@ -61,12 +61,14 @@ def main() -> int:
                             reserve_slots=4, expert_bytes=2_764_812)
     t0 = time.perf_counter()
     store.resident.fill([(0, e) for e in range(48)])
+    _ = store.blocks
     fill_s = time.perf_counter() - t0
     # 1 expert の書込み（追い出し → 読込み → block の作り直し）
     times = []
     for k in range(args.repeat):
         t = time.perf_counter()
         store.resident.admit((1, k))
+        _ = store.blocks  # 計算の直前の作り直し（まとめた作り直しの費用も含めて測る）
         mx.synchronize()
         times.append(time.perf_counter() - t)
     place_ms = 1e3 * float(np.median(times))
@@ -76,6 +78,7 @@ def main() -> int:
         store.resident.begin_reserve(3)
         t = time.perf_counter()
         store.resident.reserve_keys([(2, 3 * k), (2, 3 * k + 1), (2, 3 * k + 2)])
+        _ = store.blocks
         mx.synchronize()
         batch.append(time.perf_counter() - t)
         store.resident.end_reserve()

@@ -8,6 +8,10 @@
 - `_place` は slot の値を `DynamicResident.slot_value` から取る（E-H18 D1 以降、複数件は全件を読んでから順に置くので、
   「直前に読んだ 1 件」を当てにしない。2026-12-02 に side-channel の `_loaded` を使って別の expert を置く不具合を直した）。
   LRU の全件は読み直さない。
+- E-H18（2026-12-02）: block の作り直しは計算の直前にまとめる（`_place` は slot を「未反映」に記録するだけ。`blocks` を読む時に
+  未反映の block を 1 回ずつ作り直す）。1 回の読込みで同じ block に複数の slot を置いた時、従来は slot ごとに作り直していた
+  （block 32 で 1 回約 4ms）。作り直した後の block の中身は slot ごとの作り直しと同じ（各 slot の値は `slot_value`、
+  使われていない slot は 0）なので、計算の値は変わらない。slot の割当て（`DynamicResident`）も変えない。
 - 固定 pool（`MLXResidentPool`・差分の pool 切替え）は触らない。比較用に残る。
 """
 
@@ -78,7 +82,8 @@ class MLXDynamicStore:
         self.block = block
         self.get_expert = get_expert
         self.n_blocks = -(-self.physical_slots // block)
-        self.blocks: list[_Block | None] = [None] * self.n_blocks
+        self._blocks: list[_Block | None] = [None] * self.n_blocks
+        self._dirty: dict[int, set[int]] = {}  # block → 未反映の slot（置いたが block をまだ作り直していない）
         self.block_rebuilds = 0
         self._shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None = None
         self.resident = DynamicResident(capacity, layers, experts, loader=self._read, place=self._place,
@@ -104,6 +109,26 @@ class MLXDynamicStore:
                 raise BlockError(f"BLOCK routed expert is not resident (dynamic cache miss): layer={layer} expert={e}") from exc
         return np.asarray(slots, dtype=np.int64)
 
+    @property
+    def blocks(self) -> list[_Block | None]:
+        """計算に使う block の列。未反映の slot があれば、先にその block を作り直す（読む側は常に最新の中身を見る）。"""
+        if self._dirty:
+            self.flush()
+        return self._blocks
+
+    def flush(self) -> int:
+        """未反映の slot を含む block を 1 回ずつ作り直す。作り直した block の数を返す。"""
+        dirty, self._dirty = self._dirty, {}
+        if not dirty:
+            return 0
+        for b in sorted(dirty):
+            base = b * self.block
+            live = {slot for slot in range(base, base + self.block_len(b)) if self.resident.has_value(slot)}
+            fresh = {slot: self.resident.slot_value(slot) for slot in sorted(dirty[b]) if slot in live}
+            self._blocks[b] = self._rebuild(b, self._block_rows(b, fresh, live))
+            self.block_rebuilds += 1
+        return len(dirty)
+
     def block_len(self, b: int) -> int:
         """block b の行数（最後の block は capacity までの端数）。"""
         return min(self.block, self.physical_slots - b * self.block)
@@ -119,30 +144,28 @@ class MLXDynamicStore:
         return arrays
 
     def _place(self, slot: int, layer: int, expert: int) -> None:
-        """slot に置いた expert の値（`slot_value`）を書く（slot を含む block だけを作り直す）。"""
+        """slot に expert を置いた印だけを付ける（block の作り直しは `blocks` を読む時にまとめて行う）。"""
         del layer, expert
-        b = slot // self.block
-        rows = self._block_rows(b, slot, self.resident.slot_value(slot))
-        self.blocks[b] = self._rebuild(b, rows)
-        self.block_rebuilds += 1
+        self.resident.slot_value(slot)  # 値の無い slot への place は BLOCK（従来どおり即時に検査する）
+        self._dirty.setdefault(slot // self.block, set()).add(slot)
 
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
         """追い出した slot の値は次の書込みで上書きされる（参照されない）。何もしない。"""
         del slot, layer, expert
 
-    def _block_rows(self, b: int, new_slot: int, loaded: Arrays) -> dict[int, Arrays]:
-        """block b の行。LRU に今載っている slot だけ旧 block から切り出して引き継ぎ（同じ bit）、新しい slot は読んだ値。
-
-        追い出し済みの slot は引き継がない（参照されず、残すと旧い値が増え続けるため）。
+    def _block_rows(self, b: int, fresh: dict[int, Arrays], live: set[int]) -> dict[int, Arrays]:
+        """block b の行。今使われている slot のうち、未反映でないものは旧 block から切り出して引き継ぎ（同じ bit）、
+        未反映の slot（fresh）は置いた値。使われていない slot は引き継がない（参照されず、残すと旧い値が増え続けるため）。
         """
-        live = {slot for slot in self.resident.occupied_slots() if slot // self.block == b and slot != new_slot}
         rows: dict[int, Arrays] = {}
-        old = self.blocks[b]
+        old = self._blocks[b]
         if old is not None:
             for slot in live:
-                i = slot % self.block
-                rows[i] = {proj: (old.w[proj][i:i + 1], old.s[proj][i:i + 1], old.g[proj][i:i + 1]) for proj in PROJS}
-        rows[new_slot % self.block] = loaded
+                if slot not in fresh:
+                    i = slot % self.block
+                    rows[i] = {proj: (old.w[proj][i:i + 1], old.s[proj][i:i + 1], old.g[proj][i:i + 1]) for proj in PROJS}
+        for slot, value in fresh.items():
+            rows[slot % self.block] = value
         return rows
 
     def _rebuild(self, b: int, rows: dict[int, Arrays]) -> _Block:

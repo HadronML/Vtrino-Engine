@@ -238,6 +238,12 @@ class DynamicResident:
             raise BlockError(f"BLOCK slot {slot} holds no value")
         return value
 
+    def has_value(self, slot: int) -> bool:
+        """物理 slot に値が置かれているか（常駐・予備、または置いている最中）。追い出し・予備の破棄で False に戻る。"""
+        if type(slot) is not int or not 0 <= slot < self.physical_slots:
+            raise BlockError(f"BLOCK slot out of range: {slot}")
+        return self._values[slot] is not None
+
     def contains(self, key: Key) -> bool:
         """(層, expert) が常駐しているか（予備は含まない）。"""
         return key in self._lru
