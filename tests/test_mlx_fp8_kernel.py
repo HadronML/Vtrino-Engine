@@ -1,0 +1,89 @@
+"""E-H18 B 段 3（実験、既定 off）: FP8 を直接読む Metal kernel（`--mlx-fp8-kernel`）。
+
+- 既定は off（従来の経路と bit 一致）。on でも 9 行以上（prefill）と未検査の重みは従来の経路。
+- on の 1〜8 行: 重みの復元は従来と同じ値（BF16 へ丸めた E4M3×scale）。差は FP32 の加算の順だけなので、
+  float64 で計算した真値との差は従来の経路と同程度、従来の出力との差は BF16 の数 ulp 以内。
+- 全 256 個の E4M3 code（NaN を除く）・subnormal を含む復元が従来の復元と一致する（単位行列との積で確かめる）。
+"""
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+mx = pytest.importorskip("mlx.core")
+
+from vtrino_engine.backends.mlx import quant as q
+from vtrino_engine.backends.mlx.backend import MLXBackend
+from vtrino_engine.errors import BlockError
+
+
+def _weights(rng: np.random.Generator, o: int, k: int) -> dict[str, mx.array]:
+    codes = rng.integers(0, 256, (o, k), dtype=np.uint8)
+    codes[(codes & 0x7F) == 0x7F] -= 1  # NaN の code を避ける
+    scale = (2.0 ** rng.integers(-10, -4, (-(-o // 128), -(-k // 128)))).astype(np.float32)
+    return {"w": mx.array(codes), "w.scale": mx.array(scale).astype(mx.bfloat16)}
+
+
+def _np(a: mx.array) -> np.ndarray:
+    return np.array(a.astype(mx.float32))
+
+
+def test_default_is_off_and_type_checked() -> None:
+    assert MLXBackend().fp8_kernel is False
+    with pytest.raises(BlockError, match="fp8_kernel"):
+        MLXBackend(fp8_kernel=1)  # type: ignore[arg-type]
+
+
+def test_every_e4m3_code_decodes_like_the_reference() -> None:
+    """全 code（0x7F・0xFF を除く 254 個）を 1 行ずつ並べ、単位行列との積で kernel 内の復元が従来の復元と一致することを確かめる。"""
+    from vtrino_engine.backends.mlx import fp8_kernel as fk
+
+    codes = np.array([c for c in range(256) if c & 0x7F != 0x7F], dtype=np.uint8)
+    k = 256
+    w = np.zeros((k, k), dtype=np.uint8)
+    w[np.arange(254), np.arange(254)] = codes  # 対角に各 code（残りは 0）
+    scale = np.array([[2.0**-3, 1.0], [1.0, 1.0]], dtype=np.float32)
+    w_mx, s_mx = mx.array(w), mx.array(scale).astype(mx.bfloat16)
+    for start in range(0, k, 8):
+        x = mx.eye(k, dtype=mx.bfloat16)[start:start + 8]
+        got = _np(fk.fp8_linear(x, w_mx, s_mx))
+        want = _np(mx.matmul(x, q.bf(q.block_dequant(w_mx, s_mx)).T))
+        assert np.array_equal(got, want), start
+
+
+@pytest.mark.parametrize("n", [1, 3, 8])
+def test_on_matches_the_reference_within_bf16_rounding_and_float64(n: int) -> None:
+    rng = np.random.default_rng(n)
+    weights = _weights(rng, 1024, 2560)
+    x = mx.array(rng.standard_normal((n, 2560)).astype(np.float32)).astype(mx.bfloat16)
+    off, on = MLXBackend(), MLXBackend(fp8_kernel=True)
+    off.linear(x, weights, "w")
+    on.linear(x, weights, "w")  # 1 回目は検査（従来の経路）
+    base = _np(off.linear(x, weights, "w"))
+    got = _np(on.linear(x, weights, "w"))
+    assert on.route_counts.get("fp8_kernel") == 1
+    truth = _np(x).astype(np.float64) @ _np(q.bf(q.block_dequant(weights["w"], weights["w.scale"]))).astype(np.float64).T
+    ulp = np.abs(base) * 2.0**-7 + 1e-30
+    assert float((got == base).mean()) > 0.99
+    assert np.all(np.abs(got - base) <= 2 * ulp)  # BF16 の 2 ulp 以内
+    err_on, err_off = np.abs(got - truth).max(), np.abs(base - truth).max()
+    assert err_on <= 1.5 * err_off + 1e-6  # 真値への近さは従来と同程度
+
+
+def test_on_keeps_prefill_and_unverified_weights_on_the_reference_path() -> None:
+    rng = np.random.default_rng(9)
+    weights = _weights(rng, 512, 512)
+    on, off = MLXBackend(fp8_kernel=True), MLXBackend()
+    x9 = mx.array(rng.standard_normal((9, 512)).astype(np.float32)).astype(mx.bfloat16)
+    x1 = x9[:1]
+    assert np.array_equal(_np(on.linear(x1, weights, "w")), _np(off.linear(x1, weights, "w")))  # 1 回目（検査）は従来
+    for _ in range(2):
+        assert np.array_equal(_np(on.linear(x9, weights, "w")), _np(off.linear(x9, weights, "w")))  # 9 行は従来
+    assert "fp8_kernel" not in on.route_counts
+
+
+def test_cli_rejects_the_flag_without_mlx(capsys: pytest.CaptureFixture[str]) -> None:
+    from vtrino_engine.cli import main
+
+    assert main(["serve", "--toy", "--backend", "reference", "--mlx-fp8-kernel"]) == 2
+    assert "--mlx-fp8-kernel can only be specified with --backend mlx" in capsys.readouterr().err

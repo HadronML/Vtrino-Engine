@@ -55,7 +55,7 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
     return 0
 
 
-def _mlx_backend(*, dynamic_block: int = 32) -> object:
+def _mlx_backend(*, dynamic_block: int = 32, fp8_kernel: bool = False) -> object:
     """MLX backend を作る。mlx が無い・Metal GPU で無い環境は理由付きで BLOCK（CPU へ黙って落とさない）。"""
     import importlib.util
 
@@ -68,7 +68,10 @@ def _mlx_backend(*, dynamic_block: int = 32) -> object:
     if dynamic_block != 32:
         print(f"vtrino serve: mlx_dynamic_block={dynamic_block} (experimental E-H18: faster expert loads; prefill values may differ "
               "from block 32)", file=sys.stderr)
-    return MLXBackend(dynamic_block=dynamic_block)
+    if fp8_kernel:
+        print("vtrino serve: mlx_fp8_kernel=on (experimental E-H18 B: 1-8 row FP8 linears use a direct Metal kernel; outputs may differ "
+              "by ~1 BF16 ulp)", file=sys.stderr)
+    return MLXBackend(dynamic_block=dynamic_block, fp8_kernel=fp8_kernel)
 
 
 def _torch_placement(*, root: Path, settings: Any, device: str) -> Any:
@@ -184,7 +187,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
                             malloc_policy: str = "default", policy_experiment: bool = False, expert_prefetch: bool = False,
-                            mlx_dynamic_block: int = 32) -> int:
+                            mlx_dynamic_block: int = 32, mlx_fp8_kernel: bool = False) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -237,7 +240,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 print("vtrino serve: qsa_prefill_batched=on (experimental E-H17: prefill QSA is batched; not bit-identical to the row-wise path)",
                       file=sys.stderr)
         elif backend == "mlx":
-            chosen = _mlx_backend(dynamic_block=mlx_dynamic_block)
+            chosen = _mlx_backend(dynamic_block=mlx_dynamic_block, fp8_kernel=mlx_fp8_kernel)
             plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,
                                      settings=settings, execution=engine_config.execution_plan)
             print(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})",

@@ -26,6 +26,7 @@ import numpy as np
 
 from vtrino_engine.backends.base import Capabilities, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
+from vtrino_engine.backends.mlx import fp8_kernel as fk
 from vtrino_engine.backends.mlx import quant as q
 from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicLayer
 from vtrino_engine.backends.mlx.resident import MLXResidentPool, ResidentLayer
@@ -251,17 +252,23 @@ class MLXBackend:
 
     conversation_supported = True  # 段c: 長期会話印（boundary は小状態＋長さ、terminal は live 照合）を宣言する
 
-    def __init__(self, *, dynamic_block: int = 32) -> None:
+    def __init__(self, *, dynamic_block: int = 32, fp8_kernel: bool = False) -> None:
         """Metal GPU で動くことを確かめる（CPU へ黙って落ちない）。差し込み口は空（全て参照の式）。
 
         dynamic_block（E-H18、既定 32＝従来）: 動的 cache の置き場の 1 block の slot 数。1 にすると expert の読込みの書込みが
         約 6 倍速い（M2・実寸の合成重みで 1 個 3.9→0.73ms）が、1 回の gather_qmm に入る expert の数が変わり、MLX が選ぶ kernel が
         変わるため、多くの行が同じ expert を使う prefill の数値が変わりうる（decode の 1〜8 token は bit 一致を確認）。実験用（既定 off）。
+        fp8_kernel（E-H18 B 段 3、既定 off）: 検査済みの dense FP8 の線形のうち 1〜8 行（decode・検証 block）を、FP8 を直接読む
+        Metal kernel（`fp8_kernel.py`）で計算する。M2・実寸で 8192×2560 が 7.0→0.85ms だが、FP32 の加算の順が matmul と違い、
+        出力が要素の 0.01〜0.12% で BF16 の 1 ulp ほど変わる（値が変わる）。prefill（9 行以上）は従来の経路。
         """
         _metal_or_block()
         if type(dynamic_block) is not int or dynamic_block < 1:
             raise BlockError("BLOCK MLX dynamic_block must be a positive int")
         self.dynamic_block = dynamic_block
+        if type(fp8_kernel) is not bool:
+            raise BlockError("BLOCK MLX fp8_kernel must be a bool")
+        self.fp8_kernel = fp8_kernel
         self.route_counts: dict[str, int] = {"mlx": 0}
         self.hooks = KernelHooks(known=KNOWN_MLX_HOOKS)
         # 名前 → (codes, scale) の同一 object で「厳密 BF16 に復元できる」と確かめた記録（同じ配列では再検査しない）。
@@ -416,6 +423,9 @@ class MLXBackend:
         check_dense_tile(DENSE_TILE_ROWS)
         exact = self._exact_fp8.get(name)
         verified = exact is not None and exact[0] is w and exact[1] is scale
+        if verified and self.fp8_kernel and fk.supported(a.shape[0], a.shape[1]):
+            self.route_counts["fp8_kernel"] = self.route_counts.get("fp8_kernel", 0) + 1
+            return fk.fp8_linear(a, w, scale)  # 実験（既定 off）: FP8 を直接読む kernel（値が 1 ulp ほど変わりうる）
         parts: list[mx.array] = []
         for r0 in range(0, w.shape[0], DENSE_TILE_ROWS):
             r1 = min(w.shape[0], r0 + DENSE_TILE_ROWS)
