@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -87,6 +88,46 @@ class DynamicResident:
         # _order_sync は device が並びを先に進めた時（全 hit の block の touch）に設定され、並びに依る host の操作の前に呼ぶ。
         self.mutations = 0
         self._order_sync: Callable[[], None] | None = None
+        # E-H18 D1: 1 回の呼出しで複数 expert を読む時、loader を並列に呼ぶ thread 群（None は従来どおり 1 個ずつ）。
+        self._read_pool: ThreadPoolExecutor | None = None
+        self.read_workers = 1
+
+    def set_parallel_reads(self, workers: int) -> None:
+        """読みの並列数を決める（E-H18 D1）。1 は従来どおり（1 個ずつ）。2 以上は loader を thread 群で同時に呼ぶ。
+
+        値は変わらない: 読んだ値を、従来と同じ順で slot に置き、置き場の hook（place）を同じ順で呼ぶ。並列にするのは loader の呼出しだけ
+        （file の位置指定読み `ExpertSource.read_into` は thread 間で fd を共有してよい）。loader が thread 安全であることが条件。
+        """
+        if type(workers) is not int or workers < 1:
+            raise BlockError("BLOCK read workers must be an integer ≥ 1")
+        if self._read_pool is not None:
+            self._read_pool.shutdown(wait=True)
+            self._read_pool = None
+        self.read_workers = workers
+        if workers > 1:
+            self._read_pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="vtrino-expert-read")
+
+    def _read_values(self, keys: list[Key]) -> list[Any]:
+        """keys の値を読む（loader が無ければ None）。並列が有効で 2 件以上なら同時に読み、keys の順で返す。
+
+        1 件でも読めなければ例外をそのまま上げる（呼出側はまだ状態を変えていないので、何も置かれない）。
+        """
+        loader = self._loader
+        if loader is None:
+            return [None] * len(keys)
+        pool = self._read_pool
+        if pool is None or len(keys) < 2:
+            return [loader(layer, expert) for layer, expert in keys]
+        futures = [pool.submit(loader, layer, expert) for layer, expert in keys]
+        try:
+            return [f.result() for f in futures]
+        except BaseException:
+            for f in futures:
+                f.cancel()
+            for f in futures:
+                if not f.cancelled():
+                    f.exception()  # 走っている読みの終わりを待ってから上げる（buffer を読み途中のまま捨てない）
+            raise
 
     # --- 内部 ---------------------------------------------------------------------------------
 
@@ -122,17 +163,20 @@ class DynamicResident:
             self._order_sync = None
             sync()
 
-    def _write(self, key: Key, slot: int) -> None:
-        """読込み（loader）→ 物理 slot の値 → 置き場の hook（発行）。対応表と統計は呼出側が更新する。"""
+    _UNREAD: Any = object()
+
+    def _write(self, key: Key, slot: int, value: Any = _UNREAD) -> None:
+        """読込み（loader、value を渡せば読み済み）→ 物理 slot の値 → 置き場の hook（発行）。対応表と統計は呼出側が更新する。"""
         self.mutations += 1
-        value = self._loader(key[0], key[1]) if self._loader is not None else None
+        if value is DynamicResident._UNREAD:
+            value = self._loader(key[0], key[1]) if self._loader is not None else None
         self._values[slot] = value
         if self._place is not None:
             self._place(slot, key[0], key[1])
 
-    def _load(self, key: Key, slot: int) -> None:
+    def _load(self, key: Key, slot: int, value: Any = _UNREAD) -> None:
         """常駐への読込み（値・置き場の書込み・対応表・統計）。呼出側が物理 slot を確保済みであること。"""
-        self._write(key, slot)
+        self._write(key, slot, value)
         self._lru[key] = slot
         self.loads += 1
         self.load_bytes += self.expert_bytes
@@ -249,7 +293,8 @@ class DynamicResident:
             raise BlockError("BLOCK fill exceeds the capacity or contains duplicates")
         for key in items:
             self._check_key(key)
-            self._load(key, self._take_required())
+        for key, value in zip(items, self._read_values(items), strict=True):
+            self._load(key, self._take_required(), value)
         self._settled()
 
     def admit(self, key: Key) -> Key | None:
@@ -282,9 +327,10 @@ class DynamicResident:
                 raise BlockError(f"BLOCK expert is already resident: {key}")
         if len(items) > self.capacity:
             raise BlockError("BLOCK admission exceeds the cache capacity")
+        values = self._read_values(items)  # 追い出しの前に読む（読めなければ何も変えない）
         evicted = tuple(self._make_room(len(items), protected=[*items, *protect]))
-        for key in items:
-            self._load(key, self._take_required())
+        for key, value in zip(items, values, strict=True):
+            self._load(key, self._take_required(), value)
         return evicted
 
     def touch(self, keys: Iterable[Key]) -> None:
@@ -339,12 +385,13 @@ class DynamicResident:
             raise BlockError(f"BLOCK reserve exceeds its limit ({self._reserve_limit} experts for this block)")
         if len(self._lru) + len(self._reserve) + len(items) > self.physical_slots:
             raise BlockError(f"BLOCK resident and reserved experts exceed the physical slots ({self.physical_slots})")
-        for key in items:
+        values = self._read_values(items)  # 全件を読んでから置く（読めなければ slot を取らずに上げる）
+        for key, value in zip(items, values, strict=True):
             slot = self._take_required()
             try:
-                self._write(key, slot)
+                self._write(key, slot, value)
             except BaseException:
-                self._free.append(slot)  # 読めなかった slot は空きへ戻す（対応表には入れない）
+                self._free.append(slot)  # 置けなかった slot は空きへ戻す（対応表には入れない）
                 raise
             self._reserve[key] = slot
             self.loads += 1
@@ -410,12 +457,13 @@ class DynamicResident:
         if len(wanted) > self.capacity:
             raise BlockError("BLOCK pool exceeds the cache capacity")
         to_load = [k for k in sorted(wanted) if k not in self._lru]
-        self._make_room(len(to_load), protected=wanted)
         utility = self._utility
         if utility is not None:
             to_load.sort(key=lambda k: (utility[k[0], k[1]], k))
-        for key in to_load:
-            self._load(key, self._take_required())
+        self._make_room(len(to_load), protected=wanted)  # 先に追い出す（読み終えた値と追い出す値を同時に持たない: RAM の峰を増やさない）
+        values = self._read_values(to_load)
+        for key, value in zip(to_load, values, strict=True):
+            self._load(key, self._take_required(), value)
         if utility is not None:
             ordered = sorted(self._lru.keys(), key=lambda k: (utility[k[0], k[1]], k))
             self._reorder(ordered)
@@ -452,9 +500,9 @@ class DynamicResident:
         for key in [k for k in self._lru if k not in keep]:
             self._release(key)
             self.evictions -= 1  # restore の解放は追い出し統計に数えない
-        for key in target:
-            if key not in self._lru:
-                self._load(key, self._take_required())
+        missing = [key for key in target if key not in self._lru]
+        for key, value in zip(missing, self._read_values(missing), strict=True):
+            self._load(key, self._take_required(), value)
         self._reorder(target)
         self._settled()
 
@@ -479,14 +527,20 @@ class DynamicLayer(Mapping[int, Any]):
 class SourceDynamicResident(DynamicResident):
     """配布の ExpertSource と既存 staging/raw MoE が共有する動的 bytes 置き場。固定 pool は作らない。"""
 
-    def __init__(self, source: ExpertSource, store: SharedStore) -> None:
-        """全 expert の同一 byte 数を検査し、既存の source 読みを loader にする。予備の物理 slot は store.reserve。"""
+    READ_WORKERS = 8  # E-H18 D1: 1 呼出しの複数 expert を同時に読む本数（NVMe の並列読み。値は変わらない）
+
+    def __init__(self, source: ExpertSource, store: SharedStore, *, read_workers: int = READ_WORKERS) -> None:
+        """全 expert の同一 byte 数を検査し、既存の source 読みを loader にする。予備の物理 slot は store.reserve。
+
+        read_workers（E-H18 D1）: 1 回の呼出し（層の読込み・pool の切替え）で複数 expert を読む時の並列数。1 は従来どおり 1 個ずつ。
+        """
         sizes = {source.record(layer, expert).size for layer in range(store.layers) for expert in range(store.experts)}
         if len(sizes) != 1:
             raise BlockError("BLOCK routed expert bytes differ per expert (do not fit the dynamic cache)")
         self.source, self.store = source, store
         super().__init__(store.slots, store.layers, store.experts, loader=self._read, expert_bytes=sizes.pop(),
                          reserve_slots=store.reserve)
+        self.set_parallel_reads(read_workers)
 
     def _read(self, layer: int, expert: int) -> np.ndarray:
         """expert の連続 bytes を1回だけ読み、raw 計算と tensor view の両方に使う。
