@@ -186,6 +186,9 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
             if self.path in ("/v1/vtrino/profile/start", "/v1/vtrino/profile/stop"):
                 self._profile()
                 return
+            if self.path == "/v1/messages":
+                self._anthropic()
+                return
             if self.path != "/v1/chat/completions":
                 self._error(404, "not_found", "not found")
                 return
@@ -217,6 +220,87 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
                 if app.config.exit_on_engine_failure and app.scheduler.broken is not None:
                     # 障害の応答を返した後に server を止める（shutdown は別 thread から。serve_forever の thread を待たせない）
                     threading.Thread(target=self.server.shutdown, name="vtrino-shutdown", daemon=True).start()
+
+        def _anthropic(self) -> None:
+            """Anthropic Messages API（U2）。OpenAI 形へ変換して同じ検査・生成の経路を使い、応答を Anthropic 形にする。"""
+            from vtrino_engine.server import anthropic as anth
+
+            try:
+                body = anth.openai_body(self._read_body())
+                request_id, req, handle = app.submit(body)
+            except RequestError as exc:
+                self._json(400, anth.error_body("invalid_request_error", str(exc)))
+                return
+            except QueueFull as exc:
+                self._json(429, anth.error_body("rate_limit_error", str(exc)))
+                return
+            except SchedulerError as exc:
+                self._json(503, anth.error_body("overloaded_error", str(exc)))
+                return
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._json(400, anth.error_body("invalid_request_error", f"BLOCK {exc}"))
+                return
+            try:
+                if req.stream:
+                    self._anthropic_stream(request_id, handle)
+                else:
+                    self._anthropic_whole(request_id, handle)
+            except (BrokenPipeError, ConnectionResetError):
+                handle.cancel()
+                self._drain(handle)
+            finally:
+                app.forget(request_id)
+                if app.config.exit_on_engine_failure and app.scheduler.broken is not None:
+                    threading.Thread(target=self.server.shutdown, name="vtrino-shutdown", daemon=True).start()
+
+        def _anthropic_whole(self, request_id: str, handle: RequestHandle) -> None:
+            from vtrino_engine.server import anthropic as anth
+
+            try:
+                for _ in handle.events(timeout=app.config.request_timeout):
+                    pass
+            except Cancelled as exc:
+                self._json(499, anth.error_body("api_error", f"cancelled: {exc}"))
+                return
+            except Timeout as exc:
+                self._json(504, anth.error_body("api_error", f"timeout: {exc}"))
+                return
+            except SchedulerError as exc:
+                self._json(502, anth.error_body("api_error", str(exc)))
+                return
+            result = app.job(request_id).result
+            if result is None:
+                self._json(502, anth.error_body("api_error", "no generation result"))
+                return
+            self._json(200, anth.message_body(request_id, result))
+
+        def _anthropic_stream(self, request_id: str, handle: RequestHandle) -> None:
+            from vtrino_engine.server import anthropic as anth
+
+            state = anth.StreamState(request_id)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self._write(state.start())
+            try:
+                for event in handle.events(timeout=app.config.request_timeout):
+                    if isinstance(event.delta, Delta):
+                        for raw in state.delta(event.delta):
+                            self._write(raw)
+            except Cancelled:
+                return
+            except (Timeout, SchedulerError) as exc:
+                self._write(anth.sse("error", anth.error_body("api_error", str(exc))))
+                return
+            result = app.job(request_id).result
+            if result is None:
+                self._write(anth.sse("error", anth.error_body("api_error", "no generation result")))
+                return
+            for raw in state.finish(result):
+                self._write(raw)
 
         def _profile(self) -> None:
             """E-H17: decode の内訳の計測の開始・停止（診断。loopback だけで待ち受ける）。"""
