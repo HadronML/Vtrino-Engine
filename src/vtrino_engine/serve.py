@@ -249,7 +249,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     # E-H16a: 読込み後・request 前の host の memory（census なし。内訳は GET /v1/vtrino/memory）
     print(f"vtrino serve: memory {json.dumps(memory_report(engine, census=False), ensure_ascii=False)}", file=sys.stderr)
     server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout,
-                                              trim_after_request=malloc_policy == "fixed-trim"))
+                                              trim_after_request=malloc_policy == "fixed-trim", exit_on_engine_failure=True))
     print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
     try:
         server.serve_forever()
@@ -257,4 +257,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         pass
     finally:
         server.server_close()
+    broken = server.vtrino_app.scheduler.broken  # type: ignore[attr-defined]
+    if broken is not None:
+        # A30: engine が止まったら process も非 0 で終える（HTTP だけ 200 で生き残らない。監視・supervisor が気づける）
+        print(f"BLOCK vtrino serve: engine failure, the server stopped: {broken}", file=sys.stderr)
+        return 3
     return 0

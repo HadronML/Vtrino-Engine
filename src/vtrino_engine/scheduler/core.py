@@ -140,6 +140,12 @@ class Scheduler:
                 raise QueueFull(f"BLOCK queue limit {self._queue.maxsize} reached") from exc
         return handle
 
+    @property
+    def broken(self) -> str | None:
+        """engine 障害で止まっていればその理由（止まっていなければ None）。"""
+        with self._lock:
+            return self._broken
+
     def close(self) -> None:
         """worker を止める。実行中の request は cancel 要求を受けて終わる。"""
         self._queue.put(None)

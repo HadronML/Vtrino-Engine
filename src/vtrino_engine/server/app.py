@@ -36,6 +36,8 @@ class ServerConfig:
     max_queue: int = 4
     request_timeout: float = 600.0
     trim_after_request: bool = False  # E-H16a: 各 request の終わりに malloc_trim(0)（解放済みの領域を OS に返す）
+    # A30 の教訓: engine が壊れたら HTTP だけ生き残らない。True なら障害の応答を返した後に server を止める（serve は非 0 で終了）
+    exit_on_engine_failure: bool = False
 
     def __post_init__(self) -> None:
         """待ち上限と期限の正値を検査する。"""
@@ -164,7 +166,11 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
             self._json(status, {"error": {"message": message, "type": kind, "code": status}})
 
         def do_GET(self) -> None:
-            if self.path == "/health":
+            broken = app.scheduler.broken
+            if self.path in ("/health", "/v1/models") and broken is not None:
+                # A30: engine が止まった後も 200 を返して監視が気づけなかった。止まっていれば 503 と理由を返す
+                self._json(503, {"status": "failed", "error": {"message": f"engine failure: {broken}", "type": "engine_failed", "code": 503}})
+            elif self.path == "/health":
                 self._json(200, {"status": "ok"})
             elif self.path == "/v1/models":
                 self._json(200, {"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "created": 0, "owned_by": "HadronML"}]})
@@ -208,6 +214,9 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
                 self._drain(handle)
             finally:
                 app.forget(request_id)
+                if app.config.exit_on_engine_failure and app.scheduler.broken is not None:
+                    # 障害の応答を返した後に server を止める（shutdown は別 thread から。serve_forever の thread を待たせない）
+                    threading.Thread(target=self.server.shutdown, name="vtrino-shutdown", daemon=True).start()
 
         def _profile(self) -> None:
             """E-H17: decode の内訳の計測の開始・停止（診断。loopback だけで待ち受ける）。"""
@@ -305,7 +314,10 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
             self.wfile.write(raw)
             self.wfile.flush()
 
-    return ThreadingHTTPServer((config.host, config.port), Handler)
+    server = ThreadingHTTPServer((config.host, config.port), Handler)
+    # serve が終了時に engine 障害の有無を読む
+    server.vtrino_app = app  # type: ignore[attr-defined]
+    return server
 
 
 def tool_call_id(request_id: str, index: int) -> str:

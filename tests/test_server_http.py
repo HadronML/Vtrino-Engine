@@ -350,3 +350,67 @@ def test_history_pool_reaches_engine_and_is_reported(tokenizer: ChatTokenizer, t
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _get(addr: str, path: str) -> tuple[int, dict[str, Any]]:
+    conn = http.client.HTTPConnection(addr, timeout=10)
+    conn.request("GET", path)
+    res = conn.getresponse()
+    body = json.loads(res.read())
+    conn.close()
+    return res.status, body
+
+
+def test_engine_failure_turns_health_and_models_to_503_and_stops_the_server(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    """A30 の教訓: engine の生成が例外で止まったら、/health・/v1/models は 503 と理由を返し、以後の request も 503。
+    exit_on_engine_failure なら障害の応答を返した後に server が止まる（serve は非 0 で終わる）。止まっていない時は従来どおり 200。"""
+
+    def broken(i: int, _: tuple[int, ...]) -> int:
+        raise RuntimeError("synthetic engine fault")
+
+    cfg = EngineConfig(p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=4096, max_output_tokens=512,
+                       speculative=None)
+    engine = Engine.toy(tokenizer=tokenizer, template=template, config=cfg, chooser=broken)
+    server = make_server(engine, ServerConfig(host="127.0.0.1", port=0, max_queue=4, request_timeout=60.0,
+                                              exit_on_engine_failure=True))
+    loop = threading.Thread(target=server.serve_forever, daemon=True)
+    loop.start()
+    host, port = server.server_address[:2]
+    addr = f"{host}:{port}"
+    try:
+        assert _get(addr, "/health") == (200, {"status": "ok"})
+        status, body = _post(addr, {"model": "Vtrino-V1-Flash", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
+        assert status == 502 and "synthetic engine fault" in json.dumps(body)
+        assert server.vtrino_app.scheduler.broken is not None  # type: ignore[attr-defined]
+        loop.join(timeout=10)
+        assert not loop.is_alive()  # 障害の応答の後に serve_forever が止まった
+    finally:
+        if loop.is_alive():
+            server.shutdown()
+        server.server_close()
+
+
+def test_broken_scheduler_reports_503_on_health_and_models(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    """exit_on_engine_failure=False（既定）でも、止まった engine は /health・/v1/models で 503 と理由を返し、新しい request は 503。"""
+
+    def broken(i: int, _: tuple[int, ...]) -> int:
+        raise RuntimeError("synthetic engine fault")
+
+    cfg = EngineConfig(p2t_budget_slots=48 * 10 + 960, turn_store_max_records=8, max_total_tokens=4096, max_output_tokens=512,
+                       speculative=None)
+    engine = Engine.toy(tokenizer=tokenizer, template=template, config=cfg, chooser=broken)
+    server = make_server(engine, ServerConfig(host="127.0.0.1", port=0, max_queue=4, request_timeout=60.0))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    host, port = server.server_address[:2]
+    addr = f"{host}:{port}"
+    try:
+        status, _ = _post(addr, {"model": "Vtrino-V1-Flash", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
+        assert status == 502
+        for path in ("/health", "/v1/models"):
+            code, body = _get(addr, path)
+            assert code == 503 and body["status"] == "failed" and "synthetic engine fault" in body["error"]["message"]
+        status, body = _post(addr, {"model": "Vtrino-V1-Flash", "messages": [{"role": "user", "content": "again"}], "max_tokens": 4})
+        assert status == 503 and body["error"]["type"] == "engine_unavailable"
+    finally:
+        server.shutdown()
+        server.server_close()
