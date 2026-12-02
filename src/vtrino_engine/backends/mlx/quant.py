@@ -123,20 +123,23 @@ def e4m3_decode_trusted(code: mx.array) -> mx.array:
     return mx.from_fp8(code, dtype=F32)
 
 
-def block_dequant(codes: mx.array, scale: mx.array) -> mx.array:
+def block_dequant(codes: mx.array, scale: mx.array, *, trusted: bool = False) -> mx.array:
     """E4M3 block128 を FP32 へ復元する（scale は BF16 の [ceil(R/128), ceil(C/128)]、参照 block_dequant と同じ格子）。
 
     R・C が 128 の倍数なら、scale を格子の軸に broadcast して掛ける（scale を要素数分に広げた配列を作らない。
     値は `repeat` で広げた形と bit 一致する）。端数のある形は従来の repeat で広げて切る。
+    trusted（E-H18 B）: 同じ配列を検査済み（NaN code が無い）と呼出側が記録している時だけ True。復元は同じ `mx.from_fp8` で、
+    NaN の検査（全要素の走査と GPU との同期）だけを省く。
     """
+    decode = e4m3_decode_trusted if trusted else e4m3_decode
     rows, cols = codes.shape
     if rows % BLOCK_FP8 == 0 and cols % BLOCK_FP8 == 0 and tuple(scale.shape) == (rows // BLOCK_FP8, cols // BLOCK_FP8):
-        v = e4m3_decode(codes).reshape(rows // BLOCK_FP8, BLOCK_FP8, cols // BLOCK_FP8, BLOCK_FP8)
+        v = decode(codes).reshape(rows // BLOCK_FP8, BLOCK_FP8, cols // BLOCK_FP8, BLOCK_FP8)
         return (v * scale.astype(F32)[:, None, :, None]).reshape(rows, cols)
     s = scale.astype(F32)
     s = mx.repeat(s, BLOCK_FP8, axis=0)[:rows]
     s = mx.repeat(s, BLOCK_FP8, axis=1)[:, :cols]
-    return e4m3_decode(codes) * s
+    return decode(codes) * s
 
 
 def routed_projection(data: np.ndarray, block: np.ndarray, global_: float) -> tuple[mx.array, mx.array, mx.array]:

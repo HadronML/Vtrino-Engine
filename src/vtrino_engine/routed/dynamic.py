@@ -76,6 +76,8 @@ class DynamicResident:
         self._loader, self._place, self._vacate = loader, place, vacate
         self._settle: Callable[[], None] | None = None  # 入替えの終わりに呼ぶ（device slot の copy の完了待ち）
         self._lru: OrderedDict[Key, int] = OrderedDict()  # 常駐: key → 物理 slot（先頭ほど古い＝追い出し候補）
+        # E-H18 B: 層 → 常駐の expert 番号（resident_ids を全件走査しないための索引。_lru の追加・削除の全箇所で更新する）
+        self._by_layer: list[set[int]] = [set() for _ in range(layers)]
         self._values: list[Any] = [None] * self.physical_slots
         self._free: list[int] = list(range(self.physical_slots))
         self._utility: np.ndarray | None = None
@@ -179,6 +181,7 @@ class DynamicResident:
         """常駐への読込み（値・置き場の書込み・対応表・統計）。呼出側が物理 slot を確保済みであること。"""
         self._write(key, slot, value)
         self._lru[key] = slot
+        self._by_layer[key[0]].add(key[1])
         self.loads += 1
         self.load_bytes += self.expert_bytes
 
@@ -193,6 +196,7 @@ class DynamicResident:
     def _release(self, key: Key) -> int:
         """常駐から key を外し、物理 slot を空けて返す（追い出しとして統計に数える）。"""
         slot = self._lru.pop(key)
+        self._by_layer[key[0]].discard(key[1])
         self._drop_slot(slot, key)
         self.evictions += 1
         return slot
@@ -274,7 +278,7 @@ class DynamicResident:
         """層の常駐 expert ID（昇順。予備は含まない）。"""
         if type(layer) is not int or not 0 <= layer < self.layers:
             raise BlockError("BLOCK layer out of range")
-        return tuple(sorted(e for (lay, e) in self._lru if lay == layer))
+        return tuple(sorted(self._by_layer[layer]))
 
     def occupied_slots(self) -> set[int]:
         """常駐と予備が使っている物理 slot の集合。"""
@@ -432,6 +436,7 @@ class DynamicResident:
         if len(self._lru) >= self.capacity:
             self._release(next(iter(self._lru)))  # 追い出した slot は空きに戻る（予備の slot は使わない）
         self._lru[key] = self._reserve.pop(key)
+        self._by_layer[key[0]].add(key[1])
         if at_head:
             self._lru.move_to_end(key, last=False)
 

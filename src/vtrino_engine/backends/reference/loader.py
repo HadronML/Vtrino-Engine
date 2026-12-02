@@ -219,15 +219,22 @@ class ExpertPiece:
     shape: tuple[int, ...]
 
 
+_PIECE_NAME = re.compile(rf"{re.escape(PREFIX)}layers\.([0-9]+)\.mlp\.experts\.([0-9]+)\.(gate|up|down)_proj\.(weight|weight_scale|weight_scale_2)")
+
+
 def expert_pieces(layer: int, expert: int, record: ExpertRecord) -> list[ExpertPiece]:
-    """expert の9 tensor の位置と key を返す（expert 先頭からの byte 位置）。名前・個数が違えば BLOCK する。"""
+    """expert の9 tensor の位置と key を返す（expert 先頭からの byte 位置）。名前・個数が違えば BLOCK する。
+
+    E-H18 B: 名前の正規表現は 1 回だけ compile する（従来は expert ごとに層・expert 番号を埋めた式を組み立て、re の cache から溢れて
+    1 個 約 0.43ms かかっていた）。層・expert の番号は 10 進の文字列として完全一致を求める（従来の式と同じ判定）。
+    """
     out: list[ExpertPiece] = []
-    pattern = rf"{re.escape(PREFIX)}layers\.{layer}\.mlp\.experts\.{expert}\.(gate|up|down)_proj\.(weight|weight_scale|weight_scale_2)"
+    want = (str(layer), str(expert))
     for t in record.tensors:
-        m = re.fullmatch(pattern, t.name)
-        if m is None:
+        m = _PIECE_NAME.fullmatch(t.name)
+        if m is None or (m[1], m[2]) != want:
             raise BlockError(f"BLOCK unexpected routed tensor name: {t.name}")
-        key = m[1] + {"weight": "", "weight_scale": ".scale", "weight_scale_2": ".global"}[m[2]]
+        key = m[3] + {"weight": "", "weight_scale": ".scale", "weight_scale_2": ".global"}[m[4]]
         if t.dtype not in ("U8", "F8_E4M3", "F32"):
             raise BlockError(f"BLOCK unexpected routed tensor dtype: {t.name} {t.dtype}")
         out.append(ExpertPiece(key=key, begin=t.offset - record.offset, size=t.size, dtype=t.dtype, shape=t.shape))
