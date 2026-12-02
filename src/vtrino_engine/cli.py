@@ -85,8 +85,17 @@ def _serve(arguments: list[str]) -> int:
                         help="experimental (E-H18 D2, default off): predict the next layer's experts with its router on the current layer's "
                              "input and read them from the file ahead of time. Values are unchanged (prefetched bytes are used only when the "
                              "cache really reads the same expert)")
+    parser.add_argument("--mlx-dynamic-block", type=int, default=32,
+                        help="experimental (E-H18, default 32): slots per block of the MLX dynamic expert store. 1 makes expert loads about "
+                             "6x faster on M2, but prefill values may differ from 32 (MLX picks a different kernel). Only with --backend mlx")
     args = parser.parse_args(arguments)
     speculative = _speculative_option(args.speculative or "auto")
+    if args.mlx_dynamic_block != 32 and args.backend != "mlx":
+        print("BLOCK --mlx-dynamic-block can only be specified with --backend mlx.", file=sys.stderr)
+        return 2
+    if args.mlx_dynamic_block < 1:
+        print("BLOCK --mlx-dynamic-block must be ≥ 1.", file=sys.stderr)
+        return 2
     if args.qsa_prefill_batched and args.backend != "torch":
         print("BLOCK --qsa-prefill-batched can only be specified with --backend torch.", file=sys.stderr)
         return 2
@@ -130,7 +139,7 @@ def _serve(arguments: list[str]) -> int:
                                        speculative=speculative, speculative_explicit=args.speculative is not None,
                                        gpu_slots=args.gpu_slots, settings_path=args.config,
                                        qsa_prefill_batched=args.qsa_prefill_batched, malloc_policy=args.malloc,
-                                       expert_prefetch=args.expert_prefetch,
+                                       expert_prefetch=args.expert_prefetch, mlx_dynamic_block=args.mlx_dynamic_block,
                                        policy_experiment=args.p2t_policy_experiment,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_token_cap", "p2t_layer_cap", "p2t_prefill_cap",

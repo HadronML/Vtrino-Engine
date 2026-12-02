@@ -251,9 +251,17 @@ class MLXBackend:
 
     conversation_supported = True  # 段c: 長期会話印（boundary は小状態＋長さ、terminal は live 照合）を宣言する
 
-    def __init__(self) -> None:
-        """Metal GPU で動くことを確かめる（CPU へ黙って落ちない）。差し込み口は空（全て参照の式）。"""
+    def __init__(self, *, dynamic_block: int = 32) -> None:
+        """Metal GPU で動くことを確かめる（CPU へ黙って落ちない）。差し込み口は空（全て参照の式）。
+
+        dynamic_block（E-H18、既定 32＝従来）: 動的 cache の置き場の 1 block の slot 数。1 にすると expert の読込みの書込みが
+        約 6 倍速い（M2・実寸の合成重みで 1 個 3.9→0.73ms）が、1 回の gather_qmm に入る expert の数が変わり、MLX が選ぶ kernel が
+        変わるため、多くの行が同じ expert を使う prefill の数値が変わりうる（decode の 1〜8 token は bit 一致を確認）。実験用（既定 off）。
+        """
         _metal_or_block()
+        if type(dynamic_block) is not int or dynamic_block < 1:
+            raise BlockError("BLOCK MLX dynamic_block must be a positive int")
+        self.dynamic_block = dynamic_block
         self.route_counts: dict[str, int] = {"mlx": 0}
         self.hooks = KernelHooks(known=KNOWN_MLX_HOOKS)
         # 名前 → (codes, scale) の同一 object で「厳密 BF16 に復元できる」と確かめた記録（同じ配列では再検査しない）。
@@ -294,7 +302,7 @@ class MLXBackend:
         from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
 
         return MLXDynamicStore(capacity=store.slots, layers=store.layers, experts=store.experts, get_expert=get_expert,
-                               reserve_slots=store.reserve, expert_bytes=expert_bytes)
+                               reserve_slots=store.reserve, expert_bytes=expert_bytes, block=self.dynamic_block)
 
     def materialize(self, data: bytes, dtype: str, shape: tuple[int, ...]) -> mx.array:
         """検査済み範囲の生 bytes を元 dtype/shape の MLX 配列にする（byte 数の不一致は拒否）。"""
