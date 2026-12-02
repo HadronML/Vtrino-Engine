@@ -197,3 +197,18 @@ def test_physical_cores_counts_cores_not_smt_threads(tmp_path: Path, monkeypatch
     assert native.physical_cores(tmp_path) == 4
     monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: {0, 1, 2}, raising=False)  # affinity の範囲だけ
     assert native.physical_cores(tmp_path) == 2
+
+
+def test_physical_cores_uses_only_performance_cores_on_hybrid_linux(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Intel の混在 CPU（/sys/devices/cpu_core/cpus がある）は性能コアの CPU だけを数える（E-H18 P1、高効率コアは遅くする）。"""
+    for cpu, core in enumerate([0, 0, 1, 1, 8, 9, 10, 11]):  # 性能コア 2 個（SMT あり）＋高効率コア 4 個
+        topo = tmp_path / f"cpu{cpu}" / "topology"
+        topo.mkdir(parents=True)
+        (topo / "physical_package_id").write_text("0\n")
+        (topo / "core_id").write_text(f"{core}\n")
+    pcore = tmp_path / "cpu_core_cpus"
+    pcore.write_text("0-3\n")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _pid: set(range(8)), raising=False)
+    assert native.physical_cores(tmp_path, pcore_list=pcore) == 2
+    assert native.physical_cores(tmp_path, pcore_list=tmp_path / "absent") == 6

@@ -54,16 +54,37 @@ class ExpertLayout:
         return cls(np.array([offsets[k] for k in LAYOUT_KEYS], np.int64), hidden, inter, spans[-1][1])
 
 
-def physical_cores(sysfs: Path = Path("/sys/devices/system/cpu")) -> int:
-    """既定の thread 数＝この process が使える物理コア数（SMT を数えない）。
+def _cpu_list(text: str) -> set[int]:
+    """Linux の cpu list（例 "0-7,16-23"）を集合にする。"""
+    out: set[int] = set()
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        lo, _, hi = part.partition("-")
+        out.update(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def physical_cores(sysfs: Path = Path("/sys/devices/system/cpu"), *, pcore_list: Path = Path("/sys/devices/cpu_core/cpus")) -> int:
+    """既定の thread 数＝この process が使える物理コア数（SMT を数えない。混在 CPU では性能コアだけ）。
 
     x86 実機（Ryzen 7945HX・i9-14900K）で、SMT を含む論理 CPU 数より物理コア数の方が速かった（帯域で決まる処理）。
-    Linux は topology（package・core）を affinity の範囲で数え、macOS は hw.physicalcpu。読めなければ論理 CPU 数。
+    E-H18 P1（2026-12-02、Apple M2 の 4 性能コア＋4 高効率コア）: 8 thread（高効率コアを含む）は 4 thread より遅かった
+    （1 token・9 expert で 8.0 GB/s 対 13.9 GB/s）。重い thread を高効率コアが引きずるため、性能コアだけを数える。
+    Linux は topology（package・core）を affinity の範囲で数え、Intel の混在 CPU（/sys/devices/cpu_core/cpus がある時）は
+    その一覧の CPU だけにする。macOS は hw.perflevel0.physicalcpu（無ければ hw.physicalcpu）。読めなければ論理 CPU 数。
     """
     if sys.platform == "darwin":
-        done = subprocess.run(["sysctl", "-n", "hw.physicalcpu"], capture_output=True, text=True, check=False)
-        return int(done.stdout) if done.returncode == 0 and done.stdout.strip().isdigit() else (os.cpu_count() or 1)
+        for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
+            done = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, check=False)
+            if done.returncode == 0 and done.stdout.strip().isdigit():
+                return int(done.stdout)
+        return os.cpu_count() or 1
     cpus = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else list(range(os.cpu_count() or 1))
+    if pcore_list.is_file():
+        perf = _cpu_list(pcore_list.read_text())
+        if perf & set(cpus):
+            cpus = sorted(perf & set(cpus))
     cores = set()
     for cpu in cpus:
         topo = sysfs / f"cpu{cpu}" / "topology"

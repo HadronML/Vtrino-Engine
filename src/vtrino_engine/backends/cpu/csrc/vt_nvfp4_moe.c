@@ -130,31 +130,49 @@ static inline __m256 avx2_w(__m256 tab, __m256i e) {
                          _mm256_castsi256_ps(_mm256_and_si256(_mm256_slli_epi32(e, 28), _mm256_set1_epi32((int)0x80000000u))));
 }
 
-__attribute__((target("avx2,fma")))
-static void dot_avx2(const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T,
-                     const void *const *xs, int nt, float *acc) {
+/* NT は compile 時の定数（1〜4）。累積を register に置くため、token 数ごとに展開する（E-H18 P1、2026-12-02）。
+ * token ごとの積和順（a0・a1 の 2 本に group ごとに足し、最後に a0+a1 を水平和）は従来と同じなので値は bit 一致。 */
+__attribute__((target("avx2,fma"), always_inline))
+static inline void dot_avx2_nt(const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T,
+                               const void *const *xs, float *acc, const int NT) {
     const __m128i m4 = _mm_set1_epi8(0x0F);
     int G = K / 16;
-    __m256 a0[TOK_CHUNK], a1[TOK_CHUNK];
-    for (int t = 0; t < nt; t++) a0[t] = a1[t] = _mm256_setzero_ps();
+    __m256 a0[4], a1[4];
+    const float *xp[4];
+    for (int t = 0; t < NT; t++) { a0[t] = a1[t] = _mm256_setzero_ps(); xp[t] = (const float *)xs[t]; }
     for (int g = 0; g < G; g++) {
         __m256 tab = _mm256_loadu_ps((const float *)(const void *)(T + (long)scales[g] * TAB_BYTES));
         __m128i v = _mm_loadl_epi64((const __m128i *)(const void *)(codes + g * 8));
         __m256i lo = _mm256_cvtepu8_epi32(_mm_and_si128(v, m4));                       /* 偶数要素 8 個 */
         __m256i hi = _mm256_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(v, 4), m4));    /* 奇数要素 8 個 */
         __m256 w0 = avx2_w(tab, lo), w1 = avx2_w(tab, hi);
-        for (int t = 0; t < nt; t++) {
-            const float *x = (const float *)xs[t] + g * 16;
+        for (int t = 0; t < NT; t++) {
+            const float *x = xp[t] + g * 16;
             a0[t] = _mm256_fmadd_ps(w0, _mm256_loadu_ps(x), a0[t]);
             a1[t] = _mm256_fmadd_ps(w1, _mm256_loadu_ps(x + 8), a1[t]);
         }
     }
-    for (int t = 0; t < nt; t++) {
+    for (int t = 0; t < NT; t++) {
         __m256 v = _mm256_add_ps(a0[t], a1[t]);
         __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
         s = _mm_hadd_ps(s, s);
         s = _mm_hadd_ps(s, s);
         acc[t] = _mm_cvtss_f32(s);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void dot_avx2(const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T,
+                     const void *const *xs, int nt, float *acc) {
+    /* 4 token ずつ（16 本の ymm に累積 8 本＋表・重み）。5 token 以上は重みの展開をもう 1 回する。 */
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        int n = nt - t0 < 4 ? nt - t0 : 4;
+        switch (n) {
+        case 1: dot_avx2_nt(codes, scales, K, T, xs + t0, acc + t0, 1); break;
+        case 2: dot_avx2_nt(codes, scales, K, T, xs + t0, acc + t0, 2); break;
+        case 3: dot_avx2_nt(codes, scales, K, T, xs + t0, acc + t0, 3); break;
+        default: dot_avx2_nt(codes, scales, K, T, xs + t0, acc + t0, 4); break;
+        }
     }
 }
 #endif
@@ -168,6 +186,25 @@ static inline void neon_decode(const uint8_t *c8, const uint8_t *t, bfloat16x8_t
     uint8x16_t lo = vqtbl1q_u8(vld1q_u8(t), z), hi = vqtbl1q_u8(vld1q_u8(t + 16), z);
     *w0 = vreinterpretq_bf16_u8(vzip1q_u8(lo, hi));
     *w1 = vreinterpretq_bf16_u8(vzip2q_u8(lo, hi));
+}
+
+/* 2〜8 token の内積（NT は compile 時の定数）。token ごとに a0・a1 の 2 本へ group ごとに足し、最後に a0+a1 を水平和（従来と同じ順）。 */
+__attribute__((target("bf16"), always_inline))
+static inline void dot_neon_nt(const uint8_t *codes, const uint8_t *scales, int G, const uint8_t *T,
+                               const void *const *xs, float *acc, const int NT) {
+    float32x4_t a0[TOK_CHUNK], a1[TOK_CHUNK];
+    const uint16_t *xp[TOK_CHUNK];
+    for (int t = 0; t < NT; t++) { a0[t] = a1[t] = vdupq_n_f32(0.0f); xp[t] = (const uint16_t *)xs[t]; }
+    for (int g = 0; g < G; g++) {
+        bfloat16x8_t w0, w1;
+        neon_decode(codes + g * 8, T + (long)scales[g] * TAB_BYTES, &w0, &w1);
+        for (int t = 0; t < NT; t++) {
+            const uint16_t *x = xp[t] + g * 16;
+            a0[t] = vbfdotq_f32(a0[t], w0, vreinterpretq_bf16_u16(vld1q_u16(x)));
+            a1[t] = vbfdotq_f32(a1[t], w1, vreinterpretq_bf16_u16(vld1q_u16(x + 8)));
+        }
+    }
+    for (int t = 0; t < NT; t++) acc[t] = vaddvq_f32(vaddq_f32(a0[t], a1[t]));
 }
 
 __attribute__((target("bf16")))
@@ -196,18 +233,15 @@ static void dot_neon_bf16(const uint8_t *codes, const uint8_t *scales, int K, co
         acc[0] = vaddvq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)));
         return;
     }
-    float32x4_t a0[TOK_CHUNK], a1[TOK_CHUNK];
-    for (int t = 0; t < nt; t++) a0[t] = a1[t] = vdupq_n_f32(0.0f);
-    for (int g = 0; g < G; g++) {
-        bfloat16x8_t w0, w1;
-        neon_decode(codes + g * 8, T + (long)scales[g] * TAB_BYTES, &w0, &w1);
-        for (int t = 0; t < nt; t++) {
-            const uint16_t *x = (const uint16_t *)xs[t] + g * 16;
-            a0[t] = vbfdotq_f32(a0[t], w0, vreinterpretq_bf16_u16(vld1q_u16(x)));
-            a1[t] = vbfdotq_f32(a1[t], w1, vreinterpretq_bf16_u16(vld1q_u16(x + 8)));
-        }
+    switch (nt) { /* token 数ごとに展開（累積を register に置く。積和順は従来と同じで値は bit 一致、E-H18 P1） */
+    case 2: dot_neon_nt(codes, scales, G, T, xs, acc, 2); return;
+    case 3: dot_neon_nt(codes, scales, G, T, xs, acc, 3); return;
+    case 4: dot_neon_nt(codes, scales, G, T, xs, acc, 4); return;
+    case 5: dot_neon_nt(codes, scales, G, T, xs, acc, 5); return;
+    case 6: dot_neon_nt(codes, scales, G, T, xs, acc, 6); return;
+    case 7: dot_neon_nt(codes, scales, G, T, xs, acc, 7); return;
+    default: dot_neon_nt(codes, scales, G, T, xs, acc, 8); return;
     }
-    for (int t = 0; t < nt; t++) acc[t] = vaddvq_f32(vaddq_f32(a0[t], a1[t]));
 }
 #endif
 
