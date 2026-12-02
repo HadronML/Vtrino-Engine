@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from vtrino_engine.errors import BlockError
+from vtrino_engine.errors import BlockError, RequestLimitError
 
 
 class SchedulerError(BlockError):
@@ -91,7 +91,7 @@ class RequestHandle:
         self._cancel.set()
 
     def events(self, timeout: float) -> Iterator[GenerationEvent]:
-        """イベントを順に返す。終端で例外（Cancelled・Timeout・SchedulerError）を投げる。"""
+        """イベントを順に返す。終端で例外（Cancelled・Timeout・RequestLimitError・SchedulerError）を投げる。"""
         while True:
             try:
                 item = self._events.get(timeout=timeout)
@@ -179,6 +179,9 @@ class Scheduler:
             handle.state, handle._error = State.CANCELLED, exc
         except Timeout as exc:
             handle.state, handle._error = State.TIMEOUT, exc
+        except RequestLimitError as exc:
+            # その request だけの拒否（文脈の上限）。engine は壊れていないので scheduler は止めない（A30・A31 の教訓）
+            handle.state, handle._error = State.FAILED, exc
         except BaseException as exc:  # noqa: BLE001  engine 障害は再実行せず停止として伝える（全例外を捕まえる設計）
             handle.state = State.FAILED
             handle._error = SchedulerError(f"engine failure: {exc}")

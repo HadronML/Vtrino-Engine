@@ -73,7 +73,7 @@ class VtrinoSettings(BaseModel):
     kv_placement: Literal["ram_pinned", "unified", "gpu"] = "gpu"
     # 明示GPU枠だけを使い、残りはpinned RAM。既定は全KVをRAMに置く保守案。
     kv_gpu_budget_bytes: StrictInt = Field(default=0, ge=0)
-    p2t_threshold: float = Field(default=0.01, ge=0, le=1, strict=True)
+    p2t_threshold: float = Field(default=0.015, ge=0, le=1, strict=True)  # 2026-12-02 決定、DynamicPolicy と同じ
     p2t_token_cap: StrictInt = Field(default=96, ge=0, le=480)
     p2t_layer_cap: StrictInt = Field(default=2, ge=0, le=10)
     p2t_prefill_cap: StrictInt = Field(default=8, ge=0, le=512)

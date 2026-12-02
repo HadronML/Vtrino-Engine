@@ -24,7 +24,7 @@ SELECTIONS = ("refill", "drop")  # 計算する expert の選び方（E-H11、�
 
 @dataclass(frozen=True)
 class DynamicPolicy:
-    """動的 cache の読込み方針。既定は決定 2026-11-15〜16 の値（閾値 0.5%、1 token 16、1 層 2）。
+    """動的 cache の読込み方針。既定は最終の配り方（閾値 1.5%・1 token 96・1 層 2・prefill 8、ユーザー決定 2026-12-02。11-28 までは閾値 1%）。
 
     - threshold: full-512 softmax の確率の閾値。cache に無い top-10 の expert を、これ以上なら読む候補にする。
     - token_cap: 1 token あたりの読込みの合計上限（全層）。既使用数を含む。
@@ -37,7 +37,7 @@ class DynamicPolicy:
       drop（比較用、明示時だけ）: 元の top-10 のうち使えない lane を捨てて残りで再正規化する（2026-11-20 までの既定）。
     """
 
-    threshold: float = 0.01
+    threshold: float = 0.015  # ユーザー決定 2026-12-02「15で決定する」（A29 の KL・A30 の DeepSWE、読込み −48%）。それまでは 0.01
     token_cap: int = 96
     layer_cap: int = 2
     prefill_cap: int = 8

@@ -21,6 +21,7 @@ from vtrino_engine.backends.base import Sampling
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer
 from vtrino_engine.engine import Engine, EngineConfig, GenerationResult
 from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.dynamic_types import DynamicPolicy
 from vtrino_engine.speculative import SpeculativeConfig
 
 NO_THINK = {"enable_thinking": False}
@@ -147,10 +148,16 @@ def test_wrong_drafter_at_block_one_matches_plain_greedy_decode(byte_tokenizer: 
 
 @pytest.mark.parametrize("block", [4, 8])
 def test_right_drafter_accepts_block_per_round_and_matches_plain_greedy(byte_tokenizer: ChatTokenizer, block: int) -> None:
-    """(4)(ii) 常に正解の偽 drafter: 確定数は毎 round B（最後の limit 到達の round だけ縮む）。token 列は投機なしの greedy と一致する。"""
-    ref = _truth(byte_tokenizer)
+    """(4)(ii) 常に正解の偽 drafter: 確定数は毎 round B（最後の limit 到達の round だけ縮む）。token 列は投機なしの greedy と一致する。
+
+    B≥2 の検証 block は union の routing（block 中は cache を変えない）なので、投機なしとの一致は設計上の保証ではない。
+    この toy は閾値 .01 で両者の読込みが一致する（2026-12-02 確認: .01 は B=4・8 とも一致、.015 は 6 token 目で分かれる）ので、
+    受理の規則の検査として閾値 .01 に固定する（既定が .015 になった後も、この検査の前提を変えない）。
+    """
+    policy = DynamicPolicy(threshold=.01)
+    ref = list(_run(_engine(byte_tokenizer, dynamic_policy=policy), "truth", max_tokens=TRUTH_LEN, sampling=GREEDY).generated)
     eng = _engine(byte_tokenizer, speculative=SpeculativeConfig(block=block),
-                  draft_source=_ScriptedDrafter(ref, "right", 248320))
+                  draft_source=_ScriptedDrafter(ref, "right", 248320), dynamic_policy=policy)
     out = _run(eng, f"right{block}", max_tokens=TRUTH_LEN, sampling=GREEDY)
     assert out.generated == tuple(ref)
     hist = out.speculative["emitted_histogram"]

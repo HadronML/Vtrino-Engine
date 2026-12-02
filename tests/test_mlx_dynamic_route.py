@@ -158,9 +158,9 @@ def test_decode_and_prefill_equal_the_torch_reference_on_random_inputs(seed: int
     assert mine_p.loads == want_p.loads and mine_p.kept == want_p.kept and mine_p.forced == want_p.forced
 
 
-@pytest.mark.parametrize("probability,expected_loads", [(0.01 - 1e-6, ()), (0.01 + 1e-6, (334,))])
+@pytest.mark.parametrize("probability,expected_loads", [(0.015 - 1e-6, ()), (0.015 + 1e-6, (334,))])
 def test_final_policy_block_threshold_boundary_matches_torch(probability: float, expected_loads: tuple[int, ...]) -> None:
-    """H15-2fix: .01±1e-6で読込みは変わるが、同じ入力のtorch/numpyは完全に同じ判定。
+    """H15-2fix: 最終の閾値（2026-12-02 から .015、それまで .01）±1e-6で読込みは変わるが、同じ入力のtorch/numpyは完全に同じ判定。
 
     常駐346をtop-1にして救済を避け、既使用38で新cap96を実際に使う（旧cap16なら読めない）。
     境界を丸めたりepsilonで候補を補うのではなく、full-512 softmaxの>=を検査する。
@@ -174,7 +174,7 @@ def test_final_policy_block_threshold_boundary_matches_torch(probability: float,
     # 他511個のexp和から、expert334のfull-softmax確率を作る。
     raw[0, 334] = np.log(probability * (np.exp(4.0) + 510) / (1.0 - probability))
     policy = DynamicPolicy()
-    assert (policy.threshold, policy.token_cap, policy.layer_cap, policy.prefill_cap) == (.01, 96, 2, 8)
+    assert (policy.threshold, policy.token_cap, policy.layer_cap, policy.prefill_cap) == (.015, 96, 2, 8)
     kwargs = {"semantics": "union", "count_forced_in_used": True}
     actual = block_route(raw, (346,), (38,), policy, **kwargs)
     expected = reference(torch.from_numpy(raw), (346,), (38,), policy, **kwargs)

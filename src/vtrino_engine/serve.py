@@ -257,7 +257,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         pass
     finally:
         server.server_close()
-    broken = server.vtrino_app.scheduler.broken  # type: ignore[attr-defined]
+    app = getattr(server, "vtrino_app", None)  # make_server の戻り値（検査の代役の server には無い）
+    broken = None if app is None else app.scheduler.broken
     if broken is not None:
         # A30: engine が止まったら process も非 0 で終える（HTTP だけ 200 で生き残らない。監視・supervisor が気づける）
         print(f"BLOCK vtrino serve: engine failure, the server stopped: {broken}", file=sys.stderr)

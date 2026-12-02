@@ -23,7 +23,7 @@ from typing import Any
 from vtrino_engine.chat.parse import Delta
 from vtrino_engine.chat.request import MAX_BODY_BYTES, MODEL_NAME, NormalizedRequest, RequestError, normalize_request
 from vtrino_engine.engine import Engine, GenerationResult
-from vtrino_engine.errors import BlockError
+from vtrino_engine.errors import BlockError, RequestLimitError
 from vtrino_engine.scheduler import Cancelled, GenerationEvent, QueueFull, RequestHandle, Scheduler, SchedulerError, Timeout
 from vtrino_engine.server.stats import RequestRecord, ServerStats
 
@@ -309,6 +309,9 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
             except Timeout as exc:
                 self._json(504, anth.error_body("api_error", f"timeout: {exc}"))
                 return
+            except RequestLimitError as exc:
+                self._json(400, anth.error_body("invalid_request_error", f"context_length_exceeded: {exc}"))
+                return
             except SchedulerError as exc:
                 self._json(502, anth.error_body("api_error", str(exc)))
                 return
@@ -335,6 +338,9 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
                         for raw in state.delta(event.delta):
                             self._write(raw)
             except Cancelled:
+                return
+            except RequestLimitError as exc:
+                self._write(anth.sse("error", anth.error_body("invalid_request_error", f"context_length_exceeded: {exc}")))
                 return
             except (Timeout, SchedulerError) as exc:
                 self._write(anth.sse("error", anth.error_body("api_error", str(exc))))
@@ -397,6 +403,9 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
             except Timeout as exc:
                 self._error(504, "timeout", str(exc))
                 return
+            except RequestLimitError as exc:
+                self._json(400, {"error": {"message": str(exc), "type": "invalid_request_error", "code": "context_length_exceeded"}})
+                return
             except SchedulerError as exc:
                 self._error(502, "vtrino_engine_error", str(exc))
                 return
@@ -424,6 +433,9 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
                 return
             except Timeout:
                 self._write(error_event("timeout"))
+                return
+            except RequestLimitError:
+                self._write(error_event("context_length_exceeded"))
                 return
             except SchedulerError:
                 self._write(error_event("vtrino_engine_error"))

@@ -29,7 +29,7 @@ from vtrino_engine.backends.base import Backend, Geometry, Sampling
 from vtrino_engine.chat.parse import Delta, StreamParser, ToolCall, stop_cut, stop_holdback
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer, IncrementalDecoder
 from vtrino_engine.config.resolved import ResolvedExecutionPlan
-from vtrino_engine.errors import BlockError
+from vtrino_engine.errors import BlockError, RequestLimitError
 from vtrino_engine.model.executor import SPEC_TAP_LAYERS, Executor
 from vtrino_engine.model.pool import TwoPhasePool
 from vtrino_engine.p2t import (
@@ -538,13 +538,8 @@ class Engine:
         prompt = rendered if spliced is None else spliced
         if not prompt:
             raise BlockError("BLOCK empty prompt")
-        if len(prompt) >= self.config.max_total_tokens:
-            raise BlockError(f"BLOCK prompt ({len(prompt)} tokens) reaches the total limit {self.config.max_total_tokens}")
-        limit = min(self.config.max_output_tokens, self.config.max_total_tokens - len(prompt))
-        if max_tokens is not None:
-            limit = min(limit, max_tokens)
-        if limit < 1:
-            raise BlockError("BLOCK no remaining length for output")
+        limit = output_limit(len(prompt), max_tokens, max_total_tokens=self.config.max_total_tokens,
+                             max_output_tokens=self.config.max_output_tokens, verify_block=self.config.speculation_block or 1)
         if self.dynamic is not None:
             self.dynamic.start_request()
         saved_p2t = self._conversation.boundary_p2t if self._conversation is not None and spliced is None else None
@@ -1392,6 +1387,25 @@ def _p2t_effort(kwargs: dict[str, Any]) -> str:
 def _allowed(rows: np.ndarray) -> tuple[tuple[int, ...], ...]:
     """P2T の層×expert の pool（bool）を、層ごとの許可 expert ID の tuple にする。"""
     return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in rows)
+
+
+def output_limit(prompt_len: int, max_tokens: int | None, *, max_total_tokens: int, max_output_tokens: int, verify_block: int) -> int:
+    """出力の上限（文脈の末尾の規則、A31 の案 C と同じ）。上限に届く・余地が無い・明示の max_tokens が余地を超える時は RequestLimitError。
+
+    検証 block（投機の長さ B）の書込みが文脈の上限を超えないよう、末尾に B−1 token を残す: 余地 = max_total − prompt − (B−1)。
+    学生 engine の serve（V1-Flash の A31）も同じ規則にして、配布と評価の末尾の挙動を揃える（評価は配布の設計で測る）。
+    明示の max_tokens は黙って縮めない（学生側 `gb2_sampling.resolve_max_tokens` と同じ）。省略時は余地まで。
+    """
+    if prompt_len >= max_total_tokens:
+        raise RequestLimitError(f"BLOCK prompt ({prompt_len} tokens) reaches the total limit {max_total_tokens}")
+    room = max_total_tokens - prompt_len - (verify_block - 1)
+    if room < 1:
+        raise RequestLimitError(f"BLOCK prompt leaves no output room (context limit {max_total_tokens}, "
+                                f"{verify_block - 1} tokens reserved for the verify block)")
+    if max_tokens is not None and max_tokens > room:
+        raise RequestLimitError(f"BLOCK max_tokens {max_tokens} exceeds the output room {room} "
+                                f"(context limit {max_total_tokens} − prompt {prompt_len} − verify reserve {verify_block - 1})")
+    return min(max_output_tokens, room) if max_tokens is None else min(max_output_tokens, max_tokens)
 
 
 def generation_boundary(tokenizer: ChatTokenizer, template: ChatTemplate, messages: list[dict[str, Any]],

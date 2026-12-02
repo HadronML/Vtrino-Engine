@@ -22,7 +22,7 @@ def test_final_policy_and_resolved_capacity() -> None:
     from vtrino_engine.config.memory import compute_plan, target_geometry
     from vtrino_engine.config.resolved import ResolvedExecutionPlan
 
-    assert DynamicPolicy() == DynamicPolicy(threshold=.01, token_cap=96, layer_cap=2, prefill_cap=8, selection="refill")
+    assert DynamicPolicy() == DynamicPolicy(threshold=.015, token_cap=96, layer_cap=2, prefill_cap=8, selection="refill")
     settings = VtrinoSettings(p2t_threshold=.02, p2t_token_cap=48, speculative_block=8)
     plan = ResolvedExecutionPlan.from_settings(settings)
     assert plan.reserve_slots == (48 + 48) * 8
@@ -103,7 +103,7 @@ def test_preflight_checks_files_before_assets(tmp_path: Path, monkeypatch: pytes
 
     _, sha = _write_distribution(tmp_path, Geometry.toy())
     verified = preflight(tmp_path, manifest_sha256=sha)
-    assert verified.manifest["routing_policy"]["threshold"] == .01
+    assert verified.manifest["routing_policy"]["threshold"] == .015
     payload = tmp_path / "non-routed/global.safetensors"
     with payload.open("ab") as handle:
         handle.write(b"corrupt")
