@@ -21,13 +21,16 @@ def main(argv: list[str] | None = None) -> int:
         return check_main(arguments[1:])
     if arguments and arguments[0] == "serve":
         return _serve(arguments[1:])
+    if arguments and arguments[0] == "top":
+        from vtrino_engine.server.stats import main as top_main
+        return top_main(arguments[1:])
     if arguments and arguments[0] == "connect":
         from vtrino_engine.connect import main as connect_main
         return connect_main(arguments[1:])
     parser = argparse.ArgumentParser(prog="vtrino", description="Vtrino-V1-Flash-only engine (in development)")
-    parser.add_argument("command", choices=["check", "serve", "connect"],
+    parser.add_argument("command", choices=["check", "serve", "connect", "top"],
                         help="check: verify config and theoretical capacity / serve: OpenAI- and Anthropic-compatible API / "
-                             "connect: check the running server and print connection settings")
+                             "connect: check the running server and print connection settings / top: watch speed, cache, memory and requests")
     parser.parse_args(arguments)
     return 0
 

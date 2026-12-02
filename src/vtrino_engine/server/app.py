@@ -25,6 +25,7 @@ from vtrino_engine.chat.request import MAX_BODY_BYTES, MODEL_NAME, NormalizedReq
 from vtrino_engine.engine import Engine, GenerationResult
 from vtrino_engine.errors import BlockError
 from vtrino_engine.scheduler import Cancelled, GenerationEvent, QueueFull, RequestHandle, Scheduler, SchedulerError, Timeout
+from vtrino_engine.server.stats import RequestRecord, ServerStats
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class _App:
         self.engine = engine
         self.config = config
         self.scheduler = Scheduler(self._run, max_queue=config.max_queue)
+        self.stats = ServerStats()  # U3: vtrino top・GET /v1/vtrino/stats（観測だけ）
         self._lock = threading.Lock()
         self._requests: dict[str, _Job] = {}
 
@@ -91,13 +93,18 @@ class _App:
                 q.put(_DONE)
 
         worker = threading.Thread(target=work, name="vtrino-generate", daemon=True)
+        started = time.monotonic()
+        first: float | None = None
         worker.start()
         while True:
             item = q.get()
             if item is _DONE:
                 break
+            if first is None:
+                first = time.monotonic() - started
             yield GenerationEvent(delta=item)
         worker.join()
+        self._record(request_id, job, box, time.monotonic() - started, first)
         if self.config.trim_after_request:
             from vtrino_engine import runtime_malloc
 
@@ -107,11 +114,45 @@ class _App:
         job.result = box["result"]  # type: ignore[assignment]
         yield GenerationEvent(finished="done")
 
-    def submit(self, body: Any) -> tuple[str, NormalizedRequest, RequestHandle]:
+    def _record(self, request_id: str, job: _Job, box: dict[str, object], seconds: float, first: float | None) -> None:
+        """終端した request の観測を統計へ（生成の結果には触れない）。"""
+        result = box.get("result")
+        if isinstance(result, GenerationResult):
+            dynamic = result.p2t.dynamic if isinstance(result.p2t.dynamic, dict) else {}
+            hit = dynamic.get("hit_rate")
+            self.stats.record(RequestRecord(request_id=request_id, api=job.api, status="ok", prompt_tokens=result.usage.prompt_tokens,
+                                            completion_tokens=result.usage.completion_tokens, seconds=round(seconds, 3),
+                                            first_delta_seconds=None if first is None else round(first, 3), kv_path=result.cache.path,
+                                            kv_reused_tokens=result.cache.reused_tokens,
+                                            hit_rate=float(hit) if isinstance(hit, (int, float)) else None, finished_at=time.time()))
+        else:
+            self.stats.record(RequestRecord(request_id=request_id, api=job.api, status="failed", prompt_tokens=0, completion_tokens=0,
+                                            seconds=round(seconds, 3), first_delta_seconds=None, kv_path=None, kv_reused_tokens=None,
+                                            hit_rate=None, finished_at=time.time()))
+
+    def memory(self) -> dict[str, Any]:
+        """stats の軽い memory（host の RSS と、CUDA なら確保中の device memory）。census はしない。"""
+        from vtrino_engine.diag.memory import process_memory
+
+        out: dict[str, Any] = {}
+        proc = process_memory()
+        if proc.get("available"):
+            for key in ("VmRSS", "RssAnon"):
+                if isinstance(proc["status"].get(key), int):
+                    out[key] = proc["status"][key]
+        device = getattr(getattr(self.engine, "backend", None), "device", None)
+        if getattr(device, "type", None) == "cuda":
+            import torch
+
+            out["cuda_allocated"] = int(torch.cuda.memory_allocated(device))
+            out["cuda_reserved"] = int(torch.cuda.memory_reserved(device))
+        return out
+
+    def submit(self, body: Any, *, api: str = "openai") -> tuple[str, NormalizedRequest, RequestHandle]:
         """request を検査して scheduler へ入れる。検査失敗は RequestError、待ち満杯は QueueFull。"""
         req = normalize_request(body, max_output_tokens=self.engine.config.max_output_tokens)
         request_id = "chatcmpl-" + uuid.uuid4().hex
-        job = _Job(req)
+        job = _Job(req, api=api)
         with self._lock:
             self._requests[request_id] = job
         try:
@@ -139,6 +180,7 @@ class _Job:
 
     req: NormalizedRequest
     result: GenerationResult | None = None
+    api: str = "openai"
 
 
 _DONE = object()
@@ -174,6 +216,8 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
                 self._json(200, {"status": "ok"})
             elif self.path == "/v1/models":
                 self._json(200, {"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "created": 0, "owned_by": "HadronML"}]})
+            elif self.path == "/v1/vtrino/stats":
+                self._json(200, app.stats.document(engine_failure=broken, memory=app.memory()))
             elif self.path == "/v1/vtrino/memory":
                 # E-H16a: host の RSS の内訳（診断。census は Engine の object graph をたどるので重い。loopback だけで待ち受ける）
                 from vtrino_engine.diag.memory import memory_report
@@ -227,7 +271,7 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
 
             try:
                 body = anth.openai_body(self._read_body())
-                request_id, req, handle = app.submit(body)
+                request_id, req, handle = app.submit(body, api="anthropic")
             except RequestError as exc:
                 self._json(400, anth.error_body("invalid_request_error", str(exc)))
                 return
