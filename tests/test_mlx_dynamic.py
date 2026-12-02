@@ -113,3 +113,32 @@ def test_dynamic_store_values_are_mlx_blocks_and_match_the_source_expert() -> No
         assert np.array_equal(np.array(got[proj][0]), np.array(want[proj][0]))
         assert np.array_equal(np.array(got[proj][1]), np.array(want[proj][1]))
     assert store.block_rebuilds >= 1
+
+
+def test_dynamic_store_batch_reads_place_each_expert_in_its_own_slot() -> None:
+    """複数件の読込み（fill・admit_many・reserve_keys は全件を読んでから順に置く、E-H18 D1）でも、各 slot は自分の expert の値。
+
+    2026-12-02 の退行の検査: 置き場が「直前に読んだ 1 件」（side-channel）を書いていた時は、全 slot が最後の expert になった。
+    """
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.backends.mlx.resident import expert_arrays
+    from vtrino_engine.backends.reference.synthetic import synthetic_model
+
+    model = synthetic_model(Geometry.toy())
+    cfg = model.cfg
+
+    def get(layer: int, expert: int) -> dict[str, Any]:
+        return model.experts[layer][expert]
+
+    store = MLXDynamicStore(capacity=6, layers=cfg.layers, experts=cfg.experts, get_expert=get, block=2, reserve_slots=4)
+    store.resident.fill([(0, 1), (0, 2), (0, 3)])
+    store.resident.admit_many([(1, 4), (1, 6)])
+    store.resident.begin_reserve(3)
+    store.resident.reserve_keys([(2, 7), (2, 8)])
+    for key in [(0, 1), (0, 2), (0, 3), (1, 4), (1, 6), (2, 7), (2, 8)]:
+        got = store.slot_arrays(store.resident.slot_of(key))
+        want = expert_arrays(model.experts[key[0]][key[1]])
+        for proj in ("gate", "up", "down"):
+            assert np.array_equal(np.array(got[proj][0]), np.array(want[proj][0])), (key, proj)
+            assert np.array_equal(np.array(got[proj][1]), np.array(want[proj][1])), (key, proj)

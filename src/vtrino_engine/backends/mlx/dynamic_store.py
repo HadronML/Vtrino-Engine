@@ -5,7 +5,8 @@
 - 値は `RESIDENT_BLOCK` 個の slot ごとの block（`backends/mlx/resident.py` と同じ nvfp4 の形: W U32・S U8・G FP32）。
   1 slot の書換えは、その slot を含む block 1 個だけを作り直す（block 1 個分の一時複製）。
 - 読込み（`get_expert`）は配布の bit のまま並べる（`expert_arrays`）。値の再量子化はしない。
-- 読んだ値は `_place` へ渡すまでの 1 件だけ持つ（`DynamicResident._load` は loader → place の順に呼ぶ）。
+- `_place` は slot の値を `DynamicResident.slot_value` から取る（E-H18 D1 以降、複数件は全件を読んでから順に置くので、
+  「直前に読んだ 1 件」を当てにしない。2026-12-02 に side-channel の `_loaded` を使って別の expert を置く不具合を直した）。
   LRU の全件は読み直さない。
 - 固定 pool（`MLXResidentPool`・差分の pool 切替え）は触らない。比較用に残る。
 """
@@ -80,7 +81,6 @@ class MLXDynamicStore:
         self.blocks: list[_Block | None] = [None] * self.n_blocks
         self.block_rebuilds = 0
         self._shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None = None
-        self._loaded: Arrays | None = None  # loader が読んだ直後の値（place が slot へ書いたら消す）
         self.resident = DynamicResident(capacity, layers, experts, loader=self._read, place=self._place,
                                         vacate=self._vacate, reserve_slots=reserve_slots, expert_bytes=expert_bytes)
 
@@ -116,31 +116,25 @@ class MLXDynamicStore:
             self._shapes = shapes
         elif shapes != self._shapes:
             raise BlockError("BLOCK dynamic expert shape differs from the store")
-        self._loaded = arrays
         return arrays
 
     def _place(self, slot: int, layer: int, expert: int) -> None:
-        """直前に読んだ expert を slot へ書く（slot を含む block だけを作り直す）。"""
+        """slot に置いた expert の値（`slot_value`）を書く（slot を含む block だけを作り直す）。"""
         del layer, expert
-        if self._loaded is None:
-            raise BlockError("BLOCK dynamic store place without a loaded expert")
         b = slot // self.block
-        rows = self._block_rows(b, slot)
+        rows = self._block_rows(b, slot, self.resident.slot_value(slot))
         self.blocks[b] = self._rebuild(b, rows)
         self.block_rebuilds += 1
-        self._loaded = None
 
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
         """追い出した slot の値は次の書込みで上書きされる（参照されない）。何もしない。"""
         del slot, layer, expert
 
-    def _block_rows(self, b: int, new_slot: int) -> dict[int, Arrays]:
+    def _block_rows(self, b: int, new_slot: int, loaded: Arrays) -> dict[int, Arrays]:
         """block b の行。LRU に今載っている slot だけ旧 block から切り出して引き継ぎ（同じ bit）、新しい slot は読んだ値。
 
         追い出し済みの slot は引き継がない（参照されず、残すと旧い値が増え続けるため）。
         """
-        if self._loaded is None:
-            raise BlockError("BLOCK dynamic store has no loaded value for the slot")
         live = {slot for slot in self.resident.occupied_slots() if slot // self.block == b and slot != new_slot}
         rows: dict[int, Arrays] = {}
         old = self.blocks[b]
@@ -148,7 +142,7 @@ class MLXDynamicStore:
             for slot in live:
                 i = slot % self.block
                 rows[i] = {proj: (old.w[proj][i:i + 1], old.s[proj][i:i + 1], old.g[proj][i:i + 1]) for proj in PROJS}
-        rows[new_slot % self.block] = self._loaded
+        rows[new_slot % self.block] = loaded
         return rows
 
     def _rebuild(self, b: int, rows: dict[int, Arrays]) -> _Block:

@@ -226,6 +226,18 @@ class DynamicResident:
         """(層, expert) が常駐か予備にあるか（先読みの対象から外す判定。状態は変えない）。"""
         return key in self._lru or key in self._reserve
 
+    def slot_value(self, slot: int) -> Any:
+        """物理 slot に置いた値（loader の戻り）。置き場の hook（place）が書込む値を取るための口。空きの slot は BLOCK。
+
+        E-H18 D1 以降、複数件の読込みは「全件を読んでから順に置く」ので、hook は直前に読んだ値を当てにせず、この口で slot の値を取る。
+        """
+        if type(slot) is not int or not 0 <= slot < self.physical_slots:
+            raise BlockError(f"BLOCK slot out of range: {slot}")
+        value = self._values[slot]
+        if value is None:
+            raise BlockError(f"BLOCK slot {slot} holds no value")
+        return value
+
     def contains(self, key: Key) -> bool:
         """(層, expert) が常駐しているか（予備は含まない）。"""
         return key in self._lru
