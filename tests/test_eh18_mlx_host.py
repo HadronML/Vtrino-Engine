@@ -124,3 +124,30 @@ def test_mlx_dense_fp8_is_checked_once_per_array_and_values_are_unchanged(monkey
         MLXBackend().linear(x, bad, "w")
     with pytest.raises(ValueError, match="NaN"):
         MLXBackend()._dense_bf16(bad, "w")
+
+
+def test_mlx_compiled_dequant_matches_the_eager_formula_bitwise() -> None:
+    """検査済みの FP8 の復元を mx.compile した経路（段 2）が、eager の式（block_dequant → BF16）と bit 一致（linear・_dense_bf16）。"""
+    mx = pytest.importorskip("mlx.core")
+    from vtrino_engine.backends.mlx import quant as q
+    from vtrino_engine.backends.mlx.backend import DENSE_TILE_ROWS, MLXBackend
+
+    rng = np.random.default_rng(1)
+    codes = mx.array(rng.integers(0x20, 0x48, (640, 384), dtype=np.uint8))
+    scale = mx.array((2.0 ** rng.integers(-9, -3, (5, 3))).astype(np.float32)).astype(mx.bfloat16)  # BF16 で厳密に表せる積になる 2 の冪
+    weights = {"w": codes, "w.scale": scale}
+    backend = MLXBackend()
+    for n in (1, 8, 64):
+        x = mx.array(rng.standard_normal((n, 384)).astype(np.float32)).astype(mx.bfloat16)
+        backend.linear(x, weights, "w")  # 1 回目（検査）
+        got = backend.linear(x, weights, "w")  # 2 回目（compile 済みの復元）
+        parts = []
+        for r0 in range(0, 640, DENSE_TILE_ROWS):
+            r1 = min(640, r0 + DENSE_TILE_ROWS)
+            tile = q.bf(q.block_dequant(codes[r0:r1], scale[r0 // 128:-(-r1 // 128)]))
+            parts.append(mx.matmul(x, tile.T))
+        want = mx.concatenate(parts, axis=1)
+        assert np.array_equal(np.array(got.astype(mx.float32)), np.array(want.astype(mx.float32)))
+    backend._dense_bf16(weights, "w")
+    dense = backend._dense_bf16(weights, "w")
+    assert np.array_equal(np.array(dense.astype(mx.float32)), np.array(q.bf(q.block_dequant(codes, scale)).astype(mx.float32)))

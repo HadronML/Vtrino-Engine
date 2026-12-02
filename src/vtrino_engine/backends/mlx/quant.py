@@ -123,6 +123,16 @@ def e4m3_decode_trusted(code: mx.array) -> mx.array:
     return mx.from_fp8(code, dtype=F32)
 
 
+def _dequant_bf16_trusted(codes: mx.array, scale: mx.array) -> mx.array:
+    """検査済みの E4M3 block128 を BF16 へ復元する（`bf(block_dequant(..., trusted=True))` と同じ式）。"""
+    return bf(block_dequant(codes, scale, trusted=True))
+
+
+# E-H18 B 段 2: 上の式を mx.compile で 1 つの kernel にまとめる（FP32 の中間配列を書き出さない）。
+# M2・実寸の HC（4×2560・低ランク 320）で hc_mix 1 回 4.05→2.9ms、出力は eager と bit 一致（`tests/test_eh18_mlx_host.py`）。
+dequant_bf16_trusted = mx.compile(_dequant_bf16_trusted)
+
+
 def block_dequant(codes: mx.array, scale: mx.array, *, trusted: bool = False) -> mx.array:
     """E4M3 block128 を FP32 へ復元する（scale は BF16 の [ceil(R/128), ceil(C/128)]、参照 block_dequant と同じ格子）。
 

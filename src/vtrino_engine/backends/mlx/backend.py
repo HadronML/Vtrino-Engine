@@ -373,7 +373,9 @@ class MLXBackend:
                 raise ValueError(f"{name}: FP8 block scale must be BF16")
             exact = self._exact_fp8.get(name)
             verified = exact is not None and exact[0] is w and exact[1] is scale
-            wf = q.block_dequant(w, scale, trusted=verified)
+            if verified:
+                return q.dequant_bf16_trusted(w, scale)  # 検査済み: 復元と BF16 化を 1 つの compile 済み kernel で（値は同じ）
+            wf = q.block_dequant(w, scale)
             out = _bf(wf)
             if not verified:
                 if not bool(mx.array_equal(_f(out), wf).item()):
@@ -417,7 +419,11 @@ class MLXBackend:
         parts: list[mx.array] = []
         for r0 in range(0, w.shape[0], DENSE_TILE_ROWS):
             r1 = min(w.shape[0], r0 + DENSE_TILE_ROWS)
-            wf = q.block_dequant(w[r0:r1], scale[r0 // q.BLOCK_FP8:-(-r1 // q.BLOCK_FP8)], trusted=verified)
+            ws, ss = w[r0:r1], scale[r0 // q.BLOCK_FP8:-(-r1 // q.BLOCK_FP8)]
+            if verified:
+                parts.append(mx.matmul(a, q.dequant_bf16_trusted(ws, ss).T))  # 検査済み: compile 済みの復元（値は同じ）
+                continue
+            wf = q.block_dequant(ws, ss)
             tile = _bf(wf)
             if not verified and not bool(mx.array_equal(_f(tile), wf).item()):
                 raise ValueError(f"{name}: FP8 restored value cannot be represented exactly in BF16 (rounding would be involved; BLOCK)")
