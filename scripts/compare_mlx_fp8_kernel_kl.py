@@ -44,8 +44,12 @@ def _log_softmax(row: np.ndarray) -> np.ndarray:
     return a - (m + np.log(np.exp(a - m).sum()))
 
 
-def _engine(args: argparse.Namespace, fp8_kernel: bool) -> tuple[Engine, MLXBackend]:
-    backend = MLXBackend(fp8_kernel=fp8_kernel)
+def _engine(args: argparse.Namespace, on: bool) -> tuple[Engine, MLXBackend]:
+    """比べる対象（--target）だけを on/off にした Engine。もう一方の flag は既定のまま。"""
+    if args.target == "fp8":
+        backend = MLXBackend(fp8_kernel=on)
+    else:
+        backend = MLXBackend(gdn_kernel=on)
     kwargs: dict[str, Any] = {"speculative": None}
     if args.budget is not None:
         kwargs["p2t_budget_slots"] = args.budget
@@ -82,14 +86,14 @@ def compare(args: argparse.Namespace) -> dict[str, Any]:
     """off で生成・記録し、on で同じ token 列を強制して比べる。"""
     prompts = DEFAULT_PROMPTS if args.prompts is None else tuple(
         line for line in Path(args.prompts).read_text(encoding="utf-8").splitlines() if line.strip())
-    eng, backend = _engine(args, fp8_kernel=False)
+    eng, backend = _engine(args, on=False)
     reference: list[tuple[tuple[int, ...], list[np.ndarray]]] = []
     for i, prompt in enumerate(prompts):
         reference.append(_run(eng, backend, prompt, args.tokens, None, f"off-{i}"))
     del eng, backend
     gc.collect()
     mx.clear_cache()
-    eng, backend = _engine(args, fp8_kernel=True)
+    eng, backend = _engine(args, on=True)
     per_prompt: list[dict[str, Any]] = []
     all_kl: list[float] = []
     for i, prompt in enumerate(prompts):
@@ -107,9 +111,9 @@ def compare(args: argparse.Namespace) -> dict[str, Any]:
                            "top1_agree": float(np.mean(top1)), "first_top1_diff_step": first_diff,
                            "logits_bit_equal_steps": int(sum(np.array_equal(a, b) for a, b in zip(ref_rows, rows, strict=True)))})
         all_kl.extend(kls)
-    return {"root": str(args.root), "procedural": args.procedural, "tokens": args.tokens, "prompts": len(prompts),
+    return {"root": str(args.root), "target": args.target, "procedural": args.procedural, "tokens": args.tokens, "prompts": len(prompts),
             "kl_mean": float(np.mean(all_kl)), "kl_max": float(np.max(all_kl)), "per_prompt": per_prompt,
-            "fp8_kernel_calls_on": backend.route_counts.get("fp8_kernel", 0)}
+            "kernel_calls_on": {k: v for k, v in backend.route_counts.items() if k != "mlx"}}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -119,6 +123,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--manifest-sha256", required=True)
     p.add_argument("--tokens", type=int, default=64)
     p.add_argument("--prompts", default=None, help="1 行 1 prompt の text file（既定は内蔵の 4 本）")
+    p.add_argument("--target", choices=("fp8", "gdn"), default="fp8", help="on/off を比べる flag（fp8: --mlx-fp8-kernel、gdn: --mlx-gdn-kernel）")
     p.add_argument("--procedural", action="store_true")
     p.add_argument("--budget", type=int, default=None)
     p.add_argument("--json", default=None)

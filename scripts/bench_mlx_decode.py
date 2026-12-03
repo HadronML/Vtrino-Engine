@@ -38,7 +38,7 @@ def _peak_bytes() -> dict[str, int]:
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """配布を読み、warm の後に 1 回の generate を測って結果の dict を返す。"""
     t0 = time.perf_counter()
-    backend = MLXBackend(fp8_kernel=args.fp8_kernel == "on")
+    backend = MLXBackend(fp8_kernel=args.fp8_kernel == "on", gdn_kernel=args.gdn_kernel == "on")
     config_kwargs: dict[str, Any] = {"speculative": None if args.speculative == "off" else SPECULATIVE_AUTO}
     if args.budget is not None:
         config_kwargs["p2t_budget_slots"] = args.budget
@@ -59,7 +59,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     n = len(out.generated)
     decode_s = (end - t3) - one_s
     return {
-        "root": str(args.root), "fp8_kernel": args.fp8_kernel, "speculative": args.speculative, "procedural": args.procedural,
+        "root": str(args.root), "fp8_kernel": args.fp8_kernel, "gdn_kernel": args.gdn_kernel, "speculative": args.speculative, "procedural": args.procedural,
         "load_s": round(load_s, 2), "warm_s": round(warm_s, 2), "prompt_tokens": len(out.prompt_ids), "generated": n,
         "first_output_s": round(one_s, 3), "prefill_tok_per_s": round(len(out.prompt_ids) / one_s, 1),
         "decode_tok_per_s": None if n < 2 or decode_s <= 0 else round((n - 1) / decode_s, 3),
@@ -75,6 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--manifest-sha256", required=True)
     p.add_argument("--tokens", type=int, default=64)
     p.add_argument("--fp8-kernel", choices=("on", "off"), default="on")
+    p.add_argument("--gdn-kernel", choices=("on", "off"), default="off")
     p.add_argument("--speculative", choices=("auto", "off"), default="auto")
     p.add_argument("--procedural", action="store_true")
     p.add_argument("--budget", type=int, default=None, help="P2T の slot 数（既定は Engine の既定 5500。配布の budget と一致させる）")
