@@ -392,6 +392,16 @@ class MLXBackend:
             return out
         raise ValueError(f"{name}: unsupported weight dtype {w.dtype}")
 
+    def _verified_fp8(self, weights: Mapping[str, TensorHandle], name: str) -> tuple[mx.array, mx.array] | None:
+        """検査済み（`_exact_fp8` に同じ配列の記録がある）の FP8 の (codes, scale)。それ以外（BF16・未検査）は None。"""
+        if name + ".scale" not in weights:
+            return None
+        w, scale = as_mx(weights[name]), as_mx(weights[name + ".scale"])
+        exact = self._exact_fp8.get(name)
+        if w.dtype != U8 or exact is None or exact[0] is not w or exact[1] is not scale:
+            return None
+        return w, scale
+
     def _dense_f32(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
         """FP32 の行列（BF16 厳密値の広げ）。hc・indexer・PLE の射影が使う。"""
         return _f(self._dense_bf16(weights, name))
@@ -467,11 +477,20 @@ class MLXBackend:
             raise ValueError("hc_mix input must be BF16[N,C*H]")
         n = s.shape[0]
         normed = _group_rms(s, as_mx(weights[prefix + "norm"]), cfg.hidden, cfg.eps)
-        down = self._dense_f32(weights, prefix + "down")
-        up = self._dense_f32(weights, prefix + "up")
-        z = _bf(mx.matmul(_f(normed), down.T) / cfg.streams)
-        s1 = _bf(_silu(_f(z)))
-        mix_pre = _bf(mx.matmul(_f(s1), up.T))
+        dfp8 = self._verified_fp8(weights, prefix + "down") if self.fp8_kernel and fk.supported(n, width) else None
+        ufp8 = self._verified_fp8(weights, prefix + "up") if self.fp8_kernel and fk.supported(n, as_mx(weights[prefix + "up"]).shape[1]) else None
+        if dfp8 is not None and ufp8 is not None:
+            # 既定 on（E-H18 B）: FP8 を直接読む kernel で FP32 の和を作り、従来と同じ式（/C → BF16）で丸める（加算の順だけ違う）
+            self.route_counts["fp8_kernel_hc"] = self.route_counts.get("fp8_kernel_hc", 0) + 1
+            z = _bf(fk.fp8_linear(normed, *dfp8, out_dtype=F32) / cfg.streams)
+            s1 = _bf(_silu(_f(z)))
+            mix_pre = _bf(fk.fp8_linear(s1, *ufp8, out_dtype=F32))
+        else:
+            down = self._dense_f32(weights, prefix + "down")
+            up = self._dense_f32(weights, prefix + "up")
+            z = _bf(mx.matmul(_f(normed), down.T) / cfg.streams)
+            s1 = _bf(_silu(_f(z)))
+            mix_pre = _bf(mx.matmul(_f(s1), up.T))
         mix = _bf(mx.sigmoid(_f(mix_pre))).reshape(n, cfg.streams, cfg.hidden)
         mixed = _bf(mx.mean(_f(mix) * _f(normed).reshape(n, cfg.streams, cfg.hidden), axis=1))
         if final:

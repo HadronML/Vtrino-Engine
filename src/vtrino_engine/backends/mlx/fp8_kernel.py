@@ -47,7 +47,7 @@ _SOURCE = r"""
     }
     for (int t = 0; t < NT; ++t) {
         float v = simd_sum(acc[t]);
-        if (lane == 0) out[(ulong)t * O + row] = bfloat16_t(v);
+        if (lane == 0) out[(ulong)t * O + row] = static_cast<OutT>(v);
     }
 """
 
@@ -59,19 +59,25 @@ def supported(n: int, k: int) -> bool:
     return 1 <= n <= MAX_TOKENS and k % 4 == 0 and k > 0
 
 
-def fp8_linear(x: mx.array, codes: mx.array, scale: mx.array) -> mx.array:
-    """BF16[N,K] × FP8[O,K]ᵀ（block128 の BF16 scale）→ BF16[N,O]。前提は module の docstring。"""
+def fp8_linear(x: mx.array, codes: mx.array, scale: mx.array, *, out_dtype: mx.Dtype = mx.bfloat16) -> mx.array:
+    """BF16[N,K] × FP8[O,K]ᵀ（block128 の BF16 scale）→ [N,O]。前提は module の docstring。
+
+    out_dtype は BF16（`linear` と同じ丸め）か FP32（FP32 の和をそのまま返す。HC の mixer のように和を割ってから丸める式用）。
+    """
     global _kernel
     if _kernel is None:
         _kernel = mx.fast.metal_kernel(name="vt_fp8_gemv", input_names=["x", "codes", "scale"], output_names=["out"], source=_SOURCE)
     n, k = x.shape
     o = codes.shape[0]
+    if out_dtype not in (mx.bfloat16, mx.float32):
+        raise ValueError("fp8_linear: out_dtype must be bfloat16 or float32")
     if not supported(n, k) or codes.shape[1] != k or tuple(scale.shape) != (-(-o // 128), -(-k // 128)):
         raise ValueError("fp8_linear: unsupported shape")
     out: mx.array = _kernel(inputs=[mx.contiguous(x), codes, scale],
-                            template=[("NT", n), ("O", o), ("K", k), ("KB", scale.shape[1]), ("ROWS", ROWS_PER_GROUP)],
+                            template=[("NT", n), ("O", o), ("K", k), ("KB", scale.shape[1]), ("ROWS", ROWS_PER_GROUP),
+                                      ("OutT", out_dtype)],
                             grid=(32 * ROWS_PER_GROUP, -(-o // ROWS_PER_GROUP), 1), threadgroup=(32 * ROWS_PER_GROUP, 1, 1),
-                            output_shapes=[(n, o)], output_dtypes=[mx.bfloat16])[0]
+                            output_shapes=[(n, o)], output_dtypes=[out_dtype])[0]
     return out
 
 

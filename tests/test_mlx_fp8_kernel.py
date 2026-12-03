@@ -88,3 +88,34 @@ def test_cli_rejects_the_flag_without_mlx(capsys: pytest.CaptureFixture[str]) ->
 
     assert main(["serve", "--toy", "--backend", "reference", "--mlx-fp8-kernel", "off"]) == 2
     assert "--mlx-fp8-kernel can only be specified with --backend mlx" in capsys.readouterr().err
+
+
+def test_hc_mix_uses_the_kernel_for_verified_fp8_and_stays_within_bf16_rounding() -> None:
+    """HC の mixer（down・up が FP8）: 2 回目以降は kernel（FP32 の和 → 従来と同じ /C・BF16 の丸め）。off との差は BF16 の丸め程度。"""
+    from dataclasses import replace
+
+    from vtrino_engine.backends.base import Geometry
+
+    rng = np.random.default_rng(5)
+    cfg = replace(Geometry(), layers=4, experts=16, vocab=4096, eos=4000)
+    width, rank = cfg.streams * cfg.hidden, cfg.lowrank
+    w = {}
+    for name, (o, k) in {"p.down": (rank, width), "p.up": (width, rank)}.items():
+        codes = rng.integers(0x20, 0x48, (o, k), dtype=np.uint8)
+        w[name] = mx.array(codes)
+        w[name + ".scale"] = mx.array(np.full((-(-o // 128), -(-k // 128)), 2.0 ** -7, np.float32)).astype(mx.bfloat16)
+    w["p.norm"] = mx.array(rng.standard_normal(width).astype(np.float32) * 0.1).astype(mx.bfloat16)
+    w["p.inject"] = mx.array(rng.standard_normal((cfg.streams, width)).astype(np.float32) * 0.01).astype(mx.bfloat16)
+    s = mx.array(rng.standard_normal((3, width)).astype(np.float32)).astype(mx.bfloat16)
+    on, off = MLXBackend(fp8_kernel=True), MLXBackend(fp8_kernel=False)
+    first = on.hc_mix(s, w, cfg, "p.")
+    assert "fp8_kernel_hc" not in on.route_counts  # 1 回目は検査（従来の経路）
+    base = off.hc_mix(s, w, cfg, "p.")
+    for a, b in zip(first, base, strict=True):
+        assert np.array_equal(_np(a), _np(b))
+    got = on.hc_mix(s, w, cfg, "p.")
+    assert on.route_counts.get("fp8_kernel_hc") == 1
+    for a, b in zip(got, base, strict=True):
+        a_np, b_np = _np(a), _np(b)
+        assert float((a_np == b_np).mean()) > 0.97
+        assert np.all(np.abs(a_np - b_np) <= 4 * (np.abs(b_np) * 2.0 ** -7 + 2.0 ** -126))
