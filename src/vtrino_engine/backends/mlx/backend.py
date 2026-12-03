@@ -27,6 +27,7 @@ import numpy as np
 from vtrino_engine.backends.base import Capabilities, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.mlx import fp8_kernel as fk
+from vtrino_engine.backends.mlx import gdn_kernel as gk
 from vtrino_engine.backends.mlx import quant as q
 from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicLayer
 from vtrino_engine.backends.mlx.resident import MLXResidentPool, ResidentLayer
@@ -266,7 +267,7 @@ class MLXBackend:
 
     conversation_supported = True  # 段c: 長期会話印（boundary は小状態＋長さ、terminal は live 照合）を宣言する
 
-    def __init__(self, *, dynamic_block: int = 32, fp8_kernel: bool = True) -> None:
+    def __init__(self, *, dynamic_block: int = 32, fp8_kernel: bool = True, gdn_kernel: bool = False) -> None:
         """Metal GPU で動くことを確かめる（CPU へ黙って落ちない）。差し込み口は空（全て参照の式）。
 
         dynamic_block（E-H18、既定 32＝従来）: 動的 cache の置き場の 1 block の slot 数。1 にすると expert の読込みの書込みが
@@ -283,6 +284,10 @@ class MLXBackend:
         if type(fp8_kernel) is not bool:
             raise BlockError("BLOCK MLX fp8_kernel must be a bool")
         self.fp8_kernel = fp8_kernel
+        if type(gdn_kernel) is not bool:
+            raise BlockError("BLOCK MLX gdn_kernel must be a bool")
+        # E-H18 B 段 4（実験、既定 off）: GDN の decode・検証 block（1〜15 行）を 1 kernel で（`gdn_kernel.py`。値は bit 一致しない）
+        self.gdn_kernel = gdn_kernel
         self.route_counts: dict[str, int] = {"mlx": 0}
         self.hooks = KernelHooks(known=KNOWN_MLX_HOOKS)
         # 名前 → (codes, scale) の同一 object で「厳密 BF16 に復元できる」と確かめた記録（同じ配列では再検査しない）。
@@ -569,6 +574,19 @@ class MLXBackend:
         conv_ctx = self._state_tensor(st, f"gdn.{layer}.ctx", (channels, cfg.conv_width - 1), BF)
         recur = self._state_tensor(st, f"gdn.{layer}.S", (vh, kd, vd), F32)
         proj = self.linear(a, weights, p + "in_proj_qkv.weight")
+        if self.gdn_kernel and gk.supported(n, kd, vd) and conv_ctx.shape[1] == 3 and cfg.conv_width == 4:
+            # 実験（既定 off、E-H18 B 段 4）: conv〜再帰〜RMSNorm×sigmoid(z) を 1 kernel で（加算の順が違い値は bit 一致しない）
+            self.route_counts["gdn_kernel"] = self.route_counts.get("gdn_kernel", 0) + 1
+            new_ctx = _bf(mx.concatenate([_f(conv_ctx).T, _f(proj)], axis=0)[-(cfg.conv_width - 1):].T)
+            y, state_s = gk.gdn_fused(
+                proj, conv_ctx, as_mx(weights[p + "conv1d.weight"]), self.linear(a, weights, p + "in_proj_a.weight"),
+                self.linear(a, weights, p + "in_proj_b.weight"), self.linear(a, weights, p + "in_proj_z.weight"),
+                _f(as_mx(weights[p + "A_log"])), _f(as_mx(weights[p + "dt_bias"])), _f(as_mx(weights[p + "norm.weight"])),
+                recur, key_heads=kh, eps=cfg.eps)
+            st.data[f"gdn.{layer}.ctx"] = new_ctx
+            st.data[f"gdn.{layer}.S"] = state_s
+            st.conversation_writes += 1
+            return self.linear(y, weights, p + "out_proj.weight")
         hist = mx.concatenate([_f(conv_ctx).T, _f(proj)], axis=0)
         conv_w = _f(as_mx(weights[p + "conv1d.weight"]))
         raw = mx.zeros((n, channels), dtype=F32)
@@ -1063,9 +1081,13 @@ class MLXBackend:
             best = a.max()
             return int(np.flatnonzero(a == best)[0])
         a = a / policy.temperature
-        order = np.argsort(-a, kind="stable")
         if policy.top_k:
-            order = order[: policy.top_k]
+            # E-H18 B: argsort(-a, stable)[:top_k] と同じ index・同じ順を、全体を並べずに求める（実寸の語彙で 約 35ms → 数 ms）
+            from vtrino_engine.backends.mlx.drafter import topk_stable_desc
+
+            order = topk_stable_desc(a[None, :], min(policy.top_k, a.size))[0]
+        else:
+            order = np.argsort(-a, kind="stable")
         probs = _softmax_np(a[order])
         keep = probs >= probs[0] * policy.min_p
         order, probs = order[keep], probs[keep]

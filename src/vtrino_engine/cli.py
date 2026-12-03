@@ -92,10 +92,16 @@ def _serve(arguments: list[str]) -> int:
                         help="E-H18 B (default on): compute 1-8 row dense FP8 linears with a Metal kernel that reads FP8 directly "
                              "(4-12x faster on M2). 0.01-0.12%% of output elements differ by ~1 BF16 ulp from 'off' (summation order). "
                              "Only with --backend mlx")
+    parser.add_argument("--mlx-gdn-kernel", choices=("on", "off"), default=None,
+                        help="experimental (E-H18 B, default off): run the GDN recurrence of decode/verify blocks (1-15 rows) as one "
+                             "Metal kernel. Values are not bit-identical to 'off' (summation order). Only with --backend mlx")
     args = parser.parse_args(arguments)
     speculative = _speculative_option(args.speculative or "auto")
     if args.mlx_dynamic_block != 32 and args.backend != "mlx":
         print("BLOCK --mlx-dynamic-block can only be specified with --backend mlx.", file=sys.stderr)
+        return 2
+    if args.mlx_gdn_kernel is not None and args.backend != "mlx":
+        print("BLOCK --mlx-gdn-kernel can only be specified with --backend mlx.", file=sys.stderr)
         return 2
     if args.mlx_fp8_kernel is not None and args.backend != "mlx":
         print("BLOCK --mlx-fp8-kernel can only be specified with --backend mlx.", file=sys.stderr)
@@ -148,6 +154,7 @@ def _serve(arguments: list[str]) -> int:
                                        qsa_prefill_batched=args.qsa_prefill_batched, malloc_policy=args.malloc,
                                        expert_prefetch=args.expert_prefetch, mlx_dynamic_block=args.mlx_dynamic_block,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
+                                       mlx_gdn_kernel=args.mlx_gdn_kernel == "on",
                                        policy_experiment=args.p2t_policy_experiment,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_token_cap", "p2t_layer_cap", "p2t_prefill_cap",
