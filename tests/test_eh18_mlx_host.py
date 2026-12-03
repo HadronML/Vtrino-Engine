@@ -176,3 +176,63 @@ def test_mlx_gdn_small_chunk_is_bit_identical_to_chunk32_at_real_dims() -> None:
             for x, y in zip(got, want, strict=True):
                 assert np.array_equal(np.array(x), np.array(y)), (seed, n)
     assert _gdn_chunk_for(16) == 32 and _gdn_chunk_for(1000) == 32
+
+
+def test_topk_stable_desc_matches_stable_argsort_including_ties() -> None:
+    """drafter の候補（top-k）が `argsort(-x, stable)[:, :k]` と同じ index・同じ順になる（同値・±0・大きい語彙）。"""
+    pytest.importorskip("mlx.core")
+    from vtrino_engine.backends.mlx.drafter import topk_stable_desc
+
+    rng = np.random.default_rng(3)
+    cases = [rng.standard_normal((7, 248320)).astype(np.float32),
+             rng.integers(-3, 4, (5, 1000)).astype(np.float32),  # 同値だらけ
+             np.where(rng.random((4, 64)) < 0.5, 0.0, -0.0).astype(np.float32),  # +0 と -0
+             np.full((2, 50), 1.5, dtype=np.float32)]
+    cases[0][0, [10, 200, 30000]] = cases[0][0].max()  # 最大値の同値
+    for values in cases:
+        for k in (1, 8, 16):
+            want = np.argsort(-values, axis=-1, kind="stable")[:, :k]
+            assert np.array_equal(topk_stable_desc(values, k), want), (values.shape, k)
+    nan = rng.standard_normal((2, 40)).astype(np.float32)
+    nan[1, 7] = np.nan
+    assert np.array_equal(topk_stable_desc(nan, 8), np.argsort(-nan, axis=-1, kind="stable")[:, :8])
+
+
+def test_mlx_sample_with_top_k_matches_the_full_sort() -> None:
+    """MLX の sample（top_k あり）が、全体を並べる従来の式と同じ token を返す（同値の logits・境界の uniform を含む）。"""
+    mx = pytest.importorskip("mlx.core")
+    from vtrino_engine.backends.base import Sampling
+    from vtrino_engine.backends.mlx import backend as mb
+
+    def old_sample(logits: np.ndarray, policy: Any, history: tuple[int, ...], uniform: float) -> int:
+        a = logits.astype(np.float64).copy()
+        counts = np.bincount(np.array(history, dtype=np.int64), minlength=a.size).astype(np.float64) if history else np.zeros(a.size)
+        seen = counts > 0
+        a = np.where(seen, np.where(a > 0, a / policy.repetition, a * policy.repetition), a)
+        a = a - policy.presence * seen - policy.frequency * counts
+        a = a / policy.temperature
+        order = np.argsort(-a, kind="stable")[: policy.top_k]
+        probs = mb._softmax_np(a[order])
+        keep = probs >= probs[0] * policy.min_p
+        order, probs = order[keep], probs[keep]
+        cum = np.cumsum(probs)
+        keep_top_p = (cum - probs) < policy.top_p
+        order, probs = order[keep_top_p], probs[keep_top_p]
+        probs = probs / probs.sum()
+        index = int(np.searchsorted(np.cumsum(probs), uniform, side="right"))
+        return int(order[min(index, len(order) - 1)])
+
+    backend = mb.MLXBackend()
+    rng = np.random.default_rng(4)
+    for trial in range(40):
+        vocab = int(rng.choice([50, 4096, 248320]))
+        logits = rng.standard_normal(vocab).astype(np.float32) * 3
+        if trial % 3 == 0:
+            logits = np.round(logits).astype(np.float32)  # 同値を多く
+        policy = Sampling(temperature=float(rng.choice([0.6, 1.0])), top_p=float(rng.choice([0.8, 0.95, 1.0])),
+                          top_k=int(rng.choice([1, 20, 64, vocab + 5])), min_p=float(rng.choice([0.0, 0.05])),
+                          presence=float(rng.choice([0.0, 0.5])), frequency=0.0, repetition=float(rng.choice([1.0, 1.1])))
+        history = tuple(int(x) for x in rng.integers(0, vocab, int(rng.integers(0, 30))))
+        uniform = float(rng.random())
+        got = backend.sample(mx.array(logits), policy, history, uniform=uniform)
+        assert got == old_sample(logits, policy, history, uniform), trial

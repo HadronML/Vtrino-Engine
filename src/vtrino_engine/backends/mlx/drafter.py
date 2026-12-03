@@ -376,15 +376,58 @@ def mlx_draft_block(weights: MLXWeights, shape: MLXDrafterShape, *, context: mx.
     pred_hidden = hidden[1:]
     rank_hidden = pred_hidden.astype(F32) @ weights["candidate_selector.hidden_projection.weight"].T
     logits = (pred_hidden.astype(lm_head.dtype) @ lm_head.T).astype(F32)
-    cand = np.argsort(-np.array(logits), axis=-1, kind="stable")[:, : shape.top_k]
-    unary = np.take_along_axis(np.array(logits), cand, axis=1)
+    logits_np = np.array(logits)
+    cand = topk_stable_desc(logits_np, shape.top_k)  # = argsort(-logits, stable)[:, :top_k]（E-H18 B、同じ結果を O(V) で）
+    unary = np.take_along_axis(logits_np, cand, axis=1)
     scores = _selector_scores(anchor_id, cand, unary, np.array(rank_hidden),
-                              np.array(weights["candidate_selector.predecessor_codebook"]),
-                              np.array(weights["candidate_selector.successor_codebook"]))
+                              _host_copy(weights["candidate_selector.predecessor_codebook"]),
+                              _host_copy(weights["candidate_selector.successor_codebook"]))
     idx = _greedy_path(scores[None])[0]
     tokens = tuple(int(cand[j, idx[j]]) for j in range(block - 1))
     return MLXDraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(int(v) for v in idx),
                           logits=logits, hidden=pred_hidden)
+
+
+_HOST_COPIES: dict[int, tuple[mx.array, np.ndarray]] = {}
+
+
+def _host_copy(value: mx.array) -> np.ndarray:
+    """変わらない重み（selector の codebook、語彙×rank の FP32）の numpy の写しを 1 回だけ作って使い回す（E-H18 B）。
+
+    従来は block ごとに 2 本（実寸で計 約 500MB）を写していた（M2 で 約 150ms）。同じ配列（同一 object）の時だけ写しを返す。
+    """
+    hit = _HOST_COPIES.get(id(value))
+    if hit is not None and hit[0] is value:
+        return hit[1]
+    copy = np.array(value)
+    copy.setflags(write=False)
+    _HOST_COPIES[id(value)] = (value, copy)
+    return copy
+
+
+def topk_stable_desc(values: np.ndarray, k: int) -> np.ndarray:
+    """各行の `np.argsort(-values, kind="stable")[:, :k]` と同じ index を、全体を並べずに求める（E-H18 B）。
+
+    大きい順、同じ値は index の小さい順。argpartition で k 番目の値 t を求め、t より大きいものは全部、t と等しいものは
+    index の小さい順に足りない数だけ取り、最後にその k 個を (値の降順, index の昇順) で並べる。NaN を含む行は従来の argsort。
+    実寸の語彙（248,320）×7 行で M2 240ms → 数 ms。
+    """
+    rows, width = values.shape
+    if not 1 <= k <= width:
+        raise ValueError("top-k must be within the row width")
+    out = np.empty((rows, k), dtype=np.int64)
+    for r in range(rows):
+        row = values[r]
+        neg = -row
+        if np.isnan(neg).any():
+            out[r] = np.argsort(neg, kind="stable")[:k]
+            continue
+        kth = neg[np.argpartition(neg, k - 1)[k - 1]]
+        less = np.flatnonzero(neg < kth)
+        equal = np.flatnonzero(neg == kth)[: k - less.size]
+        chosen = np.concatenate([less, equal])
+        out[r] = chosen[np.lexsort((chosen, neg[chosen]))]
+    return out
 
 
 def _selector_scores(anchor: int, cand: np.ndarray, unary: np.ndarray, hidden: np.ndarray,
