@@ -26,14 +26,15 @@ _SOURCE = r"""
     float acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
     // 小さい入力は MLX が constant 空間に置くので、ポインタの空間は auto で受ける
-    auto wr = codes + (ulong)row * K;
+    auto wr = codes + (ulong)row * (K / 4);  // codes は uint32 の view（4 code ずつ。小さい入力は constant 空間なので auto）
     auto sr = scale + (ulong)(row / 128) * KB;
-    for (uint k = lane * 4; k < K; k += 128) {
+    for (uint k4 = lane; k4 < K / 4; k4 += 32) {
+        uint k = k4 * 4;
         float s = float(sr[k / 128]);
-        uchar4 c = uchar4(wr[k], wr[k + 1], wr[k + 2], wr[k + 3]);
+        uint packed = wr[k4];
         float w[4];
         for (int j = 0; j < 4; ++j) {
-            uchar b = c[j];
+            uint b = (packed >> (8 * j)) & 0xFF;
             float sign = (b & 0x80) ? -1.0f : 1.0f;
             uint e = (b >> 3) & 0xF;
             uint m = b & 0x7;
@@ -73,7 +74,7 @@ def fp8_linear(x: mx.array, codes: mx.array, scale: mx.array, *, out_dtype: mx.D
         raise ValueError("fp8_linear: out_dtype must be bfloat16 or float32")
     if not supported(n, k) or codes.shape[1] != k or tuple(scale.shape) != (-(-o // 128), -(-k // 128)):
         raise ValueError("fp8_linear: unsupported shape")
-    out: mx.array = _kernel(inputs=[mx.contiguous(x), codes, scale],
+    out: mx.array = _kernel(inputs=[mx.contiguous(x), mx.contiguous(codes).view(mx.uint32), scale],
                             template=[("NT", n), ("O", o), ("K", k), ("KB", scale.shape[1]), ("ROWS", ROWS_PER_GROUP),
                                       ("OutT", out_dtype)],
                             grid=(32 * ROWS_PER_GROUP, -(-o // ROWS_PER_GROUP), 1), threadgroup=(32 * ROWS_PER_GROUP, 1, 1),
