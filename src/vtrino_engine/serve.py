@@ -55,7 +55,7 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
     return 0
 
 
-def _mlx_backend(*, dynamic_block: int = 32, fp8_kernel: bool = False) -> object:
+def _mlx_backend(*, dynamic_block: int = 32, fp8_kernel: bool = True) -> object:
     """MLX backend を作る。mlx が無い・Metal GPU で無い環境は理由付きで BLOCK（CPU へ黙って落とさない）。"""
     import importlib.util
 
@@ -68,9 +68,8 @@ def _mlx_backend(*, dynamic_block: int = 32, fp8_kernel: bool = False) -> object
     if dynamic_block != 32:
         print(f"vtrino serve: mlx_dynamic_block={dynamic_block} (experimental E-H18: faster expert loads; prefill values may differ "
               "from block 32)", file=sys.stderr)
-    if fp8_kernel:
-        print("vtrino serve: mlx_fp8_kernel=on (experimental E-H18 B: 1-8 row FP8 linears use a direct Metal kernel; outputs may differ "
-              "by ~1 BF16 ulp)", file=sys.stderr)
+    print(f"vtrino serve: mlx_fp8_kernel={'on' if fp8_kernel else 'off'} (E-H18 B: 1-8 row FP8 linears read FP8 directly; "
+          "~0.1% of outputs differ by ~1 BF16 ulp from off)", file=sys.stderr)
     return MLXBackend(dynamic_block=dynamic_block, fp8_kernel=fp8_kernel)
 
 
@@ -187,7 +186,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
                             malloc_policy: str = "default", policy_experiment: bool = False, expert_prefetch: bool = False,
-                            mlx_dynamic_block: int = 32, mlx_fp8_kernel: bool = False) -> int:
+                            mlx_dynamic_block: int = 32, mlx_fp8_kernel: bool = True) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。

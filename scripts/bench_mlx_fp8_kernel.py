@@ -28,7 +28,7 @@ def _timed(fn: Callable[[], mx.array], reps: int = 30) -> float:
 def main() -> None:
     """形・行数ごとに、従来・kernel の時間（ms）、一致した要素の割合、最大の相対差を出す。"""
     rng = np.random.default_rng(0)
-    off, on = MLXBackend(), MLXBackend(fp8_kernel=True)
+    off, on = MLXBackend(fp8_kernel=False), MLXBackend(fp8_kernel=True)
     for o, k in SHAPES:
         codes = rng.integers(0, 256, (o, k), dtype=np.uint8)
         codes[(codes & 0x7F) == 0x7F] -= 1

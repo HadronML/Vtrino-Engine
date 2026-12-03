@@ -252,13 +252,13 @@ class MLXBackend:
 
     conversation_supported = True  # 段c: 長期会話印（boundary は小状態＋長さ、terminal は live 照合）を宣言する
 
-    def __init__(self, *, dynamic_block: int = 32, fp8_kernel: bool = False) -> None:
+    def __init__(self, *, dynamic_block: int = 32, fp8_kernel: bool = True) -> None:
         """Metal GPU で動くことを確かめる（CPU へ黙って落ちない）。差し込み口は空（全て参照の式）。
 
         dynamic_block（E-H18、既定 32＝従来）: 動的 cache の置き場の 1 block の slot 数。1 にすると expert の読込みの書込みが
         約 6 倍速い（M2・実寸の合成重みで 1 個 3.9→0.73ms）が、1 回の gather_qmm に入る expert の数が変わり、MLX が選ぶ kernel が
         変わるため、多くの行が同じ expert を使う prefill の数値が変わりうる（decode の 1〜8 token は bit 一致を確認）。実験用（既定 off）。
-        fp8_kernel（E-H18 B 段 3、既定 off）: 検査済みの dense FP8 の線形のうち 1〜8 行（decode・検証 block）を、FP8 を直接読む
+        fp8_kernel（E-H18 B 段 3、既定 on＝ユーザー決定 2026-12-03、ずれは許容範囲）: 検査済みの dense FP8 の線形のうち 1〜8 行（decode・検証 block）を、FP8 を直接読む
         Metal kernel（`fp8_kernel.py`）で計算する。M2・実寸で 8192×2560 が 7.0→0.85ms だが、FP32 の加算の順が matmul と違い、
         出力が要素の 0.01〜0.12% で BF16 の 1 ulp ほど変わる（値が変わる）。prefill（9 行以上）は従来の経路。
         """

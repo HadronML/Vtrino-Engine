@@ -1,6 +1,6 @@
-"""E-H18 B 段 3（実験、既定 off）: FP8 を直接読む Metal kernel（`--mlx-fp8-kernel`）。
+"""E-H18 B 段 3（既定 on、ユーザー決定 2026-12-03）: FP8 を直接読む Metal kernel（`--mlx-fp8-kernel on|off`）。
 
-- 既定は off（従来の経路と bit 一致）。on でも 9 行以上（prefill）と未検査の重みは従来の経路。
+- 既定は on。off は従来の経路と bit 一致。on でも 9 行以上（prefill）と未検査の重みは従来の経路。
 - on の 1〜8 行: 重みの復元は従来と同じ値（BF16 へ丸めた E4M3×scale）。差は FP32 の加算の順だけなので、
   float64 で計算した真値との差は従来の経路と同程度、従来の出力との差は BF16 の数 ulp 以内。
 - 全 256 個の E4M3 code（NaN を除く）・subnormal を含む復元が従来の復元と一致する（単位行列との積で確かめる）。
@@ -28,8 +28,9 @@ def _np(a: mx.array) -> np.ndarray:
     return np.array(a.astype(mx.float32))
 
 
-def test_default_is_off_and_type_checked() -> None:
-    assert MLXBackend().fp8_kernel is False
+def test_default_is_on_and_type_checked() -> None:
+    assert MLXBackend().fp8_kernel is True
+    assert MLXBackend(fp8_kernel=False).fp8_kernel is False
     with pytest.raises(BlockError, match="fp8_kernel"):
         MLXBackend(fp8_kernel=1)  # type: ignore[arg-type]
 
@@ -56,7 +57,7 @@ def test_on_matches_the_reference_within_bf16_rounding_and_float64(n: int) -> No
     rng = np.random.default_rng(n)
     weights = _weights(rng, 1024, 2560)
     x = mx.array(rng.standard_normal((n, 2560)).astype(np.float32)).astype(mx.bfloat16)
-    off, on = MLXBackend(), MLXBackend(fp8_kernel=True)
+    off, on = MLXBackend(fp8_kernel=False), MLXBackend(fp8_kernel=True)
     off.linear(x, weights, "w")
     on.linear(x, weights, "w")  # 1 回目は検査（従来の経路）
     base = _np(off.linear(x, weights, "w"))
@@ -73,7 +74,7 @@ def test_on_matches_the_reference_within_bf16_rounding_and_float64(n: int) -> No
 def test_on_keeps_prefill_and_unverified_weights_on_the_reference_path() -> None:
     rng = np.random.default_rng(9)
     weights = _weights(rng, 512, 512)
-    on, off = MLXBackend(fp8_kernel=True), MLXBackend()
+    on, off = MLXBackend(fp8_kernel=True), MLXBackend(fp8_kernel=False)
     x9 = mx.array(rng.standard_normal((9, 512)).astype(np.float32)).astype(mx.bfloat16)
     x1 = x9[:1]
     assert np.array_equal(_np(on.linear(x1, weights, "w")), _np(off.linear(x1, weights, "w")))  # 1 回目（検査）は従来
@@ -85,5 +86,5 @@ def test_on_keeps_prefill_and_unverified_weights_on_the_reference_path() -> None
 def test_cli_rejects_the_flag_without_mlx(capsys: pytest.CaptureFixture[str]) -> None:
     from vtrino_engine.cli import main
 
-    assert main(["serve", "--toy", "--backend", "reference", "--mlx-fp8-kernel"]) == 2
+    assert main(["serve", "--toy", "--backend", "reference", "--mlx-fp8-kernel", "off"]) == 2
     assert "--mlx-fp8-kernel can only be specified with --backend mlx" in capsys.readouterr().err
