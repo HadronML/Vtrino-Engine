@@ -114,7 +114,7 @@ def test_hc_mix_uses_the_kernel_for_verified_fp8_and_stays_within_bf16_rounding(
     for a, b in zip(first, base, strict=True):
         assert np.array_equal(_np(a), _np(b))
     got = on.hc_mix(s, w, cfg, "p.")
-    assert on.route_counts.get("fp8_kernel_hc") == 1
+    assert on.route_counts.get("fp8_kernel_hc") == 2  # down と up の 2 回（行列ごとに数える）
     for a, b in zip(got, base, strict=True):
         a_np, b_np = _np(a), _np(b)
         assert float((a_np == b_np).mean()) > 0.97

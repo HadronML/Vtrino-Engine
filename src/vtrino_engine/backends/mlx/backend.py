@@ -247,6 +247,20 @@ def _gdn_scan(qf: mx.array, kf: mx.array, vf: mx.array, g: mx.array, beta: mx.ar
     return out, s
 
 
+def _gdn_chunk_for(n: int) -> int:
+    """GDN の再帰の chunk の幅。decode・検証 block の少ない行では小さい chunk にする（E-H18 B、値は不変）。
+
+    padding の行（g=0・β=0）を減らすだけで、M2 で 1 層 1.70→0.97ms（n≤2）・1.27ms（n≤15）。chunk 32 との bit 一致は
+    実寸（48 head・128×128）で n=1〜15 を確かめた（MLX 0.32.4。n=16 で chunk 16 は一致しないので 15 まで）。
+    `tests/test_eh18_mlx_host.py` が同じ一致を検査する。GDN_CHUNK を小さくした検査（境界の跨ぎ）ではそちらを優先する。
+    """
+    if n <= 2:
+        return min(GDN_CHUNK, 2)
+    if n <= 15:
+        return min(GDN_CHUNK, 16)
+    return GDN_CHUNK
+
+
 class MLXBackend:
     """Metal 上の MLX 計算。Backend protocol の全操作を実装する（正しさの版）。"""
 
@@ -402,6 +416,19 @@ class MLXBackend:
             return None
         return w, scale
 
+    def _matmul_f32(self, x: mx.array, weights: Mapping[str, TensorHandle], name: str, *, route: str) -> mx.array:
+        """`matmul(FP32(x), _dense_f32(name).T)`（FP32 の和）。x は BF16[N,K]。
+
+        既定 on の `fp8_kernel` で、検査済みの FP8 かつ 1〜8 行なら FP8 を直接読む kernel（FP32 の出力）で計算する
+        （加算の順だけ違う。E-H18 B）。それ以外は従来の式（1 回目はここで検査が走る）。
+        """
+        if self.fp8_kernel and x.dtype == BF and x.ndim == 2:
+            fp8 = self._verified_fp8(weights, name)
+            if fp8 is not None and fk.supported(x.shape[0], x.shape[1]) and fp8[0].shape[1] == x.shape[1]:
+                self.route_counts[route] = self.route_counts.get(route, 0) + 1
+                return fk.fp8_linear(x, *fp8, out_dtype=F32)
+        return mx.matmul(_f(x), self._dense_f32(weights, name).T)
+
     def _dense_f32(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
         """FP32 の行列（BF16 厳密値の広げ）。hc・indexer・PLE の射影が使う。"""
         return _f(self._dense_bf16(weights, name))
@@ -477,20 +504,10 @@ class MLXBackend:
             raise ValueError("hc_mix input must be BF16[N,C*H]")
         n = s.shape[0]
         normed = _group_rms(s, as_mx(weights[prefix + "norm"]), cfg.hidden, cfg.eps)
-        dfp8 = self._verified_fp8(weights, prefix + "down") if self.fp8_kernel and fk.supported(n, width) else None
-        ufp8 = self._verified_fp8(weights, prefix + "up") if self.fp8_kernel and fk.supported(n, as_mx(weights[prefix + "up"]).shape[1]) else None
-        if dfp8 is not None and ufp8 is not None:
-            # 既定 on（E-H18 B）: FP8 を直接読む kernel で FP32 の和を作り、従来と同じ式（/C → BF16）で丸める（加算の順だけ違う）
-            self.route_counts["fp8_kernel_hc"] = self.route_counts.get("fp8_kernel_hc", 0) + 1
-            z = _bf(fk.fp8_linear(normed, *dfp8, out_dtype=F32) / cfg.streams)
-            s1 = _bf(_silu(_f(z)))
-            mix_pre = _bf(fk.fp8_linear(s1, *ufp8, out_dtype=F32))
-        else:
-            down = self._dense_f32(weights, prefix + "down")
-            up = self._dense_f32(weights, prefix + "up")
-            z = _bf(mx.matmul(_f(normed), down.T) / cfg.streams)
-            s1 = _bf(_silu(_f(z)))
-            mix_pre = _bf(mx.matmul(_f(s1), up.T))
+        # 既定 on の fp8_kernel（E-H18 B）では、検査済みの FP8 を直接読む kernel で FP32 の和を作る（式・丸めは従来と同じ）
+        z = _bf(self._matmul_f32(normed, weights, prefix + "down", route="fp8_kernel_hc") / cfg.streams)
+        s1 = _bf(_silu(_f(z)))
+        mix_pre = _bf(self._matmul_f32(s1, weights, prefix + "up", route="fp8_kernel_hc"))
         mix = _bf(mx.sigmoid(_f(mix_pre))).reshape(n, cfg.streams, cfg.hidden)
         mixed = _bf(mx.mean(_f(mix) * _f(normed).reshape(n, cfg.streams, cfg.hidden), axis=1))
         if final:
@@ -573,7 +590,7 @@ class MLXBackend:
         dt_bias = _f(as_mx(weights[p + "dt_bias"]))
         g = -mx.exp(a_log) * _softplus(a_proj + dt_bias)
         beta = mx.sigmoid(b_proj)
-        u_f, state_s = _gdn_scan(qf, kf, _f(v), g, beta, recur, GDN_CHUNK)
+        u_f, state_s = _gdn_scan(qf, kf, _f(v), g, beta, recur, _gdn_chunk_for(n))
         u = _bf(u_f)
         uf = _f(u)
         norm_w = _f(as_mx(weights[p + "norm.weight"]))
@@ -615,7 +632,6 @@ class MLXBackend:
             raise ValueError("qsa_index positions must match the number of rows (≥1)")
         p = f"layers.{layer}.self_attn.indexer."
         ih, idim, budget = cfg.index_heads, cfg.index_dim, cfg.block_budget
-        proj_w = self._dense_f32(weights, p + "index_qk_proj.weight")
         q_norm = as_mx(weights[p + "q_layernorm.weight"])
         k_norm = as_mx(weights[p + "k_layernorm.weight"])
         width = budget * 4 + 4
@@ -631,7 +647,7 @@ class MLXBackend:
             sd = _state_dict(raw_state)
             groups_prior, tail_prior = sd["groups"], sd["tail"]
             tail_pos_prior = tuple(sd["tail_pos"])
-        proj = _bf(mx.matmul(_f(a), proj_w.T))
+        proj = _bf(self._matmul_f32(a, weights, p + "index_qk_proj.weight", route="fp8_kernel_index"))
         raw_q = proj[:, : ih * idim].reshape(n, ih, idim)
         q = _neox_rope(_gemma_norm(raw_q, q_norm, cfg.eps), positions, cfg.rotary_dim, cfg.theta)
         # 未完の tail と今回の行を合わせ、4 行ごとに圧縮 key を作る（参照と同じ pool・norm・RoPE 位置）。
@@ -777,9 +793,9 @@ class MLXBackend:
         if emb.shape[1] != cfg.ple_dim:
             raise ValueError("PLE embedding width does not match ple_dim")
         emb_b = _bf(emb)
-        key = _group_rms(_bf(mx.matmul(_f(emb_b), self._dense_f32(weights, p + "key_proj").T)),
+        key = _group_rms(_bf(self._matmul_f32(emb_b, weights, p + "key_proj", route="fp8_kernel_ple")),
                          as_mx(weights[p + "norm_key"]), cfg.hidden, cfg.eps)
-        value = _bf(mx.matmul(_f(emb_b), self._dense_f32(weights, p + "value_proj").T))
+        value = _bf(self._matmul_f32(emb_b, weights, p + "value_proj", route="fp8_kernel_ple"))
         query = _group_rms(h, as_mx(weights[p + "norm_query"]), cfg.hidden, cfg.eps)
         key3 = _f(key).reshape(n, cfg.streams, cfg.hidden)
         query3 = _f(query).reshape(n, cfg.streams, cfg.hidden)

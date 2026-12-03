@@ -151,3 +151,28 @@ def test_mlx_compiled_dequant_matches_the_eager_formula_bitwise() -> None:
     backend._dense_bf16(weights, "w")
     dense = backend._dense_bf16(weights, "w")
     assert np.array_equal(np.array(dense.astype(mx.float32)), np.array(q.bf(q.block_dequant(codes, scale)).astype(mx.float32)))
+
+
+def test_mlx_gdn_small_chunk_is_bit_identical_to_chunk32_at_real_dims() -> None:
+    """decode・検証 block の行数（1〜15）で、小さい chunk の再帰が chunk 32 と bit 一致する（実寸の head 数・次元）。"""
+    mx = pytest.importorskip("mlx.core")
+    from vtrino_engine.backends.mlx.backend import GDN_CHUNK, _gdn_chunk_for, _gdn_scan
+
+    assert GDN_CHUNK == 32
+    vh, kd, vd = 48, 128, 128
+    for seed in range(2):
+        rng = np.random.default_rng(seed)
+
+        def arr(*shape: int, sc: float = 1.0, rng: Any = rng) -> Any:
+            return mx.array((rng.standard_normal(shape) * sc).astype(np.float32))
+
+        s0 = arr(vh, kd, vd, sc=0.1)
+        for n in range(1, 16):
+            q, k, v = arr(n, vh, kd, sc=0.1), arr(n, vh, kd, sc=0.1), arr(n, vh, vd)
+            g, b = -mx.abs(arr(n, vh, sc=0.1)), mx.sigmoid(arr(n, vh))
+            assert _gdn_chunk_for(n) < 32
+            got = _gdn_scan(q, k, v, g, b, s0, _gdn_chunk_for(n))
+            want = _gdn_scan(q, k, v, g, b, s0, 32)
+            for x, y in zip(got, want, strict=True):
+                assert np.array_equal(np.array(x), np.array(y)), (seed, n)
+    assert _gdn_chunk_for(16) == 32 and _gdn_chunk_for(1000) == 32
