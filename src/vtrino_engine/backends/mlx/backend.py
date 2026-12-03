@@ -425,7 +425,7 @@ class MLXBackend:
         verified = exact is not None and exact[0] is w and exact[1] is scale
         if verified and self.fp8_kernel and fk.supported(a.shape[0], a.shape[1]):
             self.route_counts["fp8_kernel"] = self.route_counts.get("fp8_kernel", 0) + 1
-            return fk.fp8_linear(a, w, scale)  # 実験（既定 off）: FP8 を直接読む kernel（値が 1 ulp ほど変わりうる）
+            return fk.fp8_linear(a, w, scale)  # 既定 on: FP8 を直接読む kernel（値が 1 ulp ほど変わりうる。off で従来の経路）
         parts: list[mx.array] = []
         for r0 in range(0, w.shape[0], DENSE_TILE_ROWS):
             r1 = min(w.shape[0], r0 + DENSE_TILE_ROWS)

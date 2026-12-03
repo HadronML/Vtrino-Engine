@@ -1,10 +1,10 @@
-"""MLX の dense FP8（E4M3・block128 の BF16 scale）を直接読む Metal kernel（E-H18 B 段 3、実験・既定 off）。
+"""MLX の dense FP8（E4M3・block128 の BF16 scale）を直接読む Metal kernel（E-H18 B 段 3、既定 on）。
 
 今の経路（`MLXBackend.linear`）は、tile ごとに BF16 の重みを復元して書き出してから matmul する。M2 で 8192×2560 に約 7ms
 （FP8 換算 3GB/s）かかり、decode の non-routed（約 4GB）では 1 token 1 秒級になる見込み。
 この kernel は重みを 1 回だけ読み、復元（BF16 へ丸めた値＝今の経路と同じ重み）と FP32 の積和を同時に行う。
 積は厳密（BF16×BF16 は FP32 で厳密）だが、FP32 の加算の順が MLX の matmul と違うので、BF16 へ丸めた出力が稀に違う
-（M2・合成重みで要素の 0.01〜0.12%、`scripts/bench_mlx_fp8_kernel.py`）。値が変わる変更なので既定 off。
+（M2・合成重みで要素の 0.01〜0.12%、`scripts/bench_mlx_fp8_kernel.py`）。値は変わるが、ずれは許容範囲としてユーザーが既定 on に決めた（2026-12-03）。`--mlx-fp8-kernel off` で従来の経路。
 
 前提（呼出側が守る）: 重みは検査済み（NaN code が無く、復元値が BF16 で厳密。`MLXBackend._exact_fp8` の記録がある）、
 行数 ≤ MAX_TOKENS、入力次元は 4 の倍数、scale は [ceil(O/128), ceil(K/128)] の BF16。
