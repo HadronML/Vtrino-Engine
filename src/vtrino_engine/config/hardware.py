@@ -88,9 +88,11 @@ def load_hardware_json(path: Path) -> HardwareInfo:
 def target_hardware(target: str) -> HardwareInfo:
     """設計対象の容量だけを作る。実機照会・NVMe容量の仮定をしない。"""
     if target == "nvidia-32gb-8gb":
-        # 退役（親の判断 3・ユーザー決定 2026-11-28: NVIDIA の最低は VRAM 12GB）。別名へ黙って写さず、案内付きで BLOCK する。
-        raise BlockError("BLOCK target nvidia-32gb-8gb is retired (NVIDIA minimum is VRAM 12GB). Use nvidia-32gb-12gb "
-                         "(RAM 32GB / VRAM 12GB); the 8GB target is not supported")
+        # 2026-12-04 ユーザー決定で復活（動かす構成: 8GB VRAM＋32GB RAM・12GB＋24GB・32GB unified。速さは 4060 8GB でも測る）。
+        # 2026-11-28 の退役（NVIDIA の最低 12GB）はこの決定で取り消し。VRAM は RTX 4060 の公称 8GiB（実機の nvidia-smi 値は未測定）。
+        return HardwareInfo(8 * 2**30, 8 * 2**30, 32_000_000_000, 0, False,
+                            "design target NVIDIA RAM 32GB / VRAM 8GiB (RTX 4060 8GB; VRAM not measured; no hardware detected)",
+                            nvme_capacity_known=False)
     if target == "nvidia-24gb-12gb":
         # 12GB 構成（E-H8、親の決定 2026-11-19）。VRAM は 3060 の実測（nvidia-smi 12288 MiB = 12 GiB）。RAM は推奨 32GB・最低 24GB。
         return HardwareInfo(12 * 2**30, 12 * 2**30, 24_000_000_000, 0, False,

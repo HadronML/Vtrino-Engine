@@ -70,14 +70,13 @@ def test_nvidia_capacity_with_default_speculation_counts_reserve_with_the_cache(
     assert out["capacity_block_reason"] is None
 
 
-def test_nvidia_8gb_target_is_retired_with_guidance() -> None:
-    """nvidia-32gb-8gb は退役。CLI は理由（12GB への案内）を出して非0で終わる（別名へ黙って写さない）。"""
-    result = subprocess.run([sys.executable, "-m", "vtrino_engine", "check", "--target", "nvidia-32gb-8gb", "--json"],
-                            capture_output=True, text=True, check=False)
-    out = json.loads(result.stdout)
-    assert result.returncode == 1
-    assert out["capacity_status"] == "BLOCK"
-    assert "nvidia-32gb-12gb" in out["capacity_block_reason"] and "retired" in out["capacity_block_reason"]
+def test_nvidia_8gb_target_blocks_at_262k_and_passes_at_128k() -> None:
+    """nvidia-32gb-8gb（2026-12-04 復活）: 既定の 262K 文脈は VRAM 超過で BLOCK、128K なら理論容量 PASS。"""
+    base = [sys.executable, "-m", "vtrino_engine", "check", "--target", "nvidia-32gb-8gb", "--capacity-only", "--json"]
+    full = subprocess.run(base, capture_output=True, text=True, check=False)
+    assert full.returncode == 1 and json.loads(full.stdout)["capacity_status"] == "BLOCK"
+    half = subprocess.run(base + ["--vtrino-max-total-tokens", "131072"], capture_output=True, text=True, check=False)
+    assert json.loads(half.stdout)["capacity_status"] == "PASS"
 
 
 def test_serve_without_toy_is_refused_not_faked() -> None:

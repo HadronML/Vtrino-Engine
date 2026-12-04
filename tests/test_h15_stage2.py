@@ -60,10 +60,10 @@ def test_layout_has_36_nvfp4_linears_and_bf16_rest() -> None:
     assert len(layout) == 81 + 36 * 2
 
 
-def test_retired_8gb_target_blocks_with_guidance_not_alias() -> None:
-    """nvidia-32gb-8gb は退役。別名へ黙って写さず、案内（12GB）を出して BLOCK する（判断 3）。"""
-    with pytest.raises(BlockError, match="nvidia-32gb-12gb"):
-        target_hardware("nvidia-32gb-8gb")
+def test_8gb_target_is_its_own_design_value_not_an_alias() -> None:
+    """nvidia-32gb-8gb（2026-12-04 復活）は VRAM 8GiB・RAM 32GB の独自の値（12GB の別名ではない）。"""
+    hw = target_hardware("nvidia-32gb-8gb")
+    assert hw.gpu_total_bytes == 8 * 2**30 and hw.host_ram_bytes == 32_000_000_000
 
 
 def test_nvfp4_pack_unpack_is_bit_exact_to_the_qdq_reference() -> None:
@@ -191,12 +191,11 @@ def test_nvidia_12gb_default_gpu_slots_is_the_formula_value() -> None:
     assert any(i.name == "kv" and i.location == "gpu" for i in plan.items)
 
 
-def test_cli_check_retired_target_exits_with_guidance(capsys: pytest.CaptureFixture[str]) -> None:
-    """CLI の check は退役した 8GB target で理由（12GB の案内）を出して非0で終わる（段 2b の対象）。"""
+def test_cli_check_8gb_target_reports_vram_over_at_default_context(capsys: pytest.CaptureFixture[str]) -> None:
+    """CLI の check は 8GB target の既定（262K 文脈）で VRAM 超過を理由に非0で終わる（黙って縮めない）。"""
     from vtrino_engine import check
 
-    code = check.main(["--target", "nvidia-32gb-8gb", "--json"])
+    code = check.main(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json"])
     out = capsys.readouterr().out
     assert code != 0
-    assert "nvidia-32gb-12gb" in out
-    assert json.loads(out)["capacity_status"] != "PASS"
+    assert json.loads(out)["capacity_status"] == "BLOCK"

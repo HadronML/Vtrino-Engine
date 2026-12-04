@@ -14,7 +14,6 @@ from vtrino_engine.config.hardware import GiB, target_hardware
 from vtrino_engine.config.memory import compute_plan, target_geometry
 from vtrino_engine.config.placement import default_gpu_slots, resolve_placement
 from vtrino_engine.config.resolved import ResolvedExecutionPlan
-from vtrino_engine.errors import BlockError
 
 
 def test_default_kv_placement_is_gpu() -> None:
@@ -93,7 +92,6 @@ def test_5070_formula_uses_its_own_total_not_12_gib() -> None:
     assert p5070.vram_bytes == 12227 * 2**20
 
 
-def test_retired_8gb_target_still_blocks() -> None:
-    """退役の 8GB target は引き続き BLOCK（案内付き）。"""
-    with pytest.raises(BlockError, match="nvidia-32gb-12gb"):
-        target_hardware("nvidia-32gb-8gb")
+def test_8gb_target_exists_again() -> None:
+    """8GB target は 2026-12-04 に復活（容量の判定は check が行う）。"""
+    assert target_hardware("nvidia-32gb-8gb").gpu_total_bytes == 8 * 2**30

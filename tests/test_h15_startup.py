@@ -92,7 +92,7 @@ def test_mlx_entrance_uses_capabilities_not_blanket_block(tmp_path: Path, monkey
 
     sha = write_distribution_with_drafter(tmp_path, toy_geometry(), block=8)
     reached: dict[str, Any] = {}
-    monkeypatch.setattr(serve, "_mlx_backend", lambda: ReferenceBackend())
+    monkeypatch.setattr(serve, "_mlx_backend", lambda **_kw: ReferenceBackend())  # serve は dynamic_block・fp8_kernel 等を渡す
 
     def gate(root: Path, **kwargs: Any) -> Any:
         reached.update(kwargs)
