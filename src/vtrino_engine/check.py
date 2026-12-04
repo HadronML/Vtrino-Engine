@@ -143,6 +143,13 @@ def run(argv: list[str] | None = None) -> int:
 
         execution = ResolvedExecutionPlan.from_settings(settings)
         result["execution"] = execution.document()
+        from vtrino_engine.config.placement import auto_kv_placement
+
+        # E-H19: 構成から KV の置き場を選ぶ（serve と同じ規則。明示の値は変えない）
+        settings, auto = auto_kv_placement(settings, geometry, hw, execution=execution)
+        if auto is not None:
+            result["settings"] = settings.model_dump()
+            result["warnings"].append(auto)
         plan = compute_plan(settings, geometry, hw, execution=execution)
         result["plan"] = _plan_dict(plan)
         result["warnings"] += list(plan.warnings)

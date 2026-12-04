@@ -192,10 +192,10 @@ def test_nvidia_12gb_default_gpu_slots_is_the_formula_value() -> None:
 
 
 def test_cli_check_8gb_target_reports_vram_over_at_default_context(capsys: pytest.CaptureFixture[str]) -> None:
-    """CLI の check は 8GB target の既定（262K 文脈）で VRAM 超過を理由に非0で終わる（黙って縮めない）。"""
+    """CLI の check は 8GB target で KV を GPU に明示すると（262K）VRAM 超過を理由に非0で終わる（黙って縮めない）。"""
     from vtrino_engine import check
 
-    code = check.main(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json"])
+    code = check.main(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json", "--vtrino-kv-placement", "gpu"])
     out = capsys.readouterr().out
     assert code != 0
     assert json.loads(out)["capacity_status"] == "BLOCK"

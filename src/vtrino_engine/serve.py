@@ -95,6 +95,24 @@ def _torch_placement(*, root: Path, settings: Any, device: str) -> Any:
     return resolve_placement(settings, geometry, hw, execution=execution, backend="cuda")
 
 
+def _auto_torch_kv(*, root: Path, settings: Any, device: str) -> Any:
+    """E-H19: CUDA の構成から KV の置き場を選ぶ（明示の値は変えない。check と同じ規則）。CPU の torch はそのまま。"""
+    if not device.startswith("cuda"):
+        return settings
+    from vtrino_engine.config.hardware import detect_hardware
+    from vtrino_engine.config.memory import geometry_from_config
+    from vtrino_engine.config.placement import auto_kv_placement
+    from vtrino_engine.config.resolved import ResolvedExecutionPlan
+    from vtrino_engine.dist.io import read_json, safe_path
+
+    geometry = geometry_from_config(read_json(safe_path(root, "config.json")))
+    hw = detect_hardware(nvme_dir=settings.nvme_dir, backend="cuda")
+    chosen, reason = auto_kv_placement(settings, geometry, hw, execution=ResolvedExecutionPlan.from_settings(settings))
+    if reason is not None:
+        print(f"vtrino serve: {reason}", file=sys.stderr)
+    return chosen
+
+
 def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None,
                       settings: Any = None, execution: Any = None) -> Any:
     """MLX の起動前容量判定（方針 A: pool を全部常駐）。配布 config の寸法と実機の Metal 上限で計算し、足りなければ BLOCK。
@@ -229,6 +247,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 raise BlockError("BLOCK backend=torch requires device")
             # 配置の GPU 段は明示で渡す（TorchDeviceBackend の既定 None に任せない。E-H15-3 段 2・案 1）。
             # 明示の gpu_slots（引数・設定）は式より優先し、無ければ CUDA の式の値、CPU の torch は 0 にしない（従来の全 slot）。
+            settings = _auto_torch_kv(root=Path(root), settings=settings, device=device)
             placement = _torch_placement(root=Path(root), settings=settings, device=device)
             explicit_slots = gpu_slots is not None
             if gpu_slots is None and placement is not None:

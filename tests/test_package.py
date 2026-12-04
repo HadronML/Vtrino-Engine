@@ -65,13 +65,14 @@ def test_nvidia_capacity_with_default_speculation_counts_reserve_with_the_cache(
     assert out["capacity_block_reason"] is None
 
 
-def test_nvidia_8gb_target_blocks_at_262k_and_passes_at_128k() -> None:
-    """nvidia-32gb-8gb（2026-12-04 復活）: 既定の 262K 文脈は VRAM 超過で BLOCK、128K なら理論容量 PASS。"""
+def test_nvidia_8gb_target_passes_262k_by_moving_the_kv_to_host_ram() -> None:
+    """nvidia-32gb-8gb（2026-12-04 復活）: 262K は KV を GPU に置くと VRAM を超えるので、既定は host へ自動で移して PASS（E-H19）。
+    KV を GPU に明示すると BLOCK（明示の値は変えない）。"""
     base = [sys.executable, "-m", "vtrino_engine", "check", "--target", "nvidia-32gb-8gb", "--capacity-only", "--json"]
-    full = subprocess.run(base, capture_output=True, text=True, check=False)
-    assert full.returncode == 1 and json.loads(full.stdout)["capacity_status"] == "BLOCK"
-    half = subprocess.run(base + ["--vtrino-max-total-tokens", "131072"], capture_output=True, text=True, check=False)
-    assert json.loads(half.stdout)["capacity_status"] == "PASS"
+    auto = subprocess.run(base, capture_output=True, text=True, check=False)
+    assert auto.returncode == 0 and json.loads(auto.stdout)["settings"]["kv_placement"] == "ram_pinned"
+    gpu = subprocess.run(base + ["--vtrino-kv-placement", "gpu"], capture_output=True, text=True, check=False)
+    assert gpu.returncode == 1 and json.loads(gpu.stdout)["capacity_status"] == "BLOCK"
 
 
 def test_serve_without_toy_is_refused_not_faked() -> None:

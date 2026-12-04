@@ -71,6 +71,30 @@ class Placement:
         }
 
 
+def _gpu_fits(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, execution: ResolvedExecutionPlan) -> bool:
+    """GPU の項目の合計が VRAM（total×util）に収まるか（容量の判定と同じ式）。"""
+    plan = compute_plan(settings, geometry, hw, execution=execution)
+    used = sum(i.bytes for i in plan.items if i.location == "gpu")
+    return used <= int(hw.gpu_total_bytes * settings.gpu_memory_utilization)
+
+
+def auto_kv_placement(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,
+                      execution: ResolvedExecutionPlan) -> tuple[VtrinoSettings, str | None]:
+    """KV の置き場を構成から選ぶ（E-H19、値は変わらない）。戻りは (使う設定, 自動で変えた理由 or None)。
+
+    明示の kv_placement は変えない。NVIDIA（unified でない）で、KV を GPU に置くと VRAM に収まらず、host に置けば収まる時だけ
+    ram_pinned を選ぶ（8GB＋32GB の 262K など）。どちらでも収まらなければ変えない（容量の判定が理由付きで BLOCK する）。
+    """
+    if "kv_placement" in settings.model_fields_set or hw.unified or settings.backend == "mlx":
+        return settings, None
+    if _gpu_fits(settings, geometry, hw, execution):
+        return settings, None
+    host = settings.model_copy(update={"kv_placement": "ram_pinned"})
+    if not _gpu_fits(host, geometry, hw, execution):
+        return settings, None
+    return host, "kv_placement=ram_pinned (auto: the KV does not fit in VRAM; it fits in host RAM, selected rows go to the GPU)"
+
+
 def resolve_placement(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,
                       execution: ResolvedExecutionPlan, backend: str) -> Placement:
     """設定と hardware から配置を決める（CUDA の 2 段 cache の GPU 段の既定を式で決める）。
