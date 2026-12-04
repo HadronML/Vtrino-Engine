@@ -66,11 +66,17 @@ def preflight(root: Path, *, manifest_sha256: str) -> VerifiedDistribution:
     files = manifest["files"]
     if not isinstance(files, dict) or not files or len(files) > 4096 or "vtrino-manifest.json" in files:
         raise BlockError("BLOCK distribution file pin schema mismatch")
+    from vtrino_engine.dist.assets import is_unpinned_hub_dir, is_unpinned_hub_file
+
     actual = set()
     for path in root.rglob("*"):
-        safe_path(root, path.relative_to(root).as_posix())
+        name = path.relative_to(root).as_posix()
+        # E-H19: model card・.gitattributes・huggingface_hub の metadata は manifest の外（通常の file・dir だけ）
+        if (is_unpinned_hub_file(name) and path.is_file() and not path.is_symlink()) or (path.is_dir() and is_unpinned_hub_dir(name)):
+            continue
+        safe_path(root, name)
         if path.is_file():
-            actual.add(path.relative_to(root).as_posix())
+            actual.add(name)
         elif not path.is_dir():
             raise BlockError("BLOCK distribution contains special files")
     if actual != set(files) | {"vtrino-manifest.json"}:

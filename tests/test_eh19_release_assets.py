@@ -1,0 +1,67 @@
+"""E-H19（リリースの準備）: 配布の NOTICE・ライセンスは engine 同梱、README（model card）は manifest の外。
+
+- build: NOTICE と licenses/Apache-2.0.txt を engine 同梱の file から書く。README.md・THIRD_PARTY_NOTICES は配布に入れない。
+- verify・preflight: README.md・.gitattributes・.cache/huggingface/ 以下（Hub と huggingface_hub が置く file）は manifest の外として許す。
+  それ以外の未知の file は従来どおり BLOCK。NOTICE・ライセンスが同梱の内容と違えば（manifest を作り直しても）BLOCK。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+from tests.test_dist import materials
+from vtrino_engine.dist import build, verify
+from vtrino_engine.dist.assets import RELEASE_FILES
+from vtrino_engine.dist.io import file_pin
+from vtrino_engine.dist.preflight import preflight
+from vtrino_engine.errors import BlockError
+
+
+def _built(tmp_path: Path) -> tuple[Path, str]:
+    plan, digest = materials(tmp_path / "inputs")
+    out = tmp_path / "dist"
+    build(plan, expected_sha256=digest, output=out)
+    return out, file_pin(out / "vtrino-manifest.json")["sha256"]
+
+
+def test_bundled_release_files_match_their_pins() -> None:
+    for name, (path, sha) in RELEASE_FILES.items():
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == sha, name
+
+
+def test_build_writes_bundled_notice_and_licenses_and_no_readme(tmp_path: Path) -> None:
+    out, _sha = _built(tmp_path)
+    files = json.loads((out / "vtrino-manifest.json").read_text())["files"]
+    assert {"NOTICE", "licenses/Apache-2.0.txt", "LICENSE"} <= set(files)
+    assert "README.md" not in files and "THIRD_PARTY_NOTICES" not in files
+    assert not (out / "README.md").exists() and not (out / "THIRD_PARTY_NOTICES").exists()
+    for name, (path, _pin) in RELEASE_FILES.items():
+        assert (out / name).read_bytes() == path.read_bytes()
+
+
+def test_hub_files_are_allowed_outside_the_manifest(tmp_path: Path) -> None:
+    out, sha = _built(tmp_path)
+    (out / "README.md").write_text("# model card\n")
+    (out / ".gitattributes").write_text("*.safetensors filter=lfs\n")
+    (out / ".cache" / "huggingface" / "download").mkdir(parents=True)
+    (out / ".cache" / "huggingface" / "download" / "config.json.metadata").write_text("x")
+    verify(out, manifest_sha256=sha)
+    preflight(out, manifest_sha256=sha)
+    (out / "notes.txt").write_text("other")
+    with pytest.raises(BlockError, match="missing or extra"):
+        verify(out, manifest_sha256=sha)
+    with pytest.raises(BlockError, match="missing or extra"):
+        preflight(out, manifest_sha256=sha)
+
+
+def test_changed_notice_is_blocked_even_with_a_rehashed_manifest(tmp_path: Path) -> None:
+    out, _sha = _built(tmp_path)
+    (out / "NOTICE").write_bytes((out / "NOTICE").read_bytes() + b"\nedited\n")
+    manifest = json.loads((out / "vtrino-manifest.json").read_text())
+    manifest["files"]["NOTICE"] = file_pin(out / "NOTICE")
+    (out / "vtrino-manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(BlockError, match="NOTICE"):
+        verify(out, manifest_sha256=file_pin(out / "vtrino-manifest.json")["sha256"])

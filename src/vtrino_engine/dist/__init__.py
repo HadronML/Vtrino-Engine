@@ -49,7 +49,10 @@ from vtrino_engine.ngram import MmapTable
 from vtrino_engine.p2t import load_hf_d1, load_hf_p1s
 
 ASSETS = {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json",
-          "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "README.md"}
+          "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES", "README.md"}  # 材料（assets）の file の集合（元 plan の pin と同じ）
+# E-H19: 配布に写すのはこの部分だけ。NOTICE とライセンスは engine 同梱（`assets.RELEASE_FILES`）、README（model card）と
+# THIRD_PARTY_NOTICES（engine のコードの通知）は配布の manifest に入れない。
+EMITTED_ASSETS = {"tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json", "LICENSE"}
 ROLES = {"source", "recovery", "routed", "router", "decode_router", "calibration", "assets"}
 # 最終リリースの Recovery（step 155 のマージ・dense FP8・262144 serving 封印）。2026-11-13 upload・全 file readback 済み。
 # 旧 identity 世代（4f2c963e…）は最終ではないため使わない。
@@ -588,9 +591,14 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
         raw = struct.pack("<f", value)
         kv_values[f"layers.{layer}.k_scale"] = Tensor(TensorSpec("F32", (1,)), partial(_read_memory, raw=raw))
     writer.emit("kv/k-scales.safetensors", lambda p: write_tensors(p, kv_values, chunk_bytes=buffer_bytes))
-    for name in sorted(ASSETS):
+    for name in sorted(EMITTED_ASSETS):
         source = _path(plan, "assets", name)
         writer.emit(name, partial(_produce_asset, source=source, buffer_bytes=buffer_bytes))
+    from vtrino_engine.dist.assets import RELEASE_FILES, check_release_file
+
+    for name, (bundled, _sha) in sorted(RELEASE_FILES.items()):
+        check_release_file(name, bundled)
+        writer.emit(name, partial(_produce_asset, source=bundled, buffer_bytes=buffer_bytes))
     if plan.drafter is not None:
         from vtrino_engine.dist.drafter_manifest import validate_drafter_payload
 
@@ -627,9 +635,13 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
 
 def _file_names(root: Path) -> set[str]:
     """symlink/隠しfileを含む未知memberを黙って除外しない。"""
+    from vtrino_engine.dist.assets import is_unpinned_hub_file, is_unpinned_hub_dir
+
     out = set()
     for path in root.rglob("*"):
         name = path.relative_to(root).as_posix()
+        if (is_unpinned_hub_file(name) and (path.is_file() and not path.is_symlink())) or (path.is_dir() and is_unpinned_hub_dir(name)):
+            continue  # E-H19: Hub の model card・.gitattributes・huggingface_hub の metadata（manifest の外。通常の file だけ）
         safe_path(root, name)
         if path.is_file():
             out.add(name)
@@ -658,8 +670,13 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         raise BlockError("distribution manifest schema mismatch")
     comps = normalize_components(manifest["dense_fp8_components"])
     files = manifest["files"]
-    if not isinstance(files, dict) or _file_names(root) != set(files) | {"vtrino-manifest.json"}:
+    from vtrino_engine.dist.assets import RELEASE_FILES, check_release_file
+
+    present = _file_names(root)
+    if not isinstance(files, dict) or present != set(files) | {"vtrino-manifest.json"}:
         raise BlockError("distribution tree has missing or extra files")
+    for name in RELEASE_FILES:
+        check_release_file(name, safe_path(root, name))
     for name, pin in files.items():
         if file_pin(safe_path(root, name)) != Pin.model_validate(pin).model_dump():
             raise BlockError(f"distribution file SHA/size mismatch: {name}")
@@ -670,7 +687,7 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
     if read_json(safe_path(root, "config.json")) != runtime_config(config, comps):
         raise BlockError("standard vLLM config does not match the independently generated values")
     groups = layout(config, comps)
-    wanted_files = (set(groups) | ASSETS | {"prouter/P1s/model.safetensors", "prouter/P1s/config.json",
+    wanted_files = (set(groups) | EMITTED_ASSETS | set(RELEASE_FILES) | {"prouter/P1s/model.safetensors", "prouter/P1s/config.json",
         "prouter/D1/model.safetensors", "prouter/D1/config.json", "model.safetensors.index.json", "config.json",
         "vtrino_config.json", "provenance/source-config.json", "routed/expert-offsets.json", "ngram/ngram-manifest.json",
         "kv/k-calibration.json", "kv/kv-policy.json", "kv/k-scales.safetensors"})

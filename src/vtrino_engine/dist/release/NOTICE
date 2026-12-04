@@ -1,0 +1,24 @@
+Vtrino-V1-Flash
+Copyright 2026 HadronML
+
+This distribution contains model weights derived from Qwen3.8-Flash-Next-FP8
+(https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8, revision
+970c569adaca6b35532111fd6b27351b2baefe50) by Qwen, used under the
+Qwen Community License 1.0. The unmodified license text is in LICENSE and
+applies to these weights and to any derivative of them.
+
+Changes made to the original weights:
+- A LoRA (attention and shared-expert layers) and the expert routers were
+  trained by distillation from the original model's outputs and merged into
+  the weights ("recovery training").
+- Routed experts are stored in NVFP4; dense layers in FP8 (block size 128).
+- Prompt routers (prouter/P1s, prouter/D1) and KV-cache scales (kv/) were added.
+
+The speculative drafter in drafter/ is converted (NVFP4 re-packing, no
+retraining) from incoai/Qwen3.8-Flash-Next-DFlash2
+(https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2, revision
+a22a1744e85c17364dcc54a6a420af7135d4c7f6), licensed under the Apache License,
+Version 2.0. A copy of that license is in licenses/Apache-2.0.txt.
+
+The inference engine (Vtrino-Engine) is distributed separately under the
+Apache License, Version 2.0.
