@@ -156,12 +156,12 @@ class VtrinoSettings(BaseModel):
             raise ValueError("pool_resident_all and pool_resident_bytes cannot be set together (all resident, or partial residency by bytes)")
         if self.p2t_gpu_slots > self.p2t_budget_slots:
             raise ValueError("p2t_gpu_slots must be ≤ p2t_budget_slots (the GPU segment is part of the dynamic cache)")
-        if self.kv_placement == "ram_pinned":
-            # E-H15-4 判断 1: 実行器（torch_device）は KV を device に置く。ram_pinned の容量だけを計上すると実配置と合わない（design-H15-3b §5.5）。
-            raise ValueError("BLOCK kv_placement=ram_pinned is not implemented by the executor (KV lives on the device); use kv_placement=gpu")
+        if self.kv_placement == "ram_pinned" and self.backend == "mlx":
+            # E-H19 7: ram_pinned は torch・CUDA の実行器（resident QSA の kv_host）だけ。MLX は unified なので意味がない
+            raise ValueError("BLOCK kv_placement=ram_pinned is for the torch/CUDA executor; MLX uses unified memory")
         if self.kv_gpu_budget_bytes:
-            # kv_gpu_budget_bytes は ram_pinned の枠（GPU 枠の外は RAM）の機能。既定の gpu では効かないので黙って無視せず BLOCK する。
-            raise ValueError("BLOCK kv_gpu_budget_bytes applies only to kv_placement=ram_pinned (not implemented by the executor); remove it")
+            # E-H19 7: ram_pinned は KV の全部を host に置く（GPU に一部を残す枠は未実装）。黙って無視せず BLOCK する。
+            raise ValueError("BLOCK kv_gpu_budget_bytes (keeping part of the KV on the GPU) is not implemented; remove it")
         if self.backend == "torch":
             if self.device is None or not _DEVICE_SYNTAX.fullmatch(self.device):
                 raise ValueError("backend=torch requires device (cpu or cuda:N)")

@@ -238,7 +238,11 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 doc = {**placement.document(), "applied_gpu_slots": gpu_slots,
                        "applied_source": "explicit" if explicit_slots else "formula"}
                 print(f"vtrino serve: placement {doc}", file=sys.stderr)
-            chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots, qsa_prefill_batched=qsa_prefill_batched)
+            kv_host = settings.kv_placement == "ram_pinned"
+            chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots, qsa_prefill_batched=qsa_prefill_batched, kv_host=kv_host)
+            if kv_host:
+                print("vtrino serve: kv_placement=ram_pinned (E-H19: QSA KV in host RAM, selected rows sent to the GPU per layer)",
+                      file=sys.stderr)
             if qsa_prefill_batched:
                 print("vtrino serve: qsa_prefill_batched=on (experimental E-H17: prefill QSA is batched; not bit-identical to the row-wise path)",
                       file=sys.stderr)

@@ -21,13 +21,13 @@ def test_default_kv_placement_is_gpu() -> None:
     assert VtrinoSettings().kv_placement == "gpu"
 
 
-def test_explicit_ram_pinned_is_blocked_with_reason() -> None:
-    """判断 1: 実行器は KV を device に置くので、ram_pinned の明示は理由付きで BLOCK（黙って読み替えない）。
-
-    設定の検査は既存の `_cross_check` と同じく ValueError（pydantic が ValidationError に包む）で出す。
+def test_explicit_ram_pinned_is_accepted_for_torch_and_blocked_for_mlx() -> None:
+    """E-H19 7（2026-12-04）: 実行器が KV を host に置けるようになった（resident QSA の kv_host）。torch・CUDA は受け、
+    MLX（unified）は理由付きで BLOCK する。設定の検査は `_cross_check` の ValueError（pydantic が ValidationError に包む）。
     """
+    assert VtrinoSettings(kv_placement="ram_pinned").kv_placement == "ram_pinned"
     with pytest.raises(ValueError, match="ram_pinned"):
-        VtrinoSettings(kv_placement="ram_pinned")
+        VtrinoSettings(backend="mlx", kv_placement="ram_pinned")
 
 
 def test_kv_is_counted_on_gpu_in_the_default_plan() -> None:

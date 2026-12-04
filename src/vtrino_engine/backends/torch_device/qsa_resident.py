@@ -240,15 +240,22 @@ class _Issued:
 class ResidentQSA:
     """常駐 buffer の経路の本体（`TorchDeviceBackend` が 1 つ持つ）。"""
 
-    def __init__(self, backend: Any, *, capacity_step: int = CAPACITY_STEP, batched_prefill: bool = False) -> None:
+    def __init__(self, backend: Any, *, capacity_step: int = CAPACITY_STEP, batched_prefill: bool = False,
+                 kv_host: bool = False) -> None:
         """backend は有限検査（`_finite`）・linear・遅延の検査（`_guard`）を借りる。capacity_step は容量の単位（検査用に小さくできる）。
 
         batched_prefill（E-H17、実験・既定 off）: BATCHED_MIN_ROWS 行以上の qsa_index を束ねて計算する（`_index_batched`）。
+        kv_host（E-H19 7、`kv_placement=ram_pinned`）: KV の code（K・V・V の scale・V の global）を host の RAM（CUDA は pinned）に置き、
+        attention が選んだ行だけを device へ送る。圧縮 key（indexer）と ring は device のまま。値は device に置く場合と同じ
+        （同じ行を同じ式で復元する。違うのは置き場と転送だけ）。選んだ行の ID を host へ読むので、QSA の層ごとに 1 回の同期が入る。
         """
         if type(capacity_step) is not int or capacity_step < 1:
             raise BlockError("BLOCK qsa_capacity_step must be a positive integer")
+        if type(kv_host) is not bool:
+            raise BlockError("BLOCK kv_host must be a bool")
         self.b = backend
         self.device: torch.device = backend.device
+        self.kv_host = kv_host
         self.capacity_step = capacity_step
         self.batched_prefill = batched_prefill
         self.bufs: dict[int, QSABuffers] = {}
@@ -293,17 +300,24 @@ class ResidentQSA:
 
     def _alloc(self, cfg: Geometry, capacity: int) -> dict[str, Tensor]:
         kvh, d, idim, dev = cfg.kv_heads, cfg.head_dim, cfg.index_dim, self.device
+        kv_dev = torch.device("cpu") if self.kv_host else dev
         if self.device.type == "cuda":
-            need = capacity * kvh * (d + d // 2 + d // GROUP_FP4 + 4) + (-(-capacity // 4) + 1) * idim * 2
+            kv_need = 0 if self.kv_host else capacity * kvh * (d + d // 2 + d // GROUP_FP4 + 4)
+            need = kv_need + (-(-capacity // 4) + 1) * idim * 2
             free, _total = torch.cuda.mem_get_info(self.device)
             cached = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
             if need > free + cached:
                 raise BlockError(f"BLOCK QSA KV capacity cannot grow to {capacity} tokens: needs {need} bytes on {self.device}, "
                                  f"free {free + cached} bytes (lower max_total_tokens or use a larger GPU)")
-        return {"k": torch.zeros(capacity, kvh, d, dtype=torch.uint8, device=dev),
-                "v": torch.zeros(capacity, kvh, d // 2, dtype=torch.uint8, device=dev),
-                "vs": torch.zeros(capacity, kvh, d // GROUP_FP4, dtype=torch.uint8, device=dev),
-                "vg": torch.ones(capacity, kvh, 1, dtype=F32, device=dev),
+        pin = self.kv_host and self.device.type == "cuda"  # host の KV は pinned（device への非同期の転送のため）
+
+        def host(t: Tensor) -> Tensor:
+            return t.pin_memory() if pin else t
+
+        return {"k": host(torch.zeros(capacity, kvh, d, dtype=torch.uint8, device=kv_dev)),
+                "v": host(torch.zeros(capacity, kvh, d // 2, dtype=torch.uint8, device=kv_dev)),
+                "vs": host(torch.zeros(capacity, kvh, d // GROUP_FP4, dtype=torch.uint8, device=kv_dev)),
+                "vg": host(torch.ones(capacity, kvh, 1, dtype=F32, device=kv_dev)),
                 "groups": torch.zeros(-(-capacity // 4) + 1, idim, dtype=BF, device=dev)}
 
     def _rounded(self, cfg: Geometry, need: int) -> int:
@@ -678,8 +692,18 @@ class ResidentQSA:
         b = view.bufs
         if view.scale is None:
             raise ValueError("KV gather ID out of range")
-        k = bf(e4m3_decode_unchecked(b.k[ids]) * view.scale)
-        v = nvfp4_decode_trusted(b.v[ids], b.vs[ids], b.vg[ids])
+        if self.kv_host:
+            # E-H19 7: host の KV から選んだ行だけを引き、device へ送る（復元は device で従来と同じ式）
+            hid = ids.to("cpu")
+            rows = (b.k[hid], b.v[hid], b.vs[hid], b.vg[hid])
+            if self.device.type == "cuda":
+                k_raw, v_raw, vs_raw, vg_raw = (r.pin_memory().to(self.device, non_blocking=True) for r in rows)
+            else:
+                k_raw, v_raw, vs_raw, vg_raw = (r.to(self.device) for r in rows)
+        else:
+            k_raw, v_raw, vs_raw, vg_raw = b.k[ids], b.v[ids], b.vs[ids], b.vg[ids]
+        k = bf(e4m3_decode_unchecked(k_raw) * view.scale)
+        v = nvfp4_decode_trusted(v_raw, vs_raw, vg_raw)
         return k, v
 
     def kv_gather(self, state: StateHandle, layer: int, ids: tuple[int, ...]) -> tuple[Tensor, Tensor]:

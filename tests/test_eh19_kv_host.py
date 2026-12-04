@@ -1,0 +1,52 @@
+"""E-H19 7: KV を host の RAM に置く（`kv_placement=ram_pinned`、resident QSA の `kv_host`）。
+
+- 値: device に置く場合（kv_host=False）と出力・状態が bit 一致（CPU。prefill・decode・検証 block・容量の伸長・budget 超え）。
+- 置き場: KV の code は host、圧縮 key は device（CPU の検査では両方 cpu なので、kv_host の経路を通ったことを属性で確かめる）。
+- 設定: ram_pinned は torch・CUDA だけ（MLX は BLOCK）、GPU に一部を残す枠（kv_gpu_budget_bytes）は未実装で BLOCK。
+- 容量: 8GB＋32GB の target は ram_pinned で 262K の理論容量 PASS（KV が VRAM から RAM へ移る）。
+"""
+from __future__ import annotations
+
+import pytest
+
+from tests.test_qsa_resident import LAYER, assert_same, drive, geometries, qsa_snapshot, qsa_weights
+from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+from vtrino_engine.errors import BlockError
+
+
+@pytest.mark.parametrize("cfg", geometries(), ids=["toy", "wider"])
+def test_kv_in_host_ram_equals_kv_on_the_device(cfg: object) -> None:
+    w = qsa_weights(cfg, LAYER, seed=3)  # type: ignore[arg-type]
+    dev = TorchDeviceBackend("cpu", qsa_resident=True, qsa_capacity_step=16)
+    host = TorchDeviceBackend("cpu", qsa_resident=True, qsa_capacity_step=16, kv_host=True)
+    assert host.kv_host and host._qsa is not None and host._qsa.kv_host
+    chunks = (7, 1, 1, 4, 8, 1, 3, 13, 1, 8, 2, 1)
+    st_d, st_h = dev.new_state(cfg, "a"), host.new_state(cfg, "a")  # type: ignore[arg-type]
+    for i, (a, b) in enumerate(zip(drive(dev, st_d, chunks, cfg, w), drive(host, st_h, chunks, cfg, w), strict=True)):  # type: ignore[arg-type]
+        assert_same(a, b, f"chunk {i}")
+    assert_same(qsa_snapshot(dev, st_d), qsa_snapshot(host, st_h), "state")
+    bufs = host._qsa.bufs[LAYER]
+    assert bufs.k.device.type == "cpu" and bufs.groups.device == host.device
+
+
+def test_kv_host_needs_the_resident_qsa_path() -> None:
+    with pytest.raises(BlockError, match="resident QSA"):
+        TorchDeviceBackend("cpu", qsa_resident=False, kv_host=True)
+
+
+def test_settings_accept_ram_pinned_only_for_torch_and_reject_partial_budget() -> None:
+    from vtrino_engine.config import load_settings
+
+    assert load_settings(None, {"kv_placement": "ram_pinned"}).kv_placement == "ram_pinned"
+    with pytest.raises(Exception, match="MLX uses unified memory"):
+        load_settings(None, {"backend": "mlx", "kv_placement": "ram_pinned"})
+    with pytest.raises(Exception, match="kv_gpu_budget_bytes"):
+        load_settings(None, {"kv_placement": "ram_pinned", "kv_gpu_budget_bytes": 2**30})
+
+
+def test_8gb_target_fits_262k_with_kv_in_host_ram() -> None:
+    from vtrino_engine.check import run
+
+    assert run(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json"]) != 0
+    assert run(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json", "--vtrino-kv-placement", "ram_pinned"]) == 0
+

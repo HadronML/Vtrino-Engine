@@ -475,7 +475,8 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo,
     #   2 個ぶん（境界と終端）の旧式は廃止した。KV の live の塊は既存の kv / kv_indexer 項目で計上する。
     boundary_gpu = g.conversation_boundary_gpu_bytes(speculative=resolved.speculative_block > 0, window=s.drafter_window_rows)
     boundary_cpu = g.conversation_boundary_cpu_bytes()
-    snap_place: Literal["gpu", "cpu"] = "cpu" if s.kv_placement == "ram_pinned" else "gpu"
+    # E-H19 7: ram_pinned（kv_host）でも、boundary の小状態（GDN・PLE・indexer の tail・tap）は device に置く（KV の code だけが host）
+    snap_place: Literal["gpu", "cpu"] = "gpu"
     add("conversation_boundary", snap_place, boundary_gpu)
     add("conversation_boundary_host", "cpu", boundary_cpu)
     add("router (P1s prefill + D1 decode)", "cpu", s.router_reserve_bytes)

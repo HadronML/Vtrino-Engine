@@ -190,7 +190,7 @@ class TorchDeviceBackend(ReferenceBackend):
                  gpu_slots: int | None = None, segment_policy: SegmentPolicy | None = None, ram_tier_kernel: str = "native",
                  ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS, device_routing: str | None = None,
                  qsa_resident: bool | None = None, qsa_capacity_step: int = QSA_CAPACITY_STEP,
-                 qsa_prefill_batched: bool = False) -> None:
+                 qsa_prefill_batched: bool = False, kv_host: bool = False) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         既定（E-H10）: CUDA は GDN を FLA・HC を融合・CUDA graph on・融合 routed on・routed は全 token を device 経路。
@@ -307,8 +307,12 @@ class TorchDeviceBackend(ReferenceBackend):
         if type(qsa_prefill_batched) is not bool:
             raise BlockError("BLOCK qsa_prefill_batched must be a bool")
         self.qsa_prefill_batched = qsa_prefill_batched  # E-H17（実験、既定 off）: prefill の QSA indexer を行ごとでなく束ねて計算する
-        self._qsa: ResidentQSA | None = (ResidentQSA(self, capacity_step=qsa_capacity_step, batched_prefill=qsa_prefill_batched)
+        self._qsa: ResidentQSA | None = (ResidentQSA(self, capacity_step=qsa_capacity_step, batched_prefill=qsa_prefill_batched,
+                                                     kv_host=kv_host)
                                          if self.qsa_resident else None)
+        if kv_host and self._qsa is None:
+            raise BlockError("BLOCK kv_host (kv_placement=ram_pinned) needs the resident QSA path (qsa_resident)")
+        self.kv_host = kv_host  # E-H19 7: KV の code を host の RAM に置く（選んだ行だけを device へ）
         if qsa_prefill_batched and self._qsa is None:
             raise BlockError("BLOCK qsa_prefill_batched needs the resident QSA path (qsa_resident)")
         self.qsa_path = "resident" if self.qsa_resident else "reference"  # E-H14: QSA の経路（観測・receipt 用）

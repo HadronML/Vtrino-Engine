@@ -30,8 +30,8 @@ def test_default_config_resolves_the_kv_on_gpu_path(tmp_path: Path) -> None:
     assert eng.execution_plan == cfg.execution_plan
 
 
-def test_explicit_ram_pinned_is_blocked_on_the_production_path(tmp_path: Path) -> None:
-    """判断 1: 本番経路でも ram_pinned の明示は理由付きで BLOCK（黙って読み替えない）。
+def test_explicit_ram_pinned_is_blocked_on_the_production_path_for_mlx(tmp_path: Path) -> None:
+    """E-H19 7: 本番経路でも、MLX での ram_pinned の明示は理由付きで BLOCK（黙って読み替えない）。torch は受ける。
 
     本番経路（resolve_distribution_config）は設定の検査を BlockError（invalid config）に包むので、その型で理由を確かめる。
     """
@@ -39,7 +39,7 @@ def test_explicit_ram_pinned_is_blocked_on_the_production_path(tmp_path: Path) -
 
     sha = write_distribution_with_drafter(tmp_path, toy_geometry(), block=4)
     with pytest.raises(BlockError, match="ram_pinned"):
-        resolve_distribution_config(tmp_path, manifest_sha256=sha, backend="reference", device=None,
+        resolve_distribution_config(tmp_path, manifest_sha256=sha, backend="mlx", device=None,
                                     speculative="auto", overrides={"kv_placement": "ram_pinned"})
 
 
