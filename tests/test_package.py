@@ -41,20 +41,15 @@ assert not {'torch', 'mlx', 'vllm'} & sys.modules.keys()
 def test_real_engine_cli_capacity(target: str) -> None:
     """実entryとmoduleの両方で262Kの理論検査が動く（段c の boundary 式・実測）。
 
-    nvidia-32gb-12gb は既定（投機 4）の容量 PASS・runtime BLOCK。apple-32gb は既定（全常駐 B8）の容量 BLOCK
-    （理由は Metal 推奨上限の超過。旧式の snapshot ではない）。長さは黙って縮めない。
+    nvidia-32gb-12gb・apple-32gb とも既定（投機 4・262K）で容量 PASS・runtime BLOCK（nvme_dir なし）。apple-32gb は E-H19
+    （MLX の drafter の常駐の削減と embedding の memmap）で Metal 推奨上限に収まるようになった。長さは黙って縮めない。
     """
     for prefix in ([sys.executable, "-m", "vtrino_engine"], [str(Path(sys.executable).parent / "vtrino")]):
         result = subprocess.run([*prefix, "check", "--target", target, "--json"], capture_output=True, text=True, check=False)
         out = json.loads(result.stdout)
         assert out["settings"]["max_total_tokens"] == 262144 and out["runtime_status"] == "BLOCK"
-        if target == "apple-32gb":
-            assert out["capacity_status"] == "BLOCK" and result.returncode == 1, result.stdout + result.stderr
-            assert "Metal limit is insufficient" in out["capacity_block_reason"]
-            assert "iogpu.wired_limit_mb=" in out["capacity_block_reason"]
-        else:
-            assert out["capacity_status"] == "PASS" and result.returncode == 0, result.stdout + result.stderr
-            assert out["capacity_block_reason"] is None
+        assert out["capacity_status"] == "PASS" and result.returncode == 0, result.stdout + result.stderr
+        assert out["capacity_block_reason"] is None
 
 
 def test_nvidia_capacity_with_default_speculation_counts_reserve_with_the_cache() -> None:

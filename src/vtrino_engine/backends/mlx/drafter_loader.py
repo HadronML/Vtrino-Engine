@@ -19,10 +19,10 @@ from vtrino_engine.errors import BlockError
 
 
 def load_mlx_drafter(root: Path, manifest: dict[str, Any], files: dict[str, Any], *, hidden: int,
-                     embed: mx.array, lm_head: mx.array) -> tuple[dict[str, Any], MLXDraftSource] | None:
+                     embed: Any, lm_head: Any) -> tuple[dict[str, Any], MLXDraftSource] | None:
     """配布の drafter を検査して MLX の草案の出し手を作る。drafter が無ければ None。
 
-    戻りは (検査済みの manifest 項目, MLXDraftSource)。embed・lm_head は BF16 の配布の表（呼出側が MLX へ置く）。
+    戻りは (検査済みの manifest 項目, MLXDraftSource)。embed・lm_head は BF16 の表か、target を共有する関数（E-H19）。
     形状は配布の hidden と一致すること（不一致は BLOCK）。
     """
     checked = check_drafter_item(root, manifest, files)

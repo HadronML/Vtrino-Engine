@@ -22,13 +22,13 @@ DIM = 128  # key・value の head 次元（実寸）。kernel は 128 thread 固
 _SOURCE = r"""
     const uint h = threadgroup_position_in_grid.x;   // value head
     const uint tid = thread_position_in_threadgroup.x; // 0..127
-    const uint kh = h / (VH / KH);                     // key head（head の展開）
+    const uint kh = h / (VH / KH);                     // key head (heads expanded)
     const uint lane = tid % 32, warp = tid / 32;
     threadgroup float qs[128];
     threadgroup float ks[128];
     threadgroup float red[8];
 
-    // S を出力へ写す（列 j = tid は thread tid だけが触る）
+    // copy S to the output (column j = tid is touched only by thread tid)
     for (uint i = 0; i < 128; ++i) {
         s_out[(h * 128 + i) * 128 + tid] = s_in[(h * 128 + i) * 128 + tid];
     }
@@ -36,7 +36,7 @@ _SOURCE = r"""
     const float a_log = float(A_log[h]), dtb = float(dt_bias[h]);
     const float EPS = consts[0], QSCALE = consts[1];
     for (uint t = 0; t < N; ++t) {
-        // conv（幅 4）: hist の行 r は r<3 なら文脈 ctx[c][r]、それ以外は proj[r-3][c]。raw = Σ_tap hist[t+tap][c]·w[c][tap]
+        // conv (width 4): hist row r is ctx[c][r] for r < 3, else proj[r-3][c]; raw = sum_tap hist[t+tap][c] * w[c][tap]
         float rq = 0.0f, rk = 0.0f, rv = 0.0f;
         for (uint tap = 0; tap < 4; ++tap) {
             uint r = t + tap;
@@ -50,7 +50,7 @@ _SOURCE = r"""
         float q = float(bfloat16_t(rq * (1.0f / (1.0f + metal::exp(-rq)))));
         float k = float(bfloat16_t(rk * (1.0f / (1.0f + metal::exp(-rk)))));
         float v = float(bfloat16_t(rv * (1.0f / (1.0f + metal::exp(-rv)))));
-        // L2 正規化（key 次元の和）
+        // L2 normalisation over the key dimension
         float sq = simd_sum(q * q), sk = simd_sum(k * k);
         if (lane == 0) { red[warp] = sq; red[4 + warp] = sk; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -65,7 +65,7 @@ _SOURCE = r"""
         float g = -metal::exp(a_log) * sp;
         float beta = 1.0f / (1.0f + metal::exp(-float(b_proj[t * VH + h])));
         float dec = metal::exp(g);
-        // 再帰（列 j = tid）: pred = Σ_i k_i·(dec·S_ij)、δ = β(v − pred)、S_ij ← dec·S_ij + k_i·δ、out = Σ_i q_i·S_ij
+        // recurrence (column j = tid): pred = sum_i k_i*(dec*S_ij), delta = beta*(v - pred), S_ij = dec*S_ij + k_i*delta, out = sum_i q_i*S_ij
         float pred = 0.0f;
         for (uint i = 0; i < 128; ++i) pred += ks[i] * (dec * s_out[(h * 128 + i) * 128 + tid]);
         float delta = beta * (v - pred);
@@ -76,7 +76,7 @@ _SOURCE = r"""
             s_out[idx] = sv;
             o += qs[i] * sv;
         }
-        // BF16 → RMSNorm（value 次元）× norm_w × sigmoid(z) → BF16
+        // BF16 -> RMSNorm over the value dimension * norm_w * sigmoid(z) -> BF16
         float u = float(bfloat16_t(o));
         float su = simd_sum(u * u);
         if (lane == 0) red[warp] = su;

@@ -96,13 +96,14 @@ def test_detect_hardware_mlx_uses_wired_limit_when_set(monkeypatch: pytest.Monke
 
 
 def test_check_apple36_defaults_to_whole_pool_and_reports_sysctl(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """apple-36gbの既定B8は設計Metal上限27GBを超えてBLOCK。注入28.6GBでは理論PASSする。"""
+    """apple-36gb の既定は、E-H19（MLX の drafter を BF16・codebook 1 本・embed/lm_head 共有、embedding は memmap）の後は
+    全常駐で理論 PASS。Metal の上限を小さく注入すると BLOCK して sysctl を案内し、28.6GB の注入でも PASS する。"""
     from vtrino_engine.check import run
 
     code = run(["--target", "apple-36gb", "--json"])
     out = json.loads(capsys.readouterr().out)
     assert out["settings"]["pool_resident_all"] is True and out["plan"]["resident_pool_slots"] == 5500
-    assert code != 0 and out["capacity_status"] == "BLOCK"
+    assert code == 0 and out["capacity_status"] == "PASS"
     short = tmp_path / "short.json"
     short.write_text(json.dumps({"gpu_total_bytes": 36 * GiB, "gpu_free_bytes": 36 * GiB, "host_ram_bytes": 36 * GiB,
                                  "nvme_free_bytes": 0, "unified": True, "device_name": "M6 (short limit)",
@@ -147,10 +148,10 @@ def test_pool_resident_all_uses_measured_reserves_unless_explicit() -> None:
 
 
 def test_m6_32gib_final_policy_and_legacy_6300_are_blocked(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """最終B8の5,500もApple32の総量/Metal上限を超える。wired limitだけでは解決しない。"""
+    """E-H19 の後、最終の 5,500（全常駐・262K）は Apple32 で理論 PASS。旧 6,300 は統合メモリの総量を超えて BLOCK（sysctl では直らない）。"""
     from vtrino_engine.check import run
 
-    assert run(["--target", "apple-32gb", "--json"]) != 0
+    assert run(["--target", "apple-32gb", "--json"]) == 0
     out = json.loads(capsys.readouterr().out)
     assert out["settings"]["pool_resident_all"] is True and out["plan"]["resident_pool_slots"] == 5500
     hw = tmp_path / "m6.json"
@@ -162,4 +163,4 @@ def test_m6_32gib_final_policy_and_legacy_6300_are_blocked(tmp_path: Path, capsy
     out_legacy = json.loads(capsys.readouterr().out)
     reason = out_legacy["capacity_block_reason"]
     assert "unified RAM (total)" in reason  # 統合メモリの総量が超過（sysctl では解決しない）
-    assert run(["--target", "apple-32gb", "--hardware-json", str(hw), "--json"]) != 0  # 総量超過はsysctlで直らない
+    assert run(["--target", "apple-32gb", "--hardware-json", str(hw), "--json"]) == 0  # 最終の 5,500 は収まる（E-H19）

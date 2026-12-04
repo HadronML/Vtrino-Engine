@@ -1344,10 +1344,19 @@ def _resolve_mlx_speculation(config: EngineConfig, root: Path, manifest_sha256: 
     spec = config.speculative
     manifest = read_json(safe_path(root, "vtrino-manifest.json"))
     files = manifest.get("files", {})
-    # embed は行だけ引く表（host 常駐）なので、drafter の入力の BF16 行列は backend の復元で作る。
-    embed = backend.dense_matrix_bf16(weights, "embed.weight")
-    lm_head = backend.dense_matrix_bf16(weights, "lm_head.weight")
-    got = load_mlx_drafter(root, manifest, files, hidden=loaded.cfg.hidden, embed=embed, lm_head=lm_head)
+    # E-H19: drafter は target の embed（host の表から行だけ）と lm_head（target の線形、FP8）を共有し、丸ごとの BF16 の
+    # 複製（各 約 1.27GB）を持たない。embed の行は従来の `dense_matrix_bf16` の行と bit 一致。lm_head は target の
+    # `linear`（tile・既定 on の FP8 kernel）で、草案の logits は従来の丸ごとの BF16 の積と僅かに違いうる（草案だけ。出力は検証で決まる）。
+    embed_table = weights["embed.weight"]
+    lm_head_weights = {k: weights[k] for k in ("lm_head.weight", "lm_head.weight.scale") if k in weights}
+
+    def embed_rows(ids: Any) -> Any:
+        return backend.embedding(tuple(int(i) for i in ids), embed_table)
+
+    def lm_head_fn(x: Any) -> Any:
+        return backend.linear(x, lm_head_weights, "lm_head.weight")
+
+    got = load_mlx_drafter(root, manifest, files, hidden=loaded.cfg.hidden, embed=embed_rows, lm_head=lm_head_fn)
     if got is None:
         raise BlockError("BLOCK the distribution has no DFlash2 drafter (drafter/ and manifest drafter item); "
                          "use --speculative off explicitly for a comparison run without speculation")

@@ -25,8 +25,8 @@ _SOURCE = r"""
     if (row >= O) return;
     float acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-    // 小さい入力は MLX が constant 空間に置くので、ポインタの空間は auto で受ける
-    auto wr = codes + (ulong)row * (K / 4);  // codes は uint32 の view（4 code ずつ。小さい入力は constant 空間なので auto）
+    // small inputs may live in the constant address space, so take pointers as auto
+    auto wr = codes + (ulong)row * (K / 4);  // codes is a uint32 view (4 codes per word)
     auto sr = scale + (ulong)(row / 128) * KB;
     for (uint k4 = lane; k4 < K / 4; k4 += 32) {
         uint k = k4 * 4;

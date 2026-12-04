@@ -41,8 +41,9 @@ class MLXDraftSource:
 
     weights: MLXWeights
     shape: MLXDrafterShape
-    embed: mx.array
-    lm_head: mx.array
+    embed: Any  # BF16[V,H] か、ID の列 → BF16 の行の関数（E-H19: target の表を共有）
+    lm_head: Any  # BF16[V,H] か、BF16[N,H] → [N,V] の関数（E-H19: target の lm_head を共有）
+    codebooks: tuple[np.ndarray, np.ndarray] | None = None  # selector の (predecessor, successor)（host の 1 本だけ）
     observed: int = 0
     _tail: deque[dict[int, mx.array]] = field(init=False)
     _conversation_revision: int = field(default=0, init=False)
@@ -57,8 +58,15 @@ class MLXDraftSource:
 
         embed・lm_head は mx 配列のまま BF16 へ揃える（numpy を経由しない。bf16 は numpy の buffer で読めない）。
         """
-        return cls(weights=mlx_weights(shape, tensors), shape=shape,
-                   embed=_to_bf16(embed), lm_head=_to_bf16(lm_head))
+        weights = mlx_weights(shape, tensors)
+        # E-H19: selector の codebook は host の計算でしか使わないので、numpy の写し 1 本だけを持つ（mx の FP32 は捨てる）
+        codebooks = tuple(np.array(weights.pop(n)) for n in ("candidate_selector.predecessor_codebook",
+                                                             "candidate_selector.successor_codebook"))
+        for c in codebooks:
+            c.setflags(write=False)
+        return cls(weights=weights, shape=shape, embed=embed if callable(embed) else _to_bf16(embed),
+                   lm_head=lm_head if callable(lm_head) else _to_bf16(lm_head),
+                   codebooks=(codebooks[0], codebooks[1]))
 
     def observe_inputs(self, taps: Sequence[Mapping[int, Any]]) -> None:
         """入力の tap を位置の順に追加する。各行は層 → [H]（BF16 へ揃える）。"""
@@ -115,7 +123,7 @@ class MLXDraftSource:
         stacked = {k: mx.stack([row[k] for row in rows], axis=0) for k in self.shape.layer_ids}
         context = mlx_project_context(self.weights, self.shape, stacked, anchor_pos=len(rows) - 1)
         out = mlx_draft_block(self.weights, self.shape, context=context, anchor_id=anchor, embed=self.embed,
-                              lm_head=self.lm_head, block=block, context_start=lo)
+                              lm_head=self.lm_head, block=block, context_start=lo, codebooks=self.codebooks)
         return out.draft_tokens
 
 

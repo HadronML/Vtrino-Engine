@@ -75,7 +75,7 @@ def test_32gb_12gb_default_budget_is_itemized_for_the_torch_device() -> None:
     # 投機なしの予備 144 slot（CPU）と boundary の host 部（CPU）。E-H15-4 判断 1: KV と boundary（GPU 部）は GPU 側。
     # NVFP4 drafter（GPU）を式で含める。CPU は実寸法の CPU 項目の和（KV を含まない）。
     assert items["verify_reserve"].bytes == 144 * 2764812
-    assert cpu_used / GiB == pytest.approx(23.629301, abs=0.002)
+    assert cpu_used / GiB == pytest.approx(23.629301 - 2 * 248320 * 2560 / GiB, abs=0.002)  # E-H19: embedding は memmap（RAM に数えない）
     assert items["kv"].location == "gpu" and items["conversation_boundary"].location == "gpu"
     assert gpu_used / GiB == pytest.approx(8.999420, abs=0.002)
     assert plan.fits  # 段c の boundary 式で 12GB の 262K・B0 は容量内（実測）

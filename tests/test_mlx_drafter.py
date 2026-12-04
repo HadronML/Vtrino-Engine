@@ -128,7 +128,7 @@ def test_mlx_nvfp4_drafter_matches_same_fixture_qdq_reference(
     ref_weights = DrafterWeights.from_logical(ref_shape, oracle)
     weights = mlx_weights(shape, {name: _mx(value) for name, (_dtype, value) in packed.items()})
     for name, expected in oracle.items():
-        assert np.array_equal(np.array(weights[name]), expected.numpy()), name
+        assert np.array_equal(np.array(weights[name].astype(mx.float32)), expected.numpy()), name  # 線形は BF16 で常駐（E-H19）
 
     case = _case(meta, case_name)
     t = int(case["anchor_pos"])

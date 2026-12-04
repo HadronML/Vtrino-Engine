@@ -426,11 +426,10 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo,
     logical = s.p2t_budget_slots * expert
     resident = s.pool_resident_bytes if s.pool_resident_bytes is not None else logical
     add("os_reserve", "cpu", s.os_reserve_bytes)
-    if apple:
-        add("non_routed", "gpu", g.non_routed_bytes())
-    else:
-        add("embedding", "cpu", g.embedding_bytes)
-        add("non_routed", "gpu", g.non_routed_bytes() - g.embedding_bytes)
+    # embedding は行だけ引く host の表で、loader が file の memmap で開く（E-H19）。RAM には引いた行の page cache だけが載り、
+    # OS が回収できるので、容量は NVMe 側（file の payload）に数える。Metal の上限にも数えない。
+    add("embedding (memmap)", "nvme", g.embedding_bytes)
+    add("non_routed", "gpu", g.non_routed_bytes() - g.embedding_bytes)
     pool_place: Literal["gpu", "cpu"] = "gpu" if s.prompt_pool in ("streamed", "gpu") else "cpu"
     if s.p2t_gpu_slots > 0:
         # 2 段 cache（E-H8）: GPU 段の slot は GPU、残り（RAM 段）は既存の置き場（prompt_pool）。合計は論理 slot 数。
@@ -462,7 +461,15 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo,
     add("conversation_boundary", snap_place, boundary_gpu)
     add("conversation_boundary_host", "cpu", boundary_cpu)
     add("router (P1s prefill + D1 decode)", "cpu", s.router_reserve_bytes)
-    add("drafter", "gpu", s.drafter_reserve_bytes)
+    if apple:
+        # MLX の drafter は線形を BF16 で常駐し、codebook を host に持つ（E-H19。NVFP4 の file の大きさとは違う）
+        from vtrino_engine.dist.drafter_layout import production_drafter_mlx_bytes
+
+        metal_bytes, host_bytes = production_drafter_mlx_bytes()
+        add("drafter", "gpu", metal_bytes)
+        add("drafter_codebooks", "cpu", host_bytes)
+    else:
+        add("drafter", "gpu", s.drafter_reserve_bytes)
     # DFlash2（E-F4）: 検証 block の予備の物理 slot（(token_cap + 48) × B 個の expert）と、drafter の tap 窓（window × 5 層 × hidden × BF16）。
     # offもdecodeの検証B1を使う。予備は容量Cとは別のNVFP4物理slot。
     # 予備は動的 cache と同じ物理 slot の集合から取る（E-F2c の対応表）ので、置き場は prompt_pool と同じ（RAM に cache を置く

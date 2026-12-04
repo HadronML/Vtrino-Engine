@@ -262,6 +262,15 @@ def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray
     return out
 
 
+def _memmap_bf16(path: Path, tensor: DistTensor) -> Tensor:
+    """検証済みの BF16 tensor を file の memmap（読取り専用の写し書き）として torch の BF16 で返す（E-H19）。"""
+    if len(tensor.spec.shape) != 2:
+        raise BlockError("BLOCK memmap of a BF16 table needs a 2-D tensor")
+    rows, cols = tensor.spec.shape
+    raw = np.memmap(path, dtype=np.int16, mode="c", offset=tensor.file_offset, shape=(rows, cols))
+    return torch.from_numpy(raw).view(torch.bfloat16)
+
+
 def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tensor:
     """N-gram 表（E4M3 [rows,width]）を memmap の torch tensor として開く（引いた行だけが page-in される）。"""
     path = safe_path(root, "ngram/ngram.safetensors")
@@ -313,7 +322,8 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     checked: dict[str, Tensor] = {}
     table_name, rows, width, _parts = ngram_geometry(config)
     for name in sorted(f for f in files if f.startswith("non-routed/") and f.endswith(".safetensors")):
-        for tname, tensor in read_tensors(safe_path(root, name)).items():
+        path = safe_path(root, name)
+        for tname, tensor in read_tensors(path).items():
             if tname.endswith(".weight_scale"):
                 scales[tname.removesuffix("_scale")] = _torch(tensor)
                 continue
@@ -323,7 +333,9 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
                     raise BlockError(f"BLOCK undefined handling for distribution tensor: {tname}")
                 checked[tname] = _torch(tensor)
                 continue
-            value = _torch(tensor)
+            # E-H19: embedding（BF16、実寸 約 1.27GB）は行だけ引く表なので、全体を RAM へ読まず file の memmap で持つ
+            # （N-gram 表と同じ。引いた行だけが page-in され、page cache は OS が回収できる）。値は全体を読んだ場合と同じ。
+            value = _memmap_bf16(path, tensor) if target == "embed.weight" and tensor.spec.dtype == "BF16" else _torch(tensor)
             if target.endswith("conv1d.weight"):
                 if value.ndim != 3 or value.shape[1] != 1:
                     raise BlockError(f"BLOCK conv1d shape is not [C,1,K]: {tname}")

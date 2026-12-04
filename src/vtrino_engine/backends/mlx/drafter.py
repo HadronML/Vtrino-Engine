@@ -125,7 +125,9 @@ def mlx_weights(shape: MLXDrafterShape, tensors: Mapping[str, Any]) -> MLXWeight
             global_ = mx.array(np.asarray(tensors[base + ".weight_scale_2"], dtype=np.float32)).reshape(())
             value = nvfp4_decode(mx.array(np.asarray(tensors[base + ".weight"])),
                                  mx.array(np.asarray(tensors[base + ".weight_scale"])), global_)
-            out[name] = value.astype(mx.float32)
+            # E-H19: 復元値は BF16 へ丸めた値（quant.nvfp4_decode）なので BF16 のまま常駐する（FP32 の半分）。使う側は全て
+            # FP32 の左辺（`x.astype(F32) @ w.T`）で、MLX の型昇格で FP32 に広げてから掛ける（広げは厳密・積は従来と bit 一致）
+            out[name] = value
         else:
             out[name] = _as_f32(tensors[name])
         if tuple(out[name].shape) != logical[name]:
@@ -359,9 +361,15 @@ def _greedy_path(scores: np.ndarray) -> np.ndarray:
     return np.stack(path, axis=1)
 
 
-def mlx_draft_block(weights: MLXWeights, shape: MLXDrafterShape, *, context: mx.array, anchor_id: int, embed: mx.array,
-                    lm_head: mx.array, block: int, context_start: int = 0) -> MLXDraftResult:
-    """1 block の草案（reference の draft_block と同じ式）。embed・lm_head は BF16 のまま掛ける。"""
+def mlx_draft_block(weights: MLXWeights, shape: MLXDrafterShape, *, context: mx.array, anchor_id: int, embed: Any,
+                    lm_head: Any, block: int, context_start: int = 0,
+                    codebooks: tuple[np.ndarray, np.ndarray] | None = None) -> MLXDraftResult:
+    """1 block の草案（reference の draft_block と同じ式）。embed・lm_head は BF16 のまま掛ける。
+
+    E-H19: embed は BF16[V,H] の配列か「ID の列 → BF16 の行」の関数、lm_head は BF16[V,H] の配列か「BF16[N,H] → [N,V]」の関数
+    （target の重みを共有して丸ごとの複製を持たないため）。codebooks は selector の (predecessor, successor) の numpy
+    （None なら weights から読む）。
+    """
     if block not in BLOCK_CHOICES:
         raise BlockError("BLOCK drafter block must be 4 or 8")
     if type(context_start) is not int or context_start < 0:
@@ -369,19 +377,24 @@ def mlx_draft_block(weights: MLXWeights, shape: MLXDrafterShape, *, context: mx.
     if not 0 <= anchor_id < shape.vocab:
         raise BlockError("BLOCK drafter anchor id outside vocabulary")
     ids = mx.array(np.array((anchor_id,) + (shape.mask_id,) * (block - 1), dtype=np.int64))
-    block_embeds = mx.take(embed, ids, axis=0).astype(F32)
+    rows = embed(np.array(ids)) if callable(embed) else mx.take(embed, ids, axis=0)
+    block_embeds = rows.astype(F32)
     ctx = context.shape[0]
     positions = np.arange(context_start, context_start + ctx + block, dtype=np.int64)
     hidden = mlx_backbone_forward(shape, weights, block_embeds, context, positions)
     pred_hidden = hidden[1:]
     rank_hidden = pred_hidden.astype(F32) @ weights["candidate_selector.hidden_projection.weight"].T
-    logits = (pred_hidden.astype(lm_head.dtype) @ lm_head.T).astype(F32)
+    if callable(lm_head):
+        logits = lm_head(pred_hidden.astype(mx.bfloat16)).astype(F32)
+    else:
+        logits = (pred_hidden.astype(lm_head.dtype) @ lm_head.T).astype(F32)
     logits_np = np.array(logits)
     cand = topk_stable_desc(logits_np, shape.top_k)  # = argsort(-logits, stable)[:, :top_k]（E-H18 B、同じ結果を O(V) で）
     unary = np.take_along_axis(logits_np, cand, axis=1)
     scores = _selector_scores(anchor_id, cand, unary, np.array(rank_hidden),
-                              _host_copy(weights["candidate_selector.predecessor_codebook"]),
-                              _host_copy(weights["candidate_selector.successor_codebook"]))
+                              *(codebooks if codebooks is not None else
+                                (_host_copy(weights["candidate_selector.predecessor_codebook"]),
+                                 _host_copy(weights["candidate_selector.successor_codebook"]))))
     idx = _greedy_path(scores[None])[0]
     tokens = tuple(int(cand[j, idx[j]]) for j in range(block - 1))
     return MLXDraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(int(v) for v in idx),

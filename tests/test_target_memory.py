@@ -54,8 +54,10 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     assert g.expert_nvfp4_bytes == 2764812
     # embedding（BF16、1 token 1 行しか読まない）だけ CPU。lm_head（FP8、毎 token 全体を読む）は GPU（2026-11-11）。
     assert "embedding_head" not in items
-    assert items["embedding"].bytes == 2 * 248320 * 2560 and items["embedding"].location == "cpu"
-    assert items["non_routed"].bytes == g.non_routed_bytes() - items["embedding"].bytes
+    # E-H19: embedding は file の memmap（NVMe 側に数える。RAM には引いた行の page cache だけ）
+    emb = items["embedding (memmap)"]
+    assert emb.bytes == 2 * 248320 * 2560 and emb.location == "nvme"
+    assert items["non_routed"].bytes == g.non_routed_bytes() - emb.bytes
     assert items["prompt_pool"].bytes == 5500 * g.expert_nvfp4_bytes
     assert items["prompt_pool"].location == "cpu"
     assert items["expert_cache"].location == "gpu"
@@ -71,7 +73,7 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     # RAM の期待 = 旧 8GB の期待 25.6234 − KV の RAM 計上（既定の ram_pinned で CPU に入っていた分）は無い。
     # E-H15-4 判断 1 で KV は GPU。RAM は予備 144 slot（0.3708）＋ boundary の host 部（0.0023）＋ 他の CPU 項目。
     cpu = sum(i.bytes for i in plan.items if i.location == "cpu") / GiB
-    assert cpu == pytest.approx(23.629301, abs=.002)
+    assert cpu == pytest.approx(23.629301 - 2 * 248320 * 2560 / 2**30, abs=.002)  # E-H19: embedding（1.184GiB）は RAM に数えない
     assert items["verify_reserve"].bytes == 144 * g.expert_nvfp4_bytes
     # VRAM の期待（E-H15-4 判断 1: KV と boundary は GPU）= 実寸法の GPU 項目の和。
     # 内訳: 旧 8GB の非 KV 項目（drafter 0.32 を除く）＋ KV 2.3672 ＋ boundary 0.1077 ＋ NVFP4 drafter の実 bytes。
