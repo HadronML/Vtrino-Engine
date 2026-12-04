@@ -73,7 +73,8 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     # RAM の期待 = 旧 8GB の期待 25.6234 − KV の RAM 計上（既定の ram_pinned で CPU に入っていた分）は無い。
     # E-H15-4 判断 1 で KV は GPU。RAM は予備 144 slot（0.3708）＋ boundary の host 部（0.0023）＋ 他の CPU 項目。
     cpu = sum(i.bytes for i in plan.items if i.location == "cpu") / GiB
-    assert cpu == pytest.approx(23.629301 - 2 * 248320 * 2560 / 2**30, abs=.002)  # E-H19: embedding（1.184GiB）は RAM に数えない
+    # E-H19: embedding（1.184GiB）は RAM に数えない（memmap）。OS の分は設計の目安 2GiB（Linux、旧 6GiB）
+    assert cpu == pytest.approx(23.629301 - 2 * 248320 * 2560 / 2**30 - 4, abs=.002)
     assert items["verify_reserve"].bytes == 144 * g.expert_nvfp4_bytes
     # VRAM の期待（E-H15-4 判断 1: KV と boundary は GPU）= 実寸法の GPU 項目の和。
     # 内訳: 旧 8GB の非 KV 項目（drafter 0.32 を除く）＋ KV 2.3672 ＋ boundary 0.1077 ＋ NVFP4 drafter の実 bytes。
@@ -106,7 +107,8 @@ def test_apple_residency_does_not_shrink_logical_pool() -> None:
     assert plan.constraints[0].used == unified_sum
     assert items["kv"].location == "unified"
     # 新式（段c）の判定は実測の値で固定する（旧 5.11 GiB を含む旧期待 32.0159 は使わない）。
-    assert unified_sum / GiB == pytest.approx(27.0, abs=.5)
+    # E-H19: OS の分は設計の目安 4GiB（macOS、旧 6GiB）、embedding は memmap、MLX の drafter は実装どおり（この test は投機なし）
+    assert unified_sum / GiB == pytest.approx(24.7, abs=.5)
 
 
 @pytest.mark.parametrize("axis", ["host_ram_bytes", "gpu_total_bytes", "gpu_free_bytes"])

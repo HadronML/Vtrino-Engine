@@ -380,14 +380,15 @@ def _capacity_constraints(
     unified = hw.unified
     host_location = "unified" if unified else "cpu"
     host_used = sum(i.bytes for i in items if i.location == host_location)
+    os_reserve = sum(i.bytes for i in items if i.name == "os_reserve")  # effective_os_reserve の値（E-H19 5）
     result = [Constraint("unified RAM (total)" if unified else "cpu RAM (total)", host_used,
                          unified_capacity(hw) if unified else hw.host_ram_bytes)]
     if hw.host_available_bytes is not None:
-        result.append(Constraint("RAM available (excluding OS reserve)", max(0, host_used - settings.os_reserve_bytes),
+        result.append(Constraint("RAM available (excluding OS reserve)", max(0, host_used - os_reserve),
                                  hw.host_available_bytes))
     if unified:
         # 実行時free量が与えられた場合もOS予備枠と重ねて減算しない。
-        result.append(Constraint("unified available (excluding OS reserve)", max(0, host_used - settings.os_reserve_bytes),
+        result.append(Constraint("unified available (excluding OS reserve)", max(0, host_used - os_reserve),
                                  hw.gpu_free_bytes))
         metal_used = sum(i.bytes for i in items if i.declared == "gpu")
         if hw.metal_working_set_bytes is not None:
@@ -404,6 +405,22 @@ def _capacity_constraints(
     if nvme_used and hw.nvme_capacity_known:
         result.append(Constraint("nvme (free; minimum weight payload)", nvme_used, hw.nvme_free_bytes))
     return result
+
+
+# E-H19 5: OS の分の目安（実機の照会が無い設計の target 用。2026-12 時点の一般的な値の推定で、実測ではない。測定の日に確かめる）。
+OS_RESERVE_LINUX = 2 * GiB  # NVIDIA の構成（Linux のデスクトップ）
+OS_RESERVE_MACOS = 4 * GiB  # Apple（macOS）
+RUNTIME_RESERVE_MARGIN = 1 * GiB  # 実測の時に残す余裕
+
+
+def effective_os_reserve(settings: VtrinoSettings, hw: HardwareInfo) -> int:
+    """OS（と他のアプリ）の分。明示の設定 > 実機の「今使える RAM」から（installed − available ＋ 余裕）> OS ごとの目安。"""
+    if "os_reserve_bytes" in settings.model_fields_set:
+        return settings.os_reserve_bytes
+    if hw.host_available_bytes is not None:
+        installed = unified_capacity(hw) if hw.unified else hw.host_ram_bytes
+        return max(0, installed - hw.host_available_bytes) + RUNTIME_RESERVE_MARGIN
+    return OS_RESERVE_MACOS if hw.unified else OS_RESERVE_LINUX
 
 
 def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,
@@ -425,7 +442,8 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo,
     expert = g.expert_nvfp4_bytes
     logical = s.p2t_budget_slots * expert
     resident = s.pool_resident_bytes if s.pool_resident_bytes is not None else logical
-    add("os_reserve", "cpu", s.os_reserve_bytes)
+    os_reserve = effective_os_reserve(s, hw)
+    add("os_reserve", "cpu", os_reserve)
     # embedding は行だけ引く host の表で、loader が file の memmap で開く（E-H19）。RAM には引いた行の page cache だけが載り、
     # OS が回収できるので、容量は NVMe 側（file の payload）に数える。Metal の上限にも数えない。
     add("embedding (memmap)", "nvme", g.embedding_bytes)

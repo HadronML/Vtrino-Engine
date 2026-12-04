@@ -62,6 +62,49 @@ def is_unified(hw: HardwareInfo) -> bool:
     return hw.unified
 
 
+def linux_mem_available(meminfo: str) -> int:
+    """/proc/meminfo の MemAvailable（kB）を bytes で返す（E-H19 5。無ければ ValueError）。"""
+    for line in meminfo.splitlines():
+        if line.startswith("MemAvailable:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                return int(parts[1]) * 1024
+    raise ValueError("MemAvailable not found in /proc/meminfo")
+
+
+def macos_mem_available(vm_stat: str) -> int:
+    """vm_stat の free＋inactive＋speculative＋purgeable の page 数 × page の大きさ（E-H19 5。OS が回収できる分を含む目安）。"""
+    import re
+
+    head = re.search(r"page size of (\d+) bytes", vm_stat)
+    if head is None:
+        raise ValueError("vm_stat page size not found")
+    page = int(head.group(1))
+    total = 0
+    for key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
+        m = re.search(rf"^{key}:\s+(\d+)\.", vm_stat, re.MULTILINE)
+        if m is None:
+            raise ValueError(f"vm_stat field not found: {key}")
+        total += int(m.group(1))
+    return total * page
+
+
+def _host_available_bytes() -> int | None:
+    """今使える RAM（Linux は MemAvailable、macOS は vm_stat）。読めなければ None（設計の目安で判定する）。"""
+    import subprocess
+    import sys
+
+    try:
+        if sys.platform.startswith("linux"):
+            return linux_mem_available(Path("/proc/meminfo").read_text(encoding="utf-8"))
+        if sys.platform == "darwin":
+            done = subprocess.run(["vm_stat"], capture_output=True, text=True, check=False)
+            return macos_mem_available(done.stdout) if done.returncode == 0 else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def unified_capacity(hw: HardwareInfo) -> int:
     """ユニファイド時の共有容量。GPU と CPU が同じ物理メモリを指すため、二重に足さず小さい方（同一値）を使う。"""
     if not hw.unified:
@@ -143,8 +186,10 @@ def _detect_mlx(nvme_dir: str | None) -> HardwareInfo:
     if nvme_dir and not Path(nvme_dir).is_dir():
         raise BlockError(f"nvme_dir does not exist: {nvme_dir}")
     name = f"{info.get('device_name', 'Apple')} (recommended={recommended}, wired_limit_mb={wired_mb})"
+    available = _host_available_bytes()
     return HardwareInfo(gpu_total_bytes=memory, gpu_free_bytes=memory, host_ram_bytes=memory, nvme_free_bytes=int(nvme_free),
-                        unified=True, device_name=name, metal_working_set_bytes=metal, nvme_capacity_known=bool(nvme_dir))
+                        unified=True, device_name=name, metal_working_set_bytes=metal, nvme_capacity_known=bool(nvme_dir),
+                        host_available_bytes=None if available is None else min(available, memory))
 
 
 def detect_hardware(*, nvme_dir: str | None = None, backend: str = "cuda") -> HardwareInfo:
@@ -168,5 +213,7 @@ def detect_hardware(*, nvme_dir: str | None = None, backend: str = "cuda") -> Ha
     nvme_free = shutil.disk_usage(nvme_dir).free if nvme_dir else 0
     if nvme_dir and not Path(nvme_dir).is_dir():
         raise BlockError(f"nvme_dir does not exist: {nvme_dir}")
+    available = _host_available_bytes()
     return HardwareInfo(gpu_total_bytes=int(total), gpu_free_bytes=int(free), host_ram_bytes=int(host_ram),
-                        nvme_free_bytes=int(nvme_free), unified=unified, device_name=str(props.name))
+                        nvme_free_bytes=int(nvme_free), unified=unified, device_name=str(props.name),
+                        host_available_bytes=None if available is None else min(available, int(host_ram)))
