@@ -88,3 +88,24 @@ def test_tokenizer_config_with_another_template_is_blocked(tmp_path: Path) -> No
     (out / "vtrino-manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(BlockError, match="chat_template"):
         verify(out, manifest_sha256=file_pin(out / "vtrino-manifest.json")["sha256"])
+
+
+def test_card_images_under_assets_are_allowed_outside_the_manifest(tmp_path: Path) -> None:
+    """model card の画像（assets/ 直下の画像）は manifest の外として許す。下の階層・画像以外・symlink は BLOCK。"""
+    out, sha = _built(tmp_path)
+    (out / "assets").mkdir()
+    (out / "assets" / "card.png").write_bytes(b"\x89PNG")
+    verify(out, manifest_sha256=sha)
+    preflight(out, manifest_sha256=sha)
+    for bad in ("assets/notes.txt", "assets/deep/card.png"):
+        (out / bad).parent.mkdir(parents=True, exist_ok=True)
+        (out / bad).write_bytes(b"x")
+        with pytest.raises(BlockError):
+            verify(out, manifest_sha256=sha)
+        with pytest.raises(BlockError):
+            preflight(out, manifest_sha256=sha)
+        (out / bad).unlink()
+    (out / "assets" / "deep").rmdir()
+    (out / "assets" / "link.png").symlink_to(out / "NOTICE")
+    with pytest.raises(BlockError):
+        verify(out, manifest_sha256=sha)

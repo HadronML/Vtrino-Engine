@@ -72,7 +72,7 @@ def preflight(root: Path, *, manifest_sha256: str) -> VerifiedDistribution:
     for path in root.rglob("*"):
         name = path.relative_to(root).as_posix()
         # E-H19: model card・.gitattributes・huggingface_hub の metadata は manifest の外（通常の file・dir だけ）
-        if (is_unpinned_hub_file(name) and path.is_file() and not path.is_symlink()) or (path.is_dir() and is_unpinned_hub_dir(name)):
+        if (is_unpinned_hub_file(name) and path.is_file() and not path.is_symlink()) or (path.is_dir() and not path.is_symlink() and is_unpinned_hub_dir(name)):
             continue
         safe_path(root, name)
         if path.is_file():

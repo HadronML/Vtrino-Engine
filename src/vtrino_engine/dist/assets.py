@@ -26,11 +26,17 @@ RELEASE_FILES: dict[str, tuple[Path, str]] = {
 # engine はこれらを読まない。それ以外の未知の file は従来どおり BLOCK。
 UNPINNED_ROOT_FILES = frozenset({"README.md", ".gitattributes"})
 UNPINNED_PREFIXES = (".cache/huggingface/",)
+# model card の画像（2026-12-05）: `assets/` 直下の画像だけ。engine は読まない。下の階層・他の拡張子は BLOCK のまま。
+CARD_IMAGE_DIR = "assets"
+CARD_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
 
 
 def is_unpinned_hub_file(name: str) -> bool:
-    """配布の木で manifest の外に置いてよい file か（model card・.gitattributes・huggingface_hub の metadata）。"""
-    return name in UNPINNED_ROOT_FILES or name.startswith(UNPINNED_PREFIXES)
+    """配布の木で manifest の外に置いてよい file か（model card とその画像・.gitattributes・huggingface_hub の metadata）。"""
+    parts = name.split("/")
+    card_image = len(parts) == 2 and parts[0] == CARD_IMAGE_DIR and parts[1].lower().endswith(CARD_IMAGE_SUFFIXES) \
+        and not parts[1].startswith(".")
+    return name in UNPINNED_ROOT_FILES or name.startswith(UNPINNED_PREFIXES) or card_image
 
 
 def tokenizer_config_with_template(source: Path, *, template: Path) -> bytes:
@@ -67,7 +73,7 @@ def check_tokenizer_config_template(path: Path, *, template: Path) -> None:
 
 def is_unpinned_hub_dir(name: str) -> bool:
     """huggingface_hub の metadata の dir（`.cache`・`.cache/huggingface` とその下）か。"""
-    return name in (".cache", ".cache/huggingface") or name.startswith(UNPINNED_PREFIXES)
+    return name in (".cache", ".cache/huggingface", CARD_IMAGE_DIR) or name.startswith(UNPINNED_PREFIXES)
 
 
 def check_release_file(name: str, path: Path) -> None:

@@ -651,7 +651,7 @@ def _file_names(root: Path) -> set[str]:
     out = set()
     for path in root.rglob("*"):
         name = path.relative_to(root).as_posix()
-        if (is_unpinned_hub_file(name) and (path.is_file() and not path.is_symlink())) or (path.is_dir() and is_unpinned_hub_dir(name)):
+        if (is_unpinned_hub_file(name) and (path.is_file() and not path.is_symlink())) or (path.is_dir() and not path.is_symlink() and is_unpinned_hub_dir(name)):
             continue  # E-H19: Hub の model card・.gitattributes・huggingface_hub の metadata（manifest の外。通常の file だけ）
         safe_path(root, name)
         if path.is_file():
