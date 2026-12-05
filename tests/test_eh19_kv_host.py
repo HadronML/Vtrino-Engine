@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import pytest
+import torch
 
 from tests.test_qsa_resident import LAYER, assert_same, drive, geometries, qsa_snapshot, qsa_weights
 from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
@@ -59,3 +60,27 @@ def test_8gb_target_fits_262k_with_kv_in_host_ram(capsys: pytest.CaptureFixture[
         assert run(["--target", target, "--capacity-only", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["settings"]["kv_placement"] == kv, target
 
+
+
+def test_engine_end_to_end_kv_in_host_ram_gives_the_same_tokens_and_routed_outputs(tmp_path: object) -> None:
+    """Engine → TorchDeviceBackend（2 段 cache・常駐 QSA）→ 2 turn（2 turn 目は splice）で、KV を host に置いても token 列と
+    routed の出力（全層・全 forward）が device に置く場合と bit 一致する（serve の `kv_placement=ram_pinned` の経路）。"""
+    from pathlib import Path
+
+    from tests.test_reference_loader import _write_distribution
+    from tests.test_torch_device_two_tier_engine import BUDGET, _run
+    from vtrino_engine.engine import toy_geometry
+
+    root = Path(str(tmp_path))
+    _, sha = _write_distribution(root, toy_geometry(), budget=BUDGET)
+
+    def backend(kv_host: bool) -> TorchDeviceBackend:
+        return TorchDeviceBackend("cpu", device_slots=True, gpu_slots=BUDGET // 2, qsa_resident=True, kv_host=kv_host)
+
+    dev_tokens, dev_outs, _ = _run(root, sha, backend(False))
+    host_tokens, host_outs, eng = _run(root, sha, backend(True))
+    assert host_tokens == dev_tokens
+    assert len(host_outs) == len(dev_outs) > 0
+    for a, b in zip(host_outs, dev_outs, strict=True):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+    assert isinstance(eng.backend, TorchDeviceBackend) and eng.backend.kv_host
