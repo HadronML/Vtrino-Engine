@@ -97,3 +97,30 @@ def test_cuda_corrupted_selection_blocks_at_the_flush() -> None:
     b.qsa_attention(q, gate, sel, st, LAYER, (40,), cfg)
     with pytest.raises(BlockError, match="QSA selection invariant"):
         b.finite_flush()
+
+
+def _backend_kv_host(kv_host: bool) -> TorchDeviceBackend:
+    return TorchDeviceBackend(DEV, gdn_kernel="reference", hc_kernel="torch", cuda_graphs=False, fused_routed=False,
+                              qsa_resident=True, kv_host=kv_host)
+
+
+@needs_cuda
+@pytest.mark.parametrize("budget", [512, 16])
+def test_cuda_kv_in_pinned_host_ram_equals_kv_on_the_device(budget: int) -> None:
+    """E-H19 7: KV の code を pinned の host RAM に置いた経路（kv_placement=ram_pinned）が、device に置く経路と torch.equal。
+
+    prefill の chunk（budget を超える文脈まで）→ decode → 検証 block。host の buffer が pinned で、圧縮 key は device。
+    """
+    cfg = _cfg(budget)
+    w = qsa_weights(cfg, LAYER, seed=41, device=DEV)
+    dev, host = _backend_kv_host(False), _backend_kv_host(True)
+    chunks = (1100, 1100, 1, 1, 4, 8, 1, 3) if budget == 512 else (70, 1, 4, 8, 1, 3)
+    sd, sh = dev.new_state(cfg, "d"), host.new_state(cfg, "h")
+    got_dev = drive(dev, sd, chunks, cfg, w, seed=42)
+    got_host = drive(host, sh, chunks, cfg, w, seed=42)
+    for i, (a, b) in enumerate(zip(got_dev, got_host, strict=True)):
+        assert_same(a, b, f"chunk {i}")
+    assert_same(qsa_snapshot(dev, sd), qsa_snapshot(host, sh), "state")
+    assert host._qsa is not None
+    bufs = host._qsa.bufs[LAYER]
+    assert bufs.k.device.type == "cpu" and bufs.k.is_pinned() and bufs.groups.device.type == "cuda"
