@@ -61,13 +61,14 @@ def test_gpu_slots_must_be_non_negative_integers() -> None:
         VtrinoSettings(backend="cuda", p2t_gpu_slots=-1)
 
 
-def test_twelve_gb_plan_with_the_decided_split_fits_the_real_12gib_card() -> None:
-    """KV を GPU に置く構成（GPU 段 1,040 slot）は、boundary 1 個分（小状態、約 0.11 GiB）を計上しても VRAM 12GiB に収まる（段c・実測）。
-
-    旧式（会話 snapshot を KV と同じ GPU に 2 個ぶん計上）では超過していたが、段c で boundary 1 個分へ置換した。
-    実測（段c の probe）: GPU 合計 11.775 GiB、fits=True。
+def test_twelve_gb_plan_with_kv_in_host_ram_and_the_formula_split_fits_the_12gib_card() -> None:
+    """E-H18（実機の作業領域を計上、workspace 2.75GiB）: KV を GPU に置くと GPU 段の slot を置く余地が無い（旧 1,040 slot は超過）。
+    KV を RAM に置けば 750 slot の GPU 段でも VRAM 12GiB に収まる。boundary は 1 個分（小状態、約 0.11 GiB）。
     """
-    s = VtrinoSettings(backend="cuda", kv_placement="gpu", p2t_gpu_slots=1040)
+    old = compute_plan(VtrinoSettings(backend="cuda", kv_placement="gpu", p2t_gpu_slots=1040), target_geometry(),
+                       target_hardware("nvidia-24gb-12gb"))
+    assert old.fits is False  # E-H18 の前に収まるとしていた分割（実機の作業領域を数えていなかった）
+    s = VtrinoSettings(backend="cuda", kv_placement="ram_pinned", p2t_gpu_slots=750)
     plan = compute_plan(s, target_geometry(), target_hardware("nvidia-24gb-12gb"))
     gpu_total = sum(i.bytes for i in plan.items if i.location == "gpu")
     assert gpu_total < 12 * 2**30 * s.gpu_memory_utilization

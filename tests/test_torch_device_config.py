@@ -78,7 +78,7 @@ def test_32gb_12gb_default_budget_is_itemized_for_the_torch_device() -> None:
     # E-H19: embedding は memmap（RAM に数えない）、OS の分は設計の目安 2GiB（旧 6GiB）
     assert cpu_used / GiB == pytest.approx(23.629301 - 2 * 248320 * 2560 / GiB - 4, abs=0.002)
     assert items["kv"].location == "gpu" and items["conversation_boundary"].location == "gpu"
-    assert gpu_used / GiB == pytest.approx(8.999420, abs=0.002)
+    assert gpu_used / GiB == pytest.approx(8.999420 + 2.0, abs=0.002)  # E-H18: workspace 0.75 → 2.75 GiB
     assert plan.fits  # 段c の boundary 式で 12GB の 262K・B0 は容量内（実測）
     require_fits(plan)
 

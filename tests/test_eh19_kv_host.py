@@ -45,16 +45,17 @@ def test_settings_accept_ram_pinned_only_for_torch_and_reject_partial_budget() -
         load_settings(None, {"kv_placement": "ram_pinned", "kv_gpu_budget_bytes": 2**30})
 
 
-def test_8gb_target_fits_262k_with_kv_in_host_ram(capsys: pytest.CaptureFixture[str]) -> None:
-    """8GB は既定で KV を host へ自動で移して PASS。明示の gpu は変えず BLOCK。12GB と Apple は自動で変えない。"""
+def test_8gb_target_does_not_fit_262k_even_with_kv_in_host_ram(capsys: pytest.CaptureFixture[str]) -> None:
+    """E-H18（実機の作業領域 2.75GiB を計上）: 8GB は KV を host に置いても VRAM を超える（BLOCK、黙って縮めない）。
+    12GB と Apple は自動で KV の置き場を変えない（収まる）。"""
     import json
 
     from vtrino_engine.check import run
 
-    assert run(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json"]) == 0
+    assert run(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json", "--vtrino-kv-placement", "ram_pinned"]) != 0
     out = json.loads(capsys.readouterr().out)
-    assert out["settings"]["kv_placement"] == "ram_pinned" and any("auto" in w for w in out["warnings"])
-    assert run(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json", "--vtrino-kv-placement", "gpu"]) != 0
+    assert out["capacity_status"] == "BLOCK"
+    assert run(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json"]) != 0
     capsys.readouterr()
     for target, kv in (("nvidia-32gb-12gb", "gpu"), ("nvidia-24gb-12gb", "gpu"), ("apple-32gb", "unified")):
         assert run(["--target", target, "--capacity-only", "--json"]) == 0

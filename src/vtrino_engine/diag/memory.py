@@ -311,6 +311,68 @@ def engine_census(root: Any, *, min_bytes: int = _CENSUS_MIN_BYTES, priority: tu
 _ENGINE_ROOTS = ("residency", "weights", "params", "experts", "draft_source", "backend")
 
 
+def cuda_stats(*, reset_peak: bool = False) -> dict[str, Any]:
+    """CUDA の caching allocator の統計（E-H18: 実機の VRAM の不足の内訳を取るため。観測だけで値は不変）。
+
+    peak は前回の reset からの最大（reset_peak=True で読んだ後に 0 に戻す。memory の endpoint は request ごとに呼ばれるので
+    request ごとの peak になる）。CUDA が無ければ available=false と理由。
+    """
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None or not torch_mod.cuda.is_available() or not torch_mod.cuda.is_initialized():
+        return {"available": False, "reason": "CUDA is not initialized in this process"}
+    cuda = torch_mod.cuda
+    free, total = cuda.mem_get_info()
+    stats = cuda.memory_stats()
+    out = {"available": True, "allocated_bytes": int(cuda.memory_allocated()), "reserved_bytes": int(cuda.memory_reserved()),
+           "peak_allocated_bytes": int(cuda.max_memory_allocated()), "peak_reserved_bytes": int(cuda.max_memory_reserved()),
+           "device_free_bytes": int(free), "device_total_bytes": int(total),
+           "non_torch_bytes": int(total - free - cuda.memory_reserved()),
+           "num_alloc_retries": int(stats.get("num_alloc_retries", 0)), "num_ooms": int(stats.get("num_ooms", 0))}
+    if reset_peak:
+        cuda.reset_peak_memory_stats()
+    return out
+
+
+def cuda_census(root: Any, *, priority: tuple[str, ...] = ()) -> dict[str, Any]:
+    """root の属性ごとに object graph をたどり、CUDA tensor の storage を data pointer で重複除去して合計する（E-H18）。
+
+    `engine_census` と同じたどり方（同じ storage は最初に到達した root にだけ数える）。graph の pool・allocator の中間は
+    object graph に現れないので、allocated との差（`unreached_bytes`）として出す。
+    """
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None or not torch_mod.cuda.is_available() or not torch_mod.cuda.is_initialized():
+        return {"available": False, "reason": "CUDA is not initialized in this process"}
+    start = time.perf_counter()
+    seen_obj: set[int] = {id(root)}
+    seen_buf: set[int] = set()
+    by_root: dict[str, int] = {}
+    attrs = dict(getattr(root, "__dict__", {}))
+    order = [n for n in priority if n in attrs] + [n for n in attrs if n not in priority]
+    for name, value in ((n, attrs[n]) for n in order):
+        stack = [value]
+        while stack:
+            obj = stack.pop()
+            if isinstance(obj, _SKIP_TYPES) or id(obj) in seen_obj:
+                continue
+            seen_obj.add(id(obj))
+            if isinstance(obj, torch_mod.Tensor):
+                if obj.is_cuda:
+                    storage = obj.untyped_storage()
+                    ptr = int(storage.data_ptr())
+                    if ptr not in seen_buf:
+                        seen_buf.add(ptr)
+                        by_root[name] = by_root.get(name, 0) + int(storage.nbytes())
+                continue
+            try:
+                stack.extend(_children(obj))
+            except RuntimeError:
+                continue
+    total = int(sum(by_root.values()))
+    allocated = int(torch_mod.cuda.memory_allocated())
+    return {"available": True, "reached_bytes": total, "by_root": dict(sorted(by_root.items())),
+            "unreached_bytes": allocated - total, "seconds": round(time.perf_counter() - start, 3)}
+
+
 def memory_report(engine: Any, *, census: bool, census_min_bytes: int = _CENSUS_MIN_BYTES) -> dict[str, Any]:
     """全項目の report（schema `vtrino.memory.v1`）。census は重いので明示した時だけ。"""
     process = process_memory()
@@ -323,6 +385,9 @@ def memory_report(engine: Any, *, census: bool, census_min_bytes: int = _CENSUS_
         "residency": residency_stats(engine),
         "census": engine_census(engine, min_bytes=census_min_bytes, priority=_ENGINE_ROOTS) if census else None,
         "unexplained_anon_bytes": None,
+        # E-H18: GPU の内訳（census の時だけ object graph をたどる）。peak は前回の report から（読んだ後に戻す）
+        "cuda_census": cuda_census(engine, priority=_ENGINE_ROOTS) if census else None,
+        "cuda": cuda_stats(reset_peak=census),
     }
     if census and process.get("available"):
         anon = process["status"].get("RssAnon")

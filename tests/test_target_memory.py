@@ -79,7 +79,7 @@ def test_nvidia_dimensions_and_itemized_budgets() -> None:
     # VRAM の期待（E-H15-4 判断 1: KV と boundary は GPU）= 実寸法の GPU 項目の和。
     # 内訳: 旧 8GB の非 KV 項目（drafter 0.32 を除く）＋ KV 2.3672 ＋ boundary 0.1077 ＋ NVFP4 drafter の実 bytes。
     gpu = sum(i.bytes for i in plan.items if i.location == "gpu") / GiB
-    assert gpu == pytest.approx(8.999420, abs=.002)
+    assert gpu == pytest.approx(8.999420 + 2.0, abs=.002)  # E-H18: workspace 0.75 → 2.75 GiB
     assert items["kv"].location == "gpu" and items["conversation_boundary"].location == "gpu"
     assert all(i.alias_of is None for i in plan.items)
     # 旧式（snapshot 2 個ぶん KV）の RAM 超過 BLOCK は、段c の boundary 式で解消した（実測 fits=True、RAM 26.104 GiB / 29.802 GiB）。

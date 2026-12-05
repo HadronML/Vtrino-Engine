@@ -93,7 +93,10 @@ class VtrinoSettings(BaseModel):
     tensor_parallel: StrictInt = 1
     gpu_memory_utilization: float = Field(default=1.0, gt=0, le=1, strict=True)
     max_num_seqs: StrictInt = Field(default=1, ge=1)
-    workspace_reserve_gib: float = Field(default=0.75, ge=0, strict=True)
+    # E-H18 実機（RTX 3060、2026-12-05）: 0.75 では足りなかった。計上より実際の GPU 使用が、短い prompt で 1.19GiB 以上、
+    # 7.5K の prefill で 1.8GiB 以上多かった（KV を RAM・GPU slot 1,611 / 1,300 で CUDA OOM）。測った下限 1.8 に 0.2 を足した仮値。
+    # 内訳は次の実機で `GET /v1/vtrino/memory` の cuda・cuda_census で取り、項目ごとの計上に置き換える（MLX は別の既定）。
+    workspace_reserve_gib: float = Field(default=2.75, ge=0, strict=True)
     turn_store_max_records: StrictInt = Field(default=64, ge=1)
     host_reserve_gib: float = Field(default=0.0, ge=0, strict=True)
     os_reserve_bytes: StrictInt = Field(default=6 * 2**30, ge=0)
