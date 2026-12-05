@@ -71,10 +71,14 @@ def _check_small(data: dict[str, object], g: Geometry, device: torch.device = CP
             raise BlockError("BLOCK conversation ngram history schema")
 
 
-def layout(st: RefState, position: int, device: torch.device = CPU_DEVICE) -> tuple[
+def layout(st: RefState, position: int, device: torch.device = CPU_DEVICE, kv_device: torch.device | None = None) -> tuple[
     dict[str, object], dict[int, tuple[Tensor, tuple[int, ...]]], dict[int, float]
 ]:
-    """forward完了位置で全層のschemaを照合し、小状態への一時参照だけを返す。"""
+    """forward完了位置で全層のschemaを照合し、小状態への一時参照だけを返す。
+
+    kv_device（E-H19 7）: KV の code（`kv.{l}.k/v/vs/vg`）の置き場。None は device と同じ。kv_placement=ram_pinned では host。
+    """
+    kv_dev = device if kv_device is None else kv_device
     if st.frozen or type(position) is not int or not 0 <= position <= st.cfg.max_tokens:
         raise BlockError("BLOCK conversation live position/frozen state")
     if position == 0:
@@ -95,7 +99,7 @@ def layout(st: RefState, position: int, device: torch.device = CPU_DEVICE) -> tu
                   "vs": (position, g.kv_heads, g.head_dim // 16), "vg": (position, g.kv_heads, 1)}
         for suffix, shape in shapes.items():
             key = prefix + "." + suffix
-            _tensor(st.data.get(key), shape, torch.float32 if suffix == "vg" else torch.uint8, key, device)
+            _tensor(st.data.get(key), shape, torch.float32 if suffix == "vg" else torch.uint8, key, kv_dev)
             expected.add(key)
         scale = st.data.get(prefix + ".scale")
         if type(scale) is not float or not math.isfinite(scale) or scale <= 0 or float(np.float32(scale)) != scale:
@@ -119,9 +123,10 @@ def layout(st: RefState, position: int, device: torch.device = CPU_DEVICE) -> tu
     return small, tails, scales
 
 
-def capture(st: RefState, position: int, device: torch.device = CPU_DEVICE) -> ConversationBoundary:
+def capture(st: RefState, position: int, device: torch.device = CPU_DEVICE,
+            kv_device: torch.device | None = None) -> ConversationBoundary:
     """長さ比例のtensorを複製/保持せず、boundaryを1個だけ登録する。"""
-    small, tails, scales = layout(st, position, device)
+    small, tails, scales = layout(st, position, device, kv_device)
     copied: dict[str, object] = {k: v.detach().clone() if isinstance(v, Tensor) else list(cast(list[int], v)) for k, v in small.items()}
     mark = ConversationBoundary(st.owner, st.cfg, st.identity, st.conversation_epoch, position, copied,
                                 {layer: (tail.detach().clone(), pos) for layer, (tail, pos) in tails.items()}, scales)
@@ -129,13 +134,14 @@ def capture(st: RefState, position: int, device: torch.device = CPU_DEVICE) -> C
     return mark
 
 
-def validate(st: RefState, mark: object, live_position: int, device: torch.device = CPU_DEVICE) -> ConversationBoundary:
+def validate(st: RefState, mark: object, live_position: int, device: torch.device = CPU_DEVICE,
+             kv_device: torch.device | None = None) -> ConversationBoundary:
     """全検査を済ませるまでstateもLRUも変更しない。"""
     if (not isinstance(mark, ConversationBoundary) or st.conversation_marks.get("boundary") is not mark
             or mark.kind != "conversation" or mark.version != 1 or mark.owner is not st.owner
             or mark.cfg != st.cfg or mark.identity != st.identity or mark.epoch != st.conversation_epoch):
         raise BlockError("BLOCK conversation boundary retired or binding/schema mismatch")
-    _, _, scales = layout(st, live_position, device)
+    _, _, scales = layout(st, live_position, device, kv_device)
     if type(mark.position) is not int or not 0 <= mark.position <= live_position:
         raise BlockError("BLOCK conversation boundary has a future length")
     if mark.position:
@@ -152,9 +158,10 @@ def validate(st: RefState, mark: object, live_position: int, device: torch.devic
     return mark
 
 
-def restore(st: RefState, mark: ConversationBoundary, live_position: int, device: torch.device = CPU_DEVICE) -> None:
+def restore(st: RefState, mark: ConversationBoundary, live_position: int, device: torch.device = CPU_DEVICE,
+            kv_device: torch.device | None = None) -> None:
     """live prefixをsliceし、小状態のみ独立に戻す（保存側のtensorはliveへ貸さない）。"""
-    validate(st, mark, live_position, device)
+    validate(st, mark, live_position, device, kv_device)
     data: dict[str, object] = {}
     if mark.position:
         for key, value in mark.small.items():

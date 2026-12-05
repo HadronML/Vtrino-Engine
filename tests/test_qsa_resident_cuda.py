@@ -124,3 +124,33 @@ def test_cuda_kv_in_pinned_host_ram_equals_kv_on_the_device(budget: int) -> None
     assert host._qsa is not None
     bufs = host._qsa.bufs[LAYER]
     assert bufs.k.device.type == "cpu" and bufs.k.is_pinned() and bufs.groups.device.type == "cuda"
+
+
+@needs_cuda
+def test_cuda_engine_kv_in_pinned_host_ram_runs_the_conversation_path(tmp_path: object) -> None:
+    """E-H19 7（E-H18 実機で見つけた退行の回帰）: Engine → CUDA の TorchDeviceBackend（常駐 QSA）→ 2 turn
+    （2 turn 目は splice、会話の boundary の capture・validate・restore を通る）で、KV を pinned の host RAM に置いても
+    token 列と routed の出力が device に置く場合と一致する。実機では boundary の検査が kv.* を device に要求して BLOCK した。"""
+    from pathlib import Path
+
+    from tests.test_reference_loader import _write_distribution
+    from tests.test_torch_device_two_tier_engine import BUDGET, _run
+    from vtrino_engine.engine import toy_geometry
+
+    root = Path(str(tmp_path))
+    _, sha = _write_distribution(root, toy_geometry(), budget=BUDGET)
+
+    def backend(kv_host: bool) -> TorchDeviceBackend:
+        # toy の寸法は融合 kernel・FLA の制約（64 の倍数）に合わないので、他の CUDA の検査と同じく参照の kernel を使う
+        # 2 段 cache の GPU 段は融合 kernel を使うので、ここは routed を CPU の参照で通す（見たいのは QSA の KV と会話の経路）
+        return TorchDeviceBackend(DEV, qsa_resident=True, kv_host=kv_host,
+                                  gdn_kernel="reference", hc_kernel="torch", fused_routed=False)
+
+    dev_tokens, dev_outs, _ = _run(root, sha, backend(False))
+    host_tokens, host_outs, eng = _run(root, sha, backend(True))
+    assert host_tokens == dev_tokens
+    assert len(host_outs) == len(dev_outs) > 0
+    for a, b in zip(host_outs, dev_outs, strict=True):
+        assert torch.equal(a.cpu().view(torch.int16), b.cpu().view(torch.int16))
+    be = eng.backend
+    assert isinstance(be, TorchDeviceBackend) and be.kv_host and be._qsa is not None and be._qsa.kv_device.type == "cpu"

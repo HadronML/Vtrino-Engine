@@ -64,7 +64,7 @@ def bind_pending(st: RefState, layer: int, bufs: QSABuffers) -> None:
 
 def capture(st: RefState, position: int, qsa: ResidentQSA) -> ResidentConversationBoundary:
     """schemaを確認してから旧印を消費し、smallと通知だけを保存する。"""
-    base = ref.capture(logical_state(st, qsa), position, qsa.device)
+    base = ref.capture(logical_state(st, qsa), position, qsa.device, qsa.kv_device)
     qsa.discard(st, release=False)
     guards = {layer: QSAConversationGuard(position) for layer in base.scales}
     mark = ResidentConversationBoundary(base.owner, base.cfg, base.identity, base.epoch, base.position,
@@ -95,7 +95,7 @@ def validate(st: RefState, mark: object, position: int, qsa: ResidentQSA) -> Res
                 raise BlockError("BLOCK conversation resident owner/epoch/representation changed")
         elif value is not None:
             raise BlockError("BLOCK conversation pending guard was not bound at adoption")
-    ref.validate(logical_state(st, qsa), mark, position, qsa.device)
+    ref.validate(logical_state(st, qsa), mark, position, qsa.device, qsa.kv_device)
     return mark
 
 
@@ -103,7 +103,7 @@ def restore(st: RefState, mark: ResidentConversationBoundary, position: int, qsa
     """共通small復元を再利用し、residentの長さと独立保存tailだけを戻す。"""
     validate(st, mark, position, qsa)
     logical = logical_state(st, qsa)
-    ref.restore(logical, mark, position, qsa.device)
+    ref.restore(logical, mark, position, qsa.device, qsa.kv_device)
     if mark.position == 0:
         qsa.discard(st, release=True)
     else:
@@ -127,7 +127,7 @@ def restore(st: RefState, mark: ResidentConversationBoundary, position: int, qsa
 
 def revision(st: RefState, position: int, qsa: ResidentQSA) -> tuple[object, ...]:
     """terminalはliveのowner/epoch/seq/長さだけを照合し、保存tensorを作らない。"""
-    ref.layout(logical_state(st, qsa), position, qsa.device)
+    ref.layout(logical_state(st, qsa), position, qsa.device, qsa.kv_device)
     versions = tuple((layer, id(value.bufs), value.epoch, value.bufs.seq, value.kv_len, value.idx_len)
                      for layer in range(st.cfg.layers) if isinstance(value := st.data.get(f"qsa.{layer}"), QSAView))
     return st.conversation_epoch, st.conversation_writes, st.owner, st.cfg, st.identity, versions

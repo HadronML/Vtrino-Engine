@@ -256,6 +256,8 @@ class ResidentQSA:
         self.b = backend
         self.device: torch.device = backend.device
         self.kv_host = kv_host
+        # KV の code の置き場（会話の boundary の検査が使う）。圧縮 key・ring・小状態は device のまま
+        self.kv_device: torch.device = torch.device("cpu") if kv_host else self.device
         self.capacity_step = capacity_step
         self.batched_prefill = batched_prefill
         self.bufs: dict[int, QSABuffers] = {}
