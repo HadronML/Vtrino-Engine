@@ -33,6 +33,38 @@ def is_unpinned_hub_file(name: str) -> bool:
     return name in UNPINNED_ROOT_FILES or name.startswith(UNPINNED_PREFIXES)
 
 
+def tokenizer_config_with_template(source: Path, *, template: Path) -> bytes:
+    """材料の tokenizer_config.json の `chat_template` を配布の template（`template`、配布の chat_template.jinja の元）に
+    差し替えた byte を返す（production では chat_template.jinja が engine 同梱と byte 一致することを別に検査している）。
+
+    E-H19（2026-12-05）: 配布の `chat_template.jinja`（既定 system prompt 入り）と tokenizer_config.json の中の template が
+    食い違わないようにする（tokenizer を直接使う道具でも同じ template になる）。他の項目は順序ごとそのまま、書式は元と同じ
+    indent 4・末尾改行。材料が JSON の object でなければ BLOCK。
+    """
+    import json
+
+    try:
+        doc = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BlockError("BLOCK tokenizer_config.json is not valid JSON") from exc
+    if not isinstance(doc, dict):
+        raise BlockError("BLOCK tokenizer_config.json must be a JSON object")
+    doc["chat_template"] = template.read_text(encoding="utf-8")
+    return (json.dumps(doc, indent=4, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def check_tokenizer_config_template(path: Path, *, template: Path) -> None:
+    """配布の tokenizer_config.json の `chat_template` が配布の chat_template.jinja（`template`）と一致することを検査する。"""
+    import json
+
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BlockError("BLOCK distribution tokenizer_config.json is not valid JSON") from exc
+    if not isinstance(doc, dict) or doc.get("chat_template") != template.read_text(encoding="utf-8"):
+        raise BlockError("BLOCK distribution tokenizer_config.json chat_template does not match the distribution chat template")
+
+
 def is_unpinned_hub_dir(name: str) -> bool:
     """huggingface_hub の metadata の dir（`.cache`・`.cache/huggingface` とその下）か。"""
     return name in (".cache", ".cache/huggingface") or name.startswith(UNPINNED_PREFIXES)

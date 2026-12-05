@@ -521,6 +521,13 @@ def _produce_asset(path: Path, *, source: Path, buffer_bytes: int) -> None:
     _copy(source, path, buffer_bytes=buffer_bytes)
 
 
+def _produce_tokenizer_config(path: Path, *, source: Path, template: Path) -> None:
+    """tokenizer_config.json の chat_template を配布の template に差し替えて書く callback（E-H19）。"""
+    from vtrino_engine.dist.assets import tokenizer_config_with_template
+
+    path.write_bytes(tokenizer_config_with_template(source, template=template))
+
+
 def _vtrino_config(plan: BuildPlan) -> dict[str, Any]:
     """vLLM configから独立した配布metadataを返す。実行設定とは混同しない。"""
     from dataclasses import asdict
@@ -593,6 +600,10 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
     writer.emit("kv/k-scales.safetensors", lambda p: write_tensors(p, kv_values, chunk_bytes=buffer_bytes))
     for name in sorted(EMITTED_ASSETS):
         source = _path(plan, "assets", name)
+        if name == "tokenizer_config.json":  # E-H19: 中の chat_template を配布の template に揃える
+            writer.emit(name, partial(_produce_tokenizer_config, source=source,
+                                      template=_path(plan, "assets", "chat_template.jinja")))
+            continue
         writer.emit(name, partial(_produce_asset, source=source, buffer_bytes=buffer_bytes))
     from vtrino_engine.dist.assets import RELEASE_FILES, check_release_file
 
@@ -677,6 +688,9 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         raise BlockError("distribution tree has missing or extra files")
     for name in RELEASE_FILES:
         check_release_file(name, safe_path(root, name))
+    from vtrino_engine.dist.assets import check_tokenizer_config_template
+
+    check_tokenizer_config_template(safe_path(root, "tokenizer_config.json"), template=safe_path(root, "chat_template.jinja"))
     for name, pin in files.items():
         if file_pin(safe_path(root, name)) != Pin.model_validate(pin).model_dump():
             raise BlockError(f"distribution file SHA/size mismatch: {name}")

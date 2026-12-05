@@ -65,3 +65,26 @@ def test_changed_notice_is_blocked_even_with_a_rehashed_manifest(tmp_path: Path)
     (out / "vtrino-manifest.json").write_text(json.dumps(manifest))
     with pytest.raises(BlockError, match="NOTICE"):
         verify(out, manifest_sha256=file_pin(out / "vtrino-manifest.json")["sha256"])
+
+
+def test_tokenizer_config_carries_the_distribution_chat_template(tmp_path: Path) -> None:
+    """E-H19: 配布の tokenizer_config.json の chat_template は配布の chat_template.jinja と同じ（他の項目は変えない）。"""
+    plan, digest = materials(tmp_path / "inputs")
+    out = tmp_path / "dist"
+    build(plan, expected_sha256=digest, output=out)
+    doc = json.loads((out / "tokenizer_config.json").read_text())
+    assert doc["chat_template"] == (out / "chat_template.jinja").read_text()
+    source = json.loads((tmp_path / "inputs" / "assets" / "tokenizer_config.json").read_text())
+    assert {k: v for k, v in doc.items() if k != "chat_template"} == {k: v for k, v in source.items() if k != "chat_template"}
+
+
+def test_tokenizer_config_with_another_template_is_blocked(tmp_path: Path) -> None:
+    out, _sha = _built(tmp_path)
+    doc = json.loads((out / "tokenizer_config.json").read_text())
+    doc["chat_template"] = "{{ messages }}"
+    (out / "tokenizer_config.json").write_text(json.dumps(doc, indent=4) + "\n")
+    manifest = json.loads((out / "vtrino-manifest.json").read_text())
+    manifest["files"]["tokenizer_config.json"] = file_pin(out / "tokenizer_config.json")
+    (out / "vtrino-manifest.json").write_text(json.dumps(manifest))
+    with pytest.raises(BlockError, match="chat_template"):
+        verify(out, manifest_sha256=file_pin(out / "vtrino-manifest.json")["sha256"])
