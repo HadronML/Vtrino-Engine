@@ -37,6 +37,7 @@ uv run vtrino serve --root PATH --manifest-sha256 SHA --backend reference|torch|
 
 - `--root` の配布は外部 pin（`--manifest-sha256`）→ schema/files の全 SHA → asset → payload の順に検査する。pin が違えば起動しない。
 - `--backend` は明示が必須（黙って既定を選ばない）。`--device` は `torch` のときだけ指定する。`--gpu-slots` は `torch` のときだけ指定する。指定しない場合の既定は配置の式 `floor((VRAM − margin − 固定 GPU) / expert)` で決まる（12GB 構成の実機では 729）。明示値は式より優先する。
+- P2PR（Prompt-to-Pool Routing）: prompt から層ごとの expert の pool を選ぶ仕組み。旧称 P2T で、コード・CLI・設定のキーでは今も `p2t` と書く。
 - `--config settings.json|yaml` と明示 CLI（`--p2t-threshold`、`--p2t-token-cap`、`--p2t-layer-cap`、`--p2t-prefill-cap`、`--p2t-selection`、`--p2t-budget-slots`、長さ・chunk）を共通の実効 plan へ解決する。明示 CLI > config > 配布の既定。配布の policy/budget と矛盾する指定は BLOCK。
 - `--speculative auto|off|1|4|8`。未指定なら配布 drafter の既定 block。`off` と `1` は投機なし（検証 B1）。config の `speculative_block` は CLI で未指定のときだけ使う。
 - 旧 policy の配布は `--allow-legacy-policy` の明示互換経路だけで読み、新既定へ黙って変換しない。
@@ -46,7 +47,7 @@ uv run vtrino serve --root PATH --manifest-sha256 SHA --backend reference|torch|
 
 | 項目 | 値 | 注記 |
 |---|---|---|
-| P2T policy | 閾値 .01 / token 上限 96 / 層上限 2 / prefill 上限 8 / refill | 2026-11-28 のユーザー決定（最終重み）。旧 `.005/16/2` は legacy |
+| P2PR policy | 閾値 .015 / token 上限 96 / 層上限 2 / prefill 上限 8 / refill | 閾値は 2026-12-02 のユーザー決定（.01 から変更）。旧 `.005/16/2` は legacy |
 | 論理 LRU | 5,500 slot | 配布の budget。旧 6,300 は履歴 |
 | 投機 block | 既定 4（暫定） | 最終は事前登録の判定で決める予定。配布の `supported_blocks` は [4, 8]、実行時は 4 だけ |
 | 予備 slot | `(token_cap + 48) × max(1, B)` | B8 は 1,152、B4 は 576、投機 off は 144 |
