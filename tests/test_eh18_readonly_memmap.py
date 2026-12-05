@@ -14,8 +14,10 @@ from vtrino_engine.backends.reference import loader
 
 
 def test_table_memmaps_are_read_only_not_copy_on_write() -> None:
+    import re
+
     src = inspect.getsource(loader)
-    assert 'mode="c"' not in src
+    assert not re.search(r'np\.memmap\([^)]*mode="c"', src)  # 説明文の中の mode="c" は除く
     assert inspect.getsource(loader._ngram_table).count('mode="r"') == 1
     assert inspect.getsource(loader._memmap_bf16).count('mode="r"') == 1
 
