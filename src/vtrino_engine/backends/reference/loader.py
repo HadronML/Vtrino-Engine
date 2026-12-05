@@ -262,13 +262,27 @@ def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray
     return out
 
 
+def _readonly_tensor(array: np.ndarray) -> Tensor:
+    """読取り専用の memmap（MAP_SHARED・PROT_READ）を torch の tensor として包む（値は書き換えない）。
+
+    E-H18 実機（RTX 3060・RAM 31GiB、2026-12-05）: 写し書き（mode="c"、MAP_PRIVATE の書込み可）は、Linux の既定
+    （vm.overcommit_memory=0）で写像全体が commit に数えられ、48GB の N-gram 表が RAM 31GiB の host で ENOMEM になった。
+    読取り専用の写像は commit に数えられない。torch は書込み不可の配列に警告を出すので、その警告だけを抑える。
+    """
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="The given NumPy array is not writable")
+        return torch.from_numpy(array)
+
+
 def _memmap_bf16(path: Path, tensor: DistTensor) -> Tensor:
-    """検証済みの BF16 tensor を file の memmap（読取り専用の写し書き）として torch の BF16 で返す（E-H19）。"""
+    """検証済みの BF16 tensor を file の読取り専用の memmap として torch の BF16 で返す（E-H19）。"""
     if len(tensor.spec.shape) != 2:
         raise BlockError("BLOCK memmap of a BF16 table needs a 2-D tensor")
     rows, cols = tensor.spec.shape
-    raw = np.memmap(path, dtype=np.int16, mode="c", offset=tensor.file_offset, shape=(rows, cols))
-    return torch.from_numpy(raw).view(torch.bfloat16)
+    raw = np.memmap(path, dtype=np.int16, mode="r", offset=tensor.file_offset, shape=(rows, cols))
+    return _readonly_tensor(raw).view(torch.bfloat16)
 
 
 def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tensor:
@@ -278,8 +292,8 @@ def _ngram_table(root: Path, name: str, spec_rows: int, spec_width: int) -> Tens
     tensor = tensors[name]
     if tensor.spec.dtype != "F8_E4M3" or tensor.spec.shape != (spec_rows, spec_width):
         raise BlockError("BLOCK N-gram table dtype/shape does not match config")
-    table = np.memmap(path, dtype=np.uint8, mode="c", offset=tensor.file_offset, shape=(spec_rows, spec_width))
-    return torch.from_numpy(table)
+    table = np.memmap(path, dtype=np.uint8, mode="r", offset=tensor.file_offset, shape=(spec_rows, spec_width))
+    return _readonly_tensor(table)
 
 
 def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: int = 2**30,
