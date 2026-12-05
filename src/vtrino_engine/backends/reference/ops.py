@@ -559,15 +559,17 @@ class ReferenceBackend:
         top = torch.argsort(-a, dim=-1, stable=True)[:, :10]
         return torch.zeros_like(a).scatter(1, top, torch.softmax(a.gather(1, top), dim=-1))
 
-    def observe_stack_host(self, masses: list[Tensor]) -> list[tuple[tuple[float, ...], ...]]:
-        """層ごとの observe_mass を 1 回の取り出しで host の tuple にする（各層は observe の tuple と同じ形）。
+    def observe_stack_host(self, masses: list[Tensor]) -> list[np.ndarray]:
+        """層ごとの observe_mass を 1 回の取り出しで host の numpy 配列 [N, E] にする（値は observe の tuple 版と同じ）。
 
-        stack して 1 回の `tolist` で取り出す（層ごとの同期を作らない）。値は observe の tuple 版と同じ。
+        stack して 1 回で host へ移す（層ごとの同期を作らない）。E-H18 実機: Python の tuple にすると prefill の 1 chunk
+        （48 層 × 1,680 行 × 512）で約 4,100 万個の float を作り 2.7 秒かかった。pool は FP64 で行を足すだけなので、numpy の
+        配列のまま渡す（FP32 の値を FP64 にする変換と行の和は tuple 版と同じで、和は bit 一致）。
         """
         if not masses:
             return []
-        stacked = torch.stack(masses)  # [L, N, E]（device 上）
-        return [tuple(tuple(float(v) for v in row) for row in layer) for layer in stacked.tolist()]
+        stacked = torch.stack(masses).detach().to("cpu")  # [L, N, E]
+        return list(stacked.numpy())
 
     def route(self, logits: TensorHandle, allowed: tuple[int, ...]) -> Route:
         """許可集合の中から上位 10（同点は ID 昇順）を選び、その 10 個だけで softmax する。"""

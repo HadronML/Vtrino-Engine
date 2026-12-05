@@ -179,6 +179,31 @@ def expert_tiles(experts: list[int], *, tile: int) -> list[list[int]]:
 HOST_RESIDENT_SUFFIXES: tuple[str, ...] = ("embed.weight", ".ple.table")
 
 
+_GATHER_PARALLEL_MIN_ROWS = 4096  # これ以上の行を引く時だけ thread で分ける（decode の少ない行は従来どおり 1 回）
+_GATHER_THREADS = 16
+
+
+def _gather_rows(table: Tensor, ids: Tensor) -> Tensor:
+    """host の表（N-gram の memmap 等）から行を引く。多い時は thread で区間に分けて引く（値と順序は `table[ids]` と同じ）。
+
+    E-H18 実機: prefill の 1 chunk で N-gram の表（48GB、SSD の memmap）の行を引くのに 465ms。行ごとの page fault が
+    1 本ずつ SSD を読むため。区間に分けて並行に引くと、SSD の並行読み（4 本以上で約 1.8GB/s）が使える。
+    """
+    n = int(ids.numel())
+    if ids.ndim != 1 or n < _GATHER_PARALLEL_MIN_ROWS:
+        return table[ids]
+    out = torch.empty((n, *table.shape[1:]), dtype=table.dtype)
+    step = -(-n // _GATHER_THREADS)
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(start: int) -> None:
+        torch.index_select(table, 0, ids[start:start + step], out=out[start:start + step])
+
+    with ThreadPoolExecutor(_GATHER_THREADS) as ex:
+        list(ex.map(one, range(0, n, step)))
+    return out
+
+
 class TorchDeviceBackend(ReferenceBackend):
     """指定 device 上で `ReferenceBackend` の全操作を実行する。routed MoE は hybrid（経路を記録する）。"""
 
@@ -810,7 +835,8 @@ class TorchDeviceBackend(ReferenceBackend):
         """
         if isinstance(table, Tensor) and table.device.type == "cpu":
             if self._host_checked.get(id(table)) is table:
-                rows = check_tensor(check_handle(table, name, torch.device("cpu"))[ids.to("cpu")], name, torch.device("cpu"))
+                host_ids = ids.to("cpu")
+                rows = check_tensor(_gather_rows(check_handle(table, name, torch.device("cpu")), host_ids), name, torch.device("cpu"))
             elif self.device.type != "cpu":
                 rows = check_tensor(table, name, torch.device("cpu"))[ids.to("cpu")]
             else:

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 
@@ -122,8 +122,8 @@ class TwoPhasePool:
             raise ValueError("layer number out of range")
         return self.current[layer]
 
-    def observe(self, layer: int, mass_rows: tuple[tuple[float, ...], ...]) -> None:
-        """mask 前の token 行 mass を現在 phase の層へ加算する。"""
+    def observe(self, layer: int, mass_rows: Any) -> None:
+        """mask 前の token 行 mass を現在 phase の層へ加算する（行の tuple か numpy の 2 次元配列。どちらも FP64 で行を足す）。"""
         arr = np.asarray(mass_rows, np.float64)
         if arr.ndim != 2 or arr.shape[1] != self.experts or not np.isfinite(arr).all():
             raise ValueError("invalid observed mass shape or finiteness")
