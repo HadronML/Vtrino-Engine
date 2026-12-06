@@ -369,8 +369,8 @@ class TorchDeviceBackend(ReferenceBackend):
         if ram_handshake and (spec.kind != "cuda" or gpu_slots is None):
             raise BlockError("BLOCK ram_handshake needs CUDA and the two-tier cache (gpu_slots)")
         self.ram_handshake = ram_handshake
-        # E-H21 段 2（調査用・既定 off）: 読込みも worker に任せる。2026-12-07 の 3060 で同じ入力の 2 回の生成が 34 token 目で分かれた
-        # （非決定的。段 1 だけなら一致）。原因の特定まで調査にだけ使う
+        # E-H21 段 2（実験・既定 off）: 読込みも worker に任せ、routing の層ごとの読出しをなくす。非決定性の原因（host_rows の pinned の
+        # 使い回し）は 400a671 で直し、3060（h21）で新しい process の 2 回が一致・段 1 と同じ token 列（値は不変）を確かめた
         if ram_handshake_loads and not ram_handshake:
             raise BlockError("BLOCK ram_handshake_loads needs ram_handshake")
         self.ram_handshake_loads = ram_handshake_loads

@@ -91,8 +91,8 @@ def _serve(arguments: list[str]) -> int:
                         help="experimental (E-H21, default off): the drafter uses the target lm_head linear instead of its own BF16 "
                              "copy (frees about 1.27GB of VRAM). Drafts may change; greedy outputs are decided by the target")
     parser.add_argument("--ram-handshake-loads", action="store_true",
-                        help="investigation only (E-H21 stage 2, needs --ram-handshake): the worker also reads missing experts so the "
-                             "routing has no per-layer host sync. NOT deterministic yet; values may change by rounding")
+                        help="experimental (E-H21 stage 2, default off, needs --ram-handshake): the worker also reads missing experts "
+                             "so the routing has no per-layer host sync (values unchanged; deterministic on the RTX 3060)")
     parser.add_argument("--gpu-tier-adaptive", action="store_true",
                         help="experimental (E-H20, default off, backend=torch two-tier cache): swap GPU-tier experts by recent use "
                              "within a turn (after each verify block). Values may change by rounding (RAM vs GPU kernels)")

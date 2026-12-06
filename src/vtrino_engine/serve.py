@@ -282,8 +282,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 print("vtrino serve: ram_handshake=on (experimental E-H21: RAM-tier experts via a C worker and pinned tables; values "
                       "unchanged)", file=sys.stderr)
             if ram_handshake_loads:
-                print("vtrino serve: WARNING ram_handshake_loads=on (investigation only, E-H21 stage 2): the worker also reads missing "
-                      "experts; generation is NOT deterministic yet (two identical runs diverged on the RTX 3060)", file=sys.stderr)
+                print("vtrino serve: ram_handshake_loads=on (experimental E-H21 stage 2: the worker also reads missing experts, no "
+                      "per-layer host sync in the routing; values unchanged)", file=sys.stderr)
             if gpu_tier_adaptive:
                 print(f"vtrino serve: gpu_tier_adaptive=on {GPU_TIER_ADAPTIVE} (experimental E-H20: swap GPU-tier experts by use within a "
                       "turn; values may change by rounding)", file=sys.stderr)
