@@ -194,6 +194,9 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self.route_steps: dict[str, int] = {"graph": 0, "eager": 0}  # 層の routing を graph の口・eager で走らせた回数
         # E-H13 (2): 2 段 cache の段の数（plan_fn の戻りの末尾）を check の読出しに載せるか、直前の層の (層, n_ram, n_gpu)
         self._tiers = False
+        # E-H21 段 2（実験・既定 None）: 読込みを C の worker に任せる handshake（`RamHandshake`、読込みあり）。設定されていれば
+        # route_block_layer は層ごとの読出し（読込みの数・段の数）をせず、読込みの記録は block の終わりに worker から受け取る
+        self.defer_loads: Any = None
         self.layer_tiers: tuple[int, int, int] | None = None
         self.stats = _Recorder(self._records)  # type: ignore[assignment]
         self._forward = _Sink()  # type: ignore[assignment]
@@ -346,6 +349,8 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             raise BlockError("BLOCK verify semantics must be union or causal")
         self._push_if_changed()
         self.resident.begin_reserve((self.policy.token_cap + LAYERS) * size)
+        if self.defer_loads is not None:
+            self.defer_loads.begin_block()  # worker の読込みの記録を消す（前の block の受取りは commit・discard で済んでいる）
         self._block = _core._OpenBlock(size=size, semantics=semantics, used=(0,) * size, count_forced_in_used=count_forced_in_used)
         self._forward_evictions = self.resident.evictions
         stacks = self._stacks_for(size)
@@ -456,6 +461,11 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self.layer_tiers = None
         if optimistic:
             return _ComputeRoute(ids=ids, weights=weights)
+        if self.defer_loads is not None:
+            # E-H21 段 2: 読込みは worker が層の計算の中で行う。host は読まない（同期しない）。block 末は host の commit の経路
+            db.host_loads = True
+            self._plan = (layer, ids, None)
+            return dataclasses.replace(db.stacks.view(layer), ids=ids, weights=weights)
         stacks = db.stacks
         if tiers_t is None:
             n = int(stacks.fields["n_loads"][layer].to("cpu"))
@@ -564,6 +574,8 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                              token_loads=tuple(tuple(e for e in row if e >= 0) for row in loads_part[layer]))
                 for layer in range(LAYERS)
             ]
+            if self.defer_loads is not None:
+                self._adopt_worker_loads()
             installed = super().commit_block(accepted)
             self.lru.push(self.resident)
             self._synced = self.resident.mutations
@@ -581,9 +593,35 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._pending = []
         return installed
 
+    def _adopt_worker_loads(self) -> None:
+        """E-H21 段 2: worker がこの block で読んだ expert を、常駐の予備へ入れる（file を読み直さない。値は同じ bytes）。
+
+        予備へは今の check の経路と同じ `reserve_keys`（読みは注入した bytes）と、device の slot の表の更新（set_slots）を行う。
+        その後の commit（core）は今と同じ。
+        """
+        loaded = self.defer_loads.take_loaded(spare=getattr(self.resident, "_spare", None))
+        if not loaded:
+            return
+        keys = [k for k, _ in loaded]
+        inject = getattr(self.resident, "inject_values", None)
+        if not callable(inject):
+            raise BlockError("BLOCK worker loads need the file-backed dynamic cache (SourceDynamicResident)")
+        inject(dict(loaded))
+        self.resident.reserve_keys(keys)
+        self.lru.set_slots([(k, self.resident.slot_of(k)) for k in keys])
+        self._pending = list(keys)
+        if self.transfers is not None:
+            self.transfers.await_all(host=True)  # GPU 段へ置く予備の copy を commit の前に終える
+        self._pending = []
+
     def discard_block(self) -> None:
         """block を捨てる（cache は変えない。観測は core と同じく残す）。"""
         block, db = self._open()
+        if self.defer_loads is not None:
+            spare = getattr(self.resident, "_spare", None)
+            for _key, data in self.defer_loads.take_loaded(spare=spare):  # 読んだ bytes は使わない（使い回しへ戻す）
+                if spare is not None and len(spare) < 64:
+                    spare.append(data)
         self._record_block(db, block.layers_done)
         self.stats.tokens += db.size
         self.resident.end_reserve()

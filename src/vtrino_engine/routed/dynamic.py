@@ -588,6 +588,7 @@ class SourceDynamicResident(DynamicResident):
         # E-H20: 手放した expert の buffer の使い回し（追い出し・読込みのたびの 2.76MB の解放と確保・page fault を避ける。値は同じ）
         self._spare: list[np.ndarray] = []
         self.recycled = 0
+        self._injected: dict[Key, np.ndarray] = {}  # E-H21 段 2: worker が読んだ bytes（次の読みで file の代わりに使う）
 
     SPARE_MAX = 64  # 使い回しに取っておく buffer の上限（約 177MB）
 
@@ -610,8 +611,18 @@ class SourceDynamicResident(DynamicResident):
         self.prefetcher = ExpertPrefetcher(self._read_file, self._read_pool, max_inflight=max_inflight)
         return self.prefetcher
 
+    def inject_values(self, values: Mapping[Key, np.ndarray]) -> None:
+        """E-H21 段 2: worker が file から読んだ bytes を渡す（次の `_read` で file を読む代わりに使う。中身は同じ範囲の bytes）。"""
+        for key, data in values.items():
+            if not isinstance(data, np.ndarray) or data.dtype != np.uint8 or data.shape != (self.expert_bytes,):
+                raise BlockError(f"BLOCK injected expert bytes must be uint8[{self.expert_bytes}]: {key}")
+            self._injected[key] = data
+
     def _read(self, layer: int, expert: int) -> np.ndarray:
         """cache の読み（loader）。先読み済みならその bytes（同じ関数で同じ範囲を読んだもの）を使い、無ければ file を読む。"""
+        injected = self._injected.pop((layer, expert), None)
+        if injected is not None:
+            return injected
         prefetcher = self.prefetcher
         if prefetcher is not None:
             got = prefetcher.take(layer, expert)

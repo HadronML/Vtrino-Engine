@@ -275,7 +275,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                                         ram_handshake=ram_handshake)
             if ram_handshake:
                 print("vtrino serve: ram_handshake=on (experimental E-H21: RAM-tier experts via a C worker and pinned tables, no host "
-                      "sync; values expected unchanged)", file=sys.stderr)
+                      "sync; experts loaded inside a block run on the CPU, so values may change by rounding)", file=sys.stderr)
             if gpu_tier_adaptive:
                 print(f"vtrino serve: gpu_tier_adaptive=on {GPU_TIER_ADAPTIVE} (experimental E-H20: swap GPU-tier experts by use within a "
                       "turn; values may change by rounding)", file=sys.stderr)

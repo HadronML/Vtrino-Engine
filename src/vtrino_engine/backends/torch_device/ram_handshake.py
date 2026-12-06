@@ -83,8 +83,12 @@ class RamHandshake:
     """GPU（または host）と C の worker の間の要求・応答の表。process に 1 つ（C の worker は 1 本）。"""
 
     def __init__(self, device: torch.device, *, layers: int, layout: ExpertLayout, max_rows: int = 8,
-                 moe: NativeMoE | None = None) -> None:
-        """pinned の表を確保し、worker を起動する。max_rows は 1 回の要求の token 数の上限（検証 block）。"""
+                 moe: NativeMoE | None = None, source: Any = None, pool_size: int = 0, expert_bytes: int = 0) -> None:
+        """pinned の表を確保し、worker を起動する。max_rows は 1 回の要求の token 数の上限（検証 block）。
+
+        E-H21 段 2: source（`ExpertSource`）と pool_size・expert_bytes を与えると、addr が 0 で GPU 段でもない expert（非常駐）を
+        worker が file から pool の buffer へ読んで計算する。読んだ buffer は block の終わりに `take_loaded` で受け取る。
+        """
         if not 1 <= max_rows <= 12:
             raise BlockError("BLOCK RAM handshake max_rows must be 1..12")
         self.device = device
@@ -104,9 +108,34 @@ class RamHandshake:
         self.ram_mask = buf(max_rows * TOP_K, torch.int32)
         self.addr = np.zeros(layers * EXPERTS, dtype=np.uint64)
         self.offsets = np.ascontiguousarray(layout.offsets, dtype=np.int64)
+        self.loads_enabled = source is not None
+        self.expert_bytes = int(expert_bytes)
+        self.gpu_of = np.zeros(layers * EXPERTS, dtype=np.uint8)
+        self.fd_of = np.full(layers * EXPERTS, -1, dtype=np.int32)
+        self.foff = np.zeros(layers * EXPERTS, dtype=np.int64)
+        self.pool: list[np.ndarray] = []
+        self.pool_addr = np.zeros(max(pool_size, 1), dtype=np.uint64)
+        self.loaded = np.zeros(max(pool_size, 1) * 2, dtype=np.int32)
+        self.loaded_n = np.zeros(1, dtype=np.int32)
+        if source is not None:
+            if pool_size < 1 or self.expert_bytes < 1:
+                raise BlockError("BLOCK RAM handshake loads need pool_size >= 1 and expert_bytes")
+            for layer in range(layers):
+                for expert in range(EXPERTS):
+                    record = source.record(layer, expert)
+                    if int(record.size) != self.expert_bytes:
+                        raise BlockError("BLOCK RAM handshake expert size differs from expert_bytes")
+                    key = layer * EXPERTS + expert
+                    self.fd_of[key] = source._fd(record.file)
+                    self.foff[key] = int(record.offset)
+            self.pool = [np.empty(self.expert_bytes, dtype=np.uint8) for _ in range(pool_size)]
+            self.pool_addr[:] = [a.ctypes.data for a in self.pool]
+        ptr = (lambda a: a.ctypes.data) if source is not None else (lambda a: None)
         self._cfg = HandshakeConfig(self.req.data_ptr(), self.done.data_ptr(), self.ids.data_ptr(), self.xb.data_ptr(),
                                     self.resp.data_ptr(), self.ram_mask.data_ptr(), self.addr.ctypes.data,
-                                    self.offsets.ctypes.data, layers, h, layout.inter, max_rows)
+                                    self.offsets.ctypes.data, layers, h, layout.inter, max_rows,
+                                    ptr(self.gpu_of), ptr(self.fd_of), ptr(self.foff), ptr(self.pool_addr), ptr(self.loaded),
+                                    ptr(self.loaded_n), self.expert_bytes, pool_size if source is not None else 0, 0)
         rc = self.moe.lib.vt_hs_start(self._cfg)
         if rc != 0:
             raise BlockError(f"BLOCK RAM handshake worker failed to start ({rc})")
@@ -124,6 +153,31 @@ class RamHandshake:
         if addresses.shape != (EXPERTS,) or addresses.dtype != np.uint64:
             raise BlockError("BLOCK RAM handshake addresses must be uint64[512]")
         self.addr[layer * EXPERTS:(layer + 1) * EXPERTS] = addresses
+
+    def set_layer_gpu(self, layer: int, gpu: np.ndarray) -> None:
+        """層の GPU 段の印（uint8[512]、1 は GPU 段で worker は計算も読込みもしない）。読込みを使う時だけ意味がある。"""
+        if gpu.shape != (EXPERTS,) or gpu.dtype != np.uint8:
+            raise BlockError("BLOCK RAM handshake gpu marks must be uint8[512]")
+        self.gpu_of[layer * EXPERTS:(layer + 1) * EXPERTS] = gpu
+
+    def begin_block(self) -> None:
+        """検証 block の始まり（worker が止まっている時だけ呼ぶ）。前の block の読込みの記録を消す。"""
+        self.loaded_n[0] = 0
+
+    def take_loaded(self, spare: list[np.ndarray] | None = None) -> list[tuple[tuple[int, int], np.ndarray]]:
+        """この block で worker が読んだ (層, expert) と bytes を受け取る（buffer の所有を移し、pool は新しい buffer に替える）。
+
+        spare（使い回しの buffer の list）があればそこから補う。worker が止まっている時（block の終わり）だけ呼ぶ。
+        """
+        n = int(self.loaded_n[0])
+        out: list[tuple[tuple[int, int], np.ndarray]] = []
+        for i in range(n):
+            out.append(((int(self.loaded[2 * i]), int(self.loaded[2 * i + 1])), self.pool[i]))
+            fresh = spare.pop() if spare else np.empty(self.expert_bytes, dtype=np.uint8)
+            self.pool[i] = fresh
+            self.pool_addr[i] = fresh.ctypes.data
+        self.loaded_n[0] = 0
+        return out
 
     def _check(self, layer: int, ids: Tensor, x: Tensor) -> int:
         rows = int(x.shape[0])

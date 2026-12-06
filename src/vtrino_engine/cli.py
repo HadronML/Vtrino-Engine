@@ -86,7 +86,8 @@ def _serve(arguments: list[str]) -> int:
                              "more rows) on BF16 tensor cores with larger tiles. Values may change by rounding")
     parser.add_argument("--ram-handshake", action="store_true",
                         help="experimental (E-H21, default off, CUDA two-tier cache): compute RAM-tier experts of verify blocks in a C "
-                             "worker that exchanges pinned tables with the GPU (no per-layer host sync for the routed MoE)")
+                             "worker that exchanges pinned tables with the GPU and also reads missing experts from the files (no "
+                             "per-layer host sync). Values may change by rounding: experts loaded inside a block are computed on the CPU")
     parser.add_argument("--gpu-tier-adaptive", action="store_true",
                         help="experimental (E-H20, default off, backend=torch two-tier cache): swap GPU-tier experts by recent use "
                              "within a turn (after each verify block). Values may change by rounding (RAM vs GPU kernels)")

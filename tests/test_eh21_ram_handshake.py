@@ -137,3 +137,69 @@ def test_cuda_publish_and_collect_give_the_cpu_worker_pairs(moe: native.NativeMo
             assert flag is not None and int(flag.item()) == 0
     finally:
         hs.close()
+
+
+class _FileSource:
+    """検査用の ExpertSource の代用: 1 つの file に expert の bytes を並べ、record・_fd を返す。"""
+
+    def __init__(self, path: Path, bufs: list[np.ndarray], layers: int) -> None:
+        import os
+        from types import SimpleNamespace
+
+        self.size = int(bufs[0].nbytes)
+        with open(path, "wb") as fh:
+            for layer in range(layers):
+                fh.writelines(bufs[(layer * 7 + e) % len(bufs)].tobytes() for e in range(512))
+        self._fh = os.open(path, os.O_RDONLY)
+        self._ns = SimpleNamespace
+        self.layers = layers
+
+    def record(self, layer: int, expert: int) -> object:
+        return self._ns(file="f", offset=(layer * 512 + expert) * self.size, size=self.size)
+
+    def _fd(self, name: str) -> int:
+        return self._fh
+
+
+@pytest.mark.parametrize("n", [1, 4, 8])
+def test_worker_loads_non_resident_experts_from_the_file(moe: native.NativeMoE, tmp_path: Path, n: int) -> None:
+    """addr が 0 で GPU 段でもない expert は worker が file から読んで計算する。値は今の経路と bit 一致、読んだ bytes は file と同じ。"""
+    hidden, inter, experts = 64, 32, 16
+    x, route, bank = _case(n * 5 + 1, n, hidden, inter, experts)
+    buf, offsets, _ = _pack(bank)
+    layout = native.ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
+    bufs = [np.ascontiguousarray(buf[e]) for e in range(experts)]
+    layer = 1
+    src = _FileSource(tmp_path / "experts.bin", bufs, LAYERS)
+    # file の中の (layer, e) の bytes は bufs[(layer*7+e) % experts]。計算の正解はその bytes を base にした今の経路
+    file_bases = np.array([bufs[(layer * 7 + e) % experts].ctypes.data for e in range(experts)], np.uint64)
+    ids = route.ids.numpy().copy()
+    resident = {e for e in range(experts) if e % 4 == 1}
+    gpu = {e for e in range(experts) if e % 4 == 2}
+    hs = RamHandshake(torch.device("cpu"), layers=LAYERS, layout=layout, max_rows=8, moe=moe, source=src, pool_size=64,
+                      expert_bytes=src.size)
+    try:
+        addr = np.zeros(512, np.uint64)
+        gmask = np.zeros(512, np.uint8)
+        for e in resident:
+            addr[e] = file_bases[e]
+        for e in gpu:
+            gmask[e] = 1
+        hs.set_layer_addresses(layer, addr)
+        hs.set_layer_gpu(layer, gmask)
+        hs.begin_block()
+        want, mask = _expected(moe, x, ids, file_bases, set(range(experts)) - gpu, layout)
+        pairs = torch.full((n * 10, hidden), 7.0, dtype=torch.bfloat16)
+        hs.publish(layer, torch.from_numpy(ids).to(torch.int64), x)
+        hs.collect(pairs)
+        got = pairs.float().numpy()
+        assert np.array_equal(got[mask], want[mask])
+        assert np.all(got[~mask] == 7.0)
+        loaded = hs.take_loaded()
+        used = {int(e) for e in ids.reshape(-1)}
+        assert {k for k, _ in loaded} == {(layer, e) for e in used - resident - gpu}
+        for (lay, e), data in loaded:
+            assert data.tobytes() == bufs[(lay * 7 + e) % experts].tobytes()
+        assert int(hs.loaded_n[0]) == 0
+    finally:
+        hs.close()

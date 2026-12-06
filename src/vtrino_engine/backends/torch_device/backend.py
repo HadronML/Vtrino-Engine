@@ -1080,6 +1080,8 @@ class TorchDeviceBackend(ReferenceBackend):
                 attach(graphs=self._graphs, plan_fn=plan_fn, tiers=True)  # E-H13 (2): 段の数を check の読出しに載せる
             else:
                 attach(graphs=self._graphs, plan_fn=plan_fn)
+        if self.ram_handshake and self._segment is not None and isinstance(self._resident, SourceDynamicResident):
+            self.attach_handshake()  # E-H21: 最初の block の前に（block の途中で方式を替えない）
 
     def _graph_plan(self, ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tensor, ...]:
         """E-H12c: 層の routing の graph の中で作る融合 routed の計画（`device_plan` の index・畳んだ重み）と、slot の buffer 全体の
@@ -1135,7 +1137,9 @@ class TorchDeviceBackend(ReferenceBackend):
         rw = check_handle(route.weights, "route weights", self.device)
         guard = self._guard
         # E-H13 (2): 2 段 cache の層で、層の routing の graph が計画を作った（全て GPU 段・読込みなし）なら device の計画で計算する
-        two_planned = self._segment is not None and self._two_tier_graph_plan(int(xt.shape[0]), ids, layer)
+        defer = (self._handshake is not None and self._dev_routing is not None and self._dev_routing.defer_loads is not None
+                 and int(xt.shape[0]) <= 8)
+        two_planned = self._segment is not None and not defer and self._two_tier_graph_plan(int(xt.shape[0]), ids, layer)
         deferred = two_planned or (self._segment is None and select_route(int(xt.shape[0]), self.policy) == "device")
         if guard is not None and (deferred or self._segment is not None):
             # E-H20: 2 段 cache も有限検査を forward 末の 1 回へ（従来はここで 2 回の同期。非有限は forward 末に検査点名つきの BLOCK）
@@ -1390,15 +1394,12 @@ class TorchDeviceBackend(ReferenceBackend):
         RAM 段の expert の host の先頭は、層の常駐・予備の key から作る（block の途中は常駐が変わらない）。
         """
         from vtrino_engine.backends.torch_device.device_plan import device_plan, gpu_only, slot_globals, tier_rows
-        from vtrino_engine.backends.torch_device.ram_handshake import RamHandshake
 
         assert self._transfers is not None and self._dev_routing is not None and isinstance(self._resident, SourceDynamicResident)
         mirror, resident = self._transfers, self._resident
         layout = self._fused_layout()
         if self._handshake is None:
-            assert self._segment is not None
-            self._handshake = RamHandshake(self.device, layers=self._segment.shape[0], layout=native_layout(layout), max_rows=8,
-                                           moe=self._cpu_moe)
+            self.attach_handshake()
         hs = self._handshake
         n = int(x.shape[0])
         experts = int(self._dev_routing.lru.experts)
@@ -1407,13 +1408,18 @@ class TorchDeviceBackend(ReferenceBackend):
         rows = slots if table is None else tier_rows(slots, table)
         plan = device_plan(ids, rw.float(), rows)
         addr = np.zeros(experts, dtype=np.uint64)
+        gpu = np.zeros(experts, dtype=np.uint8)
         keys = [(layer, e) for e in resident._by_layer[layer]] + [k for k, _ in resident.reserved_items() if k[0] == layer]
         for key in keys:
             slot = resident.slot_of(key)
             value = resident._values[slot]
-            if not mirror.is_gpu(slot) and isinstance(value, np.ndarray):
+            if mirror.is_gpu(slot):
+                gpu[key[1]] = 1
+            elif isinstance(value, np.ndarray):
                 addr[key[1]] = value.ctypes.data
         hs.set_layer_addresses(layer, addr)
+        if hs.loads_enabled:
+            hs.set_layer_gpu(layer, gpu)
         hs.publish(layer, ids, x)
         globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
@@ -1427,6 +1433,21 @@ class TorchDeviceBackend(ReferenceBackend):
             self._guard.check_flags(flag, "ram handshake")
         self.handshake_calls += 1
         return out
+
+    def attach_handshake(self) -> None:
+        """E-H21: handshake の worker を作る（ram_handshake の時。読込みも worker が行い、device routing の層ごとの読出しをなくす）。"""
+        from vtrino_engine.backends.torch_device.ram_handshake import RamHandshake
+
+        if not self.ram_handshake or self._handshake is not None:
+            return
+        if self._segment is None or self._dev_routing is None or not isinstance(self._resident, SourceDynamicResident):
+            raise BlockError("BLOCK ram_handshake needs the two-tier cache, device routing and file-backed experts")
+        resident = self._resident
+        layout = self._fused_layout()
+        self._handshake = RamHandshake(self.device, layers=self._segment.shape[0], layout=native_layout(layout), max_rows=8,
+                                       moe=self._cpu_moe, source=resident.source, pool_size=resident.reserve_slots,
+                                       expert_bytes=resident.expert_bytes)
+        self._dev_routing.defer_loads = self._handshake
 
     def _routed_tiling(self, n: int) -> Any:
         """融合 routed kernel の分割と精度。既定は従来（FP32 の ieee、decode 向けの BN=16）。
