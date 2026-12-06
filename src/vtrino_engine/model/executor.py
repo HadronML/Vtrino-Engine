@@ -141,6 +141,10 @@ class ConversationSnapshot:
     version: int = 1
 
 
+class IdentityMap(dict[int, int]):
+    """executor が作る expert の恒等写像の印（E-H19）。backend はこの型なら要素ごとの恒等の検査を省いてよい（作った側が恒等を保証）。"""
+
+
 @dataclass
 class Executor:
     """単一 sequence の実行器。全層の手順だけを持ち、tensor は backend の handle としてだけ扱う。"""
@@ -161,6 +165,7 @@ class Executor:
     # その位置の状態へ切り替える（QSA は長さを縮める）。値が変わりうる（採用位置の値が検証 forward の k 行の計算になる）ので既定 off。
     spec_state_capture: bool = False
     _capture: dict[tuple[str, int], list[dict[str, object]]] | None = field(default=None, init=False, repr=False)
+    _identity_maps: dict[int, tuple[Any, Any]] = field(default_factory=dict, init=False, repr=False)
     state: StateHandle = field(init=False)
     position: int = field(default=0, init=False)
     observed_tokens: int = field(default=0, init=False)
@@ -360,12 +365,12 @@ class Executor:
             if self.dynamic.overlap_mode == "overlap":
                 shared = b.shared_expert(mixed_m, w, p + "mlp.")
                 self.dynamic.await_loads()
-                routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
+                routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
                 moe = b.add(routed, shared)
                 return b.hc_combine(h, moe, inj_m, cfg)
         else:
             route = b.route(logits, self.pool.allowed(layer))
-        routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
+        routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
         shared = b.shared_expert(mixed_m, w, p + "mlp.")
         moe = b.add(routed, shared)
         return b.hc_combine(h, moe, inj_m, cfg)
@@ -522,6 +527,15 @@ class Executor:
         joined: TensorHandle = getattr(b, "concat_rows")(outs)  # noqa: B009
         return joined
 
+    def _identity(self, layer: int) -> Mapping[int, int]:
+        """層の expert の恒等写像（E-H19: 層ごと・呼出しごとに 512 個の dict を作り直さず、1 回作って使い回す。値は同じ）。"""
+        cached = self._identity_maps.get(layer)
+        experts = self.experts[layer]
+        if cached is None or cached[0] is not experts:
+            cached = (experts, IdentityMap({e: e for e in experts}))
+            self._identity_maps[layer] = cached
+        return cached[1]
+
     def _verify_taps_of(self, verify: StepResult, k: int) -> tuple[dict[int, Any], ...]:
         """検証 forward の tap から、採用の先頭 k 位置の行を取る（入力順の dict の列）。全採用ならこれをそのまま使う。"""
         rows: list[dict[int, Any]] = []
@@ -606,7 +620,7 @@ class Executor:
             mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
             routed_block = routes[layer]
             route = Route(ids=routed_block.ids[j:j + 1], weights=routed_block.weights[j:j + 1])
-            routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
+            routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
             shared = b.shared_expert(mixed_m, w, p + "mlp.")
             moe = b.add(routed, shared)
             h = b.hc_combine(h, moe, inj_m, cfg)
@@ -666,7 +680,7 @@ class Executor:
         self._prefetch_next(layer, mixed_m)
         self.dynamic.await_block_loads()  # 予備の発行を待つ（device slot の予備を計算に読む前に完了させる。decode の await と同じ順序）
         route = Route(ids=routed_block.ids, weights=routed_block.weights)
-        routed = b.routed_moe(mixed_m, route, self.experts[layer], {e: e for e in self.experts[layer]})
+        routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
         shared = b.shared_expert(mixed_m, w, p + "mlp.")
         moe = b.add(routed, shared)
         return b.hc_combine(h, moe, inj_m, cfg)

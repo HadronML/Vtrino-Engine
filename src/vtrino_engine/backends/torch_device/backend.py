@@ -350,7 +350,10 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError("BLOCK kv_host (kv_placement=ram_pinned) needs the resident QSA path (qsa_resident)")
         self.kv_host = kv_host  # E-H19 7: KV の code を host の RAM に置く（選んだ行だけを device へ）
         self.routed_prefill_bf16 = routed_prefill_bf16
-        self._dense_cache: dict[str, tuple[Any, Tensor]] = {}  # E-H19: CUDA の dense_matrix の結果（重みの object ごと）  # E-H19（実験・既定 off）: prefill の融合 routed を BF16 の tensor core で
+        self._dense_cache: dict[str, tuple[Any, Tensor]] = {}  # E-H19: CUDA の dense_matrix の結果（重みの object ごと）
+        # E-H20（観測・既定 None）: 2 段 cache の routing の記録（turn の始まりの D1 の有用度と、層ごとの routing の ID）。
+        # GPU 段の選び方（静的・適応）を記録で比べるため。list を与えた時だけ追記する
+        self.route_trace: list[Any] | None = None  # E-H19（実験・既定 off）: prefill の融合 routed を BF16 の tensor core で
         if qsa_prefill_batched and self._qsa is None:
             raise BlockError("BLOCK qsa_prefill_batched needs the resident QSA path (qsa_resident)")
         self.qsa_path = "resident" if self.qsa_resident else "reference"  # E-H14: QSA の経路（観測・receipt 用）
@@ -952,6 +955,8 @@ class TorchDeviceBackend(ReferenceBackend):
         """
         if self._segment is None or self._transfers is None:
             return None
+        if self.route_trace is not None:
+            self.route_trace.append(("turn", np.asarray(utility, dtype=np.float32).copy()))
         self._segment.begin_turn(np.asarray(utility, dtype=np.float64))
         moved = self._transfers.retier()
         self.tier_moves["turns"] += 1
@@ -1018,7 +1023,10 @@ class TorchDeviceBackend(ReferenceBackend):
         layer = getattr(experts, "layer", None)
         if type(layer) is not int:
             raise BlockError("BLOCK hybrid routed requires RoutedExperts (expert groups with layers)")
-        if any(expert_map.get(e) != e for e in experts):
+        from vtrino_engine.model.executor import IdentityMap
+
+        # E-H19: executor の恒等写像（IdentityMap）は作った時に恒等なので、呼出しごとの 512 個の検査を省く
+        if not isinstance(expert_map, IdentityMap) and any(expert_map.get(e) != e for e in experts):
             raise BlockError("BLOCK hybrid routed supports only the identity expert_map (no silent slot remapping)")
         return self.routed_moe_hybrid(x, route, layer=layer).output
 
@@ -1060,6 +1068,8 @@ class TorchDeviceBackend(ReferenceBackend):
                 self.tier_counts["gpu"] += tiers[2]
                 self.read_counts["device_slot_reads"] += tiers[2]  # host の計画の経路と同じ数え方（GPU 段の expert の行の読み）
                 self.two_tier_plans["device"] += 1
+                if self.route_trace is not None:  # E-H20: 観測だけ（記録する時だけ ID を host へ読む）
+                    self.route_trace.append(("route", layer, ids.to("cpu").numpy().astype(np.int16).copy()))
                 return RoutedResult(self._device_routed_planned(xt, ids, rw, layer=layer), two)
             if self._dev_routing is not None and self._dev_routing.block_open:
                 self.two_tier_plans["host"] += 1
@@ -1225,6 +1235,8 @@ class TorchDeviceBackend(ReferenceBackend):
         resident = self._resident
         ids_cpu = ids.to("cpu")
         rw_cpu = rw.to("cpu")
+        if self.route_trace is not None:  # E-H20: 観測だけ（層・行数・routing の ID。値は変えない）
+            self.route_trace.append(("route", layer, ids_cpu.numpy().astype(np.int16).copy()))
         plan = plan_routed(ids_cpu.tolist(), rw_cpu.tolist())
         layout = self._fused_layout()
         slots = {e: resident.slot_of((layer, e)) for e in plan.experts}
