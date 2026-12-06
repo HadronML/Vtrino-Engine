@@ -306,6 +306,69 @@ def gdn_core(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapping[str,
     return out, new_ctx, final[0]
 
 
+def gdn_core_capture(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapping[str, TensorHandle], conv_ctx: Tensor,
+                     recur: Tensor, layer: int, cfg: Geometry) -> tuple[Tensor, list[tuple[Tensor, Tensor]]]:
+    """E-H20: 検証 block の GDN を、行ごとの状態を取りながら計算する（投機の状態の切替え E-H21 の行ごとの経路の代わり）。
+
+    射影・conv・L2・g・beta・出力の norm と射影は全行で 1 回（どれも行ごとに独立）。再帰だけを 1 token ずつ
+    `kernels.recurrent`（T=1、行ごとの経路と同じ呼出し）で回し、各 token の後の (conv context, 再帰状態) を返す。
+    行ごとの経路との違いは、行列の積を複数行で 1 回にすることだけ（CUDA の linear が行ごとに独立なら bit 一致。実機で検査する）。
+    """
+    p = f"layers.{layer}.linear_attn."
+    n, kh, kd, vh, vd = len(a), cfg.key_heads, cfg.key_dim, cfg.value_heads, cfg.value_dim
+    channels = 2 * kh * kd + vh * vd
+    w = cfg.conv_width
+    proj = backend.linear(a, weights, p + "in_proj_qkv.weight")
+    hist = torch.cat((conv_ctx.float().T, proj.float()), dim=0)
+    conv_w = backend._finite(weights[p + "conv1d.weight"], "conv1d").float()
+    raw = torch.zeros(n, channels, dtype=F32, device=a.device)
+    for j in range(w):
+        raw = raw + hist[j:j + n] * conv_w[:, j]
+    conv = bf(torch.nn.functional.silu(raw))
+    split = kh * kd
+    q = kernels.l2norm(conv[:, :split].reshape(1, n, kh, kd))
+    k = kernels.l2norm(conv[:, split:2 * split].reshape(1, n, kh, kd))
+    v = conv[:, 2 * split:].reshape(1, n, vh, vd)
+    a_proj = backend.linear(a, weights, p + "in_proj_a.weight").float()
+    b_proj = backend.linear(a, weights, p + "in_proj_b.weight").float()
+    z = backend.linear(a, weights, p + "in_proj_z.weight").float().reshape(n, vh, vd)
+    a_log = backend._finite(weights[p + "A_log"], "A_log").float()
+    dt_bias = backend._finite(weights[p + "dt_bias"], "dt_bias").float()
+    g = (-torch.exp(a_log) * torch.nn.functional.softplus(a_proj + dt_bias)).reshape(1, n, vh)
+    beta = torch.sigmoid(b_proj).reshape(1, n, vh)
+    state = recur.reshape(1, vh, kd, vd)
+    outs: list[Tensor] = []
+    states: list[tuple[Tensor, Tensor]] = []
+    for j in range(n):
+        # 1 行の経路と同じ連続した配置で渡す（view のままだと stride が変わり、kernel の積和の順が変わり得る）
+        u_j, state = kernels.recurrent(q[:, j:j + 1].contiguous(), k[:, j:j + 1].contiguous(), v[:, j:j + 1].contiguous(),
+                                       g[:, j:j + 1].contiguous(), beta[:, j:j + 1].contiguous(), kd ** -0.5, state)
+        if u_j.dtype != BF or tuple(u_j.shape) != (1, 1, vh, vd) or state.dtype != F32 or tuple(state.shape) != (1, vh, kd, vd):
+            raise BlockError("BLOCK GDN kernel returned an unexpected output/state shape or dtype")
+        outs.append(u_j)
+        states.append((bf(hist[j + 1:j + w].T), state[0]))
+    uf = torch.cat(outs, dim=1)[0].float()
+    norm_w = backend._finite(weights[p + "norm.weight"], "gdn norm").float()
+    y = bf(uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + cfg.eps) * norm_w * torch.sigmoid(z))
+    out = backend.linear(y.reshape(n, vh * vd), weights, p + "out_proj.weight")
+    return out, states
+
+
+def gdn_forward_capture(backend: Any, kernels: GDNKernels, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle,
+                        layer: int, cfg: Geometry) -> tuple[Tensor, list[dict[str, object]]]:
+    """E-H20: `gdn_core_capture` の forward。state へ最後の行の後の状態を書き、行ごとの状態の写し（capture_state と同じ key）を返す。"""
+    st = check_state(state)
+    a = backend._finite(x, "gdn input")
+    channels = 2 * cfg.key_heads * cfg.key_dim + cfg.value_heads * cfg.value_dim
+    ctx_key, s_key = f"gdn.{layer}.ctx", f"gdn.{layer}.S"
+    conv_ctx = _state_value(backend, st, ctx_key, (channels, cfg.conv_width - 1), BF)
+    recur = _state_value(backend, st, s_key, (cfg.value_heads, cfg.key_dim, cfg.value_dim), F32)
+    out, states = gdn_core_capture(backend, kernels, a, weights, conv_ctx, recur, layer, cfg)
+    st.data[ctx_key] = states[-1][0].clone()
+    st.data[s_key] = states[-1][1].clone()
+    return out, [{ctx_key: c, s_key: s} for c, s in states]
+
+
 def gdn_forward(backend: Any, kernels: GDNKernels, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle,
                 layer: int, cfg: Geometry) -> Tensor:
     """GDN 1 層の forward（参照 `ReferenceBackend.gdn` と同じ口）。conv context と再帰状態を state に保持する。"""
@@ -321,5 +384,5 @@ def gdn_forward(backend: Any, kernels: GDNKernels, x: TensorHandle, weights: Map
 
 
 __all__ = ["BINDING_ID", "CHUNK_SIZE", "REQUIRED_ENV", "SDIST_SHA256", "SOURCE_MANIFEST_SHA256", "FLAKernels", "FLARuntime",
-           "GDNKernels", "gdn_core", "gdn_forward", "load_runtime", "pin_environment", "source_manifest", "validate_environment",
+           "GDNKernels", "gdn_core", "gdn_core_capture", "gdn_forward", "gdn_forward_capture", "load_runtime", "pin_environment", "source_manifest", "validate_environment",
            "verify_source_files"]

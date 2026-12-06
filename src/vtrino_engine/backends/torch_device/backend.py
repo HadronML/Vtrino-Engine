@@ -354,6 +354,9 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError("BLOCK kv_host (kv_placement=ram_pinned) needs the resident QSA path (qsa_resident)")
         self.kv_host = kv_host  # E-H19 7: KV の code を host の RAM に置く（選んだ行だけを device へ）
         self.routed_prefill_bf16 = routed_prefill_bf16
+        # E-H20: 状態の切替え（spec_state_capture）の検証 block の GDN を、射影は全行で 1 回・再帰だけ行ごとにする（gdn_rows_capture）。
+        # 3060 で行ごとの経路（graph）と出力・各行の状態が bit 一致（tests/test_eh20_gdn_rows_capture.py）なので既定 on
+        self.gdn_rows_batched = True
         if tier_adaptive is not None:
             w_, s_, d_ = tier_adaptive
             if type(w_) is not int or w_ < 1 or type(s_) is not int or s_ < 1 or not 0.0 < float(d_) <= 1.0:
@@ -567,6 +570,23 @@ class TorchDeviceBackend(ReferenceBackend):
             check_state(state).conversation_writes += 1
             return result
         return self._gdn_graphed(graphs, kernels, x, weights, state, layer, cfg)
+
+    def gdn_rows_capture(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
+                         cfg: Geometry) -> tuple[Tensor, list[dict[str, object]]] | None:
+        """E-H20: 検証 block の GDN を行ごとの状態つきで 1 回で計算する（`gdn_fla.gdn_forward_capture`）。
+
+        FLA の GDN（`gdn_fla` hook）が無い構成は None（executor は従来の行ごとの経路を使う。計算の式は同じ）。
+        """
+        from vtrino_engine.backends.torch_device import gdn_fla
+
+        kernels = self._gdn_kernels
+        if kernels is None or self.hooks.resolve("gdn_fla") != "registered" or not self.gdn_rows_batched:
+            return None
+        if cfg.eps != kernels.eps:
+            raise BlockError(f"BLOCK the FLA binding uses eps {kernels.eps}: {cfg.eps}")
+        out, states = gdn_fla.gdn_forward_capture(self, kernels, x, weights, state, layer, cfg)
+        check_state(state).conversation_writes += 1
+        return out, states
 
     def _gdn_graphed(self, graphs: OpGraphs, kernels: Any, x: Tensor, weights: Mapping[str, TensorHandle], state: StateHandle,
                      layer: int, cfg: Geometry) -> Tensor:

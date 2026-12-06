@@ -525,7 +525,10 @@ class Executor:
         outs: list[TensorHandle] = []
         states: list[dict[str, object]] = []
         for j in range(n):
-            outs.append(fn(b.rows(x, (j,)), j))
+            out = fn(b.rows(x, (j,)), j)
+            # CUDA graph の出力は、次の同じ形の再生で同じ buffer に上書きされる（op_graphs の約束）。行ごとの出力をそのまま並べると
+            # 全行が最後の行の値になる（h19・h20 実機で spec_state_capture の生成が崩れた）。並べる前に独立な写しにする
+            outs.append(b.rows(out, (0,)))
             states.append(capture_state(self.state, keys))
         self._capture[(kind, layer)] = states
         joined: TensorHandle = getattr(b, "concat_rows")(outs)  # noqa: B009
@@ -680,8 +683,14 @@ class Executor:
             core = b.qsa_attention(q, gate, selection, self.state, layer, positions, cfg)
             attn = b.linear(core, w, p + "self_attn.o_proj.weight")
         elif rowwise:
-            attn = self._rowwise("gdn", layer, mixed_a, (f"gdn.{layer}.ctx", f"gdn.{layer}.S"),
-                                 lambda x, _j: b.gdn(x, w, self.state, layer, cfg), len(tokens))
+            batched = getattr(b, "gdn_rows_capture", None)
+            got = batched(mixed_a, w, self.state, layer, cfg) if callable(batched) else None
+            if got is not None:  # E-H20: 射影は全行で 1 回、再帰だけ行ごと（backend が対応する時だけ）
+                assert self._capture is not None
+                attn, self._capture[("gdn", layer)] = got
+            else:
+                attn = self._rowwise("gdn", layer, mixed_a, (f"gdn.{layer}.ctx", f"gdn.{layer}.S"),
+                                     lambda x, _j: b.gdn(x, w, self.state, layer, cfg), len(tokens))
         else:
             attn = b.gdn(mixed_a, w, self.state, layer, cfg)
         h = b.hc_combine(h, attn, inj_a, cfg)
