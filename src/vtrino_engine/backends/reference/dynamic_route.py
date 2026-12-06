@@ -163,11 +163,14 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
     if resident:
         res_mask[list(resident)] = True
     outside = (~res_mask).nonzero().flatten()
-    ranked = sorted((int(e) for e in outside.tolist() if demand[e] > 0), key=lambda e: (-float(demand[e]), e))
+    # E-H19: demand を 1 回で host へ移してから並べる（要素ごとに device の値を読むと 512 回まで同期していた）。
+    # 比較の値（FP64）・鍵（−demand、ID）は同じなので選択は同じ。
+    host_demand = demand.to("cpu").tolist()
+    ranked = sorted((e for e in outside.tolist() if host_demand[e] > 0), key=lambda e: (-host_demand[e], e))
     loads_set = set(ranked[: policy.prefill_cap])
     pool = res_mask.clone()
-    for e in loads_set:
-        pool[e] = True
+    if loads_set:
+        pool[torch.tensor(sorted(loads_set), dtype=torch.int64, device=dev)] = True
     in_pool = pool[before]
     any_left = in_pool.any(1)
     forced = torch.zeros(n, dtype=torch.bool, device=dev)

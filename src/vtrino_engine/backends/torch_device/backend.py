@@ -26,7 +26,16 @@ from vtrino_engine.backends.cpu.native import NativeMoE
 from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.reference.loader import expert_pieces
-from vtrino_engine.backends.reference.ops import BF, ReferenceBackend, bf, dense_matrix, group_rms, matmul_rows, packed_linear
+from vtrino_engine.backends.reference.ops import (
+    BF,
+    ReferenceBackend,
+    bf,
+    dense_matrix,
+    e4m3_decode_unchecked,
+    group_rms,
+    matmul_rows,
+    packed_linear,
+)
 from vtrino_engine.backends.reference.state import FiniteGuard, RefState, check_handle, check_state, check_tensor
 from vtrino_engine.backends.torch_device.cpu_route import cpu_routed_moe
 from vtrino_engine.backends.torch_device.device import parse_device
@@ -340,7 +349,8 @@ class TorchDeviceBackend(ReferenceBackend):
         if kv_host and self._qsa is None:
             raise BlockError("BLOCK kv_host (kv_placement=ram_pinned) needs the resident QSA path (qsa_resident)")
         self.kv_host = kv_host  # E-H19 7: KV の code を host の RAM に置く（選んだ行だけを device へ）
-        self.routed_prefill_bf16 = routed_prefill_bf16  # E-H19（実験・既定 off）: prefill の融合 routed を BF16 の tensor core で
+        self.routed_prefill_bf16 = routed_prefill_bf16
+        self._dense_cache: dict[str, tuple[Any, Tensor]] = {}  # E-H19: CUDA の dense_matrix の結果（重みの object ごと）  # E-H19（実験・既定 off）: prefill の融合 routed を BF16 の tensor core で
         if qsa_prefill_batched and self._qsa is None:
             raise BlockError("BLOCK qsa_prefill_batched needs the resident QSA path (qsa_resident)")
         self.qsa_path = "resident" if self.qsa_resident else "reference"  # E-H14: QSA の経路（観測・receipt 用）
@@ -837,6 +847,38 @@ class TorchDeviceBackend(ReferenceBackend):
                 if name.endswith(".self_attn.indexer.index_qk_proj.weight"):
                     self._qsa.matrix(placed, name)
         return placed, kept
+
+    def _dense(self, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
+        """E-H19: CUDA は `dense_matrix`（FP8 の行列全体の復元・BF16 厳密性の検査・有限検査、毎回 host と同期）を重みごとに
+        1 回だけ行い、結果を持つ（PLE の key・value の射影が毎 forward で呼んでいた）。値は同じ。CPU は従来どおり毎回。"""
+        if self.device.type != "cuda":
+            return super()._dense(weights, name)
+        w = weights[name]
+        cached = self._dense_cache.get(name)
+        if cached is not None and cached[0] is w:
+            return cached[1]
+        value = super()._dense(weights, name)
+        self._dense_cache[name] = (w, value)
+        return value
+
+    def _table_decode(self, rows: Tensor) -> Tensor:
+        """E-H19: 配置時に検査済みの表（host 常駐、NaN の code は読込み時に拒否済み）の行は検査なしで復元する（同期しない）。"""
+        if self.device.type != "cuda":
+            return super()._table_decode(rows)
+        return e4m3_decode_unchecked(rows)
+
+    def _state(self, st: Any, key: str, shape: tuple[int, ...], dtype: torch.dtype) -> Tensor:
+        """E-H19: CUDA は state の有限検査を forward 末の 1 回（FiniteGuard）へ回す（毎回 host と同期しない）。形の検査は同じ。"""
+        if self.device.type != "cuda":
+            return super()._state(st, key, shape, dtype)
+        value = st.data.get(key)
+        if value is None:
+            return torch.zeros(shape, dtype=dtype, device=self.device)
+        if not isinstance(value, Tensor):
+            raise TypeError(f"{key}: state must be a tensor")
+        if tuple(value.shape) != shape or value.dtype != dtype:
+            raise ValueError(f"{key}: state shape/dtype mismatch")
+        return self._finite(check_handle(value, key, self.device), key)
 
     def host_rows(self, table: TensorHandle, ids: Tensor, name: str) -> Tensor:
         """host 常駐の表なら CPU で行を引いてから device へ送る（値は同じ）。device にある表は参照と同じ。

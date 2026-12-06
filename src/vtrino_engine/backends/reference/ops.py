@@ -233,6 +233,18 @@ class ReferenceBackend:
         """有限検査の口。CPU 参照は即時に検査する（`check_tensor`）。device 経路の backend は遅延（FiniteGuard）へ差し替える。"""
         return check_tensor(x, name, self.device)
 
+    def _dense(self, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
+        """行列として読む重みの FP32（`dense_matrix`）。CPU 参照は呼出しごとに復元・検査する。device 経路は読込み後の 1 回へ差し替える。"""
+        return dense_matrix(weights, name, self.device)
+
+    def _table_decode(self, rows: Tensor) -> Tensor:
+        """host 常駐の表（N-gram）から引いた E4M3 行の復元。CPU 参照は NaN の code を毎回拒否する。"""
+        return e4m3_decode(rows)
+
+    def _state(self, st: RefState, key: str, shape: tuple[int, ...], dtype: torch.dtype) -> Tensor:
+        """state の再帰・context の tensor（無ければ 0）。CPU 参照は即時に有限検査する。"""
+        return _state_tensor(st, key, shape, dtype, self.device)
+
     def finite_flush(self) -> None:
         """forward の終わりに、遅延した有限検査をまとめて判定する。CPU 参照は即時のため何もしない。"""
 
@@ -549,13 +561,13 @@ class ReferenceBackend:
         ids: Tensor = ngram_rows(cfg, tokens, st, layer, torch.device("cpu"))
         table_rows = self.host_rows(weights[p + "table"], ids.reshape(-1), "ple table")
         table_global = self._finite(weights[p + "table.global"], "ple global").float()
-        emb = (e4m3_decode(table_rows) * table_global).reshape(n, -1)
+        emb = (self._table_decode(table_rows) * table_global).reshape(n, -1)
         if emb.shape[1] != cfg.ple_dim:
             raise ValueError("PLE embedding width does not match ple_dim")
         emb_b = bf(emb)
-        key = group_rms(bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "key_proj", self.device))),
+        key = group_rms(bf(matmul_rows(emb_b.float(), self._dense(weights, p + "key_proj"))),
                         self._finite(weights[p + "norm_key"], "norm_key"), cfg.hidden, cfg.eps)
-        value = bf(matmul_rows(emb_b.float(), dense_matrix(weights, p + "value_proj", self.device)))
+        value = bf(matmul_rows(emb_b.float(), self._dense(weights, p + "value_proj")))
         query = group_rms(h, self._finite(weights[p + "norm_query"], "norm_query"), cfg.hidden, cfg.eps)
         key3 = key.float().reshape(n, cfg.streams, cfg.hidden)
         query3 = query.float().reshape(n, cfg.streams, cfg.hidden)
@@ -565,7 +577,7 @@ class ReferenceBackend:
         gated = bf(sg.float()[:, :, None] * value.float()[:, None, :]).reshape(n, cfg.streams * cfg.hidden)
         normed = group_rms(gated, self._finite(weights[p + "norm_conv"], "norm_conv"), cfg.hidden, cfg.eps)
         span = (cfg.ple_conv - 1) * cfg.ngram_size
-        ctx = _state_tensor(st, f"ple.{layer}.conv", (span, cfg.streams * cfg.hidden), BF, self.device)
+        ctx = self._state(st, f"ple.{layer}.conv", (span, cfg.streams * cfg.hidden), BF)
         padded = torch.cat((ctx.float(), normed.float()), dim=0)
         conv_w = self._finite(weights[p + "conv1d.weight"], "conv1d").float()
         raw = torch.zeros(n, cfg.streams * cfg.hidden, dtype=F32, device=self.device)
