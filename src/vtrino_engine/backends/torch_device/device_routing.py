@@ -270,9 +270,13 @@ class DeviceLRU:
         """予備の key の slot を device の対応表へ書く（host が読込みの slot を決めた後。小さい host → device の写し）。"""
         if not items:
             return
-        index = torch.tensor([layer * self.experts + expert for (layer, expert), _ in items], dtype=torch.int64)
-        value = torch.tensor([s for _, s in items], dtype=torch.int64)
-        self.slot.index_copy_(0, index.to(self.device), value.to(self.device))
+        both = torch.tensor([[layer * self.experts + expert for (layer, expert), _ in items], [s for _, s in items]], dtype=torch.int64)
+        if self.device.type == "cuda":
+            # E-H20: pinned から 1 回の非同期の転送（pageable の 2 回の転送は host と同期していた。値は同じ）
+            dev = both.pin_memory().to(self.device, non_blocking=True)
+        else:
+            dev = both.to(self.device)
+        self.slot.index_copy_(0, dev[0], dev[1])
 
     def _event_index(self, accepted: int, layers: int) -> Tensor:
         """touch の事象番号（token 順 → 層順 → touch 順）の表 [accepted, layers, 10]（形ごとに 1 回だけ作る）。"""
