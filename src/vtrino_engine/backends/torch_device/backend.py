@@ -179,6 +179,7 @@ def expert_tiles(experts: list[int], *, tile: int) -> list[list[int]]:
 HOST_RESIDENT_SUFFIXES: tuple[str, ...] = ("embed.weight", ".ple.table")
 
 
+ROUTED_BF16_MIN_ROWS = 9  # E-H19: BF16 の tensor core の分割を使う最小の行数（decode・検証 block は従来）
 _GATHER_PARALLEL_MIN_ROWS = 4096  # これ以上の行を引く時だけ thread で分ける（decode の少ない行は従来どおり 1 回）
 _GATHER_THREADS = 16
 
@@ -215,7 +216,8 @@ class TorchDeviceBackend(ReferenceBackend):
                  gpu_slots: int | None = None, segment_policy: SegmentPolicy | None = None, ram_tier_kernel: str = "native",
                  ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS, device_routing: str | None = None,
                  qsa_resident: bool | None = None, qsa_capacity_step: int = QSA_CAPACITY_STEP,
-                 qsa_prefill_batched: bool = False, kv_host: bool = False) -> None:
+                 qsa_prefill_batched: bool = False, kv_host: bool = False, qsa_triton_attention: bool = False,
+                 routed_prefill_bf16: bool = False) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         既定（E-H10）: CUDA は GDN を FLA・HC を融合・CUDA graph on・融合 routed on・routed は全 token を device 経路。
@@ -333,11 +335,12 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError("BLOCK qsa_prefill_batched must be a bool")
         self.qsa_prefill_batched = qsa_prefill_batched  # E-H17（実験、既定 off）: prefill の QSA indexer を行ごとでなく束ねて計算する
         self._qsa: ResidentQSA | None = (ResidentQSA(self, capacity_step=qsa_capacity_step, batched_prefill=qsa_prefill_batched,
-                                                     kv_host=kv_host)
+                                                     kv_host=kv_host, triton_attention=qsa_triton_attention)
                                          if self.qsa_resident else None)
         if kv_host and self._qsa is None:
             raise BlockError("BLOCK kv_host (kv_placement=ram_pinned) needs the resident QSA path (qsa_resident)")
         self.kv_host = kv_host  # E-H19 7: KV の code を host の RAM に置く（選んだ行だけを device へ）
+        self.routed_prefill_bf16 = routed_prefill_bf16  # E-H19（実験・既定 off）: prefill の融合 routed を BF16 の tensor core で
         if qsa_prefill_batched and self._qsa is None:
             raise BlockError("BLOCK qsa_prefill_batched needs the resident QSA path (qsa_resident)")
         self.qsa_path = "resident" if self.qsa_resident else "reference"  # E-H14: QSA の経路（観測・receipt 用）
@@ -395,7 +398,8 @@ class TorchDeviceBackend(ReferenceBackend):
             a = self._finite(x, "linear input")  # CUDA は forward 末の 1 回（E-H8c: 呼出しごとの同期をやめる。H2c の linear と同じ規則）
             if a.dtype != BF or a.ndim != 2 or a.shape[1] != prepared.codes.shape[1]:
                 raise ValueError("linear input must be BF16[N,I] matching the weight")
-            return linear_cuda(a, prepared, prec=self.dense_prec)
+            prec = 2 if self.routed_prefill_bf16 and a.shape[0] >= ROUTED_BF16_MIN_ROWS else self.dense_prec
+            return linear_cuda(a, prepared, prec=prec)
         w = weights.get(name)
         if self.device.type == "cuda" and isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
             # BF16 の重み（router の gate・in_proj_a/b・shared_expert_gate 等）: 参照（dense_matrix の BF16 → w.float()）と同じ式。
@@ -1155,7 +1159,8 @@ class TorchDeviceBackend(ReferenceBackend):
             globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
             index, folded, blocks = plan.index, plan.weights, plan.blocks
         layout = self._fused_layout()
-        pairs = fused_pairs_cuda(x.to(self.device), None, layout, mirror.buffer, globals_, index, shape=(blocks, n))
+        pairs = fused_pairs_cuda(x.to(self.device), None, layout, mirror.buffer, globals_, index, self._routed_tiling(n),
+                                 shape=(blocks, n))
         out = combine_cuda(pairs, None, index, folded)
         mirror.mark_guard_all()
         self.planned_routed_calls += 1
@@ -1210,10 +1215,23 @@ class TorchDeviceBackend(ReferenceBackend):
         self.tier_counts["ram"] += len(ram)
         return out
 
+    def _routed_tiling(self, n: int) -> Any:
+        """融合 routed kernel の分割と精度。既定は従来（FP32 の ieee、decode 向けの BN=16）。
+
+        E-H19（実験・既定 off、`routed_prefill_bf16`）: ROUTED_BF16_MIN_ROWS 行以上（prefill）は BF16 の tensor core（tl.dot の
+        被演算子は BF16 で厳密、FP32 で加算）と大きい tile。加算の順だけが変わり、値は bit 一致しない。
+        """
+        from vtrino_engine.backends.torch_device.fused_routed_triton import DEFAULT_TILING, FORM_DOT, PREC_BF16, Tiling
+
+        if self.routed_prefill_bf16 and n >= ROUTED_BF16_MIN_ROWS:
+            return Tiling(bn=64, bk=64, warps=4, prec=PREC_BF16, form=FORM_DOT)
+        return DEFAULT_TILING
+
     def _pairs_into(self, pairs: Tensor, x: Tensor, sub: Plan, layout: Layout, rows: Tensor) -> None:
         """部分計画（一方の段）の pair の down 出力を pair 表の同じ行へ書く。CUDA は融合 kernel、CPU は同じ式の torch の模倣。"""
         if self.device.type == "cuda":
-            fused_pairs_cuda(x, sub, layout, rows, _globals_of_rows(rows, layout), make_device_index(sub, self.device), out=pairs)
+            fused_pairs_cuda(x, sub, layout, rows, _globals_of_rows(rows, layout), make_device_index(sub, self.device),
+                             self._routed_tiling(int(x.shape[0])), out=pairs)
             return
         got = emulate_pairs(x, sub, layout, rows, self.device)
         live = torch.tensor([p for p in sub.row_pair if p >= 0], dtype=torch.int64, device=self.device)

@@ -59,6 +59,7 @@ BATCHED_MIN_ROWS = 9  # E-H17: 束ねた indexer を使う最小の行数（deco
 BATCHED_ATTN_ROWS = 32  # 束ねた attention の 1 回の行数（[32, 2,052, 2, 256] の FP32 の K・V で各 134MB）
 BATCHED_SCORE_ROWS = 64  # 束ねた score の 1 回の行数（[G, 64×heads] の FP32 の一時領域を抑える。G=65,536 で 64MiB）
 LOG_LIMIT = 256  # 軽い checkpoint の鮮度の判定に使う書込みの記録の数
+TRITON_MIN_ROWS = 9  # E-H19: Triton の sparse attention を使う最小の行数（decode・検証 block は従来の経路）
 ATTN_ROWS = 8  # attention の KV の gather・復元を束ねる行の数（B=8 の decode は 1 束。prefill は 8 行ずつで一時領域を抑える）
 
 
@@ -241,7 +242,7 @@ class ResidentQSA:
     """常駐 buffer の経路の本体（`TorchDeviceBackend` が 1 つ持つ）。"""
 
     def __init__(self, backend: Any, *, capacity_step: int = CAPACITY_STEP, batched_prefill: bool = False,
-                 kv_host: bool = False) -> None:
+                 kv_host: bool = False, triton_attention: bool = False) -> None:
         """backend は有限検査（`_finite`）・linear・遅延の検査（`_guard`）を借りる。capacity_step は容量の単位（検査用に小さくできる）。
 
         batched_prefill（E-H17、実験・既定 off）: BATCHED_MIN_ROWS 行以上の qsa_index を束ねて計算する（`_index_batched`）。
@@ -256,6 +257,8 @@ class ResidentQSA:
         self.b = backend
         self.device: torch.device = backend.device
         self.kv_host = kv_host
+        # E-H19（実験・既定 off）: prefill（TRITON_MIN_ROWS 行以上）の attention を Triton の sparse kernel で 1 回に計算する
+        self.triton_attention = triton_attention and self.device.type == "cuda" and not kv_host
         # KV の code の置き場（会話の boundary の検査が使う）。圧縮 key・ring・小状態は device のまま
         self.kv_device: torch.device = torch.device("cpu") if kv_host else self.device
         self.capacity_step = capacity_step
@@ -733,6 +736,8 @@ class ResidentQSA:
         if not sel.is_contiguous():
             raise BlockError("BLOCK the QSA selection issued by the backend must stay contiguous")
         view = self.view(st, layer, cfg)
+        if self.triton_attention and n >= TRITON_MIN_ROWS:
+            return self._attention_triton(qt, gt, sel, view, layer, positions, cfg, info)
         group = cfg.query_heads // cfg.kv_heads
         d = cfg.head_dim
         heads = self.device.type == "cuda"
@@ -783,6 +788,30 @@ class ResidentQSA:
         assert full is not None
         gated = bf(full * torch.sigmoid(gt.float()))
         return gated.reshape(n, cfg.query_heads * d)
+
+    def _attention_triton(self, qt: Tensor, gt: Tensor, sel: Tensor, view: QSAView, layer: int, positions: tuple[int, ...],
+                          cfg: Geometry, info: _Issued) -> Tensor:
+        """E-H19（実験）: 全行の選択を device で連結し、Triton の sparse kernel で attention を 1 回に計算する（値は bit 一致しない）。"""
+        from vtrino_engine.backends.torch_device.qsa_sparse_triton import qsa_sparse_attention
+
+        n = len(qt)
+        width = cfg.block_budget * 4 + 4
+        counts = self._host_to_device(list(info.counts), torch.int64)
+        col = torch.arange(width, device=self.device)
+        mask = col[None, :] < counts[:, None]
+        raw = sel.long()[mask]  # 行の順に連結（行 r の先頭 counts[r] 個）
+        bound = self._host_to_device(list(positions), torch.int64).repeat_interleave(counts)
+        flags = [(sel[:, -1].long() != info.counts_dev).any(), ((raw < 0) | (raw > bound)).any()]
+        self._selection_flags(flags, layer)
+        if view.scale is None:
+            raise ValueError("KV gather ID out of range")
+        b = view.bufs
+        ids = raw.clamp(0, max(view.kv_len - 1, 0))
+        q3 = qt.reshape(n, cfg.query_heads, cfg.head_dim)
+        out = qsa_sparse_attention(q3, ids, counts, b.k, view.scale, b.v, b.vs, b.vg, kv_heads=cfg.kv_heads)
+        gated = bf(out.float() * torch.sigmoid(gt.float()))
+        self.stats["triton_attention"] = self.stats.get("triton_attention", 0) + 1
+        return gated.reshape(n, cfg.query_heads * cfg.head_dim)
 
     def _attention_batched(self, q: Tensor, keys: Tensor, values: Tensor, counts: tuple[int, ...], cfg: Geometry) -> Tensor:
         """E-H17（実験）: 行ごとの選択数 counts の KV（行の順に連結した [Σc, kv_heads, d]）を [R, cmax] に詰め、
@@ -836,9 +865,13 @@ class ResidentQSA:
         view = self.view(st, layer, st.cfg)
         if st.frozen or type(length) is not int or not 0 <= length <= min(view.kv_len, view.idx_len):
             raise ValueError("invalid QSA truncate length")
-        st.retire_conversation()
-        view.bufs.retire_conversation("resident QSA truncated")
-        st.data[f"qsa.{layer}"] = QSAView(view.bufs, view.epoch, length, length, view.scale, view.has_kv, view.has_idx)
+        # 会話の boundary（印の位置）より前は縮めない限り触らない。印の位置より短くする時だけ、その印を失効させる
+        # （E-H19 実機: 一律に失効させると、前の turn の boundary を使う prompt-prefix の request が 502 になった）
+        bufs = view.bufs
+        for ref in bufs.conversation_guards:
+            if (guard := ref()) is not None and guard.position > length:
+                guard.stale_reason = "resident QSA truncated below the conversation boundary"
+        st.data[f"qsa.{layer}"] = QSAView(bufs, view.epoch, length, length, view.scale, view.has_kv, view.has_idx)
 
     def discard(self, st: RefState, *, release: bool) -> None:
         """印の消費とlive holderの解放を区別し、KVの退避は行わない。"""

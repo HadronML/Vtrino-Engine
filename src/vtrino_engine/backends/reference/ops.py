@@ -487,7 +487,7 @@ class ReferenceBackend:
         st = check_state(state)
         if st.frozen:
             raise ValueError("cannot install into a frozen state")
-        st.retire_conversation()
+        # 会話の boundary は小状態を写しで持つので、live の小状態を替えても失効させない（書込みの回数だけ進める）
         st.conversation_writes += 1
         for key, value in values.items():
             if value is None:

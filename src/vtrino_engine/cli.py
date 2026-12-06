@@ -81,6 +81,12 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--qsa-prefill-batched", action="store_true",
                         help="experimental (E-H17, default off): compute the QSA indexer and attention of prefill forwards "
                              "(9 rows or more) in batches instead of row by row. Values are not bit-identical to the row-wise path")
+    parser.add_argument("--prefill-bf16", action="store_true",
+                        help="experimental (E-H19, default off, CUDA): run the fused routed MoE and the dense FP8 linear for prefill (9 or "
+                             "more rows) on BF16 tensor cores with larger tiles. Values may change by rounding")
+    parser.add_argument("--qsa-triton-attention", action="store_true",
+                        help="experimental (E-H19, default off, CUDA): compute the prefill QSA attention (9 or more rows) with one "
+                             "Triton sparse-gather kernel instead of a per-row loop. Values may change by rounding")
     parser.add_argument("--spec-state-capture", action="store_true",
                         help="experimental (E-H21, default off, backend=torch): after a partial accept, switch to the per-position "
                              "state captured in the verify forward instead of re-running the accepted tokens. Values may change by "
@@ -158,6 +164,8 @@ def _serve(arguments: list[str]) -> int:
                                        qsa_prefill_batched=args.qsa_prefill_batched, malloc_policy=args.malloc,
                                        expert_prefetch=args.expert_prefetch, mlx_dynamic_block=args.mlx_dynamic_block,
                                        spec_state_capture=args.spec_state_capture,
+                                       qsa_triton_attention=args.qsa_triton_attention,
+                                       routed_prefill_bf16=args.prefill_bf16,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
                                        mlx_gdn_kernel=args.mlx_gdn_kernel == "on",
                                        policy_experiment=args.p2t_policy_experiment,

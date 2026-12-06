@@ -63,3 +63,22 @@ def test_cuda_capture_runs_without_replay(tmp_path: Path) -> None:
     out = eng.generate([{"role": "user", "content": "hello there"}], sampling=GREEDY, max_tokens=12, stop=(), request_id="cu",
                        template_kwargs=NO_THINK)
     assert out.speculative is not None and out.speculative["replays"] == 0 and len(out.generated) == 12
+
+
+def test_capture_keeps_the_conversation_boundary_for_the_next_turn(tmp_path: Path) -> None:
+    """E-H19 実機の回帰（prompt-prefix の request が 502）: on でも次の turn が前の turn の KV を再利用でき、token 列が off と同じ。"""
+    from tests.test_dflash2_default import _turn2
+
+    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4, budget=FULL)
+    results = {}
+    for capture in (False, True):
+        eng = _engine(tmp_path, capture=capture, backend=TorchDeviceBackend("cpu", qsa_resident=True))
+        first = eng.generate([{"role": "user", "content": "一問目"}], sampling=GREEDY, max_tokens=10, stop=(),
+                             request_id=f"t1{capture}", template_kwargs=NO_THINK)
+        second = eng.generate(_turn2(first.content), sampling=GREEDY, max_tokens=10, stop=(), request_id=f"t2{capture}",
+                              template_kwargs=NO_THINK)
+        results[capture] = (first, second)
+    (f0, s0), (f1, s1) = results[False], results[True]
+    assert f1.generated == f0.generated and s1.generated == s0.generated
+    assert s1.cache.path == s0.cache.path and s1.cache.path != "new"  # 前の turn の KV を再利用した
+    assert f1.speculative is not None and f1.speculative["replays"] == 0

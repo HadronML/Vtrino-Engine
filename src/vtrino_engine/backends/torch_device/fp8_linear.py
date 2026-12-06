@@ -138,7 +138,9 @@ def _w8a16_kernel() -> Any:
             w = _e4m3_to_f32(codes.to(tl.int32))
             s = tl.load(scale_ptr + (rn[None, :] // 128) * scale_stride + (k0 // 128), mask=rn[None, :] < N, other=1.0).to(tl.float32)
             wb = (w * s).to(tl.bfloat16).to(tl.float32)
-            if PREC == 1:
+            if PREC == 2:
+                acc += tl.dot(xa.to(tl.bfloat16), wb.to(tl.bfloat16))  # E-H19: BF16 の tensor core（被演算子は BF16 で厳密）
+            elif PREC == 1:
                 acc += tl.dot(xa.to(tl.float32), wb, input_precision="tf32")
             else:
                 acc += tl.dot(xa.to(tl.float32), wb, input_precision="ieee")
@@ -156,7 +158,8 @@ def linear_cuda(x: Tensor, weight: FP8Weight, prec: int = 1, out_f32: bool = Fal
 
     kernel 内で FP8 を FP32 へ復元し、scale を掛けて BF16 に丸める（復元値は BF16 に厳密。読込み時に検査済み）。
     BF16 の活性と FP32 で積和する。参照と違うのは K 方向の加算順だけ（block 単位の部分和）。
-    prec は tl.dot の精度: 0 = ieee（FP32 の積和。参照に近い、比較用）、1 = tf32（既定、E-H8 の親の決定）。
+    prec は tl.dot の精度: 0 = ieee（FP32 の積和。参照に近い、比較用）、1 = tf32（既定、E-H8 の親の決定）、
+    2 = BF16 の tensor core（E-H19 の prefill 用の実験。M が 64 以上は大きい tile）。
     out_f32 は FP32 の積和を丸めずに返す（E-H8c: HC の mix のように、積和の後で割ってから BF16 へ丸める式に使う）。
     """
     import triton
@@ -167,10 +170,11 @@ def linear_cuda(x: Tensor, weight: FP8Weight, prec: int = 1, out_f32: bool = Fal
     m, k = x.shape
     n = weight.codes.shape[0]
     out = torch.empty((m, n), dtype=torch.float32 if out_f32 else BF, device=x.device)
-    grid = (triton.cdiv(m, 16), triton.cdiv(n, 64))
+    bm, bn, warps = (64, 128, 8) if prec == 2 and m >= 64 else (16, 64, 4)
+    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
     kernel[grid](
         x.contiguous(), weight.codes.contiguous(), weight.scale.contiguous(), out, m, n, k, weight.scale.shape[1],
-        BM=16, BN=64, BK=BLOCK, PREC=prec, OUT_F32=bool(out_f32),
+        BM=bm, BN=bn, BK=BLOCK, PREC=prec, OUT_F32=bool(out_f32), num_warps=warps,
     )
     return out
 

@@ -208,7 +208,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
                             malloc_policy: str = "default", policy_experiment: bool = False, expert_prefetch: bool = False,
                             mlx_dynamic_block: int = 32, mlx_fp8_kernel: bool = True,
-                            mlx_gdn_kernel: bool = False, spec_state_capture: bool = False) -> int:
+                            mlx_gdn_kernel: bool = False, spec_state_capture: bool = False,
+                            qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -264,7 +265,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                        "applied_source": "explicit" if explicit_slots else "formula"}
                 print(f"vtrino serve: placement {doc}", file=sys.stderr)
             kv_host = settings.kv_placement == "ram_pinned"
-            chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots, qsa_prefill_batched=qsa_prefill_batched, kv_host=kv_host)
+            chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots, qsa_prefill_batched=qsa_prefill_batched, kv_host=kv_host,
+                                        qsa_triton_attention=qsa_triton_attention, routed_prefill_bf16=routed_prefill_bf16)
+            if routed_prefill_bf16:
+                print("vtrino serve: routed_prefill_bf16=on (experimental E-H19: prefill routed MoE on BF16 tensor cores; values may "
+                      "change by rounding)", file=sys.stderr)
+            if qsa_triton_attention:
+                print("vtrino serve: qsa_triton_attention=on (experimental E-H19: prefill QSA attention in one Triton sparse kernel; "
+                      "values may change by rounding)", file=sys.stderr)
             if kv_host:
                 print("vtrino serve: kv_placement=ram_pinned (E-H19: QSA KV in host RAM, selected rows sent to the GPU per layer)",
                       file=sys.stderr)
