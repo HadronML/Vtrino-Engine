@@ -221,6 +221,13 @@ class RamHandshake:
         rows = self.resp[: n * self.hidden].reshape(n, self.hidden).view(torch.bfloat16)
         pairs[mask] = rows[mask].to(pairs.device)
 
+    def stats(self) -> dict[str, float]:
+        """worker の時間の内訳（観測だけ）: 要求の数・処理・読み・計算の合計秒・読んだ expert の数。"""
+        out = np.zeros(5, dtype=np.int64)
+        self.moe.lib.vt_hs_stats(out.ctypes.data)
+        return {"requests": float(out[0]), "total_s": out[1] / 1e9, "read_s": out[2] / 1e9, "compute_s": out[3] / 1e9,
+                "reads": float(out[4])}
+
     def error_flag(self) -> Tensor | None:
         """CUDA の待ちの失敗の印（int32[1]、0 以外が失敗）。forward 末の有限検査と一緒に読む（`FiniteGuard.check_flags`）。"""
         return self.err_dev

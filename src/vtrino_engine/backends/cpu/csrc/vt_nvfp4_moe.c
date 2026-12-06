@@ -677,6 +677,13 @@ static int HS_STARTED;
 static float *HS_PAIRS;
 static uint8_t *HS_SCRATCH;
 static long HS_SERVED;
+static int64_t HS_NS_READ, HS_NS_COMPUTE, HS_NS_TOTAL, HS_N_READ;  /* E-H21: worker の時間の内訳（観測だけ） */
+
+static int64_t hs_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
 
 /* 非常駐の (layer, e) に pool の番号を割り当てる（同じ block で割当て済みならそれ）。読むのは hs_read_new（並列）。
  * 戻り値は pool の番号（失敗は負）。 */
@@ -743,8 +750,11 @@ static int hs_process(int layer, int rows) {
     }
     if (HS.loaded_n && *HS.loaded_n > HS_NEW_FROM) {
         /* この要求で新しく要る expert を pool の thread で並列に読む（NVMe の並列読み。読む bytes は同じ） */
+        int64_t t0 = hs_now_ns();
         atomic_store(&HS_READ_ERR, 0);
         parallel_for(hs_read_one, NULL, *HS.loaded_n - HS_NEW_FROM, 1);
+        HS_NS_READ += hs_now_ns() - t0;
+        HS_N_READ += *HS.loaded_n - HS_NEW_FROM;
         if (atomic_load(&HS_READ_ERR)) return -15;
     }
     if (na == 0) return 0;
@@ -765,7 +775,9 @@ static int hs_process(int layer, int rows) {
         pair[a] = pair_of[a];
     }
     start[k] = na;
+    int64_t tc = hs_now_ns();
     int rc = vt_moe_raw_pairs(rows, HS.H, HS.I, k, base, HS.off, start, tok, NULL, pair, HS.xb, NULL, HS_PAIRS, HS_SCRATCH);
+    HS_NS_COMPUTE += hs_now_ns() - tc;
     if (rc != 0) return rc;
     for (int a = 0; a < na; a++) {
         const uint32_t *src = (const uint32_t *)(const void *)(HS_PAIRS + (long)pair[a] * HS.H);
@@ -799,7 +811,10 @@ static void *hs_loop(void *arg) {
         idle = 0;
         atomic_thread_fence(memory_order_seq_cst);
         int layer = HS.req[1], rows = HS.req[2];
-        hs_answer(seq, hs_process(layer, rows));
+        int64_t t0 = hs_now_ns();
+        int rc = hs_process(layer, rows);
+        HS_NS_TOTAL += hs_now_ns() - t0;
+        hs_answer(seq, rc);
         last = seq;
     }
     return NULL;
@@ -834,6 +849,11 @@ VT_API int vt_hs_stop(void) {
 }
 
 VT_API long vt_hs_served(void) { return HS_SERVED; }
+
+/* E-H21: worker の時間の内訳 out[5] = {要求の数, 処理の合計 ns, 読みの ns, 計算の ns, 読んだ expert の数}（観測だけ） */
+VT_API void vt_hs_stats(int64_t *out) {
+    out[0] = HS_SERVED; out[1] = HS_NS_TOTAL; out[2] = HS_NS_READ; out[3] = HS_NS_COMPUTE; out[4] = HS_N_READ;
+}
 
 /* host（CPU の経路・検査）からの要求: ids・x を書いた後に呼ぶ（fence の後に seq を立てる。弱い memory 順序の CPU でも
  * worker が seq を見た時に ids・x が見える）。 */

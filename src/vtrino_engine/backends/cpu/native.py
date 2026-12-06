@@ -170,6 +170,8 @@ class NativeMoE:
         self.lib.vt_hs_publish.restype = ctypes.c_int
         self.lib.vt_hs_wait.argtypes = [ctypes.c_int, ctypes.c_long]
         self.lib.vt_hs_wait.restype = ctypes.c_int
+        self.lib.vt_hs_stats.argtypes = [ctypes.c_void_p]
+        self.lib.vt_hs_stats.restype = None
         self.lib.vt_hs_served.argtypes = []
         self.lib.vt_hs_served.restype = ctypes.c_long
         self.lib.vt_scratch_bytes.argtypes = [ctypes.c_int] * 5
