@@ -130,6 +130,11 @@ class DrafterWeights:
             data, block = self.tensors[base + ".weight"], self.tensors[base + ".weight_scale"]
             if _CHECKED.get(id(block)) is block:
                 # E-H20: 同じ scale の tensor は 1 回目の復元で NaN の code を検査済み。以後は検査なしの同じ式（毎回の同期をしない）
+                if data.device.type == "cuda" and data.dim() == 2:
+                    # E-H20: CUDA は同じ式を 1 つの Triton kernel で（約 20 個の elementwise kernel の代わり。値は bit 一致）
+                    from vtrino_engine.backends.torch_device.nvfp4_triton import nvfp4_decode_fp32_cuda
+
+                    return nvfp4_decode_fp32_cuda(data, block, global_.reshape(1))
                 from vtrino_engine.backends.torch_device.qsa_resident import nvfp4_decode_trusted
 
                 return nvfp4_decode_trusted(data, block, global_).float()
