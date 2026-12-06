@@ -161,10 +161,12 @@ def compact_snapshot(source: object, position: int, layers: tuple[int, ...], hid
     if any(set(row) != set(layers) for row in saved.tail):
         raise BlockError("BLOCK conversation drafter tap layer set")
     device = _tap_device(source)
-    for row in saved.tail:
-        if any(not isinstance(v, Tensor) or v.dtype != torch.bfloat16 or v.numel() != hidden
-               or v.device != device or not bool(torch.isfinite(v).all()) for v in row.values()):
-            raise BlockError("BLOCK conversation drafter tap dtype/shape/device")
+    values = [v for row in saved.tail for v in row.values()]
+    if any(not isinstance(v, Tensor) or v.dtype != torch.bfloat16 or v.numel() != hidden or v.device != device for v in values):
+        raise BlockError("BLOCK conversation drafter tap dtype/shape/device")
+    # E-H20: 有限の検査は全部の行をまとめて 1 回（行・層ごとに host と同期していた。判定は同じ）
+    if values and not bool(torch.isfinite(torch.stack([v.reshape(hidden) for v in values])).all()):
+        raise BlockError("BLOCK conversation drafter tap dtype/shape/device")
     return CompactDraftTapState(position, {layer: torch.stack([row[layer].reshape(hidden) for row in saved.tail])
                                           for layer in layers}, window)
 

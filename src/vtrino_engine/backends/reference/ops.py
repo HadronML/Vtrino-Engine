@@ -253,6 +253,9 @@ class ReferenceBackend:
         a = self._finite(x, "rows")
         if not indices or any(type(i) is not int or not 0 <= i < len(a) for i in indices):
             raise ValueError("rows index out of range")
+        if all(indices[k + 1] == indices[k] + 1 for k in range(len(indices) - 1)):
+            # E-H20: 連続した行は slice で取る（device へ index を送る同期をしない。値は同じ）
+            return a[indices[0]:indices[-1] + 1].clone()
         return a[torch.tensor(indices, dtype=torch.int64, device=self.device)].clone()
 
     def hc_expand(self, x: TensorHandle, cfg: Geometry) -> Tensor:
@@ -603,6 +606,13 @@ class ReferenceBackend:
             raise ValueError("observe requires [N,E] with E>=10")
         top = torch.argsort(-a, dim=-1, stable=True)[:, :10]
         return torch.zeros_like(a).scatter(1, top, torch.softmax(a.gather(1, top), dim=-1))
+
+    def logits_stack_host(self, logits: list[Tensor]) -> list[np.ndarray]:
+        """層ごとの router の logits を 1 回で host の FP32 の numpy にする（E-H20。BF16 → FP32 は厳密で、層ごとの .cpu() と同じ値）。"""
+        if not logits:
+            return []
+        stacked = torch.stack([lg.float() for lg in logits]).detach().to("cpu")
+        return list(stacked.numpy())
 
     def observe_stack_host(self, masses: list[Tensor]) -> list[np.ndarray]:
         """層ごとの observe_mass を 1 回の取り出しで host の numpy 配列 [N, E] にする（値は observe の tuple 版と同じ）。

@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -339,11 +340,30 @@ class DeviceIndex:
     pair_row: Tensor  # int64[n*10]: pair ごとの rows の行（計算に入らない pair は 0。GEMV 形）
 
 
+def host_lists_to_device(device: torch.device, lists: list[Any]) -> list[Tensor]:
+    """整数の list（または配列）を 1 本の int64 の配列に詰め、CUDA は pinned から 1 回の非同期の転送で device へ送り、元の長さで切る。
+
+    E-H20（実機の同期の監査）: list ごとに `torch.tensor(..., device=cuda)` で送ると、1 回ごとに host と同期していた
+    （融合 routed の index で層あたり 10 回）。値は同じ（int64 のまま。呼出し側が dtype を変える）。
+    """
+    parts = [np.asarray(a, dtype=np.int64).reshape(-1) for a in lists]
+    flat = np.concatenate(parts) if parts else np.zeros(0, np.int64)
+    host = torch.from_numpy(flat)
+    if device.type == "cuda":
+        dev = host.pin_memory().to(device, non_blocking=True)
+    else:
+        dev = host.to(device)
+    out: list[Tensor] = []
+    off = 0
+    for part in parts:
+        out.append(dev[off:off + part.size])
+        off += part.size
+    return out
+
+
 def make_device_index(plan: Plan, device: torch.device) -> DeviceIndex:
     """計画から device の index 一式を作る（plan ごとに 1 回）。計算に入らない pair（畳んだ lane）は pair_tok を -1 にする。"""
     n = len(plan.token_slots)
-    pair_grid = torch.tensor(plan.row_pair, dtype=torch.int64, device=device)
-    blk_tok = torch.where(pair_grid >= 0, pair_grid // TOP_K, torch.full_like(pair_grid, -1)).to(torch.int32)
     pair_tok = [-1] * len(plan.pair_row)
     pair_row = [0] * len(plan.pair_row)
     block_row = plan.row_of_block()
@@ -351,13 +371,16 @@ def make_device_index(plan: Plan, device: torch.device) -> DeviceIndex:
         if p >= 0:
             pair_tok[p] = p // TOP_K
             pair_row[p] = block_row[r // BM]
+    pair_grid, blk_row, slots, ptok, prow = host_lists_to_device(device, [plan.row_pair, block_row, plan.token_slots,
+                                                                          pair_tok, pair_row])
+    blk_tok = torch.where(pair_grid >= 0, pair_grid // TOP_K, torch.full_like(pair_grid, -1)).to(torch.int32)
     return DeviceIndex(
-        blk_row=torch.tensor(block_row, dtype=torch.int64, device=device),
+        blk_row=blk_row.contiguous(),
         blk_tok=blk_tok.reshape(plan.blocks, BM).contiguous(),
         blk_pair=pair_grid.contiguous(),
-        slot_index=torch.tensor(plan.token_slots, dtype=torch.int32, device=device).reshape(n, TOP_K).contiguous(),
-        pair_tok=torch.tensor(pair_tok, dtype=torch.int32, device=device),
-        pair_row=torch.tensor(pair_row, dtype=torch.int64, device=device),
+        slot_index=slots.to(torch.int32).reshape(n, TOP_K).contiguous(),
+        pair_tok=ptok.to(torch.int32).contiguous(),
+        pair_row=prow.contiguous(),
     )
 
 
@@ -511,7 +534,8 @@ def combine_cuda(pairs: Tensor, plan: Plan | None, index: DeviceIndex, rw: Tenso
     hidden = int(pairs.shape[1])
     dev = pairs.device
     if plan is not None and plan.folded_weights:
-        w = torch.tensor(plan.folded_weights, dtype=torch.float32, device=dev)
+        host_w = torch.tensor(plan.folded_weights, dtype=torch.float32)
+        w = host_w.pin_memory().to(dev, non_blocking=True)  # E-H20: 同期しない転送（値は同じ）
     else:
         w = rw.float().contiguous()
     y = torch.empty((n, hidden), dtype=BF, device=dev)

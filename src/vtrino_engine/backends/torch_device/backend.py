@@ -226,7 +226,7 @@ class TorchDeviceBackend(ReferenceBackend):
                  ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS, device_routing: str | None = None,
                  qsa_resident: bool | None = None, qsa_capacity_step: int = QSA_CAPACITY_STEP,
                  qsa_prefill_batched: bool = False, kv_host: bool = False, qsa_triton_attention: bool = False,
-                 routed_prefill_bf16: bool = False) -> None:
+                 routed_prefill_bf16: bool = False, tier_adaptive: tuple[int, int, float] | None = None) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         既定（E-H10）: CUDA は GDN を FLA・HC を融合・CUDA graph on・融合 routed on・routed は全 token を device 経路。
@@ -251,6 +251,10 @@ class TorchDeviceBackend(ReferenceBackend):
         qsa_resident（E-H14 P1）: QSA の KV・圧縮 key を層ごとの常駐 buffer に置き、indexer・選択・attention を device だけで行う
         （今の経路と bit 一致、forward の途中の host 同期なし）。None は既定（CUDA だけ on、CPU は明示の時だけ。親の決定 2026-11-21）。
         qsa_capacity_step は KV の容量の単位（token、既定 8,192。検査用に小さくできる）。
+        tier_adaptive（E-H20、実験・既定 None）: 2 段 cache の GPU 段を turn の途中でも使われ方で入れ替える (window, swaps, decay)。
+        decode・検証 block（8 行以下）の routing で (層, expert) の使用回数を device で数え（forward ごとに decay 倍）、window 回の
+        検証 block ごと（block を閉じた後）に、GPU 段の外で回数の多いものと中で少ないものを最大 swaps 個入れ替える（`retier`）。
+        expert を計算する段が変わるので、値は静的な選び方と bit 一致しない（RAM 段の C kernel と GPU の kernel の丸めの差）。
         qsa_prefill_batched（E-H17、実験・既定 off）: prefill（9 行以上の forward）の QSA indexer の射影・q の norm・group の平均・score を
         行ごとでなく束ねて計算する。値は行ごとの計算と bit 一致しない（選択の順位が近い同点で入れ替わり得る）。decode・検証 block は変えない。
         """
@@ -317,7 +321,7 @@ class TorchDeviceBackend(ReferenceBackend):
         # 位置（行）の数を数える（g = gpu / (gpu + ram)、u = (gpu + ram) / (10 × positions)）。RAM 段の C kernel の bytes と時間も数える。
         self.tier_by_rows: dict[str, dict[str, int]] = {k: {"calls": 0, "positions": 0, "gpu": 0, "ram": 0} for k in ("1", "2-8", "9+")}
         self.ram_tier_kernel_stats: dict[str, float] = {"calls": 0, "experts": 0, "bytes": 0, "seconds": 0.0}
-        self.tier_moves: dict[str, int] = {"turns": 0, "promoted": 0, "demoted": 0}  # turn の始まりの選び直しの累計
+        self.tier_moves: dict[str, int] = {"turns": 0, "promoted": 0, "demoted": 0, "adaptive_steps": 0, "adaptive_swaps": 0}
         # E-H13 (2): device routing の検証 block の中の 2 段 cache の層を、graph の計画（device）と E-H10 の host の計画のどちらで
         # 計算したかの累計（host routing では数えない）
         self.two_tier_plans: dict[str, int] = {"device": 0, "host": 0}
@@ -350,6 +354,15 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError("BLOCK kv_host (kv_placement=ram_pinned) needs the resident QSA path (qsa_resident)")
         self.kv_host = kv_host  # E-H19 7: KV の code を host の RAM に置く（選んだ行だけを device へ）
         self.routed_prefill_bf16 = routed_prefill_bf16
+        if tier_adaptive is not None:
+            w_, s_, d_ = tier_adaptive
+            if type(w_) is not int or w_ < 1 or type(s_) is not int or s_ < 1 or not 0.0 < float(d_) <= 1.0:
+                raise BlockError("BLOCK tier_adaptive must be (window>=1, swaps>=1, 0<decay<=1)")
+            if gpu_slots is None:
+                raise BlockError("BLOCK tier_adaptive needs the two-tier cache (gpu_slots)")
+        self.tier_adaptive = tier_adaptive
+        self._tier_score: Tensor | None = None  # E-H20: (層 × expert) の使用回数（device、tier_adaptive の時だけ）
+        self._tier_forwards = 0
         self._dense_cache: dict[str, tuple[Any, Tensor]] = {}  # E-H19: CUDA の dense_matrix の結果（重みの object ごと）
         # E-H20（観測・既定 None）: 2 段 cache の routing の記録（turn の始まりの D1 の有用度と、層ごとの routing の ID）。
         # GPU 段の選び方（静的・適応）を記録で比べるため。list を与えた時だけ追記する
@@ -964,6 +977,55 @@ class TorchDeviceBackend(ReferenceBackend):
         self.tier_moves["demoted"] += moved["demoted"]
         return moved
 
+    def _tier_count(self, ids: Tensor, layer: int) -> None:
+        """E-H20: 層の routing の ID を (層, expert) の使用回数へ足す（device の index_add。host と同期しない）。"""
+        assert self._segment is not None
+        layers, experts = self._segment.shape
+        if self._tier_score is None:
+            self._tier_score = torch.zeros(layers * experts, dtype=torch.float32, device=self.device)
+        keys = ids.reshape(-1).to(torch.int64) + layer * experts
+        self._tier_score.index_add_(0, keys, torch.ones(keys.shape, dtype=torch.float32, device=self.device))
+
+    def tier_step(self) -> dict[str, int] | None:
+        """E-H20: 検証 block を閉じた後（executor の commit_verify）に呼ぶ。tier_adaptive でなければ何もしない。
+
+        回数を decay 倍し、window 回ごとに GPU 段の外で回数の多い key と中で少ない key を、多い方が厳密に大きい間だけ最大 swaps 個
+        入れ替える（同点は key の昇順で決める。決定的）。入替えは `DeviceSlotMirror.retier`（常駐の expert だけが動く）。
+        """
+        if self.tier_adaptive is None or self._segment is None or self._transfers is None or self._tier_score is None:
+            return None
+        window, swaps, decay = self.tier_adaptive
+        self._tier_forwards += 1
+        self._tier_score.mul_(float(decay))
+        if self._tier_forwards % window or not self._segment.in_turn or self._transfers.resident.reserve_open():
+            return None
+        experts = self._segment.shape[1]
+        score = self._tier_score.to("cpu").numpy()
+        inside = np.array(sorted(layer * experts + e for layer, e in self._segment.gpu_keys), dtype=np.int64)
+        mask = np.zeros(score.size, bool)
+        mask[inside] = True
+        outside = np.flatnonzero(~mask & (score > 0))
+        if not outside.size or not inside.size:
+            return None
+        best_out = outside[np.lexsort((outside, -score[outside]))[:swaps]]
+        worst_in = inside[np.lexsort((inside, score[inside]))[:swaps]]
+        add: set[tuple[int, int]] = set()
+        remove: set[tuple[int, int]] = set()
+        for o_, i_ in zip(best_out, worst_in, strict=False):
+            if score[o_] <= score[i_]:
+                break
+            add.add((int(o_) // experts, int(o_) % experts))
+            remove.add((int(i_) // experts, int(i_) % experts))
+        if not add:
+            return None
+        self._segment.adjust(frozenset(add), frozenset(remove))
+        moved = self._transfers.retier()
+        self.tier_moves["adaptive_steps"] += 1
+        self.tier_moves["adaptive_swaps"] += len(add)
+        self.tier_moves["promoted"] += moved["promoted"]
+        self.tier_moves["demoted"] += moved["demoted"]
+        return moved
+
     def end_gpu_turn(self) -> None:
         """turn の終わり（次の turn の始まりの前）。次の begin_gpu_turn で選び直せるようにする。2 段 cache でなければ何もしない。"""
         if self._segment is not None:
@@ -1047,7 +1109,8 @@ class TorchDeviceBackend(ReferenceBackend):
         # E-H13 (2): 2 段 cache の層で、層の routing の graph が計画を作った（全て GPU 段・読込みなし）なら device の計画で計算する
         two_planned = self._segment is not None and self._two_tier_graph_plan(int(xt.shape[0]), ids, layer)
         deferred = two_planned or (self._segment is None and select_route(int(xt.shape[0]), self.policy) == "device")
-        if guard is not None and deferred:
+        if guard is not None and (deferred or self._segment is not None):
+            # E-H20: 2 段 cache も有限検査を forward 末の 1 回へ（従来はここで 2 回の同期。非有限は forward 末に検査点名つきの BLOCK）
             guard.check(xt, "routed input")
             guard.check(rw, "route weights")
         else:
@@ -1059,6 +1122,8 @@ class TorchDeviceBackend(ReferenceBackend):
             two: RoutedKind = "two_tier_staged" if staged else "two_tier"
             self.route_counts[two] += 1
             rows_n = int(xt.shape[0])
+            if self.tier_adaptive is not None and rows_n <= 8:
+                self._tier_count(ids, layer)
             bucket = self.tier_by_rows["1" if rows_n == 1 else ("2-8" if rows_n <= 8 else "9+")]
             bucket["calls"] += 1
             bucket["positions"] += rows_n
@@ -1233,8 +1298,27 @@ class TorchDeviceBackend(ReferenceBackend):
         assert self._transfers is not None and isinstance(self._resident, SourceDynamicResident)
         mirror = self._transfers
         resident = self._resident
-        ids_cpu = ids.to("cpu")
-        rw_cpu = rw.to("cpu")
+        n = int(x.shape[0])
+        cuda = self.device.type == "cuda"
+        xd = x.to(self.device)
+        # E-H20（実機の同期の監査）: ids・rw・（RAM 段の C kernel の）x を pinned へ非同期に読み、1 回だけ待つ（従来は 3 回の同期）。
+        # RAM 段の有無は計画の後で分かるので、x は staged でない時に一緒に読んでおく（使わなければ捨てる。値は同じ）。
+        if cuda:
+            ids_cpu = torch.empty(ids.shape, dtype=ids.dtype, pin_memory=True)
+            rw_cpu = torch.empty(rw.shape, dtype=rw.dtype, pin_memory=True)
+            ids_cpu.copy_(ids, non_blocking=True)
+            rw_cpu.copy_(rw, non_blocking=True)
+            x_pre: Tensor | None = None
+            if not staged:
+                x_pre = torch.empty(xd.shape, dtype=xd.dtype, pin_memory=True)
+                x_pre.copy_(xd, non_blocking=True)
+            done = torch.cuda.Event()  # type: ignore[no-untyped-call]
+            done.record(torch.cuda.current_stream(self.device))
+            done.synchronize()
+        else:
+            ids_cpu = ids.to("cpu")
+            rw_cpu = rw.to("cpu")
+            x_pre = None
         if self.route_trace is not None:  # E-H20: 観測だけ（層・行数・routing の ID。値は変えない）
             self.route_trace.append(("route", layer, ids_cpu.numpy().astype(np.int16).copy()))
         plan = plan_routed(ids_cpu.tolist(), rw_cpu.tolist())
@@ -1242,11 +1326,8 @@ class TorchDeviceBackend(ReferenceBackend):
         slots = {e: resident.slot_of((layer, e)) for e in plan.experts}
         gpu = [e for e in plan.experts if mirror.is_gpu(slots[e])]
         ram = [e for e in plan.experts if not mirror.is_gpu(slots[e])]
-        n = int(x.shape[0])
-        cuda = self.device.type == "cuda"
-        xd = x.to(self.device)
-        # RAM 段の C kernel の入力（host）。GPU の kernel を発行する前に取る（前の計算の完了を待つ同期はここで 1 回）。
-        x_host = xd.to("cpu") if (ram and not staged) else None
+        # RAM 段の C kernel の入力（host）。CUDA は上で読んだ pinned の写し、CPU はそのまま
+        x_host = (x_pre if cuda else xd.to("cpu")) if (ram and not staged) else None
         pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
         if gpu:
             sub = subset_plan(plan, gpu)

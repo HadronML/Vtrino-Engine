@@ -237,7 +237,11 @@ class Executor:
             raise BlockError("BLOCK deferred observations must be unique and in layer order")
         stack = getattr(self.backend, "observe_stack_host")  # noqa: B009  # deferred を作った backend（observe_mass を持つ）だけが通る
         host = stack([mass for _, mass, _ in pending])  # forward の終わりの 1 回だけの取り出し
-        for (layer, _, logits), rows in zip(pending, host, strict=True):
+        # E-H20: observer（P2T の観測）へ渡す logits も 1 回で host へ移す（層ごとの .cpu() は層ごとに同期していた。値は同じ FP32）
+        to_host = getattr(self.backend, "logits_stack_host", None)
+        logits_host = (to_host([lg for _, _, lg in pending]) if self.observer is not None and callable(to_host)
+                       else [lg for _, _, lg in pending])
+        for (layer, _, _logits), rows, logits in zip(pending, host, logits_host, strict=True):
             self.pool.observe(layer, rows)
             if self.observer is not None:
                 self.observer(layer, logits)
@@ -640,6 +644,7 @@ class Executor:
         if accepted == 0:
             self.dynamic.discard_block()
             self._verify_tokens, self._verify_positions = 0, ()
+            self._tier_step()
             return 0
         installed = int(self.dynamic.commit_block(accepted))
         self._verify_tokens, self._verify_positions = 0, ()
@@ -647,7 +652,14 @@ class Executor:
         self.observed_tokens += accepted
         if self.dynamic is not None:
             self.dynamic.end_forward("decode")
+        self._tier_step()
         return installed
+
+    def _tier_step(self) -> None:
+        """E-H20: 検証 block を閉じた後に、backend の GPU 段の適応の入替え（tier_adaptive、既定 off）を 1 回進める。"""
+        hook = getattr(self.backend, "tier_step", None)
+        if callable(hook):
+            hook()
 
     def _verify_layer(self, layer: int, h: TensorHandle, tokens: tuple[int, ...], positions: tuple[int, ...]) -> TensorHandle:
         """検証 forward の 1 層。routing だけが block 規則になる（`_layer` と同じ手順）。"""

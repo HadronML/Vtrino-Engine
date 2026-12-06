@@ -59,6 +59,11 @@ class GpuSegment:
         return self._keys
 
     @property
+    def shape(self) -> tuple[int, int]:
+        """(層の数, 層あたりの expert の数)。"""
+        return self._layers, self._experts
+
+    @property
     def capacity(self) -> int:
         """GPU 段の件数の上限（device の row の数）。"""
         return self._capacity
@@ -82,6 +87,23 @@ class GpuSegment:
                 raise BlockError("BLOCK policy chose a key outside the layer/expert range")
         self._keys = frozenset(chosen)
         self._in_turn = True
+
+    def adjust(self, add: frozenset[Key], remove: frozenset[Key]) -> None:
+        """E-H20（実験・既定 off の適応の入替え）: turn の途中で GPU 段の key を入れ替える。
+
+        turn の中だけ許す。remove は今の GPU 段の key、add は GPU 段の外の key で、入替え後も容量以下（範囲外・重複は BLOCK）。
+        """
+        if not self._in_turn:
+            raise BlockError("BLOCK GPU segment adjust is only inside a turn")
+        if not remove <= self._keys or add & self._keys or add & remove:
+            raise BlockError("BLOCK GPU segment adjust: remove must be inside and add outside the segment")
+        for layer, expert in add:
+            if not (0 <= layer < self._layers and 0 <= expert < self._experts):
+                raise BlockError("BLOCK GPU segment adjust: key outside the layer/expert range")
+        keys = (self._keys - remove) | add
+        if len(keys) > self._capacity:
+            raise BlockError("BLOCK GPU segment adjust exceeds the capacity")
+        self._keys = frozenset(keys)
 
     def end_turn(self) -> None:
         """turn の終わり。次の turn の始まりで再選択できるようにする。"""

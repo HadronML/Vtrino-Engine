@@ -96,6 +96,9 @@ class DrafterShape:
         return shapes
 
 
+_CHECKED: dict[int, Tensor] = {}  # E-H20: NaN の code を検査済みの block scale（id → tensor。同じ object の時だけ省く）
+
+
 @dataclass(frozen=True)
 class DrafterWeights:
     """配布の drafter の重み表（E-H15-3 段 2a）。
@@ -124,7 +127,15 @@ class DrafterWeights:
             base = name.removesuffix(".weight")
             global_ = self.tensors[base + ".weight_scale_2"].reshape(())
             # 復元は BF16 の値（QDQ の格子）。計算の dtype は学習側の F32 に合わせ、値を FP32 へ厳密に上げる。
-            return nvfp4_decode(self.tensors[base + ".weight"], self.tensors[base + ".weight_scale"], global_).float()
+            data, block = self.tensors[base + ".weight"], self.tensors[base + ".weight_scale"]
+            if _CHECKED.get(id(block)) is block:
+                # E-H20: 同じ scale の tensor は 1 回目の復元で NaN の code を検査済み。以後は検査なしの同じ式（毎回の同期をしない）
+                from vtrino_engine.backends.torch_device.qsa_resident import nvfp4_decode_trusted
+
+                return nvfp4_decode_trusted(data, block, global_).float()
+            out = nvfp4_decode(data, block, global_).float()
+            _CHECKED[id(block)] = block
+            return out
         return self.tensors[name].float()
 
     @classmethod
