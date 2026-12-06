@@ -51,6 +51,7 @@ from vtrino_engine.backends.reference.ops import (
     unpack_nibbles,
 )
 from vtrino_engine.backends.reference.state import RefState, check_state, state_nbytes
+from vtrino_engine.backends.torch_device.kv_uva import UVA_MAX_IDS, gather_rows_uva
 from vtrino_engine.errors import BlockError
 
 RING = 12  # 未完の group の ring の容量（4＋検証 block の上限 8。学生 engine の QSA の ring と同じ容量）
@@ -493,10 +494,18 @@ class ResidentQSA:
         amax = vf.abs().amax(dim=-1, keepdim=True)
         global_ = torch.where(amax > 0, amax / NVFP4_GLOBAL_DIVISOR, torch.ones_like(amax))
         v_data, v_block = nvfp4_encode_trusted(vf, global_)
-        bufs.k[start:start + n] = k_code
-        bufs.v[start:start + n] = v_data
-        bufs.vs[start:start + n] = v_block
-        bufs.vg[start:start + n] = global_.float()
+        if self.kv_host and self.device.type == "cuda":
+            # E-H21: device → pinned の host への非同期の書出し（同じ stream。後の UVA の gather はこの書出しの後に走る。host の CPU が
+            # KV を読むのは forward の後の境界だけで、その前に同期がある）。従来の代入は同期の copy で、層ごとに GPU の完了を待った
+            bufs.k[start:start + n].copy_(k_code, non_blocking=True)
+            bufs.v[start:start + n].copy_(v_data, non_blocking=True)
+            bufs.vs[start:start + n].copy_(v_block, non_blocking=True)
+            bufs.vg[start:start + n].copy_(global_.float(), non_blocking=True)
+        else:
+            bufs.k[start:start + n] = k_code
+            bufs.v[start:start + n] = v_data
+            bufs.vs[start:start + n] = v_block
+            bufs.vg[start:start + n] = global_.float()
         bufs.record("kv", start, start + n)
         st.data[f"qsa.{layer}"] = QSAView(bufs, view.epoch, start + n, view.idx_len, k_scale, True, view.has_idx)
 
@@ -697,7 +706,20 @@ class ResidentQSA:
         b = view.bufs
         if view.scale is None:
             raise ValueError("KV gather ID out of range")
-        if self.kv_host:
+        if self.kv_host and self.device.type == "cuda" and int(ids.numel()) <= UVA_MAX_IDS:
+            # E-H21: host の pinned の KV を GPU が UVA で直接引く（ID を host へ読まない。値は bytes の写しで同じ）。
+            # 範囲外の ID は印を立て、forward 末の有限検査と一緒に BLOCK する
+            bad = torch.zeros(1, dtype=torch.int32, device=self.device)
+            flat = ids.reshape(-1).to(torch.int64)
+            k_raw, v_raw, vs_raw, vg_raw = (gather_rows_uva(t, flat, bad).reshape(*ids.shape, *t.shape[1:])
+                                            for t in (b.k, b.v, b.vs, b.vg))
+            guard = getattr(self.b, "_guard", None)
+            if guard is not None:
+                guard.check_flags(bad, "qsa kv gather ids")
+            else:
+                if int(bad.item()):
+                    raise ValueError("KV gather ID out of range")
+        elif self.kv_host:
             # E-H19 7: host の KV から選んだ行だけを引き、device へ送る（復元は device で従来と同じ式）
             hid = ids.to("cpu")
             rows = (b.k[hid], b.v[hid], b.vs[hid], b.vg[hid])
