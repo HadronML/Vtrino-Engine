@@ -51,6 +51,11 @@ class FiniteGuard:
         """空の累積状態を作る。"""
         self._sites: list[str] = []
         self._bad: list[Tensor] = []
+        # E-H20: 通常の検査は 1 回の FP32 の総和だけを積む（NaN があれば総和は NaN、±inf があれば inf か NaN。有限値の総和の
+        # overflow だけが誤検出で、その時も BLOCK する側に倒れる）。判定（isfinite）は flush でまとめて 1 回。従来の
+        # `(~isfinite(x)).any()` は 1 回の検査で約 6 個の kernel（abs・ne・eq・not・any）を出し、decode の 1 forward で約 5,000 個だった
+        self._sums: list[Tensor] = []
+        self._sum_sites: list[str] = []
         self._capture: list[tuple[Tensor, str]] | None = None
         self._slot_buf: Tensor | None = None
         self._slot_sites: list[str] = []
@@ -60,11 +65,14 @@ class FiniteGuard:
         """値を返す（同じ tensor）。浮動小数でなければ何もしない。非有限の判定だけを累積へ積む。"""
         if not value.is_floating_point():
             return value
-        bad = (~torch.isfinite(value)).any()
         if self._capture is not None:
-            self._capture.append((bad, site))
+            self._capture.append(((~torch.isfinite(value)).any(), site))
             return value
-        self._bad.append(bad)
+        if value.dtype in (torch.float32, torch.bfloat16, torch.float16):
+            self._sums.append(value.sum(dtype=torch.float32))
+            self._sum_sites.append(site)
+            return value
+        self._bad.append((~torch.isfinite(value)).any())
         self._sites.append(site)
         return value
 
@@ -121,12 +129,16 @@ class FiniteGuard:
         （forward 末の読出しを増やさない）。
         """
         bad, sites = self._bad, self._sites
-        self._bad, self._sites = [], []
+        sums, sum_sites = self._sums, self._sum_sites
+        self._bad, self._sites, self._sums, self._sum_sites = [], [], [], []
         dirty = self._slots_dirty and self._slot_buf is not None and bool(self._slot_sites)
         self._slots_dirty = False
-        if not bad and not dirty:
+        if not bad and not sums and not dirty:
             return [] if extra is None else [int(v) for v in extra.to("cpu").tolist()]
         parts = [torch.stack(bad).reshape(-1)] if bad else []
+        if sums:
+            parts.append(~torch.isfinite(torch.stack(sums)))
+            sites = sites + sum_sites
         if dirty:
             assert self._slot_buf is not None
             parts.append(self._slot_buf[: len(self._slot_sites)])

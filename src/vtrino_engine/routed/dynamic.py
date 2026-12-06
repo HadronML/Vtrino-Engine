@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -584,6 +585,23 @@ class SourceDynamicResident(DynamicResident):
                          reserve_slots=store.reserve)
         self.set_parallel_reads(read_workers)
         self.prefetcher: ExpertPrefetcher | None = None
+        # E-H20: 手放した expert の buffer の使い回し（追い出し・読込みのたびの 2.76MB の解放と確保・page fault を避ける。値は同じ）
+        self._spare: list[np.ndarray] = []
+        self.recycled = 0
+
+    SPARE_MAX = 64  # 使い回しに取っておく buffer の上限（約 177MB）
+
+    def _drop_slot(self, slot: int, key: Key) -> None:
+        """物理 slot を空きに戻す（基底と同じ）。手放した値が他から参照されていない uint8 の buffer なら使い回しに取っておく。
+
+        参照の数で確かめる（view・tensor・転送中の copy が持っていれば使い回さない。上書きで値を壊さない）。
+        """
+        value = self._values[slot]
+        super()._drop_slot(slot, key)
+        if (isinstance(value, np.ndarray) and value.dtype == np.uint8 and value.ndim == 1 and value.shape[0] == self.expert_bytes
+                and value.base is None and value.flags.writeable and len(self._spare) < self.SPARE_MAX
+                and sys.getrefcount(value) == 2):  # 局所変数と getrefcount の引数だけ
+            self._spare.append(value)
 
     def enable_prefetch(self, *, max_inflight: int = 64) -> ExpertPrefetcher:
         """先読み（E-H18 D2）を有効にする。読みの thread 群（並列読み）と共有する。値は変わらない（`routed/prefetch.py` の規則）。"""
@@ -606,6 +624,10 @@ class SourceDynamicResident(DynamicResident):
 
         E-H17: 確保した uint8 の配列へ直接読む（従来は file の bytes を作ってから bytearray へ写す 2 回の確保と copy）。値は同じ。
         """
-        out = np.empty(self.expert_bytes, dtype=np.uint8)
+        try:
+            out = self._spare.pop()  # 使い回し（全 byte を読み直すので前の値は残らない。読めなければ BLOCK で捨てる）
+            self.recycled += 1
+        except IndexError:
+            out = np.empty(self.expert_bytes, dtype=np.uint8)
         self.source.read_into(layer, expert, out)
         return out

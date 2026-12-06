@@ -68,3 +68,29 @@ def test_source_dynamic_resident_reads_the_file_bytes_into_a_writable_array(tmp_
         value = resident.get(layer, expert)
         assert isinstance(value, np.ndarray) and value.dtype == np.uint8 and value.flags.writeable and value.flags.c_contiguous
         assert value.tobytes() == resident.source.read(layer, expert)
+
+
+def test_evicted_buffers_are_recycled_only_when_unreferenced_and_values_stay_the_file_bytes(tmp_path: Path) -> None:
+    """E-H20: 追い出した expert の buffer を次の読込みに使い回す（解放・確保・page fault を避ける）。値は file の bytes のまま。
+
+    他から参照されている buffer（view・tensor が持つ）は使い回さない（上書きで値を壊さない）。
+    """
+    from tests.test_reference_loader import _write_distribution
+    from vtrino_engine.backends.reference.loader import load_distribution
+    from vtrino_engine.engine import toy_geometry
+
+    _, sha = _write_distribution(tmp_path, toy_geometry())
+    loaded = load_distribution(tmp_path, manifest_sha256=sha, resident_slots=600, dynamic=True)
+    resident = loaded.resident
+    first = [(0, e) for e in range(resident.capacity)] if resident.capacity <= 8 else [(layer, e) for layer in range(resident.layers)
+                                                                                      for e in range(resident.experts)][:resident.capacity]
+    resident.fill(first)
+    held = resident.get(*first[0])  # この buffer は参照を持ち続ける（使い回されてはいけない）
+    snapshot = held.copy()
+    later = [(layer, e) for layer in range(resident.layers) for e in range(resident.experts) if (layer, e) not in set(first)][:50]
+    for key in later:
+        resident.admit(key)
+    assert resident.recycled > 0
+    assert np.array_equal(held, snapshot)  # 参照を持つ buffer は上書きされない
+    for key in list(resident._lru):
+        assert resident.get(*key).tobytes() == resident.source.read(*key), key
