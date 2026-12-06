@@ -398,8 +398,9 @@ def _selector_scores(anchor: Tensor, cand: Tensor, unary: Tensor, hidden: Tensor
     """score[b,e,p,c] = unary[b,e,c] + <pred_table[pred[b,e,p]] ⊙ hidden[b,e], succ_table[cand[b,e,c]]>（学習側と同じ）。"""
     b, _e, k = cand.shape
     pred_ids = torch.cat([anchor[:, None, None].expand(b, 1, k), cand[:, :-1]], dim=1)
-    predecessors = pred_table[pred_ids]
-    successors = succ_table[cand]
+    # 表は BF16 のまま渡され得る（E-H20: 表全体を FP32 にせず、引いた行だけを FP32 にする。BF16 → FP32 は厳密なので値は同じ）
+    predecessors = pred_table[pred_ids].float()
+    successors = succ_table[cand].float()
     interaction = torch.einsum("bepr,becr->bepc", predecessors * hidden[:, :, None], successors)
     return unary[:, :, None, :] + interaction
 
@@ -430,8 +431,8 @@ def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor
     cand = torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :shape.top_k]
     unary = logits.gather(1, cand)
     scores = _selector_scores(torch.tensor([anchor_id], device=device), cand[None], unary[None], rank_hidden[None],
-                              weights["candidate_selector.predecessor_codebook"].float(),
-                              weights["candidate_selector.successor_codebook"].float())
+                              weights["candidate_selector.predecessor_codebook"],
+                              weights["candidate_selector.successor_codebook"])
     idx = greedy_path(scores)[0]
     tokens = tuple(cand.gather(1, idx[:, None])[:, 0].tolist())
     return DraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(idx.tolist()), logits=logits, hidden=pred_hidden)
