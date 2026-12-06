@@ -334,7 +334,6 @@ class TorchDeviceBackend(ReferenceBackend):
         self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
         self._fp8: dict[str, FP8Weight] = {}  # 読込み時に検査済みの FP8 重み（CUDA の W8A16 kernel が使う）
         self._layout: Layout | None = None  # 融合 kernel の expert の layout（初回の融合呼出しで 1 回作る）
-        self._pinned_rows: Tensor | None = None  # host 行の pinned 常駐 buffer（同じ stream の copy は順に完了する前提で再利用する）
         self._host_checked: dict[int, Tensor] = {}  # 配置時に有限検査済みの host 常駐の表（id → 表。参照を持つので id は再利用されない）
         self._weights_checked: dict[int, Tensor] = {}  # 有限検査を積んだ device の重み（E-H9 の融合 HC。id → 重み）
         self._guard: FiniteGuard | None = FiniteGuard() if spec.kind == "cuda" else None  # device 経路の有限検査（遅延）
@@ -945,19 +944,12 @@ class TorchDeviceBackend(ReferenceBackend):
                 return check_tensor(table, name, self.device)[ids.to(self.device)]
             if self.device.type == "cpu":
                 return rows
-            # ids が CPU なら同期は起きない（呼出側が CPU の ID を渡す）。引いた行は pinned の常駐 buffer へ詰め、非同期に送る（値は同じ）。
-            staged = self._pinned_for(rows)
-            staged.copy_(rows)
-            return staged.to(self.device, non_blocking=True)
+            # ids が CPU なら同期は起きない（呼出側が CPU の ID を渡す）。引いた行は pinned へ写して非同期に送る（値は同じ）。
+            # E-H21: 呼出しごとに caching host allocator の pinned を使う（copy の完了まで block を再利用しない）。以前は 1 つの常駐
+            # buffer を使い回し、host の書込み（CPU で即時）が前の非同期の転送より先に走ると前の行を上書きした。層ごとの同期が
+            # あった間は表に出ず、--ram-handshake-loads（同期なし）で生成が非決定的になった（3060、2026-12-07）
+            return rows.pin_memory().to(self.device, non_blocking=True)
         return super().host_rows(table, ids, name)
-
-    def _pinned_for(self, rows: Tensor) -> Tensor:
-        """行の形に合う pinned の常駐 buffer を返す（形・dtype が同じなら再利用し、違えば作り直す）。"""
-        cached = self._pinned_rows
-        if cached is None or cached.shape != rows.shape or cached.dtype != rows.dtype:
-            cached = torch.empty(rows.shape, dtype=rows.dtype, pin_memory=True)
-            self._pinned_rows = cached
-        return cached
 
     def attach_residency(self, resident: ResidentPool | SourceDynamicResident, cpu_moe: NativeMoE | None = None) -> None:
         """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。
