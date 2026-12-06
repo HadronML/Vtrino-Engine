@@ -140,7 +140,28 @@ static inline void dot_avx2_nt(const uint8_t *codes, const uint8_t *scales, int 
     __m256 a0[4], a1[4];
     const float *xp[4];
     for (int t = 0; t < NT; t++) { a0[t] = a1[t] = _mm256_setzero_ps(); xp[t] = (const float *)xs[t]; }
-    for (int g = 0; g < G; g++) {
+    /* E-H19（2026-12-06、Ryzen 5 3600 の実測で 1 core あたり group 1 個に約 11 cycle、展開の命令数が律速）:
+     * 2 group ずつ（16 byte の読み 1 回で 2 group の nibble）、先読みつき。token ごとの積和順（a0・a1 へ group の順に足す）は
+     * 1 group ずつと同じなので値は bit 一致（kbench で確認）。端の 1 group は下の従来の loop。 */
+    int g = 0;
+    for (; g + 1 < G; g += 2) {
+        _mm_prefetch((const char *)(codes + g * 8 + 512), _MM_HINT_T0);
+        __m128i v2 = _mm_loadu_si128((const __m128i *)(const void *)(codes + g * 8));
+        __m128i lo8 = _mm_and_si128(v2, m4), hi8 = _mm_and_si128(_mm_srli_epi16(v2, 4), m4);
+        __m256 tabA = _mm256_loadu_ps((const float *)(const void *)(T + (long)scales[g] * TAB_BYTES));
+        __m256 tabB = _mm256_loadu_ps((const float *)(const void *)(T + (long)scales[g + 1] * TAB_BYTES));
+        __m256 wA0 = avx2_w(tabA, _mm256_cvtepu8_epi32(lo8)), wA1 = avx2_w(tabA, _mm256_cvtepu8_epi32(hi8));
+        __m256 wB0 = avx2_w(tabB, _mm256_cvtepu8_epi32(_mm_srli_si128(lo8, 8)));
+        __m256 wB1 = avx2_w(tabB, _mm256_cvtepu8_epi32(_mm_srli_si128(hi8, 8)));
+        for (int t = 0; t < NT; t++) {
+            const float *x = xp[t] + g * 16;
+            a0[t] = _mm256_fmadd_ps(wA0, _mm256_loadu_ps(x), a0[t]);
+            a1[t] = _mm256_fmadd_ps(wA1, _mm256_loadu_ps(x + 8), a1[t]);
+            a0[t] = _mm256_fmadd_ps(wB0, _mm256_loadu_ps(x + 16), a0[t]);
+            a1[t] = _mm256_fmadd_ps(wB1, _mm256_loadu_ps(x + 24), a1[t]);
+        }
+    }
+    for (; g < G; g++) {
         __m256 tab = _mm256_loadu_ps((const float *)(const void *)(T + (long)scales[g] * TAB_BYTES));
         __m128i v = _mm_loadl_epi64((const __m128i *)(const void *)(codes + g * 8));
         __m256i lo = _mm256_cvtepu8_epi32(_mm_and_si128(v, m4));                       /* 偶数要素 8 個 */
