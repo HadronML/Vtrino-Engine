@@ -84,6 +84,9 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--prefill-bf16", action="store_true",
                         help="experimental (E-H19, default off, CUDA): run the fused routed MoE and the dense FP8 linear for prefill (9 or "
                              "more rows) on BF16 tensor cores with larger tiles. Values may change by rounding")
+    parser.add_argument("--ram-handshake", action="store_true",
+                        help="experimental (E-H21, default off, CUDA two-tier cache): compute RAM-tier experts of verify blocks in a C "
+                             "worker that exchanges pinned tables with the GPU (no per-layer host sync for the routed MoE)")
     parser.add_argument("--gpu-tier-adaptive", action="store_true",
                         help="experimental (E-H20, default off, backend=torch two-tier cache): swap GPU-tier experts by recent use "
                              "within a turn (after each verify block). Values may change by rounding (RAM vs GPU kernels)")
@@ -170,6 +173,7 @@ def _serve(arguments: list[str]) -> int:
                                        qsa_triton_attention=args.qsa_triton_attention,
                                        routed_prefill_bf16=args.prefill_bf16,
                                        gpu_tier_adaptive=args.gpu_tier_adaptive,
+                                       ram_handshake=args.ram_handshake,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
                                        mlx_gdn_kernel=args.mlx_gdn_kernel == "on",
                                        policy_experiment=args.p2t_policy_experiment,

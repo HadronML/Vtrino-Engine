@@ -96,6 +96,22 @@ def tier_rows(slots: Tensor, row_table: Tensor) -> Tensor:
     return torch.where(slots >= 0, row_table[slots.clamp(min=0)], -1)
 
 
+def gpu_only(plan: DevicePlan, rows: Tensor) -> DeviceIndex:
+    """E-H21: 計画の index から RAM 段（row < 0）の expert の block・pair を無効（−1）にする（融合 kernel は全行が無効の block を飛ばす）。
+
+    `device_plan` は row < 0 の expert にも block を割り当て、blk_row を 0 へ丸める（そのままでは row 0 の重みで計算する）。RAM 段の
+    pair は C の worker が計算して pair 表へ写すので、GPU では計算しない。slot_index（combine の並び）と畳んだ重みは変えない。
+    """
+    from vtrino_engine.backends.torch_device.fused_routed_triton import DeviceIndex as Index
+
+    idx = plan.index
+    ram_block = (plan.experts < EXPERTS) & (rows[plan.experts.clamp(max=EXPERTS - 1)] < 0)  # [blocks]
+    blk_tok = torch.where(ram_block[:, None], torch.full_like(idx.blk_tok, -1), idx.blk_tok)
+    blk_pair = torch.where(ram_block.repeat_interleave(BM), torch.full_like(idx.blk_pair, -1), idx.blk_pair)
+    return Index(blk_row=idx.blk_row, blk_tok=blk_tok.contiguous(), blk_pair=blk_pair.contiguous(), slot_index=idx.slot_index,
+                 pair_tok=idx.pair_tok, pair_row=idx.pair_row)
+
+
 def tier_counts(experts: Tensor, rows: Tensor) -> Tensor:
     """E-H13 (2): 計画の expert（`DevicePlan.experts`、未使用は 512）のうち RAM 段（row < 0）と GPU 段の数 int64[2]＝[n_ram, n_gpu]。
 

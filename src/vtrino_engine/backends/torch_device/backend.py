@@ -226,7 +226,8 @@ class TorchDeviceBackend(ReferenceBackend):
                  ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS, device_routing: str | None = None,
                  qsa_resident: bool | None = None, qsa_capacity_step: int = QSA_CAPACITY_STEP,
                  qsa_prefill_batched: bool = False, kv_host: bool = False, qsa_triton_attention: bool = False,
-                 routed_prefill_bf16: bool = False, tier_adaptive: tuple[int, int, float] | None = None) -> None:
+                 routed_prefill_bf16: bool = False, tier_adaptive: tuple[int, int, float] | None = None,
+                 ram_handshake: bool = False) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         既定（E-H10）: CUDA は GDN を FLA・HC を融合・CUDA graph on・融合 routed on・routed は全 token を device 経路。
@@ -364,6 +365,13 @@ class TorchDeviceBackend(ReferenceBackend):
             if gpu_slots is None:
                 raise BlockError("BLOCK tier_adaptive needs the two-tier cache (gpu_slots)")
         self.tier_adaptive = tier_adaptive
+        # E-H21 段 1（実験・既定 off）: 2 段 cache の検証 block の RAM 段を、pinned の表で受け渡す C の worker で計算する（host の同期・
+        # Python の計画をなくす。値は今の経路と bit 一致の想定、実機で token 列を比べてから既定を決める）
+        if ram_handshake and (spec.kind != "cuda" or gpu_slots is None):
+            raise BlockError("BLOCK ram_handshake needs CUDA and the two-tier cache (gpu_slots)")
+        self.ram_handshake = ram_handshake
+        self._handshake: Any = None
+        self.handshake_calls = 0
         self._tier_score: Tensor | None = None  # E-H20: (層 × expert) の使用回数（device、tier_adaptive の時だけ）
         self._tier_forwards = 0
         self._dense_cache: dict[str, tuple[Any, Tensor]] = {}  # E-H19: CUDA の dense_matrix の結果（重みの object ごと）
@@ -1158,6 +1166,10 @@ class TorchDeviceBackend(ReferenceBackend):
                 return RoutedResult(self._device_routed_planned(xt, ids, rw, layer=layer), two)
             if self._dev_routing is not None and self._dev_routing.block_open:
                 self.two_tier_plans["host"] += 1
+            if (self.ram_handshake and not staged and rows_n <= 8 and self._dev_routing is not None
+                    and self.device.type == "cuda"):
+                self.two_tier_plans["handshake"] = self.two_tier_plans.get("handshake", 0) + 1
+                return RoutedResult(self._two_tier_handshake(xt, ids, rw, layer=layer), two)
             before = (self.tier_counts["gpu"], self.tier_counts["ram"])
             out_two = self._two_tier_routed(xt, ids, rw, layer=layer, staged=staged)
             bucket["gpu"] += self.tier_counts["gpu"] - before[0]
@@ -1368,6 +1380,52 @@ class TorchDeviceBackend(ReferenceBackend):
             mirror.mark_guard(slots[e])  # 読み終えた印（row の再利用の copy はこの後に走る）
         self.tier_counts["gpu"] += len(gpu)
         self.tier_counts["ram"] += len(ram)
+        return out
+
+    def _two_tier_handshake(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
+        """E-H21 段 1: 2 段 cache の routed を host と同期せずに計算する（検証 block、CUDA）。
+
+        計画は device（`device_plan`、行は GPU 段の row、RAM 段は −1）。RAM 段の pair は C の worker（`RamHandshake`）が pinned の表で
+        受けて計算し、GPU の kernel が待って pair 表へ写す。GPU 段は融合 kernel（RAM 段の block を飛ばす `gpu_only`）。combine は今と同じ。
+        RAM 段の expert の host の先頭は、層の常駐・予備の key から作る（block の途中は常駐が変わらない）。
+        """
+        from vtrino_engine.backends.torch_device.device_plan import device_plan, gpu_only, slot_globals, tier_rows
+        from vtrino_engine.backends.torch_device.ram_handshake import RamHandshake
+
+        assert self._transfers is not None and self._dev_routing is not None and isinstance(self._resident, SourceDynamicResident)
+        mirror, resident = self._transfers, self._resident
+        layout = self._fused_layout()
+        if self._handshake is None:
+            assert self._segment is not None
+            self._handshake = RamHandshake(self.device, layers=self._segment.shape[0], layout=native_layout(layout), max_rows=8,
+                                           moe=self._cpu_moe)
+        hs = self._handshake
+        n = int(x.shape[0])
+        experts = int(self._dev_routing.lru.experts)
+        slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
+        table = mirror.row_table
+        rows = slots if table is None else tier_rows(slots, table)
+        plan = device_plan(ids, rw.float(), rows)
+        addr = np.zeros(experts, dtype=np.uint64)
+        keys = [(layer, e) for e in resident._by_layer[layer]] + [k for k, _ in resident.reserved_items() if k[0] == layer]
+        for key in keys:
+            slot = resident.slot_of(key)
+            value = resident._values[slot]
+            if not mirror.is_gpu(slot) and isinstance(value, np.ndarray):
+                addr[key[1]] = value.ctypes.data
+        hs.set_layer_addresses(layer, addr)
+        hs.publish(layer, ids, x)
+        globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
+        pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
+        fused_pairs_cuda(x, None, layout, mirror.buffer, globals_, gpu_only(plan, rows), self._routed_tiling(n), out=pairs,
+                         shape=(plan.blocks, n))
+        hs.collect(pairs)
+        out = combine_cuda(pairs, None, plan.index, plan.weights)
+        mirror.mark_guard_all()
+        flag = hs.error_flag()
+        if self._guard is not None and flag is not None:
+            self._guard.check_flags(flag, "ram handshake")
+        self.handshake_calls += 1
         return out
 
     def _routed_tiling(self, n: int) -> Any:

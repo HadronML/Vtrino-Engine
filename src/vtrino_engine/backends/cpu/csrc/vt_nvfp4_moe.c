@@ -15,12 +15,16 @@
  *     （byte j の下位 nibble が要素 2j、上位 nibble が要素 2j+1。）
  * 並列: 固定数の pthread worker（spin の後に condvar で待つ）。work item は動的に配る。
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* E-H21: nanosleep（-std=c11 では隠れる） */
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -37,7 +41,7 @@
 #endif
 
 #define VT_API __attribute__((visibility("default")))
-#define VT_ABI_VERSION 4 /* 4: vt_moe_raw_pairs（pair ごとの down 出力、E-H10） */
+#define VT_ABI_VERSION 5 /* 4: vt_moe_raw_pairs（pair ごとの down 出力、E-H10）、5: GPU との handshake の worker（E-H21） */
 #define MAXG 512 /* 1 行の group 数の上限（K ≤ 8192） */
 #define TAB_BYTES 64 /* E-H19: AVX-512 の符号付き 16 通り（FP32）。AVX2・scalar は先頭 8 個、NEON は先頭 32 byte を使う */
 #define MAT_TAB (256 * TAB_BYTES)
@@ -630,4 +634,166 @@ VT_API int vt_moe_raw_pairs(int R, int H, int I, int n_exp, const uint64_t *base
     int rc = moe_run(R, H, I, n_exp, ex, start, tok, wgt, pair, xb, out, pairs, scratch);
     free(ex);
     return rc;
+}
+
+
+/* ---- E-H21: GPU との handshake の worker（CPU 段の expert を、GPU が pinned に書いた要求から計算する） ------------------------
+ *
+ * GPU（CUDA graph の中の kernel）が pinned（UVA）の要求の表へ ids・x を書き、req[0]=seq を立てる。worker は seq の変化を見て、
+ * 層の RAM 段の expert（addr[layer*512+e] が 0 でない）の pair を vt_moe_raw_pairs と同じ式で計算し、resp（BF16、pair の行）と
+ * ram_mask（計算した pair が 1）を書いて done[0]=seq を立てる（失敗は -seq）。GPU は done を待って resp を pair 表へ写す。
+ * 値: 同じ C kernel・同じ入力なので、Python から vt_moe_raw_pairs を呼ぶ今の経路と bit 一致（expert と token の組ごとの計算は
+ * 同じ呼出しに入る他の組に依らない）。
+ */
+typedef struct {
+    volatile int32_t *req;   /* [4]: seq, layer, rows, 0 */
+    volatile int32_t *done;  /* [1] */
+    const int32_t *ids;      /* [maxr*10] */
+    const uint16_t *xb;      /* [maxr*H] BF16 */
+    uint16_t *resp;          /* [maxr*10*H] BF16 */
+    int32_t *ram_mask;       /* [maxr*10] */
+    const uint64_t *addr;    /* [layers*512]（0 は CPU 段で計算しない） */
+    const int64_t *off;      /* [9] */
+    int32_t layers, H, I, maxr;
+} vt_hs_cfg;
+
+#define HS_TOPK 10
+#define HS_EXPERTS 512
+
+static vt_hs_cfg HS;
+static pthread_t HS_TH;
+static atomic_int HS_RUN;
+static int HS_STARTED;
+static float *HS_PAIRS;
+static uint8_t *HS_SCRATCH;
+static long HS_SERVED;
+
+/* 1 回の要求を処理する。戻り値 0 が成功（done は呼出側が書く）。 */
+static int hs_process(int layer, int rows) {
+    if (layer < 0 || layer >= HS.layers || rows < 1 || rows > HS.maxr) return -11;
+    int npair = rows * HS_TOPK;
+    int ex_of[HS_TOPK * 64], tok_of[HS_TOPK * 64], pair_of[HS_TOPK * 64], na = 0;
+    if (npair > HS_TOPK * 64) return -12;
+    for (int p = 0; p < npair; p++) HS.ram_mask[p] = 0;
+    for (int t = 0; t < rows; t++) {
+        for (int l = 0; l < HS_TOPK; l++) {
+            int e = HS.ids[t * HS_TOPK + l];
+            if (e < 0 || e >= HS_EXPERTS) return -13;
+            int dup = 0;
+            for (int q = 0; q < l; q++) dup |= HS.ids[t * HS_TOPK + q] == e;  /* 畳み: 同じ token の先頭の lane だけ */
+            if (dup || HS.addr[(long)layer * HS_EXPERTS + e] == 0) continue;
+            ex_of[na] = e; tok_of[na] = t; pair_of[na] = t * HS_TOPK + l; na++;
+        }
+    }
+    if (na == 0) return 0;
+    /* expert ID 昇順、同じ expert の中は pair 番号の昇順（挿入整列、na ≤ 640） */
+    for (int i = 1; i < na; i++) {
+        int e = ex_of[i], t = tok_of[i], p = pair_of[i], j = i - 1;
+        while (j >= 0 && (ex_of[j] > e || (ex_of[j] == e && pair_of[j] > p))) {
+            ex_of[j + 1] = ex_of[j]; tok_of[j + 1] = tok_of[j]; pair_of[j + 1] = pair_of[j]; j--;
+        }
+        ex_of[j + 1] = e; tok_of[j + 1] = t; pair_of[j + 1] = p;
+    }
+    uint64_t base[HS_TOPK * 64];
+    int32_t start[HS_TOPK * 64 + 1], tok[HS_TOPK * 64], pair[HS_TOPK * 64];
+    int k = 0;
+    for (int a = 0; a < na; a++) {
+        if (a == 0 || ex_of[a] != ex_of[a - 1]) { base[k] = HS.addr[(long)layer * HS_EXPERTS + ex_of[a]]; start[k] = a; k++; }
+        tok[a] = tok_of[a];
+        pair[a] = pair_of[a];
+    }
+    start[k] = na;
+    int rc = vt_moe_raw_pairs(rows, HS.H, HS.I, k, base, HS.off, start, tok, NULL, pair, HS.xb, NULL, HS_PAIRS, HS_SCRATCH);
+    if (rc != 0) return rc;
+    for (int a = 0; a < na; a++) {
+        const uint32_t *src = (const uint32_t *)(const void *)(HS_PAIRS + (long)pair[a] * HS.H);
+        uint16_t *dst = HS.resp + (long)pair[a] * HS.H;
+        for (int h = 0; h < HS.H; h++) dst[h] = (uint16_t)(src[h] >> 16);  /* 値は BF16 に丸め済み（下位 16 bit は 0）なので厳密 */
+        HS.ram_mask[pair[a]] = 1;
+    }
+    return 0;
+}
+
+static void hs_answer(int seq, int rc) {
+    atomic_thread_fence(memory_order_seq_cst);
+    *HS.done = rc == 0 ? seq : -seq;
+    atomic_thread_fence(memory_order_seq_cst);
+    HS_SERVED++;
+}
+
+static void *hs_loop(void *arg) {
+    (void)arg;
+    int last = *HS.req;
+    long idle = 0;
+    while (atomic_load(&HS_RUN)) {
+        int seq = *HS.req;
+        if (seq == last || seq == 0) {
+            if (++idle > 200000) {
+                struct timespec ts = {0, 20000};  /* 長く要求が無い時は 20µs ずつ眠る（forward の間の CPU を空ける） */
+                nanosleep(&ts, NULL);
+            }
+            continue;
+        }
+        idle = 0;
+        atomic_thread_fence(memory_order_seq_cst);
+        int layer = HS.req[1], rows = HS.req[2];
+        hs_answer(seq, hs_process(layer, rows));
+        last = seq;
+    }
+    return NULL;
+}
+
+/* worker を起動する（process で 1 つ）。cfg の pointer は stop まで生きていること。 */
+VT_API int vt_hs_start(const vt_hs_cfg *cfg) {
+    if (!POOL_READY) return -1;
+    if (HS_STARTED) return -2;
+    if (cfg->maxr < 1 || cfg->maxr > 64 || cfg->H % 16 || cfg->I % 16) return -3;
+    HS = *cfg;
+    HS_PAIRS = malloc(sizeof(float) * (size_t)cfg->maxr * HS_TOPK * cfg->H);
+    HS_SCRATCH = aligned_alloc(64, ((size_t)vt_scratch_bytes(cfg->maxr, cfg->H, cfg->I, cfg->maxr * HS_TOPK, cfg->maxr * HS_TOPK) + 63) / 64 * 64);
+    if (!HS_PAIRS || !HS_SCRATCH) return -4;
+    HS_SERVED = 0;
+    atomic_store(&HS_RUN, 1);
+    if (pthread_create(&HS_TH, NULL, hs_loop, NULL) != 0) return -5;
+    HS_STARTED = 1;
+    return 0;
+}
+
+VT_API int vt_hs_stop(void) {
+    if (!HS_STARTED) return 0;
+    atomic_store(&HS_RUN, 0);
+    pthread_join(HS_TH, NULL);
+    free(HS_PAIRS); HS_PAIRS = NULL;
+    free(HS_SCRATCH); HS_SCRATCH = NULL;
+    HS_STARTED = 0;
+    return 0;
+}
+
+VT_API long vt_hs_served(void) { return HS_SERVED; }
+
+/* host（CPU の経路・検査）からの要求: ids・x を書いた後に呼ぶ（fence の後に seq を立てる。弱い memory 順序の CPU でも
+ * worker が seq を見た時に ids・x が見える）。 */
+VT_API int vt_hs_publish(int seq, int layer, int rows) {
+    if (!HS_STARTED) return -1;
+    HS.req[1] = layer;
+    HS.req[2] = rows;
+    atomic_thread_fence(memory_order_seq_cst);
+    HS.req[0] = seq;
+    atomic_thread_fence(memory_order_seq_cst);
+    return 0;
+}
+
+/* done が seq か -seq になるまで待つ（timeout_us を超えたら 0）。戻り値は done の値。 */
+VT_API int vt_hs_wait(int seq, long timeout_us) {
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        int d = *HS.done;
+        if (d == seq || d == -seq) {
+            atomic_thread_fence(memory_order_seq_cst);
+            return d;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        if ((t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000 > timeout_us) return 0;
+    }
 }

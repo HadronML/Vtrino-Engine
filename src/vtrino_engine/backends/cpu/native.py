@@ -22,7 +22,7 @@ import numpy as np
 
 from vtrino_engine.errors import BlockError
 
-ABI_VERSION = 4  # 4: vt_moe_raw_pairs（pair ごとの down 出力、E-H10）
+ABI_VERSION = 5  # 4: vt_moe_raw_pairs（pair ごとの down 出力、E-H10）、5: GPU との handshake の worker（E-H21）
 PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2, "avx512": 3}
 CSRC = Path(__file__).with_name("csrc") / "vt_nvfp4_moe.c"
 # Linux の名前を `_vt_nvfp4_moe.so` にすると、pkgutil・import 系が Python の拡張 module と見なして import しようとし
@@ -100,6 +100,14 @@ class _Expert(ctypes.Structure):
         (name, ctypes.c_float) for name in ("g_gate", "g_up", "g_down")]
 
 
+class HandshakeConfig(ctypes.Structure):
+    """E-H21: C の `vt_hs_cfg`（GPU との handshake の表の場所と寸法）。pointer は worker を止めるまで生きていること。"""
+
+    _fields_ = [("req", ctypes.c_void_p), ("done", ctypes.c_void_p), ("ids", ctypes.c_void_p), ("xb", ctypes.c_void_p),
+                ("resp", ctypes.c_void_p), ("ram_mask", ctypes.c_void_p), ("addr", ctypes.c_void_p), ("off", ctypes.c_void_p),
+                ("layers", ctypes.c_int32), ("H", ctypes.c_int32), ("I", ctypes.c_int32), ("maxr", ctypes.c_int32)]
+
+
 def build(out: Path | None = None, *, cc: str | None = None, arch: str | None = None) -> Path:
     """C kernel を共有ライブラリにする。失敗は compiler の出力つきで BLOCK。"""
     target = out or Path(__file__).with_name(LIB_NAME)
@@ -151,6 +159,16 @@ class NativeMoE:
         self.lib.vt_moe_raw.restype = ctypes.c_int
         self.lib.vt_moe_raw_pairs.argtypes = [ctypes.c_int] * 4 + [ctypes.c_void_p] * 10
         self.lib.vt_moe_raw_pairs.restype = ctypes.c_int
+        self.lib.vt_hs_start.argtypes = [ctypes.POINTER(HandshakeConfig)]
+        self.lib.vt_hs_start.restype = ctypes.c_int
+        self.lib.vt_hs_stop.argtypes = []
+        self.lib.vt_hs_stop.restype = ctypes.c_int
+        self.lib.vt_hs_publish.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        self.lib.vt_hs_publish.restype = ctypes.c_int
+        self.lib.vt_hs_wait.argtypes = [ctypes.c_int, ctypes.c_long]
+        self.lib.vt_hs_wait.restype = ctypes.c_int
+        self.lib.vt_hs_served.argtypes = []
+        self.lib.vt_hs_served.restype = ctypes.c_long
         self.lib.vt_scratch_bytes.argtypes = [ctypes.c_int] * 5
         self.lib.vt_scratch_bytes.restype = ctypes.c_long
         self.lib.vt_dot_rows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float,

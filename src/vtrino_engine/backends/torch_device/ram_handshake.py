@@ -1,0 +1,175 @@
+"""E-H21 段 1: 2 段 cache の RAM 段（CPU の expert）を、GPU と pinned の表で受け渡す C の worker で計算する。
+
+今の経路（`TorchDeviceBackend._two_tier_routed`）は層ごとに ids・rw・x を host へ読み（同期）、Python で計画を作り、C kernel を
+呼び、結果を device へ送る。この経路は:
+- GPU（CUDA）: Triton の kernel が ids・x を pinned（UVA）の要求の表へ書き、seq を立てる（同期しない）。GPU 段の融合 routed を
+  発行した後、別の kernel が worker の done を待ち（spin）、RAM 段の pair を pair 表へ写す。
+- CPU の worker（`vt_hs_*`、C の thread）: 層の RAM 段の expert（`addr` が 0 でない）の pair を `vt_moe_raw_pairs` と同じ式で
+  計算する。値は今の経路と bit 一致する（同じ C kernel・同じ入力。expert と token の組ごとの計算は他の組に依らない）。
+- CPU（検査・Mac）: 要求は host から書き（`vt_hs_publish` が fence の後に seq を立てる）、done を C で待つ。
+
+`addr[layer*512 + e]` は RAM 段で計算する expert の host の bytes の先頭（0 は計算しない＝GPU 段か非常駐）。呼出し側が層ごとに
+要求の前に書き、計算が終わるまで bytes を生かしておく（検証 block の途中は常駐が変わらない）。
+"""
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import torch
+from torch import Tensor
+
+from vtrino_engine.backends.cpu.native import ExpertLayout, HandshakeConfig, NativeMoE
+from vtrino_engine.errors import BlockError
+
+TOP_K = 10
+EXPERTS = 512
+WAIT_TIMEOUT_US = 30_000_000  # CPU の経路の待ちの上限（30 秒。worker の異常で永久に待たない）
+SPIN_LIMIT = 1 << 30  # GPU の spin の上限（超えたら error の印を立てて抜ける）
+
+_KERNELS: dict[str, Any] = {}
+
+
+def _cuda_kernels() -> tuple[Any, Any, Any]:
+    """publish（ids・x を要求の表へ書いて seq を立てる）・wait（done を待つ）・copy（RAM 段の pair を pair 表へ写す）。"""
+    got = _KERNELS.get("hs")
+    if got is not None:
+        return got  # type: ignore[no-any-return]
+    import triton  # type: ignore[import-not-found, unused-ignore]
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def publish(ids_ptr, x_ptr, req_ids_ptr, req_x_ptr, req_ptr, seq_ptr, layer, rows,  # type: ignore[no-untyped-def, unused-ignore]
+                H: tl.constexpr, BLOCK: tl.constexpr):
+        # 1 program。ids（int64 [rows,10]）→ int32、x（BF16 [rows,H]）を写し、layer・rows を書いてから seq を release で立てる
+        seq = tl.load(seq_ptr) + 1
+        tl.store(seq_ptr, seq)
+        o = tl.arange(0, 128)
+        tl.store(req_ids_ptr + o, tl.load(ids_ptr + o, mask=o < rows * 10, other=0).to(tl.int32), mask=o < rows * 10)
+        for b in range(0, rows * H, BLOCK):
+            offs = b + tl.arange(0, BLOCK)
+            m = offs < rows * H
+            tl.store(req_x_ptr + offs, tl.load(x_ptr + offs, mask=m, other=0), mask=m)
+        tl.store(req_ptr + 1, layer)
+        tl.store(req_ptr + 2, rows)
+        tl.debug_barrier()
+        tl.atomic_xchg(req_ptr, seq, sem="release", scope="sys")
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def wait(done_ptr, seq_ptr, err_ptr, LIMIT: tl.constexpr):  # type: ignore[no-untyped-def, unused-ignore]
+        seq = tl.load(seq_ptr)
+        d = tl.atomic_add(done_ptr, 0, sem="acquire", scope="sys")
+        i = 0
+        while (d != seq) & (d != -seq) & (i < LIMIT):
+            d = tl.atomic_add(done_ptr, 0, sem="acquire", scope="sys")
+            i += 1
+        tl.store(err_ptr, tl.where(d == seq, 0, 1))
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def copy(resp_ptr, mask_ptr, pairs_ptr, H: tl.constexpr, BLOCK: tl.constexpr):  # type: ignore[no-untyped-def, unused-ignore]
+        p = tl.program_id(0).to(tl.int64)
+        if tl.load(mask_ptr + p, volatile=True) != 0:
+            for b in range(0, H, BLOCK):
+                offs = b + tl.arange(0, BLOCK)
+                m = offs < H  # H が BLOCK の倍数でない時の最後の塊（次の行へはみ出さない）
+                tl.store(pairs_ptr + p * H + offs, tl.load(resp_ptr + p * H + offs, mask=m, other=0, volatile=True), mask=m)
+
+    got = (publish, wait, copy)
+    _KERNELS["hs"] = got
+    return got
+
+
+class RamHandshake:
+    """GPU（または host）と C の worker の間の要求・応答の表。process に 1 つ（C の worker は 1 本）。"""
+
+    def __init__(self, device: torch.device, *, layers: int, layout: ExpertLayout, max_rows: int = 8,
+                 moe: NativeMoE | None = None) -> None:
+        """pinned の表を確保し、worker を起動する。max_rows は 1 回の要求の token 数の上限（検証 block）。"""
+        if not 1 <= max_rows <= 12:
+            raise BlockError("BLOCK RAM handshake max_rows must be 1..12")
+        self.device = device
+        self.layers, self.hidden, self.inter, self.max_rows = layers, layout.hidden, layout.inter, max_rows
+        self.moe = moe if moe is not None else NativeMoE.shared(threads=None)
+        pin = device.type == "cuda"
+        h = layout.hidden
+
+        def buf(n: int, dtype: torch.dtype) -> Tensor:
+            return torch.zeros(n, dtype=dtype, pin_memory=pin)
+
+        self.req = buf(4, torch.int32)
+        self.done = buf(1, torch.int32)
+        self.ids = buf(max_rows * TOP_K, torch.int32)
+        self.xb = buf(max_rows * h, torch.int16)  # BF16 の bit
+        self.resp = buf(max_rows * TOP_K * h, torch.int16)
+        self.ram_mask = buf(max_rows * TOP_K, torch.int32)
+        self.addr = np.zeros(layers * EXPERTS, dtype=np.uint64)
+        self.offsets = np.ascontiguousarray(layout.offsets, dtype=np.int64)
+        self._cfg = HandshakeConfig(self.req.data_ptr(), self.done.data_ptr(), self.ids.data_ptr(), self.xb.data_ptr(),
+                                    self.resp.data_ptr(), self.ram_mask.data_ptr(), self.addr.ctypes.data,
+                                    self.offsets.ctypes.data, layers, h, layout.inter, max_rows)
+        rc = self.moe.lib.vt_hs_start(self._cfg)
+        if rc != 0:
+            raise BlockError(f"BLOCK RAM handshake worker failed to start ({rc})")
+        self.seq = 0
+        self.seq_dev = torch.zeros(1, dtype=torch.int32, device=device) if pin else None
+        self.err_dev = torch.zeros(1, dtype=torch.int32, device=device) if pin else None
+        self.calls = 0
+
+    def close(self) -> None:
+        """worker を止める（表は以後使わない）。"""
+        self.moe.lib.vt_hs_stop()
+
+    def set_layer_addresses(self, layer: int, addresses: np.ndarray) -> None:
+        """層の RAM 段の expert の host の先頭（uint64[512]、0 は計算しない）を書く。要求の前に呼ぶ。"""
+        if addresses.shape != (EXPERTS,) or addresses.dtype != np.uint64:
+            raise BlockError("BLOCK RAM handshake addresses must be uint64[512]")
+        self.addr[layer * EXPERTS:(layer + 1) * EXPERTS] = addresses
+
+    def _check(self, layer: int, ids: Tensor, x: Tensor) -> int:
+        rows = int(x.shape[0])
+        if not 0 <= layer < self.layers or not 1 <= rows <= self.max_rows:
+            raise BlockError(f"BLOCK RAM handshake layer/rows out of range ({layer}, {rows})")
+        if tuple(ids.shape) != (rows, TOP_K) or x.dtype != torch.bfloat16 or tuple(x.shape) != (rows, self.hidden):
+            raise BlockError("BLOCK RAM handshake needs ids [rows,10] and BF16 x [rows,hidden]")
+        return rows
+
+    def publish(self, layer: int, ids: Tensor, x: Tensor) -> None:
+        """要求を出す（CUDA は kernel で、host と同期しない）。"""
+        rows = self._check(layer, ids, x)
+        self.calls += 1
+        if self.device.type == "cuda":
+            assert self.seq_dev is not None
+            publish, _wait, _copy = _cuda_kernels()
+            publish[(1,)](ids.to(torch.int64).contiguous(), x.contiguous().view(torch.int16), self.ids, self.xb, self.req, self.seq_dev,
+                          layer, rows, H=self.hidden, BLOCK=1024, num_warps=4)
+            return
+        self.seq += 1
+        self.ids[: rows * TOP_K].copy_(ids.to(torch.int32).reshape(-1))
+        self.xb[: rows * self.hidden].copy_(x.contiguous().view(torch.int16).reshape(-1))
+        if self.moe.lib.vt_hs_publish(self.seq, layer, rows) != 0:
+            raise BlockError("BLOCK RAM handshake worker is not running")
+
+    def collect(self, pairs: Tensor) -> None:
+        """worker の応答を待ち、RAM 段の pair の行を pairs（BF16 [rows*10, hidden]）へ写す。CUDA は待ちも copy も kernel。"""
+        n = int(pairs.shape[0])
+        if pairs.dtype != torch.bfloat16 or pairs.shape[1] != self.hidden or n % TOP_K or n > self.max_rows * TOP_K:
+            raise BlockError("BLOCK RAM handshake pairs must be BF16 [rows*10, hidden]")
+        if self.device.type == "cuda":
+            assert self.seq_dev is not None and self.err_dev is not None
+            _publish, wait, copy = _cuda_kernels()
+            wait[(1,)](self.done, self.seq_dev, self.err_dev, LIMIT=SPIN_LIMIT, num_warps=1)
+            copy[(n,)](self.resp, self.ram_mask, pairs.view(torch.int16), H=self.hidden, BLOCK=1024, num_warps=4)
+            return
+        got = int(self.moe.lib.vt_hs_wait(self.seq, WAIT_TIMEOUT_US))
+        if got != self.seq:
+            raise BlockError(f"BLOCK RAM handshake worker failed or timed out (done={got}, seq={self.seq})")
+        mask = self.ram_mask[:n].to(torch.bool)
+        rows = self.resp[: n * self.hidden].reshape(n, self.hidden).view(torch.bfloat16)
+        pairs[mask] = rows[mask].to(pairs.device)
+
+    def error_flag(self) -> Tensor | None:
+        """CUDA の待ちの失敗の印（int32[1]、0 以外が失敗）。forward 末の有限検査と一緒に読む（`FiniteGuard.check_flags`）。"""
+        return self.err_dev
+
+
+__all__ = ["RamHandshake"]

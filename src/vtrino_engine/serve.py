@@ -213,7 +213,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             mlx_dynamic_block: int = 32, mlx_fp8_kernel: bool = True,
                             mlx_gdn_kernel: bool = False, spec_state_capture: bool = False,
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
-                            gpu_tier_adaptive: bool = False) -> int:
+                            gpu_tier_adaptive: bool = False, ram_handshake: bool = False) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -271,7 +271,11 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             kv_host = settings.kv_placement == "ram_pinned"
             chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots, qsa_prefill_batched=qsa_prefill_batched, kv_host=kv_host,
                                         qsa_triton_attention=qsa_triton_attention, routed_prefill_bf16=routed_prefill_bf16,
-                                        tier_adaptive=GPU_TIER_ADAPTIVE if gpu_tier_adaptive else None)
+                                        tier_adaptive=GPU_TIER_ADAPTIVE if gpu_tier_adaptive else None,
+                                        ram_handshake=ram_handshake)
+            if ram_handshake:
+                print("vtrino serve: ram_handshake=on (experimental E-H21: RAM-tier experts via a C worker and pinned tables, no host "
+                      "sync; values expected unchanged)", file=sys.stderr)
             if gpu_tier_adaptive:
                 print(f"vtrino serve: gpu_tier_adaptive=on {GPU_TIER_ADAPTIVE} (experimental E-H20: swap GPU-tier experts by use within a "
                       "turn; values may change by rounding)", file=sys.stderr)
