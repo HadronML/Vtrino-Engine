@@ -44,3 +44,20 @@ def test_every_scale_code_and_nibble_is_covered() -> None:
     want = nvfp4_decode(data, block, g.reshape(())).float()
     got = nvfp4_decode_fp32_cuda(data, block, g)
     assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+
+
+@needs_cuda
+@pytest.mark.parametrize("n", [1, 37, 2052])
+def test_kv_value_decode_with_per_row_global_is_bit_identical(n: int) -> None:
+    """KV の V（[n, kvh, d/2]、行ごとの global [n, kvh, 1]）の復元が参照の BF16 と bit 一致する。"""
+    from vtrino_engine.backends.torch_device.nvfp4_triton import nvfp4_decode_rows_bf16_cuda
+
+    kvh, d = 2, 256
+    gen = torch.Generator().manual_seed(n)
+    data = torch.randint(0, 256, (n, kvh, d // 2), generator=gen, dtype=torch.uint8).cuda()
+    codes = torch.tensor([c for c in range(256) if c & 127 != 127], dtype=torch.uint8)
+    block = codes[torch.randint(0, len(codes), (n, kvh, d // 16), generator=gen)].cuda()
+    g = (torch.rand(n, kvh, 1, generator=gen) * 3 + 1e-3).float().cuda()
+    want = nvfp4_decode(data, block, g)
+    got = nvfp4_decode_rows_bf16_cuda(data, block, g)
+    assert got.dtype == torch.bfloat16 and torch.equal(got.view(torch.int16), want.view(torch.int16))

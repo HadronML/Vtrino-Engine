@@ -708,7 +708,13 @@ class ResidentQSA:
         else:
             k_raw, v_raw, vs_raw, vg_raw = b.k[ids], b.v[ids], b.vs[ids], b.vg[ids]
         k = bf(e4m3_decode_unchecked(k_raw) * view.scale)
-        v = nvfp4_decode_trusted(v_raw, vs_raw, vg_raw)
+        if self.device.type == "cuda":
+            # E-H20: V の復元を 1 つの Triton kernel で（同じ式、値は bit 一致。約 20 個の elementwise kernel の代わり）
+            from vtrino_engine.backends.torch_device.nvfp4_triton import nvfp4_decode_rows_bf16_cuda
+
+            v = nvfp4_decode_rows_bf16_cuda(v_raw, vs_raw, vg_raw)
+        else:
+            v = nvfp4_decode_trusted(v_raw, vs_raw, vg_raw)
         return k, v
 
     def kv_gather(self, state: StateHandle, layer: int, ids: tuple[int, ...]) -> tuple[Tensor, Tensor]:

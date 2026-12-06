@@ -43,7 +43,7 @@ def _kernel() -> Any:
 
         @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
         def nvfp4_decode_kernel(data_ptr, block_ptr, global_ptr, e2m1_ptr, e4m3_ptr, out_ptr,  # type: ignore[no-untyped-def, unused-ignore]
-                                total, k, BLOCK: tl.constexpr):
+                                total, k, G_ROWS: tl.constexpr, OUT_BF16: tl.constexpr, BLOCK: tl.constexpr):
             pid = tl.program_id(0)
             offs = pid.to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
             mask = offs < total
@@ -54,10 +54,16 @@ def _kernel() -> Any:
             value = tl.load(e2m1_ptr + nib, mask=mask, other=0.0)
             code = tl.load(block_ptr + row * (k // 16) + col // 16, mask=mask, other=0).to(tl.int32)
             scale = tl.load(e4m3_ptr + code, mask=mask, other=0.0)
-            g = tl.load(global_ptr)
+            if G_ROWS:
+                g = tl.load(global_ptr + row, mask=mask, other=1.0)  # 行ごとの global（KV の V）
+            else:
+                g = tl.load(global_ptr)
             mult = scale * g
-            out = (value * mult).to(tl.bfloat16).to(tl.float32)
-            tl.store(out_ptr + offs, out, mask=mask)
+            rounded = (value * mult).to(tl.bfloat16)
+            if OUT_BF16:
+                tl.store(out_ptr + offs, rounded, mask=mask)
+            else:
+                tl.store(out_ptr + offs, rounded.to(tl.float32), mask=mask)
 
         _KERNEL = nvfp4_decode_kernel
     return _KERNEL
@@ -82,8 +88,34 @@ def nvfp4_decode_fp32_cuda(data: Tensor, block: Tensor, global_: Tensor) -> Tens
     total = o * k
     block_elems = 1024
     grid = ((total + block_elems - 1) // block_elems,)
-    _kernel()[grid](data, block, g, e2m1, e4m3, out, total, k, BLOCK=block_elems)
+    _kernel()[grid](data, block, g, e2m1, e4m3, out, total, k, G_ROWS=False, OUT_BF16=False, BLOCK=block_elems)
     return out
 
 
-__all__ = ["nvfp4_decode_fp32_cuda"]
+def nvfp4_decode_rows_bf16_cuda(data: Tensor, block: Tensor, global_: Tensor) -> Tensor:
+    """`ops.nvfp4_decode(data, block, global_)`（BF16）と同じ値を 1 回の kernel で（KV の V: 行ごとの global）。
+
+    data: uint8 [..., D/2]、block: uint8 [..., D/16]、global_: FP32 [..., 1]（先頭の軸は data と同じ。行ごとに 1 個）。
+    """
+    if data.device.type != "cuda" or data.dtype != torch.uint8 or block.dtype != torch.uint8 or global_.dtype != torch.float32:
+        raise ValueError("nvfp4_decode_rows_bf16_cuda needs CUDA uint8 data/block and FP32 global")
+    lead = tuple(data.shape[:-1])
+    k = int(data.shape[-1]) * 2
+    if tuple(block.shape) != (*lead, k // GROUP_FP4) or tuple(global_.shape) != (*lead, 1):
+        raise ValueError("nvfp4_decode_rows_bf16_cuda: block/global shape mismatch")
+    rows = 1
+    for d in lead:
+        rows *= int(d)
+    out = torch.empty((*lead, k), dtype=torch.bfloat16, device=data.device)
+    total = rows * k
+    if total == 0:
+        return out
+    e2m1, e4m3 = _tables(data.device)
+    block_elems = 1024
+    grid = ((total + block_elems - 1) // block_elems,)
+    _kernel()[grid](data.contiguous(), block.contiguous(), global_.contiguous(), e2m1, e4m3, out, total, k, G_ROWS=True, OUT_BF16=True,
+                    BLOCK=block_elems)
+    return out
+
+
+__all__ = ["nvfp4_decode_fp32_cuda", "nvfp4_decode_rows_bf16_cuda"]
