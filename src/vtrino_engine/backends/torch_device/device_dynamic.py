@@ -462,9 +462,9 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         if optimistic:
             return _ComputeRoute(ids=ids, weights=weights)
         if self.defer_loads is not None:
-            # E-H21 段 2: 読込みは worker が層の計算の中で行う。host は読まない（同期しない）。block 末は host の commit の経路
+            # E-H21 段 2: 読込みは worker が層の計算の中で行う。host は読まない（同期しない）。block 末は host の commit の経路。
+            # graph の計画（block の始まりの slot の表、block の途中は変わらない）はそのまま使える（backend の handshake が使う）
             db.host_loads = True
-            self._plan = (layer, ids, None)
             return dataclasses.replace(db.stacks.view(layer), ids=ids, weights=weights)
         stacks = db.stacks
         if tiers_t is None:

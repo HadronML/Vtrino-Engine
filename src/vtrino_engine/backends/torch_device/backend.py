@@ -1095,6 +1095,12 @@ class TorchDeviceBackend(ReferenceBackend):
         layout = self._fused_layout()
         globals_ = slot_globals(self._transfers.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         i = plan.index
+        if self._dev_routing is not None and getattr(self._dev_routing, "defer_loads", None) is not None:
+            # E-H21: handshake（読込みも worker）の構成は、RAM 段の block を graph の中で無効にした index を返す（`gpu_only`、
+            # `_two_tier_handshake` の eager の計算と同じ式）。GPU 段の融合 kernel はこの index で RAM 段を飛ばす
+            from vtrino_engine.backends.torch_device.device_plan import gpu_only
+
+            i = gpu_only(plan, rows)
         out = (i.blk_row, i.blk_tok, i.blk_pair, i.slot_index, i.pair_tok, i.pair_row, plan.weights, globals_)
         return out if table is None else (*out, tier_counts(plan.experts, rows))
 
@@ -1403,7 +1409,7 @@ class TorchDeviceBackend(ReferenceBackend):
         slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
         table = mirror.row_table
         rows = slots if table is None else tier_rows(slots, table)
-        plan = device_plan(ids, rw.float(), rows)
+        pre = self._dev_routing.planned_for(layer, ids)
         addr = np.zeros(experts, dtype=np.uint64)
         gpu = np.zeros(experts, dtype=np.uint8)
         keys = [(layer, e) for e in resident._by_layer[layer]] + [k for k, _ in resident.reserved_items() if k[0] == layer]
@@ -1418,12 +1424,26 @@ class TorchDeviceBackend(ReferenceBackend):
         if hs.loads_enabled:
             hs.set_layer_gpu(layer, gpu)
         hs.publish(layer, ids, x)
-        globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
-        fused_pairs_cuda(x, None, layout, mirror.buffer, globals_, gpu_only(plan, rows), self._routed_tiling(n), out=pairs,
-                         shape=(plan.blocks, n))
-        hs.collect(pairs)
-        out = combine_cuda(pairs, None, plan.index, plan.weights)
+        if pre is not None and self._dev_routing.defer_loads is not None:
+            # E-H21: 層の routing の graph が作った計画（RAM 段の block は無効にした index・畳んだ重み・global）をそのまま使う
+            from vtrino_engine.backends.torch_device.fused_routed_triton import DeviceIndex
+
+            blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, globals_ = pre[:8]
+            gpu_index = DeviceIndex(blk_row=blk_row, blk_tok=blk_tok, blk_pair=blk_pair, slot_index=slot_index, pair_tok=pair_tok,
+                                    pair_row=pair_row)
+            fused_pairs_cuda(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
+                             shape=(int(blk_row.shape[0]), n))
+            hs.collect(pairs)
+            out = combine_cuda(pairs, None, gpu_index, folded)
+            self.graph_planned_calls += 1
+        else:
+            plan = device_plan(ids, rw.float(), rows)
+            globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
+            fused_pairs_cuda(x, None, layout, mirror.buffer, globals_, gpu_only(plan, rows), self._routed_tiling(n), out=pairs,
+                             shape=(plan.blocks, n))
+            hs.collect(pairs)
+            out = combine_cuda(pairs, None, plan.index, plan.weights)
         mirror.mark_guard_all()
         flag = hs.error_flag()
         if self._guard is not None and flag is not None:

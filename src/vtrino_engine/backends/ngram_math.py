@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+from functools import lru_cache
 
 from vtrino_engine.backends.base import Geometry
 
@@ -14,6 +15,7 @@ GAMMA = 0x9E3779B97F4A7C15
 MASK64 = (1 << 64) - 1
 
 
+@lru_cache(maxsize=64)  # E-H21: 純粋な関数（同じ引数は同じ値）。層・行ごとの再計算をやめる
 def ngram_multipliers(seed: int, vocab: int, size: int) -> tuple[int, ...]:
     """上流 ga2_group.ngram_multipliers と同じ 64bit 混合式（layer index 0）。"""
     bound = max(1, (((1 << 63) - 1) // vocab) // 2)
@@ -26,6 +28,7 @@ def ngram_multipliers(seed: int, vocab: int, size: int) -> tuple[int, ...]:
     return tuple(result)
 
 
+@lru_cache(maxsize=64)  # E-H21: 試し割りの素数列を呼出しごとに作り直していた（decode の 1 forward で数十 ms）。値は同じ
 def ngram_sizes(base: int, count: int) -> tuple[int, ...]:
     """base 以上の素数列（先頭 count 個）。上流 ngram_head_sizes と同じ。"""
     primes: list[int] = []
