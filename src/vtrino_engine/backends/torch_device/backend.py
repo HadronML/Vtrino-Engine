@@ -227,7 +227,7 @@ class TorchDeviceBackend(ReferenceBackend):
                  qsa_resident: bool | None = None, qsa_capacity_step: int = QSA_CAPACITY_STEP,
                  qsa_prefill_batched: bool = False, kv_host: bool = False, qsa_triton_attention: bool = False,
                  routed_prefill_bf16: bool = False, tier_adaptive: tuple[int, int, float] | None = None,
-                 ram_handshake: bool = False) -> None:
+                 ram_handshake: bool = False, ram_handshake_loads: bool = False) -> None:
         """device を解析して保持する。CUDA が使えなければ生成時に BLOCK する（黙って CPU にしない）。
 
         既定（E-H10）: CUDA は GDN を FLA・HC を融合・CUDA graph on・融合 routed on・routed は全 token を device 経路。
@@ -370,6 +370,11 @@ class TorchDeviceBackend(ReferenceBackend):
         if ram_handshake and (spec.kind != "cuda" or gpu_slots is None):
             raise BlockError("BLOCK ram_handshake needs CUDA and the two-tier cache (gpu_slots)")
         self.ram_handshake = ram_handshake
+        # E-H21 段 2（調査用・既定 off）: 読込みも worker に任せる。2026-12-07 の 3060 で同じ入力の 2 回の生成が 34 token 目で分かれた
+        # （非決定的。段 1 だけなら一致）。原因の特定まで調査にだけ使う
+        if ram_handshake_loads and not ram_handshake:
+            raise BlockError("BLOCK ram_handshake_loads needs ram_handshake")
+        self.ram_handshake_loads = ram_handshake_loads
         self._handshake: Any = None
         self.handshake_calls = 0
         self._tier_score: Tensor | None = None  # E-H20: (層 × expert) の使用回数（device、tier_adaptive の時だけ）
@@ -1444,10 +1449,13 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError("BLOCK ram_handshake needs the two-tier cache, device routing and file-backed experts")
         resident = self._resident
         layout = self._fused_layout()
+        loads = self.ram_handshake_loads
         self._handshake = RamHandshake(self.device, layers=self._segment.shape[0], layout=native_layout(layout), max_rows=8,
-                                       moe=self._cpu_moe, source=resident.source, pool_size=resident.reserve_slots,
-                                       expert_bytes=resident.expert_bytes)
-        self._dev_routing.defer_loads = self._handshake
+                                       moe=self._cpu_moe, source=resident.source if loads else None,
+                                       pool_size=resident.reserve_slots if loads else 0,
+                                       expert_bytes=resident.expert_bytes if loads else 0)
+        if loads:
+            self._dev_routing.defer_loads = self._handshake
 
     def _routed_tiling(self, n: int) -> Any:
         """融合 routed kernel の分割と精度。既定は従来（FP32 の ieee、decode 向けの BN=16）。

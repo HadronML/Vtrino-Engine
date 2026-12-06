@@ -86,8 +86,10 @@ def _serve(arguments: list[str]) -> int:
                              "more rows) on BF16 tensor cores with larger tiles. Values may change by rounding")
     parser.add_argument("--ram-handshake", action="store_true",
                         help="experimental (E-H21, default off, CUDA two-tier cache): compute RAM-tier experts of verify blocks in a C "
-                             "worker that exchanges pinned tables with the GPU and also reads missing experts from the files (no "
-                             "per-layer host sync). Values may change by rounding: experts loaded inside a block are computed on the CPU")
+                             "worker that exchanges pinned tables with the GPU (values unchanged)")
+    parser.add_argument("--ram-handshake-loads", action="store_true",
+                        help="investigation only (E-H21 stage 2, needs --ram-handshake): the worker also reads missing experts so the "
+                             "routing has no per-layer host sync. NOT deterministic yet; values may change by rounding")
     parser.add_argument("--gpu-tier-adaptive", action="store_true",
                         help="experimental (E-H20, default off, backend=torch two-tier cache): swap GPU-tier experts by recent use "
                              "within a turn (after each verify block). Values may change by rounding (RAM vs GPU kernels)")
@@ -175,6 +177,7 @@ def _serve(arguments: list[str]) -> int:
                                        routed_prefill_bf16=args.prefill_bf16,
                                        gpu_tier_adaptive=args.gpu_tier_adaptive,
                                        ram_handshake=args.ram_handshake,
+                                       ram_handshake_loads=args.ram_handshake_loads,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
                                        mlx_gdn_kernel=args.mlx_gdn_kernel == "on",
                                        policy_experiment=args.p2t_policy_experiment,
