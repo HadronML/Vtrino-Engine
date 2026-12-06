@@ -375,6 +375,7 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError("BLOCK ram_handshake_loads needs ram_handshake")
         self.ram_handshake_loads = ram_handshake_loads
         self._handshake: Any = None
+        self._hs_block: Any = None  # E-H21: address の表を書いた block（block ごとに 1 回）
         self.handshake_calls = 0
         self._tier_score: Tensor | None = None  # E-H20: (層 × expert) の使用回数（device、tier_adaptive の時だけ）
         self._tier_forwards = 0
@@ -596,6 +597,7 @@ class TorchDeviceBackend(ReferenceBackend):
             return None
         if cfg.eps != kernels.eps:
             raise BlockError(f"BLOCK the FLA binding uses eps {kernels.eps}: {cfg.eps}")
+        # E-H21: 層ごとの graph で再生する案は 3060 で遅かった（検証 forward の中央値 363・387 ms → 424・435 ms）ので eager のまま
         out, states = gdn_fla.gdn_forward_capture(self, kernels, x, weights, state, layer, cfg)
         check_state(state).conversation_writes += 1
         return out, states
@@ -1410,19 +1412,47 @@ class TorchDeviceBackend(ReferenceBackend):
         table = mirror.row_table
         rows = slots if table is None else tier_rows(slots, table)
         pre = self._dev_routing.planned_for(layer, ids)
-        addr = np.zeros(experts, dtype=np.uint64)
-        gpu = np.zeros(experts, dtype=np.uint8)
-        keys = [(layer, e) for e in resident._by_layer[layer]] + [k for k, _ in resident.reserved_items() if k[0] == layer]
-        for key in keys:
-            slot = resident.slot_of(key)
+        block = self._dev_routing._block
+        if block is None:
+            # 検証 block の外（8 行以下の prefill の chunk）: 常駐は層ごとに変わり得るので、この層の表を毎回作る
+            self._hs_block = None
+            addr = np.zeros(experts, dtype=np.uint64)
+            gpu = np.zeros(experts, dtype=np.uint8)
+            for e in resident._by_layer[layer]:
+                slot = resident.slot_of((layer, e))
+                value = resident._values[slot]
+                if mirror.is_gpu(slot):
+                    gpu[e] = 1
+                elif isinstance(value, np.ndarray):
+                    addr[e] = value.ctypes.data
+            hs.set_layer_addresses(layer, addr)
+            if hs.loads_enabled:
+                hs.set_layer_gpu(layer, gpu)
+        elif self._hs_block is not block:
+            # E-H21: 検証 block の始まりに 48 層分の address・GPU 段の印を 1 回で書く（block の途中は常駐・段が変わらない）
+            self._hs_block = block
+            addr_all = np.zeros(hs.layers * experts, dtype=np.uint64)
+            gpu_all = np.zeros(hs.layers * experts, dtype=np.uint8)
+            values = resident._values
+            for (lay, e), slot in resident._lru.items():
+                if mirror.is_gpu(slot):
+                    gpu_all[lay * experts + e] = 1
+                else:
+                    value = values[slot]
+                    if isinstance(value, np.ndarray):
+                        addr_all[lay * experts + e] = value.ctypes.data
+            hs.addr[:] = addr_all
+            if hs.loads_enabled:
+                hs.gpu_of[:] = gpu_all
+        for key, slot in resident.reserved_items():
+            if key[0] != layer:
+                continue
+            # 段 1（読込みは host）で block の途中に予備へ入った expert は、その層の計算の前に表へ足す
             value = resident._values[slot]
             if mirror.is_gpu(slot):
-                gpu[key[1]] = 1
+                hs.gpu_of[layer * experts + key[1]] = 1
             elif isinstance(value, np.ndarray):
-                addr[key[1]] = value.ctypes.data
-        hs.set_layer_addresses(layer, addr)
-        if hs.loads_enabled:
-            hs.set_layer_gpu(layer, gpu)
+                hs.addr[layer * experts + key[1]] = value.ctypes.data
         hs.publish(layer, ids, x)
         pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
         if pre is not None and self._dev_routing.defer_loads is not None:

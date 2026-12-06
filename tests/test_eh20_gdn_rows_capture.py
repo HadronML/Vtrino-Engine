@@ -58,19 +58,20 @@ def test_rows_capture_equals_rowwise_gdn_on_cuda(block: int) -> None:
     warm = (torch.randn(20, cfg.hidden, generator=torch.Generator().manual_seed(1)) * 0.8).to(BF).cuda()
     b.gdn(warm, w, st_rows, 0, cfg)
     b.gdn(warm, w, st_cap, 0, cfg)
-    x = (torch.randn(block, cfg.hidden, generator=torch.Generator().manual_seed(2)) * 0.8).to(BF).cuda()
     keys = ("gdn.0.ctx", "gdn.0.S")
-    outs, states = [], []
-    for j in range(block):
-        outs.append(b.gdn(x[j:j + 1], w, st_rows, 0, cfg).clone())  # graph の出力は次の再生で上書きされるので写す
-        states.append(b.capture_state(st_rows, keys))
-    got = b.gdn_rows_capture(x, w, st_cap, 0, cfg)
-    assert got is not None
-    out, cap = got
-    b.finite_flush()
-    assert torch.equal(out, torch.cat(outs))
-    for j in range(block):
+    for rnd in range(4):  # 状態を回ごとに進めて、毎回行ごとの経路と比べる
+        x = (torch.randn(block, cfg.hidden, generator=torch.Generator().manual_seed(2 + rnd)) * 0.8).to(BF).cuda()
+        outs, states = [], []
+        for j in range(block):
+            outs.append(b.gdn(x[j:j + 1], w, st_rows, 0, cfg).clone())  # graph の出力は次の再生で上書きされるので写す
+            states.append(b.capture_state(st_rows, keys))
+        got = b.gdn_rows_capture(x, w, st_cap, 0, cfg)
+        assert got is not None
+        out, cap = got
+        b.finite_flush()
+        assert torch.equal(out, torch.cat(outs)), rnd
+        for j in range(block):
+            for key in keys:
+                assert torch.equal(cap[j][key], states[j][key]), (rnd, j, key)
         for key in keys:
-            assert torch.equal(cap[j][key], states[j][key]), (j, key)
-    for key in keys:
-        assert torch.equal(st_cap.data[key], st_rows.data[key]), key
+            assert torch.equal(st_cap.data[key], st_rows.data[key]), (rnd, key)
