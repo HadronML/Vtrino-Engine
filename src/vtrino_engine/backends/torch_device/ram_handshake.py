@@ -79,6 +79,29 @@ def _cuda_kernels() -> tuple[Any, Any, Any]:
     return got
 
 
+def _cuda_hint_kernel() -> Any:
+    """予測の ids を hint の表へ書き、seq を release で立てる（1 program）。"""
+    got = _KERNELS.get("hint")
+    if got is not None:
+        return got
+    import triton  # type: ignore[import-not-found, unused-ignore]
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def hint(ids_ptr, hint_ptr, seq_ptr, layer, n):  # type: ignore[no-untyped-def, unused-ignore]
+        seq = tl.load(seq_ptr) + 1
+        tl.store(seq_ptr, seq)
+        o = tl.arange(0, 128)
+        tl.store(hint_ptr + 3 + o, tl.load(ids_ptr + o, mask=o < n, other=0).to(tl.int32), mask=o < n)
+        tl.store(hint_ptr + 1, layer)
+        tl.store(hint_ptr + 2, n)
+        tl.debug_barrier()
+        tl.atomic_xchg(hint_ptr, seq, sem="release", scope="sys")
+
+    _KERNELS["hint"] = hint
+    return hint
+
+
 class RamHandshake:
     """GPU（または host）と C の worker の間の要求・応答の表。process に 1 つ（C の worker は 1 本）。"""
 
@@ -115,7 +138,11 @@ class RamHandshake:
         self.foff = np.zeros(layers * EXPERTS, dtype=np.int64)
         self.pool: list[np.ndarray] = []
         self.pool_addr = np.zeros(max(pool_size, 1), dtype=np.uint64)
-        self.loaded = np.zeros(max(pool_size, 1) * 2, dtype=np.int32)
+        self.loaded = np.zeros(max(pool_size, 1) * 3, dtype=np.int32)  # (layer, expert, used)
+        # E-H21 段 3: 次の層の予測（[seq, layer, n, ids[128]]、GPU が書き、worker が答えた層の次の層なら先に読む）
+        self.hint = torch.zeros(3 + 128, dtype=torch.int32, pin_memory=pin)
+        self.hint_seq_dev = torch.zeros(1, dtype=torch.int32, device=device) if pin else None
+        self.hints = 0
         self.loaded_n = np.zeros(1, dtype=np.int32)
         if source is not None:
             if pool_size < 1 or self.expert_bytes < 1:
@@ -135,7 +162,8 @@ class RamHandshake:
                                     self.resp.data_ptr(), self.ram_mask.data_ptr(), self.addr.ctypes.data,
                                     self.offsets.ctypes.data, layers, h, layout.inter, max_rows,
                                     ptr(self.gpu_of), ptr(self.fd_of), ptr(self.foff), ptr(self.pool_addr), ptr(self.loaded),
-                                    ptr(self.loaded_n), self.expert_bytes, pool_size if source is not None else 0, 0)
+                                    ptr(self.loaded_n), self.expert_bytes, pool_size if source is not None else 0, 0,
+                                    self.hint.data_ptr() if source is not None else None)
         rc = self.moe.lib.vt_hs_start(self._cfg)
         if rc != 0:
             raise BlockError(f"BLOCK RAM handshake worker failed to start ({rc})")
@@ -172,7 +200,9 @@ class RamHandshake:
         n = int(self.loaded_n[0])
         out: list[tuple[tuple[int, int], np.ndarray]] = []
         for i in range(n):
-            out.append(((int(self.loaded[2 * i]), int(self.loaded[2 * i + 1])), self.pool[i]))
+            if not self.loaded[3 * i + 2]:
+                continue  # 先読みして使わなかった buffer は pool に残す（次の block で上書きして使う）
+            out.append(((int(self.loaded[3 * i]), int(self.loaded[3 * i + 1])), self.pool[i]))
             fresh = spare.pop() if spare else np.empty(self.expert_bytes, dtype=np.uint8)
             self.pool[i] = fresh
             self.pool_addr[i] = fresh.ctypes.data
@@ -223,10 +253,30 @@ class RamHandshake:
 
     def stats(self) -> dict[str, float]:
         """worker の時間の内訳（観測だけ）: 要求の数・処理・読み・計算の合計秒・読んだ expert の数。"""
-        out = np.zeros(5, dtype=np.int64)
+        out = np.zeros(7, dtype=np.int64)
         self.moe.lib.vt_hs_stats(out.ctypes.data)
         return {"requests": float(out[0]), "total_s": out[1] / 1e9, "read_s": out[2] / 1e9, "compute_s": out[3] / 1e9,
-                "reads": float(out[4])}
+                "reads": float(out[4]), "prefetch_s": out[5] / 1e9, "prefetched": float(out[6]), "hints": float(self.hints)}
+
+    def hint_next(self, layer: int, logits: Tensor, per_row: int = 4) -> None:
+        """E-H21 段 3: 次の層 layer の router の予測 logits（[rows, 512]、device）の行ごとの上位 per_row 個を、worker の先読みへ渡す。
+
+        予測は先読みにだけ使う（routing・計算・観測は変えない）。CUDA は kernel で書き、host と同期しない。CPU は host で書く。
+        """
+        if not self.loads_enabled or not 0 <= layer < self.layers:
+            return
+        top = torch.topk(logits.float(), k=per_row, dim=-1).indices.reshape(-1)[:128]
+        self.hints += 1
+        if self.device.type == "cuda":
+            assert self.hint_seq_dev is not None
+            _cuda_hint_kernel()[(1,)](top.to(torch.int64).contiguous(), self.hint, self.hint_seq_dev, layer, int(top.numel()),
+                                      num_warps=1)
+            return
+        n = int(top.numel())
+        self.hint[3:3 + n].copy_(top.to(torch.int32))
+        self.hint[1] = layer
+        self.hint[2] = n
+        self.hint[0] = int(self.hint[0]) + 1
 
     def error_flag(self) -> Tensor | None:
         """CUDA の待ちの失敗の印（int32[1]、0 以外が失敗）。forward 末の有限検査と一緒に読む（`FiniteGuard.check_flags`）。"""

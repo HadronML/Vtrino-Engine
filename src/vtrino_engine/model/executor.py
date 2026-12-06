@@ -200,6 +200,11 @@ class Executor:
         if not self.prefetch or self.dynamic is None or layer + 1 >= self.cfg.layers:
             return
         predicted = self.backend.linear(mixed_m, self.weights, f"layers.{layer + 1}.mlp.gate.weight")
+        handshake = getattr(self.dynamic, "defer_loads", None)
+        if handshake is not None and callable(getattr(handshake, "hint_next", None)):
+            # E-H21 段 3: 読込みを worker に任せる構成では、予測を device のまま worker の先読みへ渡す（host へ読まない）
+            handshake.hint_next(layer + 1, predicted)
+            return
         self.dynamic.prefetch_hint(layer + 1, _host_rows(predicted))
 
     def _defer_observe(self, layer: int, logits: TensorHandle) -> None:

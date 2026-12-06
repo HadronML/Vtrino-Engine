@@ -203,3 +203,56 @@ def test_worker_loads_non_resident_experts_from_the_file(moe: native.NativeMoE, 
         assert int(hs.loaded_n[0]) == 0
     finally:
         hs.close()
+
+
+def test_prefetch_hint_reads_ahead_and_only_used_loads_are_returned(moe: native.NativeMoE, tmp_path: Path) -> None:
+    """E-H21 段 3: 層 L に答えた後、層 L+1 の予測の expert を worker が先に読む。値は今の経路と bit 一致。
+
+    block 末に返すのは計算に使った読込みだけ（予測が外れた先読みは pool に残す）。
+    """
+    import time
+
+    hidden, inter, experts, n = 64, 32, 16, 4
+    x, route, bank = _case(77, n, hidden, inter, experts)
+    buf, offsets, _ = _pack(bank)
+    layout = native.ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
+    bufs = [np.ascontiguousarray(buf[e]) for e in range(experts)]
+    src = _FileSource(tmp_path / "experts.bin", bufs, LAYERS)
+    ids = route.ids.numpy().copy()
+    hs = RamHandshake(torch.device("cpu"), layers=LAYERS, layout=layout, max_rows=8, moe=moe, source=src, pool_size=128,
+                      expert_bytes=src.size)
+    try:
+        zero = np.zeros(512, np.uint64)
+        nogpu = np.zeros(512, np.uint8)
+        for layer in range(LAYERS):
+            hs.set_layer_addresses(layer, zero)
+            hs.set_layer_gpu(layer, nogpu)
+        hs.begin_block()
+        pairs = torch.zeros((n * 10, hidden), dtype=torch.bfloat16)
+        hs.publish(0, torch.from_numpy(ids).to(torch.int64), x)
+        hs.collect(pairs)
+        used_1 = sorted({int(e) for e in ids[:2].reshape(-1)})  # 層 1 で使う expert の一部を予測として渡す（＋使わない 15）
+        logits = torch.full((1, 512), -1e9)
+        for e in [*used_1, 15]:
+            logits[0, e] = 1.0
+        hs.hint_next(1, logits.repeat(n, 1), per_row=len(used_1) + 1)
+        for _ in range(200):  # worker が先読みを終えるまで待つ（CPU の経路は host が書くので、印で確かめる）
+            if hs.stats()["prefetched"] > 0:
+                break
+            time.sleep(0.01)
+        assert hs.stats()["prefetched"] > 0
+        layer = 1
+        file_bases = np.array([bufs[(layer * 7 + e) % experts].ctypes.data for e in range(experts)], np.uint64)
+        want, mask = _expected(moe, x, ids, file_bases, set(range(experts)), layout)
+        pairs = torch.full((n * 10, hidden), 7.0, dtype=torch.bfloat16)
+        hs.publish(layer, torch.from_numpy(ids).to(torch.int64), x)
+        hs.collect(pairs)
+        got = pairs.float().numpy()
+        assert np.array_equal(got[mask], want[mask])
+        loaded = hs.take_loaded()
+        keys = {k for k, _ in loaded}
+        used = {int(e) for e in ids.reshape(-1)}
+        assert keys == {(0, e) for e in used} | {(1, e) for e in used}
+        assert (1, 15) not in keys or 15 in used  # 使わなかった先読みは返さない
+    finally:
+        hs.close()

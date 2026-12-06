@@ -42,7 +42,7 @@
 #endif
 
 #define VT_API __attribute__((visibility("default")))
-#define VT_ABI_VERSION 6 /* 4: vt_moe_raw_pairs（E-H10）、5: GPU との handshake の worker（E-H21）、6: worker の SSD 読込み（E-H21 段 2） */
+#define VT_ABI_VERSION 7 /* 4: vt_moe_raw_pairs（E-H10）、5: handshake の worker（E-H21）、6: worker の SSD 読込み（段 2）、7: 先読み（段 3） */
 #define MAXG 512 /* 1 行の group 数の上限（K ≤ 8192） */
 #define TAB_BYTES 64 /* E-H19: AVX-512 の符号付き 16 通り（FP32）。AVX2・scalar は先頭 8 個、NEON は先頭 32 byte を使う */
 #define MAT_TAB (256 * TAB_BYTES)
@@ -661,10 +661,13 @@ typedef struct {
     const int32_t *fd_of;    /* [layers*512]: file の fd（-1 は読めない） */
     const int64_t *foff;     /* [layers*512]: file の中の位置 */
     const uint64_t *pool;    /* [npool]: 読込み先の buffer（expert_bytes ずつ） */
-    int32_t *loaded;         /* [npool*2]: 読んだ (layer, expert)。loaded_n[0] 件 */
+    int32_t *loaded;         /* [npool*3]: 読んだ (layer, expert, used)。loaded_n[0] 件。used は計算に使った印（先読みは 0 で始まる） */
     int32_t *loaded_n;       /* [1]: block の始まりに呼出し側が 0 にする */
     int64_t expert_bytes;
     int32_t npool, pad;
+    /* E-H21 段 3（任意、NULL なら使わない）: 次の層の予測（GPU が書く）。[seq, layer, n, ids[n]]。worker は層 L に答えた後、
+     * layer が L+1 の予測の expert（非常駐・GPU 段でない）を pool へ先に読む。値は変えない（読む bytes は同じ） */
+    volatile int32_t *hint;
 } vt_hs_cfg;
 
 #define HS_TOPK 10
@@ -687,25 +690,41 @@ static int64_t hs_now_ns(void) {
 
 /* 非常駐の (layer, e) に pool の番号を割り当てる（同じ block で割当て済みならそれ）。読むのは hs_read_new（並列）。
  * 戻り値は pool の番号（失敗は負）。 */
-static int HS_NEW_FROM;  /* この要求で新しく割り当てた番号の先頭（hs_read_new が読む範囲） */
+static int HS_NEW_FROM;  /* この要求（か先読み）で新しく割り当てた番号の先頭（hs_read_one が読む範囲） */
 static atomic_int HS_READ_ERR;
+#define HS_PREFETCH_MARGIN 64  /* 先読みは pool の残りがこれ以下なら行わない（本番の読込みの分を残す） */
 
-static int hs_load(int layer, int e) {
+static int hs_find(int layer, int e) {
     int n = *HS.loaded_n;
     for (int i = 0; i < n; i++)
-        if (HS.loaded[2 * i] == layer && HS.loaded[2 * i + 1] == e) return i;
+        if (HS.loaded[3 * i] == layer && HS.loaded[3 * i + 1] == e) return i;
+    return -1;
+}
+
+static int hs_assign(int layer, int e, int used) {
+    int n = *HS.loaded_n;
     if (n >= HS.npool) return -1;
     if (HS.fd_of[(long)layer * HS_EXPERTS + e] < 0) return -2;
-    HS.loaded[2 * n] = layer;
-    HS.loaded[2 * n + 1] = e;
+    HS.loaded[3 * n] = layer;
+    HS.loaded[3 * n + 1] = e;
+    HS.loaded[3 * n + 2] = used;
     *HS.loaded_n = n + 1;
     return n;
+}
+
+static int hs_load(int layer, int e) {
+    int i = hs_find(layer, e);
+    if (i >= 0) {
+        HS.loaded[3 * i + 2] = 1;  /* 先読み済み（か同じ要求で割当て済み）を計算に使う */
+        return i;
+    }
+    return hs_assign(layer, e, 1);
 }
 
 static void hs_read_one(void *ctx, int i) {
     (void)ctx;
     int idx = HS_NEW_FROM + i;
-    long key = (long)HS.loaded[2 * idx] * HS_EXPERTS + HS.loaded[2 * idx + 1];
+    long key = (long)HS.loaded[3 * idx] * HS_EXPERTS + HS.loaded[3 * idx + 1];
     int fd = HS.fd_of[key];
     uint8_t *dst = (uint8_t *)(uintptr_t)HS.pool[idx];
     int64_t done = 0;
@@ -721,7 +740,7 @@ static uint64_t hs_addr(int layer, int e) {
     if (HS.addr[key]) return HS.addr[key];
     int n = *HS.loaded_n;
     for (int i = 0; i < n; i++)
-        if (HS.loaded[2 * i] == layer && HS.loaded[2 * i + 1] == e) return HS.pool[i];
+        if (HS.loaded[3 * i] == layer && HS.loaded[3 * i + 1] == e) return HS.pool[i];
     return 0;
 }
 
@@ -788,6 +807,36 @@ static int hs_process(int layer, int rows) {
     return 0;
 }
 
+static int64_t HS_NS_PREFETCH, HS_N_PREFETCH;
+
+/* 層 layer の予測（hint）の expert を先に読む。読む expert は addr が 0 で GPU 段でもなく、まだ割り当てていないもの。 */
+static void hs_prefetch(void) {
+    if (!HS.hint || !HS.gpu_of) return;
+    int layer = HS.hint[1], n = HS.hint[2];
+    if (layer < 0 || layer >= HS.layers || n < 0 || n > 128) return;
+    int from = *HS.loaded_n;
+    for (int i = 0; i < n; i++) {
+        if (*HS.loaded_n >= HS.npool - HS_PREFETCH_MARGIN) break;
+        int e = HS.hint[3 + i];
+        if (e < 0 || e >= HS_EXPERTS) continue;
+        long key = (long)layer * HS_EXPERTS + e;
+        if (HS.addr[key] || HS.gpu_of[key] || hs_find(layer, e) >= 0) continue;
+        if (hs_assign(layer, e, 0) < 0) break;
+    }
+    int added = *HS.loaded_n - from;
+    if (added <= 0) return;
+    int64_t t0 = hs_now_ns();
+    HS_NEW_FROM = from;
+    atomic_store(&HS_READ_ERR, 0);
+    parallel_for(hs_read_one, NULL, added, 1);
+    if (atomic_load(&HS_READ_ERR)) {
+        *HS.loaded_n = from;  /* 読めなかった先読みは取り消す（本番の読みで改めて読み、失敗ならそこで BLOCK） */
+        return;
+    }
+    HS_NS_PREFETCH += hs_now_ns() - t0;
+    HS_N_PREFETCH += added;
+}
+
 static void hs_answer(int seq, int rc) {
     atomic_thread_fence(memory_order_seq_cst);
     *HS.done = rc == 0 ? seq : -seq;
@@ -798,9 +847,23 @@ static void hs_answer(int seq, int rc) {
 static void *hs_loop(void *arg) {
     (void)arg;
     int last = *HS.req;
+    int last_hint = HS.hint ? HS.hint[0] : 0;
+    int last_layer = -1;
     long idle = 0;
     while (atomic_load(&HS_RUN)) {
         int seq = *HS.req;
+        if (HS.hint && (seq == last || seq == 0)) {
+            int hseq = HS.hint[0];
+            /* 予測は、答えた層の次の層のものだけを読む（要求より先に来た予測で、今の要求を遅らせない） */
+            if (hseq != last_hint && hseq != 0) {
+                atomic_thread_fence(memory_order_seq_cst);
+                if (HS.hint[1] == last_layer + 1) {
+                    last_hint = hseq;
+                    hs_prefetch();
+                    continue;
+                }
+            }
+        }
         if (seq == last || seq == 0) {
             if (++idle > 200000) {
                 struct timespec ts = {0, 20000};  /* 長く要求が無い時は 20µs ずつ眠る（forward の間の CPU を空ける） */
@@ -815,6 +878,7 @@ static void *hs_loop(void *arg) {
         int rc = hs_process(layer, rows);
         HS_NS_TOTAL += hs_now_ns() - t0;
         hs_answer(seq, rc);
+        last_layer = layer;
         last = seq;
     }
     return NULL;
@@ -850,9 +914,10 @@ VT_API int vt_hs_stop(void) {
 
 VT_API long vt_hs_served(void) { return HS_SERVED; }
 
-/* E-H21: worker の時間の内訳 out[5] = {要求の数, 処理の合計 ns, 読みの ns, 計算の ns, 読んだ expert の数}（観測だけ） */
+/* E-H21: worker の時間の内訳 out[7] = {要求の数, 処理の合計 ns, 読みの ns, 計算の ns, 読んだ expert の数, 先読みの ns, 先読みの数} */
 VT_API void vt_hs_stats(int64_t *out) {
     out[0] = HS_SERVED; out[1] = HS_NS_TOTAL; out[2] = HS_NS_READ; out[3] = HS_NS_COMPUTE; out[4] = HS_N_READ;
+    out[5] = HS_NS_PREFETCH; out[6] = HS_N_PREFETCH;
 }
 
 /* host（CPU の経路・検査）からの要求: ids・x を書いた後に呼ぶ（fence の後に seq を立てる。弱い memory 順序の CPU でも
