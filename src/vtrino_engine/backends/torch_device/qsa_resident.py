@@ -829,6 +829,17 @@ class ResidentQSA:
         view.bufs.retire_conversation("resident KV truncated")
         st.data[f"qsa.{layer}"] = QSAView(view.bufs, view.epoch, length, view.idx_len, view.scale, view.has_kv, view.has_idx)
 
+    def spec_truncate(self, state: StateHandle, layer: int, length: int) -> None:
+        """KV と indexer の長さを縮める（E-H21: 検証 block の採用 k の位置へ）。ring の未完 group は位置で引くので、
+        length までの行は検証 forward で書いた値のまま正しい。length // 4 より先の group は使われず、次に完成した時に書き直す。"""
+        st = check_state(state)
+        view = self.view(st, layer, st.cfg)
+        if st.frozen or type(length) is not int or not 0 <= length <= min(view.kv_len, view.idx_len):
+            raise ValueError("invalid QSA truncate length")
+        st.retire_conversation()
+        view.bufs.retire_conversation("resident QSA truncated")
+        st.data[f"qsa.{layer}"] = QSAView(view.bufs, view.epoch, length, length, view.scale, view.has_kv, view.has_idx)
+
     def discard(self, st: RefState, *, release: bool) -> None:
         """印の消費とlive holderの解放を区別し、KVの退避は行わない。"""
         for bufs in self.bufs.values():

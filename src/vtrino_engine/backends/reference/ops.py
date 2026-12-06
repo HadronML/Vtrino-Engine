@@ -467,6 +467,39 @@ class ReferenceBackend:
             if key in st.data:
                 st.data[key] = _get(st, key)[:length].clone()
 
+    def concat_rows(self, parts: list[TensorHandle]) -> Tensor:
+        """行の連結（E-H21: 検証 forward の位置ごとの計算を 1 つの行列へ戻す）。"""
+        if not parts:
+            raise ValueError("concat_rows needs at least one part")
+        return torch.cat([self._finite(p, "concat_rows") for p in parts], dim=0)
+
+    def capture_state(self, state: StateHandle, keys: tuple[str, ...]) -> dict[str, object]:
+        """state の指定 key の値の独立な写し（E-H21: 検証 forward の位置ごとの状態。tensor は clone、list は複製、無ければ None）。"""
+        st = check_state(state)
+        out: dict[str, object] = {}
+        for key in keys:
+            value = st.data.get(key)
+            out[key] = value.detach().clone() if isinstance(value, Tensor) else (list(value) if isinstance(value, list) else value)
+        return out
+
+    def install_state(self, state: StateHandle, values: Mapping[str, object]) -> None:
+        """`capture_state` の写しを state へ戻す（E-H21: 採用 k の位置の状態にする。None は key を消す）。"""
+        st = check_state(state)
+        if st.frozen:
+            raise ValueError("cannot install into a frozen state")
+        st.retire_conversation()
+        st.conversation_writes += 1
+        for key, value in values.items():
+            if value is None:
+                st.data.pop(key, None)
+            else:
+                st.data[key] = value.detach().clone() if isinstance(value, Tensor) else (list(value) if isinstance(value, list) else value)
+
+    def qsa_truncate(self, state: StateHandle, layer: int, length: int) -> None:
+        """QSA の KV と indexer の長さを縮める（E-H21）。参照の indexer は完成した group を戻せないので、常駐 QSA の backend だけ。"""
+        del state, layer, length
+        raise BlockError("BLOCK spec_state_capture needs the resident QSA (indexer ring); this backend cannot truncate the indexer")
+
     def describe(self, value: TensorHandle) -> tuple[str, tuple[int, ...]]:
         """CPU tensor の dtype 名と shape。"""
         t = check_tensor(value, "describe", self.device)

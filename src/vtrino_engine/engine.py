@@ -70,6 +70,7 @@ class EngineConfig:
     dynamic_policy: DynamicPolicy = field(default_factory=DynamicPolicy)  # 最終policy .01/96/2/8/refill。
     dynamic_overlap: str = "sync"  # 読込みと計算の重なり（sync 既定。overlap は shared expert と読込みを重ねる口）。
     expert_prefetch: bool = False  # E-H18 D2: 次の層の expert の先読み（値は不変。既定 off、実機で効果を測ってから既定を決める）
+    spec_state_capture: bool = False  # E-H21: 投機の採用 k<B で再 forward をせず、検証 forward の位置ごとの状態へ切り替える（値が変わりうる、既定 off）
     p2t_budget_slots: int = 5500  # 合計 5,500 slot の全部動的 cache（決定 2026-11-16）
     max_verify_block: int = 1  # 検証 block の最大 token 数（予備の物理 slot を決める。decode は 1）
     turn_store_max_records: int = 64
@@ -918,7 +919,8 @@ class Engine:
             reset()
         pool = self._new_pool(prompt, effort)
         executor = Executor(self.backend, self.cfg, self.weights, self.experts, pool, self.kv_scale,
-                            identity="conversation", dynamic=self.dynamic, prefetch=self.config.expert_prefetch)
+                            identity="conversation", dynamic=self.dynamic, prefetch=self.config.expert_prefetch,
+                            spec_state_capture=self.config.spec_state_capture)
         self._active_executor = executor
         return executor, CacheReport(0, len(prompt), discarded)
 

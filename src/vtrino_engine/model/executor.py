@@ -157,6 +157,10 @@ class Executor:
     dynamic: Any = None  # routed.dynamic_runtime.DynamicRouting（全部動的 cache の routing。None なら従来の pool）
     verify_semantics: str = "union"  # 検証 block の規則（既定は union。causal は比較用の明示指定）
     prefetch: bool = False  # E-H18 D2: 次の層の router を今の層の入力に当てて expert を先読みする（値は不変、既定 off）
+    # E-H21: 検証 forward の中で GDN・PLE を 1 位置ずつ回して位置ごとの状態を取り、採用 k<B の時は再 forward（replay）の代わりに
+    # その位置の状態へ切り替える（QSA は長さを縮める）。値が変わりうる（採用位置の値が検証 forward の k 行の計算になる）ので既定 off。
+    spec_state_capture: bool = False
+    _capture: dict[tuple[str, int], list[dict[str, object]]] | None = field(default=None, init=False, repr=False)
     state: StateHandle = field(init=False)
     position: int = field(default=0, init=False)
     observed_tokens: int = field(default=0, init=False)
@@ -393,6 +397,7 @@ class Executor:
             raise BlockError("BLOCK verify forward needs the dynamic cache (p2t_mode=dynamic)")
         b, cfg = self.backend, self.cfg
         positions = tuple(range(self.position, self.position + len(tokens)))
+        self._capture = {} if self.spec_state_capture else None  # E-H21: やり直しの forward でも最初から取り直す
         self.pool.begin("decode")
         self._phase = "decode"
         self.dynamic.begin_block(len(tokens), semantics=self.verify_semantics)
@@ -440,6 +445,8 @@ class Executor:
             raise BlockError("BLOCK speculative round needs the block-capable dynamic cache (p2t_mode=dynamic)")
         if len(drafts) + 1 > self.max_verify_block():
             raise BlockError("BLOCK speculative round is larger than the verify block the cache was built for")
+        if self.spec_state_capture and not callable(getattr(self.backend, "qsa_truncate", None)):
+            raise BlockError("BLOCK spec_state_capture needs a backend with qsa_truncate (resident QSA)")
         snap = self._round_checkpoint()
         block = (anchor,) + tuple(drafts)
         if on_verify_begin is not None:
@@ -468,13 +475,52 @@ class Executor:
         replayed = 0
         taps = self._verify_taps_of(verify, k)
         if k < len(block):
-            self._restore_round(snap)
-            if k > 0:
-                taps = self._replay_fixed(block[:k], routes)
-                replayed = k
+            capture = self._capture if self.spec_state_capture else None
+            if capture is not None:
+                self._accept_captured(snap, capture, k)  # E-H21: 再 forward せず、採用 k の位置の状態へ切り替える
+            else:
+                self._restore_round(snap)
+                if k > 0:
+                    taps = self._replay_fixed(block[:k], routes)
+                    replayed = k
+        self._capture = None
         installed = self.commit_verify(k)
         return SpecRound(tokens=tokens, accepted=min(decision.accepted, len(tokens) - 1), logits=verify.logits,
                          replayed=replayed, installed=installed, rejected_loads=rejected, inputs=k, taps=taps)
+
+    def _accept_captured(self, snap: _RoundCheckpoint, capture: dict[tuple[str, int], list[dict[str, object]]], k: int) -> None:
+        """E-H21: 検証 forward で取った位置ごとの状態から、採用 k の位置の状態にする（再 forward の代わり）。
+
+        executor の位置・観測・pool の mass は検証の前へ戻し（`commit_verify(k)` が採用分だけ進める）、backend の状態は
+        戻さずに GDN・PLE を位置 k−1 の後の写しへ、QSA の KV・indexer の長さを位置＋k へ縮める。
+        """
+        if k < 1:
+            raise BlockError("BLOCK speculative accept must keep the anchor (k >= 1)")
+        self.position, self.observed_tokens = snap.position, snap.observed
+        _phase, _current, _decode, mass, _loaded = snap.pool
+        self.pool.mass = {key: value.copy() for key, value in mass.items()}
+        install = getattr(self.backend, "install_state")  # noqa: B009  # capture を作った backend だけが通る
+        for (_kind, _layer), states in sorted(capture.items()):
+            install(self.state, states[k - 1])
+        truncate = getattr(self.backend, "qsa_truncate")  # noqa: B009
+        for layer in range(self.cfg.layers):
+            if self.cfg.is_qsa(layer):
+                truncate(self.state, layer, snap.position + k)
+
+    def _rowwise(self, kind: str, layer: int, x: TensorHandle, keys: tuple[str, ...],
+                 fn: Callable[[TensorHandle, int], TensorHandle], n: int) -> TensorHandle:
+        """E-H21: 状態を持つ演算を 1 位置ずつ回し、各位置の後の状態を写す（decode と同じ 1 行の計算）。"""
+        assert self._capture is not None
+        b = self.backend
+        capture_state = getattr(b, "capture_state")  # noqa: B009
+        outs: list[TensorHandle] = []
+        states: list[dict[str, object]] = []
+        for j in range(n):
+            outs.append(fn(b.rows(x, (j,)), j))
+            states.append(capture_state(self.state, keys))
+        self._capture[(kind, layer)] = states
+        joined: TensorHandle = getattr(b, "concat_rows")(outs)  # noqa: B009
+        return joined
 
     def _verify_taps_of(self, verify: StepResult, k: int) -> tuple[dict[int, Any], ...]:
         """検証 forward の tap から、採用の先頭 k 位置の行を取る（入力順の dict の列）。全採用ならこれをそのまま使う。"""
@@ -593,8 +639,13 @@ class Executor:
         """検証 forward の 1 層。routing だけが block 規則になる（`_layer` と同じ手順）。"""
         b, cfg, w = self.backend, self.cfg, self.weights
         p = f"layers.{layer}."
+        rowwise = self._capture is not None and len(tokens) > 1
         if layer in cfg.ple_layers:
-            h = b.ple(h, tokens, w, self.state, layer, cfg)
+            if rowwise:
+                h = self._rowwise("ple", layer, h, (f"ple.{layer}.conv", f"ngram.{layer}.history"),
+                                  lambda x, j: b.ple(x, (tokens[j],), w, self.state, layer, cfg), len(tokens))
+            else:
+                h = b.ple(h, tokens, w, self.state, layer, cfg)
         mixed_a, inj_a = b.hc_mix(h, w, cfg, p + "attn_hc.")
         if cfg.is_qsa(layer):
             q, k, v, gate = b.qsa_project(mixed_a, w, layer, positions, cfg)
@@ -602,6 +653,9 @@ class Executor:
             selection = b.qsa_index(mixed_a, w, self.state, layer, positions, cfg)
             core = b.qsa_attention(q, gate, selection, self.state, layer, positions, cfg)
             attn = b.linear(core, w, p + "self_attn.o_proj.weight")
+        elif rowwise:
+            attn = self._rowwise("gdn", layer, mixed_a, (f"gdn.{layer}.ctx", f"gdn.{layer}.S"),
+                                 lambda x, _j: b.gdn(x, w, self.state, layer, cfg), len(tokens))
         else:
             attn = b.gdn(mixed_a, w, self.state, layer, cfg)
         h = b.hc_combine(h, attn, inj_a, cfg)

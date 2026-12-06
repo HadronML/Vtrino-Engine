@@ -208,7 +208,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
                             malloc_policy: str = "default", policy_experiment: bool = False, expert_prefetch: bool = False,
                             mlx_dynamic_block: int = 32, mlx_fp8_kernel: bool = True,
-                            mlx_gdn_kernel: bool = False) -> int:
+                            mlx_gdn_kernel: bool = False, spec_state_capture: bool = False) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -232,6 +232,12 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                                                               history_pool=history_pool, p2t_mode=p2t_mode,
                                                               speculative_explicit=speculative_explicit,
                                                               policy_experiment=policy_experiment)
+        if spec_state_capture:
+            if backend != "torch":
+                raise BlockError("BLOCK --spec-state-capture needs backend=torch (resident QSA)")
+            engine_config = dataclasses.replace(engine_config, spec_state_capture=True)
+            print("vtrino serve: spec_state_capture=on (experimental E-H21: no re-forward after a partial accept; values may change "
+                  "by rounding)", file=sys.stderr)
         if expert_prefetch:
             engine_config = dataclasses.replace(engine_config, expert_prefetch=True)
             print("vtrino serve: expert_prefetch=on (E-H18 D2: read next-layer experts ahead; values unchanged)", file=sys.stderr)

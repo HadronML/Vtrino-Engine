@@ -656,6 +656,13 @@ class TorchDeviceBackend(ReferenceBackend):
             return
         super().kv_truncate(state, layer, length)
 
+    def qsa_truncate(self, state: StateHandle, layer: int, length: int) -> None:
+        """QSA の KV と indexer の長さを縮める（E-H21）。常駐 QSA だけ（参照の経路は BLOCK）。"""
+        if self._qsa is None:
+            super().qsa_truncate(state, layer, length)
+            return
+        self._qsa.spec_truncate(state, layer, length)
+
     def snapshot_conversation(self, state: StateHandle, position: int) -> Any:
         """両QSA経路のboundary。graphのGDNも独立smallへ保存し、fullへはfallbackしない。"""
         from vtrino_engine.backends.reference import conversation as ref

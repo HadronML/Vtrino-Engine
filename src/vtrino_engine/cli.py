@@ -81,6 +81,10 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--qsa-prefill-batched", action="store_true",
                         help="experimental (E-H17, default off): compute the QSA indexer and attention of prefill forwards "
                              "(9 rows or more) in batches instead of row by row. Values are not bit-identical to the row-wise path")
+    parser.add_argument("--spec-state-capture", action="store_true",
+                        help="experimental (E-H21, default off, backend=torch): after a partial accept, switch to the per-position "
+                             "state captured in the verify forward instead of re-running the accepted tokens. Values may change by "
+                             "rounding (accepted positions use the verify forward's rows)")
     parser.add_argument("--expert-prefetch", action="store_true",
                         help="experimental (E-H18 D2, default off): predict the next layer's experts with its router on the current layer's "
                              "input and read them from the file ahead of time. Values are unchanged (prefetched bytes are used only when the "
@@ -153,6 +157,7 @@ def _serve(arguments: list[str]) -> int:
                                        gpu_slots=args.gpu_slots, settings_path=args.config,
                                        qsa_prefill_batched=args.qsa_prefill_batched, malloc_policy=args.malloc,
                                        expert_prefetch=args.expert_prefetch, mlx_dynamic_block=args.mlx_dynamic_block,
+                                       spec_state_capture=args.spec_state_capture,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
                                        mlx_gdn_kernel=args.mlx_gdn_kernel == "on",
                                        policy_experiment=args.p2t_policy_experiment,
