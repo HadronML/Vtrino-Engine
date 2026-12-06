@@ -214,7 +214,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             mlx_gdn_kernel: bool = False, spec_state_capture: bool = False,
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
-                            ram_handshake_loads: bool = False) -> int:
+                            ram_handshake_loads: bool = False, drafter_shared_head: bool = False) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -244,6 +244,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             engine_config = dataclasses.replace(engine_config, spec_state_capture=True)
             print("vtrino serve: spec_state_capture=on (experimental E-H21: no re-forward after a partial accept; values may change "
                   "by rounding)", file=sys.stderr)
+        if drafter_shared_head:
+            engine_config = dataclasses.replace(engine_config, drafter_shared_head=True)
+            print("vtrino serve: drafter_shared_head=on (experimental E-H21: the drafter uses the target lm_head linear, no BF16 copy; "
+                  "drafts may change, greedy outputs do not)", file=sys.stderr)
         if expert_prefetch:
             engine_config = dataclasses.replace(engine_config, expert_prefetch=True)
             print("vtrino serve: expert_prefetch=on (E-H18 D2: read next-layer experts ahead; values unchanged)", file=sys.stderr)

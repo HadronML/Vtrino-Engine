@@ -87,6 +87,9 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--ram-handshake", action="store_true",
                         help="experimental (E-H21, default off, CUDA two-tier cache): compute RAM-tier experts of verify blocks in a C "
                              "worker that exchanges pinned tables with the GPU (values unchanged)")
+    parser.add_argument("--drafter-shared-head", action="store_true",
+                        help="experimental (E-H21, default off): the drafter uses the target lm_head linear instead of its own BF16 "
+                             "copy (frees about 1.27GB of VRAM). Drafts may change; greedy outputs are decided by the target")
     parser.add_argument("--ram-handshake-loads", action="store_true",
                         help="investigation only (E-H21 stage 2, needs --ram-handshake): the worker also reads missing experts so the "
                              "routing has no per-layer host sync. NOT deterministic yet; values may change by rounding")
@@ -178,6 +181,7 @@ def _serve(arguments: list[str]) -> int:
                                        gpu_tier_adaptive=args.gpu_tier_adaptive,
                                        ram_handshake=args.ram_handshake,
                                        ram_handshake_loads=args.ram_handshake_loads,
+                                       drafter_shared_head=args.drafter_shared_head,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
                                        mlx_gdn_kernel=args.mlx_gdn_kernel == "on",
                                        policy_experiment=args.p2t_policy_experiment,

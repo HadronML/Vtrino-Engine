@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -411,7 +412,7 @@ def _selector_scores(anchor: Tensor, cand: Tensor, unary: Tensor, hidden: Tensor
 
 
 def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor, anchor_id: int, embed: Tensor,
-                lm_head: Tensor, block: int, context_start: int = 0) -> DraftResult:
+                lm_head: Tensor, block: int, context_start: int = 0, head_fn: Any = None) -> DraftResult:
     """1 block の草案（学習側 draft_block と同じ式）。
 
     位置 1..B-1 の hidden から lm_head の top-K 候補を出し、candidate selector の greedy walk で草案を決める。
@@ -431,7 +432,12 @@ def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor
     hidden = backbone_forward(shape, weights, block_embeds, context, positions)
     pred_hidden = hidden[1:]
     rank_hidden = F.linear(pred_hidden, weights["candidate_selector.hidden_projection.weight"])
-    logits = (pred_hidden.to(lm_head.dtype) @ lm_head.T).float()
+    if head_fn is not None:
+        # E-H21（--drafter-shared-head、既定 off）: target の lm_head の線形（FP8 の W8A16）をそのまま使い、BF16 の複製（約 1.27GB）を
+        # 持たない。草案の logits は加算順・精度の差で変わり得る（草案は提案だけで、greedy の出力は target が決める）
+        logits = head_fn(pred_hidden.to(torch.bfloat16)).float()
+    else:
+        logits = (pred_hidden.to(lm_head.dtype) @ lm_head.T).float()
     # MLX と同じ降順・同点は token ID 昇順（topk の同点順序は未定義）。
     cand = torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :shape.top_k]
     unary = logits.gather(1, cand)

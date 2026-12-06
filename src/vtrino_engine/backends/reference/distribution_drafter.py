@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -35,7 +36,7 @@ def _bf16_head_on(target_weights: Mapping[str, Tensor], name: str, device: torch
 
 
 def distribution_drafter(*, weights: DrafterWeights, shape: DrafterShape,
-                          target_weights: Mapping[str, Tensor]) -> DFlashDraftSource:
+                          target_weights: Mapping[str, Tensor], head_fn: Any = None) -> DFlashDraftSource:
     """targetのheadのdeviceへdrafterと表をそろえる。codeをそのまま行列として使わない。
 
     embed は target の BF16 をそのまま参照する（複製しない。CUDA では host に置かれ、草案の数行だけ device へ送る）。
@@ -46,10 +47,13 @@ def distribution_drafter(*, weights: DrafterWeights, shape: DrafterShape,
     if embed.dtype != torch.bfloat16 or "embed.weight.scale" in target_weights:
         embed = dense_matrix({k: v for k, v in target_weights.items() if k.startswith("embed.weight")},
                              "embed.weight", embed.device).to(torch.bfloat16)
-    matrices: dict[str, Tensor] = {"embed.weight": embed, "lm_head.weight": _bf16_head_on(target_weights, "lm_head.weight", device)}
+    # E-H21: head_fn（target の lm_head の線形）を与えれば BF16 の head の複製（約 1.27GB）を作らない（lm_head は device を示すだけ）
+    head = target_weights["lm_head.weight"] if head_fn is not None else _bf16_head_on(target_weights, "lm_head.weight", device)
+    matrices: dict[str, Tensor] = {"embed.weight": embed, "lm_head.weight": head}
     placed = {name: value.to(device) for name, value in weights.tensors.items()}
     # 有限性は浮動小数の tensor だけ検査する（NVFP4 の packed U8 と block code は有限性の対象外。scale の NaN は読込み時に検査済み）。
     if any(value.is_floating_point() and not bool(torch.isfinite(value.float()).all()) for value in placed.values()):
         raise BlockError("BLOCK non-finite drafter weights")
     checked = DrafterWeights.from_logical(shape, placed) if weights.logical else DrafterWeights.from_tensors(shape, placed)
-    return DFlashDraftSource(weights=checked, shape=shape, embed=matrices["embed.weight"], lm_head=matrices["lm_head.weight"])
+    return DFlashDraftSource(weights=checked, shape=shape, embed=matrices["embed.weight"], lm_head=matrices["lm_head.weight"],
+                             head_fn=head_fn)

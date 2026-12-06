@@ -70,6 +70,7 @@ class EngineConfig:
     dynamic_policy: DynamicPolicy = field(default_factory=DynamicPolicy)  # 最終policy .01/96/2/8/refill。
     dynamic_overlap: str = "sync"  # 読込みと計算の重なり（sync 既定。overlap は shared expert と読込みを重ねる口）。
     expert_prefetch: bool = False  # E-H18 D2: 次の層の expert の先読み（値は不変。既定 off、実機で効果を測ってから既定を決める）
+    drafter_shared_head: bool = False  # E-H21: drafter が target の lm_head の線形を使う（BF16 の複製 約 1.27GB を持たない。草案は変わり得る、既定 off）
     spec_state_capture: bool = False  # E-H21: 投機の採用 k<B で再 forward をせず、検証 forward の位置ごとの状態へ切り替える（値が変わりうる、既定 off）
     p2t_budget_slots: int = 5500  # 合計 5,500 slot の全部動的 cache（決定 2026-11-16）
     max_verify_block: int = 1  # 検証 block の最大 token 数（予備の物理 slot を決める。decode は 1）
@@ -466,7 +467,7 @@ class Engine:
         if is_mlx_backend(chosen) and config.speculative is not None:
             speculative, draft_source = _resolve_mlx_speculation(config, root, manifest_sha256, loaded, weights, chosen)
         else:
-            speculative, draft_source = _resolve_speculation(config, loaded, weights)
+            speculative, draft_source = _resolve_speculation(config, loaded, weights, backend=chosen)
         engine = cls(backend=chosen, cfg=loaded.cfg, weights=weights, experts=loaded.experts,
                      kv_scale=loaded.kv_scale, params=loaded.params, tokenizer=tokenizer, template=template,
                      config=replace(config, speculative=speculative), residency=loaded.resident, draft_source=draft_source)
@@ -1369,7 +1370,8 @@ def _resolve_mlx_speculation(config: EngineConfig, root: Path, manifest_sha256: 
     return SpeculativeConfig(block=block), source
 
 
-def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, Any]) -> tuple[SpeculativeConfig | None, Any]:
+def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, Any],
+                         backend: Any = None) -> tuple[SpeculativeConfig | None, Any]:
     """配布の drafter から投機の設定と草案の出し手を決める（E-F4）。
 
     - auto（既定）: drafter が無い配布は理由付き BLOCK（黙って投機なしにしない）。block は manifest の値を使う。
@@ -1389,7 +1391,17 @@ def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, A
         raise BlockError(f"BLOCK speculative block {spec.block} does not match the distribution drafter block {drafter.block}")
     from vtrino_engine.backends.reference.distribution_drafter import distribution_drafter
 
-    source = distribution_drafter(weights=drafter.weights, shape=drafter.shape, target_weights=weights)
+    head_fn = None
+    if config.drafter_shared_head:
+        linear = getattr(backend, "linear", None)
+        if not callable(linear):
+            raise BlockError("BLOCK drafter_shared_head needs a backend with the target linear")
+        head_weights = {k: weights[k] for k in ("lm_head.weight", "lm_head.weight.scale") if k in weights}
+
+        def head_fn(x: Any) -> Any:
+            return linear(x, head_weights, "lm_head.weight")
+
+    source = distribution_drafter(weights=drafter.weights, shape=drafter.shape, target_weights=weights, head_fn=head_fn)
     return SpeculativeConfig(block=drafter.block), source
 
 

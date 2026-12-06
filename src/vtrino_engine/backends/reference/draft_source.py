@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -54,6 +55,7 @@ class DFlashDraftSource:
     embed: Tensor
     lm_head: Tensor
     observed: int = 0
+    head_fn: Any = None  # E-H21: target の lm_head の線形（与えれば lm_head は device を示すだけ。複製を持たない）
     _tail: deque[dict[int, Tensor]] = field(init=False)
     _conversation_revision: int = field(default=0, init=False)
 
@@ -120,7 +122,7 @@ class DFlashDraftSource:
         stacked = {k: torch.stack([row[k] for row in rows], dim=0) for k in self.shape.layer_ids}
         context = project_context(self.weights, self.shape, stacked, anchor_pos=len(rows) - 1)
         out = draft_block(self.weights, self.shape, context=context, anchor_id=anchor, embed=self.embed,
-                          lm_head=self.lm_head, block=block, context_start=lo)
+                          lm_head=self.lm_head, block=block, context_start=lo, head_fn=self.head_fn)
         return out.draft_tokens
 
 
