@@ -196,3 +196,29 @@ def test_dynamic_store_deferred_rebuild_matches_eager_rebuild() -> None:
                     for k in range(3):
                         assert np.array_equal(np.array(x[proj][k]), np.array(y[proj][k])), (step, slot, proj, k)
     assert lazy.block_rebuilds < eager.block_rebuilds
+
+
+def test_dynamic_store_releases_slot_values_once_they_are_in_a_block() -> None:
+    """E-H19（M6 32GB の実配布で swap 8GB）: block を作った後は slot ごとの値（MLX 配列）を手放し、unified memory に
+    二重に持たない。block の中身（計算に使う値）は変わらない。"""
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.routed.dynamic import DynamicResident
+
+    fake = _FakeExpert(2, 4)
+    store = MLXDynamicStore(capacity=4, layers=2, experts=4, get_expert=fake, block=2)
+    r = store.resident
+    for key in ((0, 0), (0, 1), (1, 2)):
+        r.admit(key)
+    before = {slot: {p: np.array(a) for p, (a, _s, _g) in r.slot_value(slot).items()} for slot in range(3)}
+    store.flush()
+    assert all(r._values[slot] is DynamicResident.SETTLED for slot in range(3))
+    assert all(r.has_value(slot) for slot in range(3))
+    with pytest.raises(BlockError, match="settled"):
+        r.slot_value(0)
+    for slot, arrays in before.items():
+        got = store.slot_arrays(slot)
+        for proj, a in arrays.items():
+            assert np.array_equal(np.array(got[proj][0]), a.reshape(np.array(got[proj][0]).shape))
+    r.admit((1, 3))  # 新しい値は block を作り直す時に使われ、その後また手放す
+    store.flush()
+    assert r._values[3] is DynamicResident.SETTLED

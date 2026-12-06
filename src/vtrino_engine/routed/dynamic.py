@@ -240,7 +240,21 @@ class DynamicResident:
         value = self._values[slot]
         if value is None:
             raise BlockError(f"BLOCK slot {slot} holds no value")
+        if value is DynamicResident.SETTLED:
+            raise BlockError(f"BLOCK slot {slot} value was moved into the store (settled); read it from the store")
         return value
+
+    SETTLED: Any = object()  # 値を置き場（MLX の block 等）へ移し終えた印（E-H19: unified memory で値を二重に持たない）
+
+    def settle_value(self, slot: int) -> None:
+        """slot の値を置き場へ移し終えたので手放す（`has_value` は True のまま、`slot_value` は BLOCK になる）。
+
+        E-H19（M6 32GB の実配布）: MLX の置き場は expert を block の配列へ連結するが、slot ごとの値（loader の MLX 配列）も
+        残っていて unified memory に 2 倍（約 30GB）持ち、最初の prefill で swap 8GB になった。block を作った後は値を読まない。
+        """
+        if type(slot) is not int or not 0 <= slot < self.physical_slots or self._values[slot] is None:
+            raise BlockError(f"BLOCK cannot settle slot {slot}: it holds no value")
+        self._values[slot] = DynamicResident.SETTLED
 
     def has_value(self, slot: int) -> bool:
         """物理 slot に値が置かれているか（常駐・予備、または置いている最中）。追い出し・予備の破棄で False に戻る。"""

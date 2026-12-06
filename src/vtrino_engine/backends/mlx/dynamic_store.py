@@ -127,6 +127,8 @@ class MLXDynamicStore:
             fresh = {slot: self.resident.slot_value(slot) for slot in sorted(dirty[b]) if slot in live}
             self._blocks[b] = self._rebuild(b, self._block_rows(b, fresh, live))
             self.block_rebuilds += 1
+            for slot in fresh:
+                self.resident.settle_value(slot)  # E-H19: block へ移した値を手放す（unified memory で二重に持たない）
         return len(dirty)
 
     def block_len(self, b: int) -> int:
