@@ -23,7 +23,7 @@ import numpy as np
 from vtrino_engine.errors import BlockError
 
 ABI_VERSION = 4  # 4: vt_moe_raw_pairs（pair ごとの down 出力、E-H10）
-PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2}
+PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2, "avx512": 3}
 CSRC = Path(__file__).with_name("csrc") / "vt_nvfp4_moe.c"
 # Linux の名前を `_vt_nvfp4_moe.so` にすると、pkgutil・import 系が Python の拡張 module と見なして import しようとし
 # （PyInit が無いので ImportError）、全 module を import する検査が Linux だけ落ちた。`.native.so` は module 名に
@@ -178,7 +178,7 @@ class NativeMoE:
             raise ValueError("invalid dot_rows dtype/shape")
         codes, scales, xb = (np.ascontiguousarray(a) for a in (codes, scales, xb))
         out = np.empty((o, nt), np.float32)
-        scratch = np.empty(nt * k * 4 + 256 * 32, np.uint8)
+        scratch = np.empty(nt * k * 4 + 256 * 64, np.uint8)  # 表 1 個（256 通り × 64 byte、E-H19 の AVX-512 で 32 → 64）
         if self.lib.vt_dot_rows(codes.ctypes.data, scales.ctypes.data, o, k, glob, xb.ctypes.data, nt, out.ctypes.data,
                                 scratch.ctypes.data) != 0:
             raise BlockError("BLOCK vt_dot_rows failed")

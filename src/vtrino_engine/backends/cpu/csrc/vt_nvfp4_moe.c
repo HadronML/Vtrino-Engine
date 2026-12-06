@@ -39,11 +39,11 @@
 #define VT_API __attribute__((visibility("default")))
 #define VT_ABI_VERSION 4 /* 4: vt_moe_raw_pairs（pair ごとの down 出力、E-H10） */
 #define MAXG 512 /* 1 行の group 数の上限（K ≤ 8192） */
-#define TAB_BYTES 32
+#define TAB_BYTES 64 /* E-H19: AVX-512 の符号付き 16 通り（FP32）。AVX2・scalar は先頭 8 個、NEON は先頭 32 byte を使う */
 #define MAT_TAB (256 * TAB_BYTES)
 #define TOK_CHUNK 8
 
-enum { PATH_SCALAR = 0, PATH_AVX2 = 1, PATH_NEON_BF16 = 2 };
+enum { PATH_SCALAR = 0, PATH_AVX2 = 1, PATH_NEON_BF16 = 2, PATH_AVX512 = 3 };
 
 typedef struct {
     const uint8_t *gate, *gate_s, *up, *up_s, *down, *down_s; /* codes [O, K/2]、block scale [O, K/16]（E4M3） */
@@ -93,7 +93,10 @@ static void build_table(float glob, int path, uint8_t *T) {
                 t[16 + n] = (uint8_t)(h >> 8);
             }
         } else {
-            memcpy(t, mag, sizeof(mag));
+            /* 大きさ 8 個、続けて符号を反転した 8 個（AVX-512 は nibble の値 0〜15 で直接引く。-0.0 も AVX2 の符号反転と同じ） */
+            float signed16[16];
+            for (int n = 0; n < 8; n++) { signed16[n] = mag[n]; signed16[8 + n] = -mag[n]; }
+            memcpy(t, signed16, sizeof(signed16));
         }
     }
 }
@@ -194,6 +197,50 @@ static void dot_avx2(const uint8_t *codes, const uint8_t *scales, int K, const u
         case 3: dot_avx2_nt(codes, scales, K, T, xs + t0, acc + t0, 3); break;
         default: dot_avx2_nt(codes, scales, K, T, xs + t0, acc + t0, 4); break;
         }
+    }
+}
+
+/* E-H19: AVX-512（32 本の zmm、16 通りの permute）。lane 0〜7 が偶数要素（AVX2 の a0）、lane 8〜15 が奇数要素（a1）で、
+ * lane ごとの積和の順と最後の和（a0+a1 → 128bit の半分ずつ → hadd 2 回）は AVX2 と同じなので値は bit 一致。
+ * 展開は group ごとに permute 1 回（符号の and・xor が要らない）。token は 8 個まで展開 1 回で済む。 */
+__attribute__((target("avx512f,avx2,fma"), always_inline))
+static inline void dot_avx512_nt(const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T,
+                                 const void *const *xs, float *acc, const int NT) {
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    int G = K / 16;
+    __m512 a[8];
+    const float *xp[8];
+    for (int t = 0; t < NT; t++) { a[t] = _mm512_setzero_ps(); xp[t] = (const float *)xs[t]; }
+    for (int g = 0; g < G; g++) {
+        __m512 tab = _mm512_loadu_ps((const float *)(const void *)(T + (long)scales[g] * TAB_BYTES));
+        __m128i v = _mm_loadl_epi64((const __m128i *)(const void *)(codes + g * 8));
+        __m128i lo = _mm_and_si128(v, m4), hi = _mm_and_si128(_mm_srli_epi16(v, 4), m4);
+        __m512 w = _mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi64(lo, hi)), tab);
+        for (int t = 0; t < NT; t++) a[t] = _mm512_fmadd_ps(w, _mm512_loadu_ps(xp[t] + g * 16), a[t]);
+    }
+    for (int t = 0; t < NT; t++) {
+        __m256 a0 = _mm512_castps512_ps256(a[t]);
+        __m256 a1 = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(a[t]), 1));
+        __m256 v = _mm256_add_ps(a0, a1);
+        __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        acc[t] = _mm_cvtss_f32(s);
+    }
+}
+
+__attribute__((target("avx512f,avx2,fma")))
+static void dot_avx512(const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T,
+                       const void *const *xs, int nt, float *acc) {
+    switch (nt) {
+    case 1: dot_avx512_nt(codes, scales, K, T, xs, acc, 1); break;
+    case 2: dot_avx512_nt(codes, scales, K, T, xs, acc, 2); break;
+    case 3: dot_avx512_nt(codes, scales, K, T, xs, acc, 3); break;
+    case 4: dot_avx512_nt(codes, scales, K, T, xs, acc, 4); break;
+    case 5: dot_avx512_nt(codes, scales, K, T, xs, acc, 5); break;
+    case 6: dot_avx512_nt(codes, scales, K, T, xs, acc, 6); break;
+    case 7: dot_avx512_nt(codes, scales, K, T, xs, acc, 7); break;
+    default: dot_avx512_nt(codes, scales, K, T, xs, acc, 8); break;
     }
 }
 #endif
@@ -361,6 +408,7 @@ static void dot_rows(int path, const uint8_t *codes, const uint8_t *scales, int 
     switch (path) {
 #ifdef VT_X86
     case PATH_AVX2: dot_avx2(codes, scales, K, T, xs, nt, acc); return;
+    case PATH_AVX512: dot_avx512(codes, scales, K, T, xs, nt, acc); return;
 #endif
 #ifdef VT_ARM
     case PATH_NEON_BF16: dot_neon_bf16(codes, scales, K, T, xs, nt, acc); return;
@@ -438,6 +486,7 @@ static void prepare_x(int path, const uint16_t *xb, long R, int K, void *dst) {
 static int detect_path(void) {
 #ifdef VT_X86
     __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return PATH_AVX512;
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return PATH_AVX2;
 #endif
 #ifdef VT_ARM
@@ -481,6 +530,7 @@ VT_API int vt_set_path(int path) {
     int ok = path == PATH_SCALAR;
 #ifdef VT_X86
     ok |= path == PATH_AVX2;
+    ok |= path == PATH_AVX512 && auto_path == PATH_AVX512;
 #endif
 #ifdef VT_ARM
     ok |= path == PATH_NEON_BF16 && auto_path == PATH_NEON_BF16;
