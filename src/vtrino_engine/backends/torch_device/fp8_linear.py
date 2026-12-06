@@ -24,6 +24,7 @@ from vtrino_engine.backends.reference.state import check_tensor
 from vtrino_engine.errors import BlockError
 
 BLOCK = 128
+DECODE_ROWS = 16  # E-H20: decode・検証 block の tile を使う行数の上限
 # host 常駐の FP8 表（backend.HOST_RESIDENT_SUFFIXES と同じ語彙。循環 import を避けて複製し、テストで一致を検査する）。
 _HOST_TABLE_SUFFIXES: tuple[str, ...] = ("embed.weight", ".ple.table")
 
@@ -171,10 +172,16 @@ def linear_cuda(x: Tensor, weight: FP8Weight, prec: int = 1, out_f32: bool = Fal
     n = weight.codes.shape[0]
     out = torch.empty((m, n), dtype=torch.float32 if out_f32 else BF, device=x.device)
     bm, bn, warps = (64, 128, 8) if prec == 2 and m >= 64 else (16, 64, 4)
+    extra: dict[str, int] = {}  # prefill は従来どおり Triton の既定の段数
+    if m <= DECODE_ROWS:
+        # E-H20: decode・検証 block（16 行以下）は N の tile を 32 にして program を倍にし、pipeline を 3 段にする（3060 で 1.1〜1.6 倍、
+        # 帯域 100 → 140〜160 GB/s）。K 方向の積和の順は tile の N 幅に依らず、2560〜12288 × 2560〜8192 で出力が bit 一致（実機で確認）
+        bn = 32
+        extra["num_stages"] = 3
     grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
     kernel[grid](
         x.contiguous(), weight.codes.contiguous(), weight.scale.contiguous(), out, m, n, k, weight.scale.shape[1],
-        BM=bm, BN=bn, BK=BLOCK, PREC=prec, OUT_F32=bool(out_f32), num_warps=warps,
+        BM=bm, BN=bn, BK=BLOCK, PREC=prec, OUT_F32=bool(out_f32), num_warps=warps, **extra,
     )
     return out
 
