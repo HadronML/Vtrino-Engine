@@ -357,6 +357,7 @@ class TorchDeviceBackend(ReferenceBackend):
         # E-H20: 状態の切替え（spec_state_capture）の検証 block の GDN を、射影は全行で 1 回・再帰だけ行ごとにする（gdn_rows_capture）。
         # 3060 で行ごとの経路（graph）と出力・各行の状態が bit 一致（tests/test_eh20_gdn_rows_capture.py）なので既定 on
         self.gdn_rows_batched = True
+        self.routed_gemv_max_tokens = 1  # E-H21（実験）: GEMV 形を使う最大の token 数（1 は従来の FORM_AUTO と同じ）
         self.gdn_rows_graph = False  # E-H21（実験）: 行ごとの GDN を層ごとの graph で（A/B のため）
         if tier_adaptive is not None:
             w_, s_, d_ = tier_adaptive
@@ -1533,6 +1534,11 @@ class TorchDeviceBackend(ReferenceBackend):
 
         if self.routed_prefill_bf16 and n >= ROUTED_BF16_MIN_ROWS:
             return Tiling(bn=64, bk=64, warps=4, prec=PREC_BF16, form=FORM_DOT)
+        if n <= self.routed_gemv_max_tokens:
+            # E-H21（実験・既定 1＝従来）: 少ない token 数は pair 単位の GEMV 形（3060 で 4 token 1.6 倍。加算の順が違うので値は bit 一致しない）
+            from vtrino_engine.backends.torch_device.fused_routed_triton import FORM_GEMV
+
+            return Tiling(form=FORM_GEMV)
         return DEFAULT_TILING
 
     def _pairs_into(self, pairs: Tensor, x: Tensor, sub: Plan, layout: Layout, rows: Tensor) -> None:

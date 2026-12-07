@@ -143,6 +143,7 @@ class RamHandshake:
         self.hint = torch.zeros(3 + 128, dtype=torch.int32, pin_memory=pin)
         self.hint_seq_dev = torch.zeros(1, dtype=torch.int32, device=device) if pin else None
         self.hints = 0
+        self.prefetch_per_row = 4  # 予測の行ごとの上位の数（先読みの範囲。値は変えない）
         self.loaded_n = np.zeros(1, dtype=np.int32)
         if source is not None:
             if pool_size < 1 or self.expert_bytes < 1:
@@ -258,14 +259,15 @@ class RamHandshake:
         return {"requests": float(out[0]), "total_s": out[1] / 1e9, "read_s": out[2] / 1e9, "compute_s": out[3] / 1e9,
                 "reads": float(out[4]), "prefetch_s": out[5] / 1e9, "prefetched": float(out[6]), "hints": float(self.hints)}
 
-    def hint_next(self, layer: int, logits: Tensor, per_row: int = 4) -> None:
+    def hint_next(self, layer: int, logits: Tensor, per_row: int | None = None) -> None:
         """E-H21 段 3: 次の層 layer の router の予測 logits（[rows, 512]、device）の行ごとの上位 per_row 個を、worker の先読みへ渡す。
 
         予測は先読みにだけ使う（routing・計算・観測は変えない）。CUDA は kernel で書き、host と同期しない。CPU は host で書く。
         """
         if not self.loads_enabled or not 0 <= layer < self.layers:
             return
-        top = torch.topk(logits.float(), k=per_row, dim=-1).indices.reshape(-1)[:128]
+        k = self.prefetch_per_row if per_row is None else per_row
+        top = torch.topk(logits.float(), k=k, dim=-1).indices.reshape(-1)[:128]
         self.hints += 1
         if self.device.type == "cuda":
             assert self.hint_seq_dev is not None
