@@ -563,6 +563,21 @@ class ReferenceBackend:
         # 行 ID は CPU で作る（表は host 常駐なので、引く行 ID を device から読み戻さない）。global は device 上の 0 次元 tensor（float() の同期を避ける。値は同じ）。
         ids: Tensor = ngram_rows(cfg, tokens, st, layer, torch.device("cpu"))
         table_rows = self.host_rows(weights[p + "table"], ids.reshape(-1), "ple table")
+        span = (cfg.ple_conv - 1) * cfg.ngram_size
+        ctx = self._state(st, f"ple.{layer}.conv", (span, cfg.streams * cfg.hidden), BF)
+        out, new_ctx = self.ple_core(h, table_rows, ctx, weights, layer, cfg)
+        st.conversation_writes += 1
+        st.data[f"ple.{layer}.conv"] = new_ctx.clone()
+        return out
+
+    def ple_core(self, h: Tensor, table_rows: Tensor, ctx: Tensor, weights: Mapping[str, TensorHandle], layer: int,
+                 cfg: Geometry) -> tuple[Tensor, Tensor]:
+        """PLE の device の計算（E-H23 で `ple` から切り出し。式は同じ）。table_rows は引いた N-gram の行（n×heads 行）、ctx は conv の文脈。
+
+        戻りは (残差を足した出力, 次の conv の文脈)。host の表の参照・履歴・state の書込みはしない（graph に入れられる）。
+        """
+        p = f"layers.{layer}.ple."
+        n = len(h)
         table_global = self._finite(weights[p + "table.global"], "ple global").float()
         emb = (self._table_decode(table_rows) * table_global).reshape(n, -1)
         if emb.shape[1] != cfg.ple_dim:
@@ -580,7 +595,6 @@ class ReferenceBackend:
         gated = bf(sg.float()[:, :, None] * value.float()[:, None, :]).reshape(n, cfg.streams * cfg.hidden)
         normed = group_rms(gated, self._finite(weights[p + "norm_conv"], "norm_conv"), cfg.hidden, cfg.eps)
         span = (cfg.ple_conv - 1) * cfg.ngram_size
-        ctx = self._state(st, f"ple.{layer}.conv", (span, cfg.streams * cfg.hidden), BF)
         padded = torch.cat((ctx.float(), normed.float()), dim=0)
         conv_w = self._finite(weights[p + "conv1d.weight"], "conv1d").float()
         raw = torch.zeros(n, cfg.streams * cfg.hidden, dtype=F32, device=self.device)
@@ -588,9 +602,7 @@ class ReferenceBackend:
             raw = raw + padded[j * cfg.ngram_size:j * cfg.ngram_size + n] * conv_w[:, j]
         conv = bf(raw)
         out = bf(gated.float() + torch.nn.functional.silu(conv.float()))
-        st.conversation_writes += 1
-        st.data[f"ple.{layer}.conv"] = bf(padded[-span:]).clone()
-        return bf(h.float() + out.float())
+        return bf(h.float() + out.float()), bf(padded[-span:])
 
     def observe(self, logits: TensorHandle) -> tuple[tuple[float, ...], ...]:
         """mask 前の logit の上位 10（同点は ID 昇順）だけを FP64 softmax して token ごとの質量にする。"""

@@ -63,7 +63,8 @@ uv run vtrino serve --root PATH --manifest-sha256 SHA --backend reference|torch|
 |---|---|
 | `nvidia-32gb-12gb`（RAM 32GB ＋ VRAM 12GB、RTX 3060 の 12,288 MiB） | 最低構成。理論容量は PASS。RTX 3060 で serve の起動と会話を確認（`real-model-verified`、1 本の系列） |
 | `nvidia-12gb-5070`（VRAM 12,227 MiB の閾値） | 理論容量 PASS。実機は未確認。5070 の RAM（32GB）は設計値で未確定 |
-| `nvidia-32gb-8gb` | 退役。案内付きで BLOCK（NVIDIA の最低は VRAM 12GB、2026-11-28 のユーザー決定） |
+| `nvidia-32gb-8gb` | 対象外（2026-12-07 のユーザー決定で Mac 以外は RAM 32GB＋VRAM 12GB に絞る方向。`check` の理論値は参考） |
+| `nvidia-24gb-12gb` | 対象外（同上） |
 | `apple-32gb` | 全常駐で投機なし（B1）は容量 PASS。既定の B4（Metal 25.38GiB）と B8（26.86GiB）は Metal 推奨上限 24.96GiB を超えて容量 BLOCK（扱いは未決）。実機は未確認 |
 
 host RAM の判定は、設計 target の RAM（32,000,000,000 B）を基準に、Engine の RSS（プロセスの peak）で行う。Vast の host の RAM は 47〜63GB で 32GB 構成を正確には再現できない。3060 の実機では RSS（RssAnon）が 30.4〜33.2GiB で枠を超えた（原因は未特定）。

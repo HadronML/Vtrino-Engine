@@ -309,3 +309,39 @@ def test_advise_random_accepts_a_file_mapping_and_keeps_the_rows(tmp_path: objec
     assert ok is (sys.platform in ("linux", "darwin"))
     ids = torch.tensor([0, 4095, 17, 2048])
     assert torch.equal(mod._gather_rows(table, ids), torch.from_numpy(data)[ids])
+
+
+def test_warm_ple_rows_reads_the_block_rows_without_touching_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """E-H22c: 検証 block の全 token の N-gram の行の先読みは、行 ID が token ごとの lookup と同じで、state を書かない。"""
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.reference.ops import ngram_rows
+    from vtrino_engine.backends.reference.state import RefState
+    from vtrino_engine.backends.torch_device import backend as mod
+
+    cfg = Geometry.toy()
+    layer = cfg.ple_layers[0]
+    heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
+    backend = mod.TorchDeviceBackend("cpu")
+    table = torch.zeros((4096, 8), dtype=torch.uint8)
+    weights = {f"layers.{layer}.ple.table": table}
+    st = RefState(cfg, "toy")
+    st.data[f"ngram.{layer}.history"] = [3] * (cfg.ngram_size - 1)
+    tokens = (5, 7, 9, 11)
+    assert backend.warm_ple_rows(tokens, weights, st, layer, cfg) == 0  # 配置で検査済みの host の表でなければ何もしない
+    backend._host_checked[id(table)] = table
+    assert backend.warm_ple_rows(tokens, weights, st, layer, cfg) == 0  # 小さい表は対象外（lookup は 1 回で済む）
+    seen: list[torch.Tensor] = []
+    real = mod._gather_rows
+
+    def spy(t: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        seen.append(ids.clone())
+        return real(t, ids % t.shape[0])
+
+    monkeypatch.setattr(mod, "_GATHER_SMALL_TABLE_BYTES", 0)
+    monkeypatch.setattr(mod, "_gather_rows", spy)
+    before = (list(st.data[f"ngram.{layer}.history"]), st.conversation_writes)
+    assert backend.warm_ple_rows(tokens, weights, st, layer, cfg) == len(tokens) * heads
+    assert (list(st.data[f"ngram.{layer}.history"]), st.conversation_writes) == before
+    want = torch.cat([ngram_rows(cfg, (t,), st, layer, torch.device("cpu")).reshape(-1) for t in tokens])  # token ごとの lookup の行 ID
+    assert torch.equal(seen[0], want)
+    assert backend.warm_ple_rows(tokens[:1], weights, st, layer, cfg) == 0  # 1 token は先読みしない

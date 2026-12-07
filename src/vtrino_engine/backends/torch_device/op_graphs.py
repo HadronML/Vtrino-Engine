@@ -85,6 +85,8 @@ class OpGraphs:
         self._entries: dict[Hashable, _Entry] = {}
         self._warm: dict[Hashable, Any] = {}  # 1 回目（eager）の出力の形（capture の前に出力 buffer を確保する）
         self._capturing = False
+        # E-H23: share key → (入力の static な buffer、出力の形 → 出力の buffer)。同じ share の graph（同時に 1 つしか使わない）で共有する
+        self._shared: dict[Hashable, tuple[dict[tuple[int, Any], Tensor], dict[Any, Any]]] = {}
         self.stats: dict[str, int] = {"eager": 0, "captures": 0, "replays": 0, "too_large": 0}
 
     def _new_graph(self) -> Graph:
@@ -94,12 +96,15 @@ class OpGraphs:
             self._pool = torch.cuda.graph_pool_handle()
         return CudaGraph(self._pool)
 
-    def run(self, key: Hashable, fn: Callable[..., Any], inputs: tuple[Tensor, ...], *, alias: tuple[int, ...] = ()) -> Any:
+    def run(self, key: Hashable, fn: Callable[..., Any], inputs: tuple[Tensor, ...], *, alias: tuple[int, ...] = (),
+            share: Hashable | None = None) -> Any:
         """fn(*inputs) を key の graph で実行する（token 数が上限を超える・capture 中の入れ子は eager）。
 
         alias（E-H22）に入れた番号の入力は、capture の時の tensor そのものを static な入力にする（写しを作らない）。呼出し側は、
         その tensor を他の誰も後で読まないこと（前の区間の出力・自分の常駐 buffer・使い終わった一時の値）、後の回に別の tensor を
         渡した時はその buffer へ上書きしてよいことを約束する（前の区間の出力をそのまま次の区間の入力にして、区間の間の copy をなくす）。
+        share（E-H23）が同じ graph は、alias でない static な入力（番号と形が同じもの）と出力（形が同じ木）の buffer を共有する。
+        呼出し側は、同じ share の graph の出力を、次にどれかを再生する前に読み終えることを約束する（位相ごとの検証の graph）。
         """
         if self._capturing:
             return fn(*inputs)
@@ -115,7 +120,7 @@ class OpGraphs:
                 self._warm[full] = _spec_tree(result)
                 self.stats["eager"] += 1
                 return result
-            entry = self._capture(full, fn, inputs, self._warm[full], alias=alias)
+            entry = self._capture(full, fn, inputs, self._warm[full], alias=alias, share=share)
             fresh = True
         for static, x in zip(entry.inputs, inputs, strict=True):
             if static is not x:
@@ -133,6 +138,10 @@ class OpGraphs:
         """key と入力の形の graph が capture 済みか（次の `run` が再生だけになるか）。"""
         return (key, tuple((tuple(x.shape), x.dtype) for x in inputs)) in self._entries
 
+    def entries(self) -> int:
+        """capture 済みの graph の数。"""
+        return len(self._entries)
+
     def drop(self, match: Callable[[Hashable], bool]) -> int:
         """match(key) が真の graph（と 1 回目の控え）を捨てる。焼き込んだ address が無効になった時に呼ぶ（戻りは捨てた数）。"""
         stale = [full for full in self._entries if match(full[0])]  # type: ignore[index]
@@ -143,15 +152,36 @@ class OpGraphs:
         return len(stale)
 
     def _capture(self, full: Hashable, fn: Callable[..., Any], inputs: tuple[Tensor, ...], spec: Any, *,
-                 alias: tuple[int, ...] = ()) -> _Entry:
+                 alias: tuple[int, ...] = (), share: Hashable | None = None) -> _Entry:
         """static な入力・出力を graph の外で確保し、fn を capture する。有限検査は graph の中の slot の印へ。失敗は key 名つきで BLOCK。
 
         出力は graph の外（通常の allocator）に確保した buffer へ graph の中で写す。共有 pool の中の出力は、先に capture した
         graph の中間（capture の終わりに pool へ返る）と同じ領域になりうり、その graph の再生で上書きされる（E-H9 で実測:
         add の再生が hc_mix の injection を壊した）。pool に置くのは中間だけにし、中間はどの graph でも再生の中で使い終わる。
         """
-        static = tuple(x if i in alias else x.detach().clone() for i, x in enumerate(inputs))
-        outputs = _alloc_tree(spec, self.device)
+        if share is None:
+            static = tuple(x if i in alias else x.detach().clone() for i, x in enumerate(inputs))
+            outputs = _alloc_tree(spec, self.device)
+        else:
+            ins, outs = self._shared.setdefault(share, ({}, {}))
+            picked: list[Tensor] = []
+            for i, x in enumerate(inputs):
+                if i in alias:
+                    picked.append(x)
+                    continue
+                slot = (i, (tuple(x.shape), x.dtype))
+                buf = ins.get(slot)
+                if buf is None:
+                    buf = x.detach().clone()
+                    ins[slot] = buf
+                else:
+                    buf.copy_(x)
+                picked.append(buf)
+            static = tuple(picked)
+            outputs = outs.get(spec)
+            if outputs is None:
+                outputs = _alloc_tree(spec, self.device)
+                outs[spec] = outputs
         guard = self.guard
         if guard is not None:
             guard.slot_buffer(self.device)  # capture の外で確保する

@@ -600,7 +600,7 @@ class ResidentQSA:
         return got
 
     def region_plan(self, state: StateHandle, layer: int, positions: tuple[int, ...], cfg: Geometry, *,
-                    k_scale: float) -> QSARegion | None:
+                    k_scale: float, static: bool = False) -> QSARegion | None:
         """E-H22: QSA の層の attention 側（射影・KV の追記・indexer・attention）を区間の graph に入れるための部品（`QSARegion`）。
 
         式・演算の形は今の経路（`qsa_project`・`kv_append`・`qsa_index`・`qsa_attention`）と同じで、値は同じ。違いは、位置で変わる
@@ -611,6 +611,10 @@ class ResidentQSA:
         - 後半（graph）: 選択 ID の組立て、KV の gather・復元、行ごとの attention。選択の数は start の位相（mod 4）で決まる。
         使えるのは、KV が host（UVA）・CUDA・8 行以下・位置が連続で、最初の行の group 数が budget 以上の時だけ（それ以外は None。文脈が
         短く選択の数が位置ごとに変わる間は今の経路）。
+
+        static（E-H23、検証 forward 全体の graph）: score も graph に入れる形。圧縮 key の全容量の行との積を 1 回で計算し、
+        各行の group 数より後ろの行を −inf にして安定 sort する（今の「先頭 G 行」とは積の形が違い、値は bit 一致しない）。post は
+        位相の定数を使わず、幅いっぱい（4·budget+3）の選択を mask つきの attention で計算する（選択の数が位置で変わる短い文脈でも使える）。
         """
         import math
 
@@ -619,7 +623,7 @@ class ResidentQSA:
         n = len(positions)
         budget = cfg.block_budget
         if (not self.kv_host or self.device.type != "cuda" or self.batched_decode or not 1 <= n <= ATTN_ROWS
-                or (positions[0] + 1) // 4 < budget or 4 * budget + 3 > UVA_MAX_IDS):
+                or (not static and (positions[0] + 1) // 4 < budget) or n * (4 * budget + 3) > UVA_MAX_IDS):
             return None
         st = check_state(state)
         c = st.cfg
@@ -632,10 +636,13 @@ class ResidentQSA:
         if start + n > c.max_tokens:
             raise ValueError("exceeds the maximum KV length")
         bufs = self._ensure(layer, c, start + n, view)
+        cap = int(bufs.groups.shape[0]) - 1  # 最後の 1 行は無効な書き先
+        if static and cap < budget:
+            return None
         ctx = self._region_ctx(positions, budget)
         phase = start % 4  # 完成する group の行・選択の数は start mod 4 で決まる（ring の slot は device の値で受ける）
         width = budget * 4 + 4
-        flat, flat_row, counts = self._region_const(n, phase, width, budget)
+        flat, flat_row, counts = self._region_const(n, phase, width, budget) if not static else (None, None, ())
         order = self._rorder.get(n)
         if order is None:
             order = torch.zeros(n, budget, dtype=torch.int64, device=self.device)
@@ -733,11 +740,81 @@ class ResidentQSA:
             full = torch.stack(outs).float().reshape(n, qh, d)
             return bf(full * torch.sigmoid(gt.float())).reshape(n, qh * d)
 
+        def pre_static(a_in: Tensor, weights: Mapping[str, TensorHandle]) -> tuple[Tensor, Tensor, Tensor]:
+            # E-H23: 位相に依らない形（graph を位相ごとに作らない）。全行について「その行で終わる 4 行」の key を作り、完成しない行の
+            # 書き先は groups の最後の 1 行（無効な書き先、score は読まない）にする。式は pre と同じ（4 行の平均 → norm → RoPE）
+            q, k, v, gate = self.qsa_project(a_in, weights, layer, positions, cfg)
+            kt, vt = b._finite(k, "K"), b._finite(v, "V")
+            bad = torch.zeros(1, dtype=torch.int32, device=self.device)
+            for dst, rows in zip((bufs.k, bufs.v, bufs.vs, bufs.vg), self._kv_codes(kt, vt, k_scale), strict=True):
+                scatter_rows_uva(dst, ctx["kv_idx"], rows, bad)
+            self._selection_flags([bad[0] != 0], layer)
+            a = b._finite(a_in, "indexer input")
+            proj_w = self.matrix(weights, p + "indexer.index_qk_proj.weight")
+            q_w1 = self.norm_weight(weights, p + "indexer.q_layernorm.weight", "index q norm")
+            k_w1 = self.norm_weight(weights, p + "indexer.k_layernorm.weight", "index k norm")
+            pos = ctx["pos"]
+            a32 = a.float()
+            proj32 = torch.empty(n, proj_w.shape[0], dtype=F32, device=self.device)
+            for row in range(n):
+                torch.mv(proj_w, a32[row], out=proj32[row])
+            proj = bf(proj32)
+            qn = torch.cat([_norm_w1(proj[row, : ih * idim].reshape(1, ih, idim), q_w1, cfg.eps) for row in range(n)])
+            q32 = rope_at(qn, pos, cfg.rotary_dim, cfg.theta).float()
+            lead = bufs.ring.index_select(0, ctx["ring_rd"])  # 位置 start−3..start−1 の行（書込みの前に読む）
+            comb = torch.cat((lead, proj[:, -idim:]), dim=0)  # 行 r の group の 4 行は comb[r..r+3]
+            win = torch.stack([comb[j:j + n] for j in range(4)], dim=1)
+            pooled = bf(win.float().mean(dim=1))
+            keys = rope_at(_norm_w1(pooled[:, None, :], k_w1, cfg.eps), pos - 3.0, cfg.rotary_dim, cfg.theta)[:, 0]
+            pl = ctx["pos_long"]
+            dst_rows = torch.where(pl % 4 == 3, pl // 4, torch.full_like(pl, cap))
+            bufs.groups.index_copy_(0, dst_rows, keys)
+            bufs.ring.index_copy_(0, ctx["ring_wr"], proj[:, -idim:])
+            return q, bf(gate), q32
+
+        def score_static(q32: Tensor) -> Tensor:
+            # E-H23: 全容量の行との積 1 回（[cap, n·ih]）→ head の和 → 行ごとの group 数より後ろを −inf → 安定 sort の先頭 budget
+            keys32 = bufs.groups[:cap].float()
+            sc = torch.relu(keys32 @ q32.reshape(n * ih, idim).T).view(cap, n, ih).sum(dim=2).T
+            valid = self.columns(cap)[None, :] < ctx["g_row"][:, None]
+            sc = torch.where(valid, sc, torch.full_like(sc, -math.inf))
+            return torch.argsort(-sc, dim=1, stable=True)[:, :budget]
+
+        def post_static(q: Tensor, gate: Tensor, order_in: Tensor) -> Tensor:
+            # E-H23: 選択 ID の組立ては post と同じ。attention は幅いっぱいの選択を mask つきで 1 回の積（位相・位置で形が変わらない）
+            meta = ctx["meta"]
+            m4, base, cnt = meta[0][:, None], meta[1][:, None], meta[2][:, None]
+            col = self.columns(width - 1)
+            grp = torch.nn.functional.pad((4 * order_in[:, :, None] + self.columns(4)[None, None, :]).reshape(n, 4 * budget), (0, 3),
+                                          value=-1)
+            packed = torch.full((n, width), -1, dtype=torch.int32, device=self.device)
+            packed[:, :-1].copy_(torch.where(col < m4, grp, torch.where(col < cnt, base + col - m4, torch.full_like(grp, -1))))
+            packed[:, -1].copy_(meta[2])
+            qt, gt, sel = b._finite(q, "q"), b._finite(gate, "gate"), b._finite(packed, "selection")
+            raw = sel[:, :-1].long()
+            valid = col[None, :] < cnt
+            flags = [(sel[:, -1].long() != meta[2]).any(), (valid & ((raw < 0) | (raw > ctx["pos_long"][:, None]))).any()]
+            ids = torch.minimum(torch.where(valid, raw, torch.zeros_like(raw)).clamp(min=0), ctx["kv_max"]).reshape(-1)
+            kf, vf = self.gather_fp32(view_now, ids, out=work)
+            kq = kf.view(n, width - 1, kvh, d).permute(0, 2, 1, 3)
+            vv = vf.view(n, width - 1, kvh, d).permute(0, 2, 1, 3)
+            qq = qt.float().reshape(n, kvh, group, d)
+            logits = torch.matmul(qq, kq.transpose(-1, -2)) * d ** -0.5
+            logits = logits.masked_fill(~valid[:, None, None, :], -math.inf)
+            prob = bf(torch.softmax(logits, dim=-1))
+            outs = bf(torch.matmul(prob.float(), vv))
+            self._selection_flags(flags, layer)
+            full = outs.float().reshape(n, qh, d)
+            return bf(full * torch.sigmoid(gt.float())).reshape(n, qh * d)
+
         def done() -> None:
             bufs.record("kv", start, start + n)
             bufs.record("idx", start, start + n)
             st.data[f"qsa.{layer}"] = view_now
 
+        if static:
+            return QSARegion(pre=pre_static, score=score_static, post=post_static, done=done, key_pre=(n, "static", bufs.storage),
+                             key_post=(n, "static", bufs.storage), storage=bufs.storage)
         return QSARegion(pre=pre, score=score, post=post, done=done, key_pre=(n, phase, bufs.storage),
                          key_post=(n, phase % 4, bufs.storage), storage=bufs.storage)
 

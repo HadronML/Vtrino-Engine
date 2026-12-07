@@ -1402,6 +1402,9 @@ def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, A
             return linear(x, head_weights, "lm_head.weight")
 
     source = distribution_drafter(weights=drafter.weights, shape=drafter.shape, target_weights=weights, head_fn=head_fn)
+    if getattr(backend, "drafter_graph", False):
+        # E-H22c（既定 off）: 草案の device の計算を backend の CUDA graph（OpGraphs）で再生する（草案は eager と同じ）
+        source.graphs_of = lambda: getattr(backend, "_graphs", None)
     return SpeculativeConfig(block=drafter.block), source
 
 

@@ -709,7 +709,7 @@ static int HS_NEW_FROM;  /* この要求（か先読み）で新しく割り当�
 static pthread_t HS_IO_TH[HS_IO_MAX];
 static int HS_IO_N;
 static atomic_int HS_IO_RUN, HS_IO_NEXT, HS_IO_AVAIL, HS_IO_BUSY;
-static atomic_int *HS_IO_STATE; /* [npool]: 0 は未読、1 は読み終わり、-1 は失敗 */
+static atomic_int *HS_IO_STATE; /* [npool]: 0 は未読、2 は読み中、1 は読み終わり、-1 は失敗 */
 static pthread_mutex_t HS_IO_MU = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t HS_IO_CV = PTHREAD_COND_INITIALIZER;
 
@@ -745,48 +745,82 @@ static int hs_read_slot(int idx) {
     return 0;
 }
 
+/* E-H22c: 次に読む番号を選ぶ。計算に要る番号（used=1。要求で割り当てたものと、要求が来た先読み）を先に、先読みは後に。
+ * 先読みのうち、worker が既にその層を過ぎたもの（使われないことが決まった）は読まない。取った番号は印を 2（読み中）にする。
+ * 読む bytes・読み先は従来と同じ（順番だけ変わる）。Strata の perf-ideas #5「要求の読みを先読みの後ろに並べない」と同じ考え。 */
+static atomic_int HS_CUR_LAYER;
+static int hs_io_claim(void) {
+    int n = atomic_load(&HS_IO_AVAIL);
+    int cur = atomic_load(&HS_CUR_LAYER);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) {
+            if (atomic_load(&HS_IO_STATE[i]) != 0) continue;
+            int used = HS.loaded[3 * i + 2];
+            if (pass == 0 ? !used : (used || HS.loaded[3 * i] <= cur)) continue;
+            int zero = 0;
+            if (atomic_compare_exchange_strong(&HS_IO_STATE[i], &zero, 2)) return i;
+        }
+    }
+    return -1;
+}
+
 static void *hs_io_loop(void *arg) {
     (void)arg;
     for (;;) {
-        int i = atomic_load(&HS_IO_NEXT);
-        if (i < atomic_load(&HS_IO_AVAIL)) {
-            atomic_fetch_add(&HS_IO_BUSY, 1);
-            if (atomic_compare_exchange_strong(&HS_IO_NEXT, &i, i + 1))
-                atomic_store(&HS_IO_STATE[i], hs_read_slot(i) == 0 ? 1 : -1);
+        atomic_fetch_add(&HS_IO_BUSY, 1);
+        int i = hs_io_claim();
+        if (i >= 0) {
+            atomic_store(&HS_IO_STATE[i], hs_read_slot(i) == 0 ? 1 : -1);
             atomic_fetch_sub(&HS_IO_BUSY, 1);
             continue;
         }
+        atomic_fetch_sub(&HS_IO_BUSY, 1);
         if (!atomic_load(&HS_IO_RUN)) return NULL;
         pthread_mutex_lock(&HS_IO_MU);
-        while (atomic_load(&HS_IO_NEXT) >= atomic_load(&HS_IO_AVAIL) && atomic_load(&HS_IO_RUN))
+        int seen = atomic_load(&HS_IO_NEXT);  /* 提出の回数（増えたら新しい仕事がある） */
+        while (atomic_load(&HS_IO_NEXT) == seen && atomic_load(&HS_IO_RUN))
             pthread_cond_wait(&HS_IO_CV, &HS_IO_MU);
         pthread_mutex_unlock(&HS_IO_MU);
     }
 }
 
-/* 割り当てた番号（loaded_n まで）を読込みの thread へ渡す。 */
+/* 割り当てた番号（loaded_n まで）を読込みの thread へ渡す（HS_IO_NEXT は提出の回数として使う）。 */
 static void hs_io_submit(void) {
     pthread_mutex_lock(&HS_IO_MU);
     atomic_store(&HS_IO_AVAIL, *HS.loaded_n);
+    atomic_fetch_add(&HS_IO_NEXT, 1);
     pthread_cond_broadcast(&HS_IO_CV);
     pthread_mutex_unlock(&HS_IO_MU);
 }
 
-/* block の始まり（loaded_n が戻った）: 前の block の読みが全て終わるのを待ち、列と印を空にする。 */
+/* block の始まり（loaded_n が戻った）: 読み中の番号が無くなるのを待ち、印を空にする（読まなかった先読みは捨てる）。 */
 static void hs_io_reset_if_new_block(void) {
     if (!HS.loaded_n || !HS_IO_STATE) return;
     int old = atomic_load(&HS_IO_AVAIL);
     if (*HS.loaded_n >= old) return;
-    while (atomic_load(&HS_IO_NEXT) < atomic_load(&HS_IO_AVAIL) || atomic_load(&HS_IO_BUSY) > 0) { /* 数 ms 以内 */ }
-    atomic_store(&HS_IO_AVAIL, 0);
-    atomic_store(&HS_IO_NEXT, 0);
+    pthread_mutex_lock(&HS_IO_MU);
+    atomic_store(&HS_IO_AVAIL, 0);  /* 以後、読込みの thread は古い番号を取らない */
+    atomic_store(&HS_CUR_LAYER, -1);  /* 新しい block の先読みを「過ぎた層」と見なさない */
+    pthread_mutex_unlock(&HS_IO_MU);
+    for (;;) {  /* 読み中（2）の番号が終わるのを待つ（数 ms 以内） */
+        int busy = atomic_load(&HS_IO_BUSY) > 0;
+        for (int i = 0; i < old && !busy; i++) busy = atomic_load(&HS_IO_STATE[i]) == 2;
+        if (!busy) break;
+    }
     for (int i = 0; i < old; i++) atomic_store(&HS_IO_STATE[i], 0);
 }
 
-/* 番号 idx の読みが終わるのを待つ。失敗していたら 1 回だけその場で読み直す。戻り値 0 が成功。 */
+/* 番号 idx の読みが終わるのを待つ。まだ誰も取っていなければ worker がその場で読む。失敗していたら 1 回だけ読み直す。
+ * 戻り値 0 が成功。 */
 static int hs_io_wait(int idx) {
+    int zero = 0;
+    if (atomic_compare_exchange_strong(&HS_IO_STATE[idx], &zero, 2)) {
+        int rc = hs_read_slot(idx);
+        atomic_store(&HS_IO_STATE[idx], rc == 0 ? 1 : -1);
+        if (rc == 0) return 0;
+    }
     int st;
-    while ((st = atomic_load(&HS_IO_STATE[idx])) == 0) { /* 読込みの thread が進める */ }
+    while ((st = atomic_load(&HS_IO_STATE[idx])) == 2) { /* 読込みの thread が進める */ }
     if (st == 1) return 0;
     if (hs_read_slot(idx) != 0) return -1;
     atomic_store(&HS_IO_STATE[idx], 1);
@@ -859,6 +893,7 @@ static int hs_process(int layer, int rows) {
     int ex_of[HS_TOPK * 64], tok_of[HS_TOPK * 64], pair_of[HS_TOPK * 64], slot_of[HS_TOPK * 64], na = 0;
     if (npair > HS_TOPK * 64) return -12;
     hs_io_reset_if_new_block();
+    atomic_store(&HS_CUR_LAYER, layer);
     HS_NEW_FROM = HS.loaded_n ? *HS.loaded_n : 0;
     for (int p = 0; p < npair; p++) HS.ram_mask[p] = 0;
     for (int t = 0; t < rows; t++) {
@@ -1010,6 +1045,7 @@ VT_API int vt_hs_start(const vt_hs_cfg *cfg) {
         HS_IO_STATE = calloc((size_t)cfg->npool, sizeof(atomic_int));
         if (!HS_IO_STATE) return -4;
         atomic_store(&HS_IO_NEXT, 0);
+        atomic_store(&HS_CUR_LAYER, -1);
         atomic_store(&HS_IO_AVAIL, 0);
         atomic_store(&HS_IO_BUSY, 0);
         atomic_store(&HS_IO_RUN, 1);

@@ -417,14 +417,27 @@ class Executor:
         self.dynamic.begin_block(len(tokens), semantics=self.verify_semantics)
         h = b.hc_expand(b.embedding(tokens, self.weights["embed.weight"]), cfg)
         taps: dict[int, TensorHandle] = {}
-        for layer in range(cfg.layers):
-            h = self._verify_layer(layer, h, tokens, positions)
-            if layer in self.spec_taps:
-                taps[layer] = b.hc_mean(h, cfg)
-        final, _ = b.hc_mix(h, self.weights, cfg, "final_hc.", final=True)
-        if last_only:
-            final = b.rows(final, (len(tokens) - 1,))
-        logits = b.linear(final, self.weights, "lm_head.weight")
+        whole_fn = getattr(b, "verify_whole", None)
+        whole = None
+        if callable(whole_fn) and self._capture is not None and len(tokens) > 1:
+            # E-H23（既定 off）: 検証 forward 全体を 1 つの graph で（条件が合わなければ None で、層ごとの今の経路）
+            whole = whole_fn(h, tokens, positions, self.weights, self.state, cfg, prefetch=bool(self.prefetch),
+                             taps=tuple(self.spec_taps), last_only=last_only, k_scales=self.kv_scale)
+        if whole is not None:
+            assert self._capture is not None
+            self._pending_observe.extend(whole.observe)
+            self._capture.update(whole.captures)
+            taps = dict(whole.taps)
+            logits = whole.logits
+        else:
+            for layer in range(cfg.layers):
+                h = self._verify_layer(layer, h, tokens, positions)
+                if layer in self.spec_taps:
+                    taps[layer] = b.hc_mean(h, cfg)
+            final, _ = b.hc_mix(h, self.weights, cfg, "final_hc.", final=True)
+            if last_only:
+                final = b.rows(final, (len(tokens) - 1,))
+            logits = b.linear(final, self.weights, "lm_head.weight")
         # 有限検査と device routing の印を 1 回で読む（E-H12）。optimistic で読込みが要った forward は観測を捨ててやり直す。
         if self._end_verify_reads():
             self._pending_observe = []
@@ -676,6 +689,9 @@ class Executor:
         rowwise = self._capture is not None and len(tokens) > 1
         if layer in cfg.ple_layers:
             if rowwise:
+                warm = getattr(b, "warm_ple_rows", None)
+                if callable(warm):  # E-H22c: 全 token の N-gram の行を先にまとめて読む（値・state は変えない）
+                    warm(tokens, w, self.state, layer, cfg)
                 h = self._rowwise("ple", layer, h, (f"ple.{layer}.conv", f"ngram.{layer}.history"),
                                   lambda x, j: b.ple(x, (tokens[j],), w, self.state, layer, cfg), len(tokens))
             else:

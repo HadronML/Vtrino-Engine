@@ -93,6 +93,10 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--ram-handshake-loads", action="store_true",
                         help="experimental (E-H21 stage 2, default off, needs --ram-handshake): the worker also reads missing experts "
                              "so the routing has no per-layer host sync (values unchanged; deterministic on the RTX 3060)")
+    parser.add_argument("--verify-graph", action="store_true",
+                        help="experimental (E-H23, default off, CUDA; needs --ram-handshake-loads, --spec-state-capture and KV in RAM): "
+                             "run the whole verify forward (48 layers, final norm, lm_head) as one CUDA graph. QSA score/attention "
+                             "use a static form, so values change by rounding (judge by quality)")
     parser.add_argument("--gpu-tier-adaptive", action="store_true",
                         help="experimental (E-H20, default off, backend=torch two-tier cache): swap GPU-tier experts by recent use "
                              "within a turn (after each verify block). Values may change by rounding (RAM vs GPU kernels)")
@@ -181,6 +185,7 @@ def _serve(arguments: list[str]) -> int:
                                        gpu_tier_adaptive=args.gpu_tier_adaptive,
                                        ram_handshake=args.ram_handshake,
                                        ram_handshake_loads=args.ram_handshake_loads,
+                                       verify_graph=args.verify_graph,
                                        drafter_shared_head=args.drafter_shared_head,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
                                        mlx_gdn_kernel=args.mlx_gdn_kernel == "on",

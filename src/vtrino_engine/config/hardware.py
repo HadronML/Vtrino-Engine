@@ -132,6 +132,7 @@ def target_hardware(target: str) -> HardwareInfo:
     """設計対象の容量だけを作る。実機照会・NVMe容量の仮定をしない。"""
     if target == "nvidia-32gb-8gb":
         # 2026-12-04 ユーザー決定で復活（動かす構成: 8GB VRAM＋32GB RAM・12GB＋24GB・32GB unified。速さは 4060 8GB でも測る）。
+        # 2026-12-07 ユーザー決定（方向）: Mac 以外は RAM 32GB＋VRAM 12GB に絞る。この target と nvidia-24gb-12gb は対象外（理論値は参考）。
         # 2026-11-28 の退役（NVIDIA の最低 12GB）はこの決定で取り消し。VRAM は RTX 4060 の公称 8GiB（実機の nvidia-smi 値は未測定）。
         return HardwareInfo(8 * 2**30, 8 * 2**30, 32_000_000_000, 0, False,
                             "design target NVIDIA RAM 32GB / VRAM 8GiB (RTX 4060 8GB; VRAM not measured; no hardware detected)",

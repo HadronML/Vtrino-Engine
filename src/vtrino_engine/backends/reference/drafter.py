@@ -18,7 +18,7 @@ core には置かない（torch を使うため。`tests/test_package.py` の境
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -328,6 +328,11 @@ def _context_kv(shape: DrafterShape, weights: DrafterWeights, layer: int, contex
     return _apply_rope(k, cos, sin), v
 
 
+def context_kv(shape: DrafterShape, weights: DrafterWeights, layer: int, context: Tensor, positions: Tensor) -> tuple[Tensor, Tensor]:
+    """文脈の K/V の公開の口（E-H23b: 草案の文脈の K/V を位置ごとに控えて使い回す）。値は `_context_kv` と同じ。"""
+    return _context_kv(shape, weights, layer, context, positions)
+
+
 def _mlp(weights: DrafterWeights, layer: int, x: Tensor) -> Tensor:
     """SwiGLU（gate/up/down、bias なし）。"""
     p = f"layers.{layer}.mlp."
@@ -370,17 +375,32 @@ def _decoder_layer(shape: DrafterShape, weights: DrafterWeights, layer: int, pos
     return _conv_finish(shape, weights, layer, "mlp_conv", mlp, coef_m, block), residual
 
 
-def backbone_forward(shape: DrafterShape, weights: DrafterWeights, block_embeds: Tensor, context: Tensor,
-                     positions: Tensor) -> Tensor:
-    """backbone の forward。block_embeds [B, H]、context [ctx, H]（project_context 済み）、positions [ctx+B]。戻り [B, H]。"""
-    ctx, block = context.shape[0], block_embeds.shape[0]
+def backbone_forward(shape: DrafterShape, weights: DrafterWeights, block_embeds: Tensor, context: Tensor | None,
+                     positions: Tensor, *, ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None) -> Tensor:
+    """backbone の forward。block_embeds [B, H]、context [ctx, H]（project_context 済み）、positions [ctx+B]。戻り [B, H]。
+
+    ctx_kv（E-H23b）: 層ごとの文脈の K/V（`_context_kv` の値）を外から渡す（草案ごとに文脈全体を射影し直さない）。context は使わない。
+    """
+    if ctx_kv is not None:
+        if len(ctx_kv) != shape.layers:
+            raise ValueError("BLOCK drafter context K/V must cover every layer")
+        ctx = int(ctx_kv[0][0].shape[0])
+    elif context is not None:
+        ctx = int(context.shape[0])
+    else:
+        raise ValueError("BLOCK drafter backbone needs the context or its K/V")
+    block = block_embeds.shape[0]
     if block not in BLOCK_CHOICES or positions.shape != (ctx + block,):
         raise ValueError("BLOCK drafter block size (4 or 8) / positions must cover context and block")
     x = block_embeds
     residual: Tensor | None = None
     for layer in range(shape.layers):
-        ctx_kv = _context_kv(shape, weights, layer, context, positions[:ctx])
-        x, residual = _decoder_layer(shape, weights, layer, positions, x, ctx_kv, ctx, block, residual)
+        if ctx_kv is not None:
+            kv = ctx_kv[layer]
+        else:
+            assert context is not None
+            kv = _context_kv(shape, weights, layer, context, positions[:ctx])
+        x, residual = _decoder_layer(shape, weights, layer, positions, x, kv, ctx, block, residual)
     total = x + residual if residual is not None else x
     return _rms(total, weights["norm.weight"], shape.eps)
 
@@ -429,7 +449,25 @@ def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor
     block_embeds = embed[ids.to(embed.device)].to(device=device, dtype=torch.float32)
     ctx = context.shape[0]
     positions = torch.arange(context_start, context_start + ctx + block, dtype=torch.long, device=device)
-    hidden = backbone_forward(shape, weights, block_embeds, context, positions)
+    cand, idx, logits, pred_hidden = draft_core(weights, shape, context=context, block_embeds=block_embeds, ids=ids,
+                                                positions=positions, lm_head=lm_head, head_fn=head_fn)
+    tokens = tuple(cand.gather(1, idx[:, None])[:, 0].tolist())
+    return DraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(idx.tolist()), logits=logits, hidden=pred_hidden)
+
+
+def draft_core(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor | None, block_embeds: Tensor, ids: Tensor,
+               positions: Tensor, lm_head: Tensor, head_fn: Any = None,
+               ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """`draft_block` の device の計算（host と同期しない。CUDA graph に入れられる）。戻りは (候補, 経路, logits, hidden)。
+
+    ids は block の入力 ID（先頭が anchor）、positions は文脈＋block の絶対位置。値は `draft_block` と同じ式・同じ順。
+    ctx_kv（E-H23b）は `backbone_forward` と同じ（文脈の K/V を外から渡す）。
+    """
+    device = block_embeds.device
+    if ctx_kv is None:
+        hidden = backbone_forward(shape, weights, block_embeds, context, positions)
+    else:
+        hidden = backbone_forward(shape, weights, block_embeds, context, positions, ctx_kv=ctx_kv)
     pred_hidden = hidden[1:]
     rank_hidden = F.linear(pred_hidden, weights["candidate_selector.hidden_projection.weight"])
     if head_fn is not None:
@@ -441,13 +479,12 @@ def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor
     # MLX と同じ降順・同点は token ID 昇順（topk の同点順序は未定義）。
     cand = torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :shape.top_k]
     unary = logits.gather(1, cand)
-    scores = _selector_scores(torch.tensor([anchor_id], device=device), cand[None], unary[None], rank_hidden[None],
+    scores = _selector_scores(ids[:1].to(device), cand[None], unary[None], rank_hidden[None],
                               weights["candidate_selector.predecessor_codebook"],
                               weights["candidate_selector.successor_codebook"])
     idx = greedy_path(scores)[0]
-    tokens = tuple(cand.gather(1, idx[:, None])[:, 0].tolist())
-    return DraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(idx.tolist()), logits=logits, hidden=pred_hidden)
+    return cand, idx, logits, pred_hidden
 
 
 __all__ = ["BLOCK_CHOICES", "DraftResult", "DrafterShape", "DrafterWeights", "backbone_forward", "block_input_ids",
-           "draft_block", "greedy_path", "hc_mean", "project_context"]
+           "context_kv", "draft_block", "draft_core", "greedy_path", "hc_mean", "project_context"]

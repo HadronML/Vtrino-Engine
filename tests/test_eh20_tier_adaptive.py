@@ -93,3 +93,24 @@ def test_cli_forwards_the_flag_default_off(monkeypatch: pytest.MonkeyPatch, tmp_
         arguments.append("--gpu-tier-adaptive")
     assert main(arguments) == 17
     assert captured["gpu_tier_adaptive"] is flag
+
+
+def test_lru_tier_policy_swaps_and_keeps_tokens_bit_identical(tmp_path: Path) -> None:
+    """E-H22c: tier_policy="lru"（直前の block で使った外の key を、最も昔に使った中の key と入れ替える）でも入替えが起き、
+    模倣の device では token 列と routed の出力が reference と bit 一致する。不正な方針は BLOCK。"""
+    _, sha = _write_distribution(tmp_path, toy_geometry(), budget=BUDGET)
+    ref_tokens, ref_outs, _ = _run(tmp_path, sha, ReferenceBackend())
+    backend = TorchDeviceBackend("cpu", device_slots=True, gpu_slots=BUDGET // 5, ram_tier_kernel="torch",
+                                 tier_adaptive=(1, 8, 0.9))
+    backend.tier_policy = "lru"
+    tokens, outs, _eng = _run(tmp_path, sha, backend)
+    assert tokens == ref_tokens
+    for a, b in zip(outs, ref_outs, strict=True):
+        assert torch.equal(a.view(torch.int16), b.view(torch.int16))
+    assert backend.tier_moves["adaptive_swaps"] > 0
+    seg = backend.gpu_segment()
+    assert seg is not None and len(seg.gpu_keys) <= seg.capacity
+    bad = TorchDeviceBackend("cpu", device_slots=True, gpu_slots=BUDGET // 5, ram_tier_kernel="torch", tier_adaptive=(1, 8, 0.9))
+    bad.tier_policy = "fifo"
+    with pytest.raises(BlockError, match="tier_policy"):
+        _run(tmp_path, sha, bad)

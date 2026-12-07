@@ -214,7 +214,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             mlx_gdn_kernel: bool = False, spec_state_capture: bool = False,
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
-                            ram_handshake_loads: bool = False, drafter_shared_head: bool = False) -> int:
+                            ram_handshake_loads: bool = False, drafter_shared_head: bool = False, verify_graph: bool = False) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -278,6 +278,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                                         qsa_triton_attention=qsa_triton_attention, routed_prefill_bf16=routed_prefill_bf16,
                                         tier_adaptive=GPU_TIER_ADAPTIVE if gpu_tier_adaptive else None,
                                         ram_handshake=ram_handshake, ram_handshake_loads=ram_handshake_loads)
+            if verify_graph:
+                # E-H23: 前提が揃わない時は起動しない（検証ごとに黙って層ごとの経路へ戻さない）
+                if not (ram_handshake and ram_handshake_loads and spec_state_capture and kv_host and str(device).startswith("cuda")):
+                    raise BlockError("BLOCK --verify-graph needs CUDA, --ram-handshake --ram-handshake-loads, --spec-state-capture "
+                                     "and kv_placement=ram_pinned")
+                chosen.verify_graph = True
+                print("vtrino serve: verify_graph=on (experimental E-H23: the whole verify forward is one CUDA graph; QSA score/attention "
+                      "in a static form, values change by rounding)", file=sys.stderr)
             if ram_handshake:
                 print("vtrino serve: ram_handshake=on (experimental E-H21: RAM-tier experts via a C worker and pinned tables; values "
                       "unchanged)", file=sys.stderr)

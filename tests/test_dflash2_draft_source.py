@@ -138,3 +138,64 @@ def test_adapter_fails_closed_on_missing_or_misaligned_taps() -> None:
     bad = _adapter(weights, shape, raw)
     with pytest.raises(BlockError):
         bad.observe_inputs(({k: torch.zeros(3) for k in shape.layer_ids},))
+
+
+@pytest.mark.parametrize("block", [4, 8])
+def test_graph_draft_equals_eager_draft(block: int) -> None:
+    """E-H22c: 文脈が窓いっぱい（window-1 行）の時の graph の経路（OpGraphs、CPU は代用の graph）は、eager と同じ草案を返す。
+
+    1 回目は eager（形の控え）、2 回目は capture、3 回目以降は再生。行を 1 つずつ観測して anchor も変え、入力の写しが効くことを見る。
+    窓より短い文脈（観測の始まり）では graph を使わない（形が毎回変わるため）。
+    """
+    from vtrino_engine.backends.torch_device.op_graphs import OpGraphs, ReplayGraph
+
+    _meta, shape, weights, raw = _fixture()
+    rows = _rows(raw, shape, "c0", 12)
+    eager = _adapter(weights, shape, raw)
+    graphed = _adapter(weights, shape, raw)
+    eager.context_cache = graphed.context_cache = False  # graph の経路は文脈の K/V の控え（E-H23b）を使わない時だけ
+    graphs = OpGraphs(torch.device("cpu"), None, factory=ReplayGraph)
+    graphed.graphs_of = lambda: graphs
+    seen = []
+    for i, row in enumerate(rows):
+        eager.observe_inputs((row,))
+        graphed.observe_inputs((row,))
+        anchor = (7 * i + 3) % shape.vocab
+        before = graphs.stats["replays"] + graphs.stats["eager"]
+        got = graphed.draft(anchor, block, i + 1)
+        assert got == eager.draft(anchor, block, i + 1)
+        seen.append(graphs.stats["replays"] + graphs.stats["eager"] - before)
+    assert seen[: shape.window - 2] == [0] * (shape.window - 2)  # 窓より短い文脈は graph を通らない
+    assert graphs.stats["replays"] >= len(rows) - shape.window
+
+
+@pytest.mark.parametrize("block", [4, 8])
+def test_context_cache_drafts_equal_the_uncached_drafts(block: int) -> None:
+    """E-H23b: 文脈の K/V を位置ごとに控える経路の草案は、毎回全体を射影する経路の草案と同じ（窓を超えて行が抜ける所、
+    会話の復元で別の行に替わる所を含む）。新しく射影するのは控えに無い行だけ。
+    """
+    _meta, shape, weights, raw = _fixture()
+    rows = _rows(raw, shape, "c0", 12)
+    plain = _adapter(weights, shape, raw)
+    plain.context_cache = False
+    cached = _adapter(weights, shape, raw)
+    assert cached.context_cache  # 既定 on
+    snap_plain = snap_cached = None
+    for i, row in enumerate(rows):
+        plain.observe_inputs((row,))
+        cached.observe_inputs((row,))
+        if i == 5:
+            snap_plain, snap_cached = plain.snapshot(), cached.snapshot()
+        anchor = (5 * i + 1) % shape.vocab
+        assert cached.draft(anchor, block, i + 1) == plain.draft(anchor, block, i + 1), i
+    assert cached.kv_cache_stats["rows_projected"] == len(rows)  # 各行を 1 回だけ射影した
+    # 会話の復元（位置 6 から別の tap の行）: 控えは tap の行の同一性で見るので射影し直す
+    assert snap_plain is not None and snap_cached is not None
+    plain.restore(snap_plain)
+    cached.restore(snap_cached)
+    other = _rows(raw, shape, "c1", 5)
+    for i in range(6, 11):
+        plain.observe_inputs((other[i - 6],))
+        cached.observe_inputs((other[i - 6],))
+        anchor = (3 * i + 2) % shape.vocab
+        assert cached.draft(anchor, block, i + 1) == plain.draft(anchor, block, i + 1), i

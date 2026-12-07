@@ -487,18 +487,19 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             self._plan = (layer, ids, None)  # graph の計画は予備の slot を書く前の表で作った（backend が作り直す）
         return dataclasses.replace(stacks.view(layer), ids=ids, weights=weights)
 
-    def region_step(self, layer: int) -> tuple[Callable[[Tensor, Tensor], tuple[Tensor, ...]], Tensor, tuple[Any, ...]] | None:
+    def region_step(self, layer: int, *, ahead: bool = False) -> tuple[Callable[[Tensor, Tensor], tuple[Tensor, ...]], Tensor, tuple[Any, ...]] | None:
         """E-H22: 層の routing の 1 段を、backend の区間の graph の中で呼ぶための口（device の関数・層の番号の tensor・graph の key）。
 
         使えるのは、検証 block が開いていて、読込みを worker に任せる check の方式（`defer_loads`）で、融合 routed の計画を graph の中で
         作る構成だけ（それ以外は None。backend は今の経路を使う）。host の記帳は `region_done` が行う（この関数は状態を変えない）。
+        ahead（E-H23）: 検証 forward 全体を 1 つの graph にする時は、全層の準備を先に行う（層の順は `region_done` が検査する）。
         """
         if self._block is None or self._dblock is None or self.defer_loads is None or self._plan_fn is None:
             return None
         if self.optimistic_now or self._pending:
             return None
         block, db = self._block, self._dblock
-        if layer != block.layers_done:
+        if (layer < block.layers_done) if ahead else (layer != block.layers_done):
             raise BlockError(f"BLOCK verify layers must run in order: expected {block.layers_done}, got {layer}")
         fn = self._step(db.stacks, semantics=db.semantics, count_forced_in_used=db.count_forced_in_used, optimistic=False,
                         plan_fn=self._plan_fn)

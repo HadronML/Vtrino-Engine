@@ -15,7 +15,7 @@ import time
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 import torch
@@ -25,6 +25,7 @@ from vtrino_engine.backends.base import Capabilities, Geometry, Route
 from vtrino_engine.backends.cpu.native import NativeMoE
 from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
+from vtrino_engine.backends.ngram_math import ngram_row_ids
 from vtrino_engine.backends.reference.loader import expert_pieces
 from vtrino_engine.backends.reference.ops import (
     BF,
@@ -121,6 +122,16 @@ class _GDNBuffers:
 
 
 ROUTING_REQUESTS: tuple[str, ...] = ("host", "check", "optimistic")  # device_routing の明示の語彙（None は既定）
+
+
+@dataclass(frozen=True)
+class WholeVerify:
+    """E-H23: 検証 forward 全体の graph の結果（logits・tap・層の順の観測 (層, mass, logits)・投機の採用で使う行ごとの状態）。"""
+
+    logits: Tensor
+    taps: dict[int, Tensor]
+    observe: list[tuple[int, Tensor, Tensor]]
+    captures: dict[tuple[str, int], list[dict[str, object]]]
 
 
 @dataclass(frozen=True)
@@ -401,6 +412,12 @@ class TorchDeviceBackend(ReferenceBackend):
         self.routed_gemv_max_tokens = 1  # E-H21（実験）: GEMV 形を使う最大の token 数（1 は従来の FORM_AUTO と同じ）
         self.gdn_rows_graph = False  # E-H21（実験）: 行ごとの GDN を層ごとの graph で（A/B のため）
         self.region_graphs = False  # E-H22（実験）: 検証 block の層の区間を 1 つの graph で再生する（ffn_region）
+        # E-H23（既定 off）: 検証 forward 全体（48 層・final・lm_head）を 1 つの CUDA graph で再生する（`verify_whole`）。QSA の score と
+        # attention は static な形（値は bit 一致しない。品質で判定）
+        self.verify_graph = False
+        self.verify_whole_calls = 0
+        self.verify_whole_misses = 0  # flag が on なのに条件が合わず層ごとの経路を使った検証 forward の数
+        self._whole_storage: tuple[int, ...] | None = None
         self.region_calls = 0
         self.expert_mmap = False  # E-H22b（実験・既定 off）: worker が非常駐の expert を file の mmap から直接計算する（page cache を写さない）
         self._qsa_region_storage: dict[int, int] = {}  # 層 → QSA の区間の graph が焼き込んだ buffer の世代
@@ -411,6 +428,8 @@ class TorchDeviceBackend(ReferenceBackend):
             if gpu_slots is None:
                 raise BlockError("BLOCK tier_adaptive needs the two-tier cache (gpu_slots)")
         self.tier_adaptive = tier_adaptive
+        self.drafter_graph = False  # E-H22c（既定 off）: 草案の device の計算を CUDA graph で再生する（Engine の構築前に設定する）
+        self.ple_warm = True  # E-H22c: 検証 block の N-gram の行をまとめて先に読む（値は同じ。A/B の比較用に切れる）
         # E-H21 段 1（実験・既定 off）: 2 段 cache の検証 block の RAM 段を、pinned の表で受け渡す C の worker で計算する（host の同期・
         # Python の計画をなくす。値は今の経路と bit 一致の想定、実機で token 列を比べてから既定を決める）
         if ram_handshake and (spec.kind != "cuda" or gpu_slots is None):
@@ -425,6 +444,11 @@ class TorchDeviceBackend(ReferenceBackend):
         self._hs_block: Any = None  # E-H21: address の表を書いた block（block ごとに 1 回）
         self.handshake_calls = 0
         self._tier_score: Tensor | None = None  # E-H20: (層 × expert) の使用回数（device、tier_adaptive の時だけ）
+        # E-H22c（実験・既定 "lfu"＝従来）: 入替えの選び方。"lru" は直前の検証 block で使った GPU 段の外の key を、最も昔に使った
+        # 中の key と入れ替える（routing の記録の再生で、3060 の 1,290 slot の GPU 段の pair の割合が lfu 32 個の 0.566 に対し
+        # lru 128 個で 0.653。`rental/h22/tier_replay.py`）。値は lfu と同じく静的な選び方と bit 一致しない
+        self.tier_policy = "lfu"
+        self._tier_last: Tensor | None = None  # E-H22c: (層 × expert) を最後に使った検証 block の番号（device、-1 は未使用）
         self._tier_forwards = 0
         self._dense_cache: dict[str, tuple[Any, Tensor]] = {}  # E-H19: CUDA の dense_matrix の結果（重みの object ごと）
         # E-H20（観測・既定 None）: 2 段 cache の routing の記録（turn の始まりの D1 の有用度と、層ごとの routing の ID）。
@@ -1025,6 +1049,26 @@ class TorchDeviceBackend(ReferenceBackend):
             return rows.pin_memory().to(self.device, non_blocking=True)
         return super().host_rows(table, ids, name)
 
+    def warm_ple_rows(self, tokens: tuple[int, ...], weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
+                      cfg: Geometry) -> int:
+        """E-H22c: 検証 block の全 token の N-gram の行を、PLE の前に 1 回の並行読みで page cache へ載せる（値・state は変えない）。
+
+        検証 block の PLE は token ごとに呼ばれ、token ごとの約 16 行を SSD の memmap から引く（3060 で 1 token 約 3ms × 4、forward の
+        先頭で GPU が待つ区間）。block の token は forward の始まりに全部分かっているので、全 token の行 ID を履歴の写しで先に求め、
+        thread でまとめて引く（結果は捨てる。後の token ごとの lookup は cache に当たる）。Strata は草案の token ごとに同じ行の先読みを
+        出す（`src/core/mtp.cpp` の `prefetch_ple`）。戻りは先に引いた行の数（host 常駐の大きい表でなければ 0）。
+        """
+        table = weights.get(f"layers.{layer}.ple.table")
+        if (not self.ple_warm or not isinstance(table, Tensor) or table.device.type != "cpu" or self._host_checked.get(id(table)) is not table
+                or table.numel() * table.element_size() < _GATHER_SMALL_TABLE_BYTES or len(tokens) < 2):
+            return 0
+        st = check_state(state)
+        history = list(cast(list[int], st.data.get(f"ngram.{layer}.history", [cfg.eos] * (cfg.ngram_size - 1))))
+        rows, _ = ngram_row_ids(cfg, tokens, history)  # 履歴は写し（state は書かない）
+        ids = torch.tensor(rows, dtype=torch.int64).reshape(-1)
+        _gather_rows(table, ids)
+        return int(ids.numel())
+
     def attach_residency(self, resident: ResidentPool | SourceDynamicResident, cpu_moe: NativeMoE | None = None) -> None:
         """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。
 
@@ -1084,6 +1128,10 @@ class TorchDeviceBackend(ReferenceBackend):
             self._tier_score = torch.zeros(layers * experts, dtype=torch.float32, device=self.device)
         keys = ids.reshape(-1).to(torch.int64) + layer * experts
         self._tier_score.index_add_(0, keys, torch.ones(keys.shape, dtype=torch.float32, device=self.device))
+        if self.tier_policy == "lru":
+            if self._tier_last is None:
+                self._tier_last = torch.full((layers * experts,), -1, dtype=torch.int64, device=self.device)
+            self._tier_last.index_fill_(0, keys, self._tier_forwards)
 
     def tier_step(self) -> dict[str, int] | None:
         """E-H20: 検証 block を閉じた後（executor の commit_verify）に呼ぶ。tier_adaptive でなければ何もしない。
@@ -1094,6 +1142,8 @@ class TorchDeviceBackend(ReferenceBackend):
         if self.tier_adaptive is None or self._segment is None or self._transfers is None or self._tier_score is None:
             return None
         window, swaps, decay = self.tier_adaptive
+        if self.tier_policy not in ("lfu", "lru"):
+            raise BlockError(f"BLOCK tier_policy must be 'lfu' or 'lru' (got {self.tier_policy!r})")
         self._tier_forwards += 1
         self._tier_score.mul_(float(decay))
         if self._tier_forwards % window or not self._segment.in_turn or self._transfers.resident.reserve_open():
@@ -1103,18 +1153,33 @@ class TorchDeviceBackend(ReferenceBackend):
         inside = np.array(sorted(layer * experts + e for layer, e in self._segment.gpu_keys), dtype=np.int64)
         mask = np.zeros(score.size, bool)
         mask[inside] = True
-        outside = np.flatnonzero(~mask & (score > 0))
-        if not outside.size or not inside.size:
-            return None
-        best_out = outside[np.lexsort((outside, -score[outside]))[:swaps]]
-        worst_in = inside[np.lexsort((inside, score[inside]))[:swaps]]
         add: set[tuple[int, int]] = set()
         remove: set[tuple[int, int]] = set()
-        for o_, i_ in zip(best_out, worst_in, strict=False):
-            if score[o_] <= score[i_]:
-                break
-            add.add((int(o_) // experts, int(o_) % experts))
-            remove.add((int(i_) // experts, int(i_) % experts))
+        if self.tier_policy == "lru" and self._tier_last is not None:
+            # 直前の block（番号 now）で使った外の key を回数の多い順に最大 swaps 個。外す方は now より前に最後に使った中の key を、
+            # 古い順（同点は回数の少ない順・key の昇順。決定的）に同じ数だけ
+            last = self._tier_last.to("cpu").numpy()
+            now = self._tier_forwards - 1
+            want = np.flatnonzero(~mask & (last == now))
+            want = want[np.lexsort((want, -score[want]))][:swaps]
+            if not want.size or not inside.size:
+                return None
+            old = inside[last[inside] < now]
+            victims = old[np.lexsort((old, score[old], last[old]))][:want.size]
+            for o_, i_ in zip(want, victims, strict=False):
+                add.add((int(o_) // experts, int(o_) % experts))
+                remove.add((int(i_) // experts, int(i_) % experts))
+        else:
+            outside = np.flatnonzero(~mask & (score > 0))
+            if not outside.size or not inside.size:
+                return None
+            best_out = outside[np.lexsort((outside, -score[outside]))[:swaps]]
+            worst_in = inside[np.lexsort((inside, score[inside]))[:swaps]]
+            for o_, i_ in zip(best_out, worst_in, strict=False):
+                if score[o_] <= score[i_]:
+                    break
+                add.add((int(o_) // experts, int(o_) % experts))
+                remove.add((int(i_) // experts, int(i_) % experts))
         if not add:
             return None
         self._segment.adjust(frozenset(add), frozenset(remove))
@@ -1250,6 +1315,8 @@ class TorchDeviceBackend(ReferenceBackend):
             if (self.ram_handshake and not staged and rows_n <= 8 and self._dev_routing is not None
                     and self.device.type == "cuda"):
                 self.two_tier_plans["handshake"] = self.two_tier_plans.get("handshake", 0) + 1
+                if self.route_trace is not None:  # E-H20: 観測だけ（記録する時だけ ID を host へ読む。handshake の経路も記録する）
+                    self.route_trace.append(("route", layer, ids.to("cpu").numpy().astype(np.int16).copy()))
                 return RoutedResult(self._two_tier_handshake(xt, ids, rw, layer=layer), two)
             before = (self.tier_counts["gpu"], self.tier_counts["ram"])
             out_two = self._two_tier_routed(xt, ids, rw, layer=layer, staged=staged)
@@ -1597,7 +1664,8 @@ class TorchDeviceBackend(ReferenceBackend):
         self.handshake_calls += 1
 
     def _ffn_parts(self, n: int, weights: Mapping[str, TensorHandle], cfg: Geometry, layer: int, *,
-                   prefetch: bool) -> tuple[Callable[[Tensor], tuple[Tensor, Tensor, Tensor]], tuple[Any, ...], Callable[[bool], None]] | None:
+                   prefetch: bool, ahead: bool = False,
+                   ) -> tuple[Callable[[Tensor], tuple[Tensor, Tensor, Tensor]], tuple[Any, ...], Callable[[bool], None]] | None:
         """E-H22: 検証 block の 1 層の FFN 側を区間の graph に入れるための 3 点（device の関数・graph の key・host の記帳）。
 
         関数は HC の mix → router の gate → 観測の mass → 層の routing（＋融合 routed の計画）→ worker への要求と GPU 段の融合 pair
@@ -1605,15 +1673,16 @@ class TorchDeviceBackend(ReferenceBackend):
         （worker の計算と重ねるため、routed に依らない計算を要求と応答の間に置く）。戻りは (h', logits, mass)。
         記帳（block の層の順・統計・slot の guard の印）は graph の外で、どの回（eager・capture・再生）も同じに行う（引数は
         「再生だけの回か」。再生の回は関数の中の host の数えが走らないので、ここで合わせる）。条件が合わなければ None。
+        ahead（E-H23）: 検証 forward 全体の graph のために、全層の準備を先に行う（`verify_graph` の時）。
         """
         routing, graphs = self._dev_routing, self._graphs
-        if (not self.region_graphs or graphs is None or routing is None or self.device.type != "cuda" or self._segment is None
+        if (not (self.verify_graph if ahead else self.region_graphs) or graphs is None or routing is None or self.device.type != "cuda" or self._segment is None
                 or not self.ram_handshake or self.tier_adaptive is not None or self.route_trace is not None):
             return None
         if n > min(8, graphs.max_tokens, self.ram_tier_cpu_max_tokens):
             return None
         region_step = getattr(routing, "region_step", None)
-        step = region_step(layer) if callable(region_step) else None
+        step = region_step(layer, ahead=ahead) if callable(region_step) else None
         if step is None:
             return None
         fn_route, layer_t, route_key = step
@@ -1691,22 +1760,20 @@ class TorchDeviceBackend(ReferenceBackend):
         done(replayed)
         return out[0], out[1], out[2]
 
-    def gdn_layer_region(self, h: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, cfg: Geometry, layer: int, *,
-                         prefetch: bool) -> tuple[Tensor, Tensor, Tensor, list[dict[str, object]]] | None:
-        """E-H22（実験・既定 off、`region_graphs`）: GDN の層の検証 block（状態の切替えつき）を 1 つの graph で再生する。
+    def _gdn_parts(self, n: int, weights: Mapping[str, TensorHandle], state: StateHandle, cfg: Geometry, layer: int, *,
+                   prefetch: bool, ahead: bool = False) -> tuple[Callable[..., tuple[Tensor, ...]], tuple[Tensor, Tensor], tuple[Any, ...],
+                                                                 Callable[[tuple[Tensor, ...], bool], list[dict[str, object]]]] | None:
+        """E-H22/E-H23: GDN の層の検証 block の 4 点（device の関数・状態の入力・key・記帳）。区間の graph と検証全体の graph で共用する。
 
-        区間は HC の mix → 行ごとの GDN（`gdn_core_capture`、`gdn_rows_capture` の graph の経路と同じ式）→ HC の combine → FFN 側
-        （`_ffn_parts`）。状態（conv の文脈・再帰の S）は graph の入力へ写し、行ごとの状態は static な出力（投機の採用で写してから次の
-        forward に入る。`gdn_rows_capture` と同じ扱い）。戻りは (h', logits, mass, 行ごとの状態)。条件が合わなければ None。
+        関数は (h, conv の文脈, 再帰の S) → (h', logits, mass, 行ごとの conv の文脈 n 個, 行ごとの S n 個)。記帳は関数の出力と
+        「再生だけの回か」を受け、state を最後の行の状態にして、行ごとの状態（投機の採用で使う）を返す。条件が合わなければ None。
         """
         from vtrino_engine.backends.torch_device import gdn_fla
 
         kernels = self._gdn_kernels
-        if (not isinstance(h, Tensor) or kernels is None or self.hooks.resolve("gdn_fla") != "registered" or not self.gdn_rows_batched
-                or cfg.eps != kernels.eps):
+        if kernels is None or self.hooks.resolve("gdn_fla") != "registered" or not self.gdn_rows_batched or cfg.eps != kernels.eps:
             return None
-        n = int(h.shape[0])
-        parts = self._ffn_parts(n, weights, cfg, layer, prefetch=prefetch)
+        parts = self._ffn_parts(n, weights, cfg, layer, prefetch=prefetch, ahead=ahead)
         if parts is None:
             return None
         ffn, key, done = parts
@@ -1723,14 +1790,34 @@ class TorchDeviceBackend(ReferenceBackend):
             h2, logits, mass = ffn(self.hc_combine(a, o, inj_a, cfg))
             return (h2, logits, mass, *[cs for cs, _ in rows], *[ss for _, ss in rows])
 
+        def finish(got: tuple[Tensor, ...], replayed: bool) -> list[dict[str, object]]:
+            done(replayed)
+            ctxs, ss = got[3:3 + n], got[3 + n:3 + 2 * n]
+            st.data[ctx_key] = ctxs[-1].clone()
+            st.data[s_key] = ss[-1].clone()
+            st.conversation_writes += 1
+            return [{ctx_key: c, s_key: r} for c, r in zip(ctxs, ss, strict=True)]
+
         kernels.check()  # binding の検査（graph の再生では FLA の Python 側を通らないため、ここで毎回）
+        return body, (conv_ctx, recur), key, finish
+
+    def gdn_layer_region(self, h: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, cfg: Geometry, layer: int, *,
+                         prefetch: bool) -> tuple[Tensor, Tensor, Tensor, list[dict[str, object]]] | None:
+        """E-H22（実験・既定 off、`region_graphs`）: GDN の層の検証 block（状態の切替えつき）を 1 つの graph で再生する。
+
+        区間は HC の mix → 行ごとの GDN（`gdn_core_capture`、`gdn_rows_capture` の graph の経路と同じ式）→ HC の combine → FFN 側
+        （`_ffn_parts`）。状態（conv の文脈・再帰の S）は graph の入力へ写し、行ごとの状態は static な出力（投機の採用で写してから次の
+        forward に入る。`gdn_rows_capture` と同じ扱い）。戻りは (h', logits, mass, 行ごとの状態)。条件が合わなければ None。
+        """
+        if not isinstance(h, Tensor):
+            return None
+        parts = self._gdn_parts(int(h.shape[0]), weights, state, cfg, layer, prefetch=prefetch)
+        if parts is None:
+            return None
+        body, (conv_ctx, recur), key, finish = parts
         got, replayed = self._region_run(("gdn_layer_region", layer, key), body, (h, conv_ctx, recur))
-        done(replayed)
-        ctxs, ss = got[3:3 + n], got[3 + n:3 + 2 * n]
-        st.data[ctx_key] = ctxs[-1].clone()
-        st.data[s_key] = ss[-1].clone()
-        st.conversation_writes += 1
-        return got[0], got[1], got[2], [{ctx_key: c, s_key: r} for c, r in zip(ctxs, ss, strict=True)]
+        rows = finish(got, replayed)
+        return got[0], got[1], got[2], rows
 
     def qsa_layer_region(self, h: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, cfg: Geometry, layer: int,
                          positions: tuple[int, ...], *, k_scale: float, prefetch: bool) -> tuple[Tensor, Tensor, Tensor] | None:
@@ -1772,6 +1859,169 @@ class TorchDeviceBackend(ReferenceBackend):
         plan.done()
         done(replayed)
         return got[0], got[1], got[2]
+
+    def verify_whole(self, h0: TensorHandle, tokens: tuple[int, ...], positions: tuple[int, ...], weights: Mapping[str, TensorHandle],
+                     state: StateHandle, cfg: Geometry, *, prefetch: bool, taps: tuple[int, ...], last_only: bool,
+                     k_scales: Mapping[int, float]) -> WholeVerify | None:
+        """E-H23: `_verify_whole` を呼び、flag が on なのに使えなかった回を数える（`verify_whole_misses`。黙って戻さない記録）。"""
+        got = self._verify_whole(h0, tokens, positions, weights, state, cfg, prefetch=prefetch, taps=taps, last_only=last_only,
+                                 k_scales=k_scales)
+        if got is None and self.verify_graph:
+            self.verify_whole_misses += 1
+        return got
+
+    def _verify_whole(self, h0: TensorHandle, tokens: tuple[int, ...], positions: tuple[int, ...], weights: Mapping[str, TensorHandle],
+                      state: StateHandle, cfg: Geometry, *, prefetch: bool, taps: tuple[int, ...], last_only: bool,
+                      k_scales: Mapping[int, float]) -> WholeVerify | None:
+        """E-H23（既定 off、`verify_graph`）: 検証 forward 全体（48 層・final の HC・lm_head）を 1 つの CUDA graph で再生する。
+
+        手順は「全層の host の準備 → graph の再生 1 回 → 全層の host の記帳（層の順）」。層の中身は区間の経路と同じ部品
+        （PLE は `ple_core`、GDN は `_gdn_parts`、QSA は `region_plan(static=True)`、FFN 側は `_ffn_parts`）。QSA の score と
+        attention は static な形で、値は区間の経路と bit 一致しない（2026-12-07 のユーザー決定で品質で判定する）。
+        h0 は HC の展開まで済んだ入力（embedding は host の token を引くので graph の外）。戻りの観測・状態は層の順。
+        条件が合わなければ None（何も記帳していない。executor は今の経路を使う）。
+        """
+        from vtrino_engine.backends.ngram_math import ngram_row_ids
+
+        graphs = self._graphs
+        n = len(tokens)
+        if (not self.verify_graph or graphs is None or not isinstance(h0, Tensor) or self.device.type != "cuda"
+                or not 2 <= n <= graphs.max_tokens or len(positions) != n):
+            return None
+        qsa = self._qsa
+        if qsa is None or self.hooks.resolve("qsa_triton") == "registered":
+            return None
+        st = check_state(state)
+        span = (cfg.ple_conv - 1) * cfg.ngram_size
+        steps: list[tuple[str, int, Any]] = []
+        inputs: list[Tensor] = [h0]
+        keys: list[Any] = []
+        storages: list[int] = []
+        # --- 1. 全層の準備（host）。どれかの層が条件に合わなければ、記帳せずに None
+        for layer in range(cfg.layers):
+            if layer in cfg.ple_layers:
+                table = weights[f"layers.{layer}.ple.table"]
+                if any(type(t) is not int or not 0 <= t < cfg.vocab for t in tokens):
+                    raise ValueError("invalid PLE token")
+                hist_key, conv_key = f"ngram.{layer}.history", f"ple.{layer}.conv"
+                history = list(cast(list[int], st.data.get(hist_key, [cfg.eos] * (cfg.ngram_size - 1))))
+                ids_rows: list[list[int]] = []
+                hists: list[list[int]] = []
+                for t in tokens:
+                    rows_t, history = ngram_row_ids(cfg, (t,), history)
+                    ids_rows.extend(rows_t)
+                    hists.append(list(history))
+                heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
+                rows_dev = self.host_rows(table, torch.tensor(ids_rows, dtype=torch.int64).reshape(-1), "ple table")
+                ctx = self._state(st, conv_key, (span, cfg.streams * cfg.hidden), BF)
+                steps.append(("ple", layer, (len(inputs), heads, hists, hist_key, conv_key)))
+                inputs.extend((rows_dev, ctx))
+                keys.append(("ple", layer))
+            if cfg.is_qsa(layer):
+                if layer not in k_scales:
+                    return None
+                plan = qsa.region_plan(state, layer, positions, cfg, k_scale=k_scales[layer], static=True)
+                if plan is None:
+                    return None
+                ffn_parts = self._ffn_parts(n, weights, cfg, layer, prefetch=prefetch, ahead=True)
+                if ffn_parts is None:
+                    return None
+                steps.append(("qsa", layer, (plan, ffn_parts)))
+                keys.append(("qsa", layer, plan.key_pre, ffn_parts[1]))
+                storages.append(plan.storage)
+            else:
+                gdn = self._gdn_parts(n, weights, state, cfg, layer, prefetch=prefetch, ahead=True)
+                if gdn is None:
+                    return None
+                steps.append(("gdn", layer, (gdn, len(inputs))))
+                inputs.extend(gdn[1])
+                keys.append(("gdn", layer, gdn[2]))
+        # KV の容量を伸ばした（buffer の address が変わった）時は、古い address を焼き込んだ graph を捨てる
+        if self._whole_storage != tuple(storages):
+            graphs.drop(lambda k: isinstance(k, tuple) and len(k) > 0 and k[0] == "verify_whole")
+            self._whole_storage = tuple(storages)
+        tap_set = tuple(sorted(taps))
+
+        def body(*xs: Tensor) -> tuple[Tensor, ...]:
+            h = xs[0]
+            outs_layers: list[Tensor] = []
+            extra: list[Tensor] = []
+            tap_out: list[Tensor] = []
+            for kind, layer, info in steps:
+                if kind == "ple":
+                    at, heads, _hists, _hk, _ck = info
+                    rows_all, c = xs[at], xs[at + 1]
+                    parts: list[Tensor] = []
+                    for j in range(n):
+                        out_j, c = self.ple_core(h[j:j + 1], rows_all[j * heads:(j + 1) * heads], c, weights, layer, cfg)
+                        parts.append(out_j)
+                        extra.append(c)
+                    h = torch.cat(parts, dim=0)
+                    continue
+                if kind == "qsa":
+                    plan, (ffn, _key, _done) = info
+                    p = f"layers.{layer}."
+                    mixed_a, inj_a = self.hc_mix(h, weights, cfg, p + "attn_hc.")
+                    q, gate, q32 = plan.pre(mixed_a, weights)
+                    order = plan.score(q32)
+                    attn = self.linear(plan.post(q, gate, order), weights, p + "self_attn.o_proj.weight")
+                    h, logits, mass = ffn(self.hc_combine(h, attn, inj_a, cfg))
+                else:
+                    (gbody, _ins, _key, _finish), at = info
+                    got = gbody(h, xs[at], xs[at + 1])
+                    h, logits, mass = got[0], got[1], got[2]
+                    extra.extend(got[3:])
+                outs_layers.extend((logits, mass))
+                if layer in tap_set:
+                    tap_out.append(self.hc_mean(h, cfg))
+            final, _ = self.hc_mix(h, weights, cfg, "final_hc.", final=True)
+            if last_only:
+                final = final[n - 1:n]
+            logits_out = self.linear(final, weights, "lm_head.weight")
+            return (logits_out, *tap_out, *outs_layers, *extra)
+
+        key = ("verify_whole", n, last_only, tap_set, tuple(keys), tuple(storages))
+        ins = tuple(inputs)
+        replayed = graphs.captured(key, ins)
+        got = graphs.run(key, body, ins, alias=(0,), share=("verify_whole", n, last_only, tap_set))
+        self.verify_whole_calls += 1
+        # --- 3. 記帳（層の順）。出力は同じ share の次の再生で上書きされるので、状態は写す（install_state も clone する）
+        # logits と tap は forward の後も使われうる（SpecRound・草案）ので、同じ share の次の再生で上書きされないよう写す（約 2MB）
+        logits_final = got[0].clone()
+        at = 1
+        tap_map: dict[int, Tensor] = {}
+        for layer in tap_set:
+            tap_map[layer] = got[at].clone()
+            at += 1
+        layer_out = got[at:at + 2 * sum(1 for kind, _l, _i in steps if kind != "ple")]
+        extra = got[at + len(layer_out):]
+        observe: list[tuple[int, Tensor, Tensor]] = []
+        captures: dict[tuple[str, int], list[dict[str, object]]] = {}
+        li = 0
+        ei = 0
+        for kind, layer, info in steps:
+            if kind == "ple":
+                _at, _heads, hists, hist_key, conv_key = info
+                ctxs = extra[ei:ei + n]
+                ei += n
+                st.data[hist_key] = list(hists[-1])
+                st.data[conv_key] = ctxs[-1].clone()
+                st.conversation_writes += 2
+                captures[("ple", layer)] = [{conv_key: c, hist_key: list(hh)} for c, hh in zip(ctxs, hists, strict=True)]
+                continue
+            logits, mass = layer_out[li], layer_out[li + 1]
+            li += 2
+            if kind == "qsa":
+                plan, (_ffn, _key, done) = info
+                plan.done()
+                done(replayed)
+            else:
+                (_gbody, _ins, _key, finish), _at = info
+                rows = finish((h0, logits, mass, *extra[ei:ei + 2 * n]), replayed)  # 先頭 3 つは finish が読まない（h' の位置）
+                ei += 2 * n
+                captures[("gdn", layer)] = rows
+            observe.append((layer, mass, logits))
+        return WholeVerify(logits=logits_final, taps=tap_map, observe=observe, captures=captures)
 
     def attach_handshake(self) -> None:
         """E-H21: handshake の worker を作る（ram_handshake の時。読込みも worker が行い、device routing の層ごとの読出しをなくす）。"""
@@ -1977,5 +2227,5 @@ class TorchDeviceBackend(ReferenceBackend):
         return out
 
 
-__all__ = ["DEVICE_TILE_EXPERTS", "HOST_RESIDENT_SUFFIXES", "ROUTING_REQUESTS", "RoutedResult", "RoutingChoice", "TorchDeviceBackend",
+__all__ = ["DEVICE_TILE_EXPERTS", "HOST_RESIDENT_SUFFIXES", "ROUTING_REQUESTS", "RoutedResult", "RoutingChoice", "TorchDeviceBackend", "WholeVerify",
            "expert_tiles", "resolve_routing"]
