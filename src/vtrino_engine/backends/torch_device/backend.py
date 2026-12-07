@@ -357,6 +357,7 @@ class TorchDeviceBackend(ReferenceBackend):
         # E-H20: 状態の切替え（spec_state_capture）の検証 block の GDN を、射影は全行で 1 回・再帰だけ行ごとにする（gdn_rows_capture）。
         # 3060 で行ごとの経路（graph）と出力・各行の状態が bit 一致（tests/test_eh20_gdn_rows_capture.py）なので既定 on
         self.gdn_rows_batched = True
+        self.gdn_rows_graph = False  # E-H21（実験）: 行ごとの GDN を層ごとの graph で（A/B のため）
         if tier_adaptive is not None:
             w_, s_, d_ = tier_adaptive
             if type(w_) is not int or w_ < 1 or type(s_) is not int or s_ < 1 or not 0.0 < float(d_) <= 1.0:
@@ -597,10 +598,33 @@ class TorchDeviceBackend(ReferenceBackend):
             return None
         if cfg.eps != kernels.eps:
             raise BlockError(f"BLOCK the FLA binding uses eps {kernels.eps}: {cfg.eps}")
-        # E-H21: 層ごとの graph で再生する案は 3060 で遅かった（検証 forward の中央値 363・387 ms → 424・435 ms）ので eager のまま
-        out, states = gdn_fla.gdn_forward_capture(self, kernels, x, weights, state, layer, cfg)
-        check_state(state).conversation_writes += 1
-        return out, states
+        graphs = self._graphs
+        if not self.gdn_rows_graph or graphs is None or not isinstance(x, Tensor) or len(x) > graphs.max_tokens:
+            out, states = gdn_fla.gdn_forward_capture(self, kernels, x, weights, state, layer, cfg)
+            check_state(state).conversation_writes += 1
+            return out, states
+        # E-H21（実験・既定 off）: 層ごとの graph で再生する（式は eager の gdn_core_capture と同じ）。状態は graph の static な入力へ写し、
+        # 行ごとの状態は static な出力（同じ層の次の再生で上書きされる。投機の採用で写してから次の forward に入る）。state へ書く最後の
+        # 状態は写しにする
+        st = check_state(state)
+        channels = 2 * cfg.key_heads * cfg.key_dim + cfg.value_heads * cfg.value_dim
+        ctx_key, s_key = f"gdn.{layer}.ctx", f"gdn.{layer}.S"
+        conv_ctx = gdn_fla._state_value(self, st, ctx_key, (channels, cfg.conv_width - 1), BF)
+        recur = gdn_fla._state_value(self, st, s_key, (cfg.value_heads, cfg.key_dim, cfg.value_dim), torch.float32)
+        n = len(x)
+
+        def body(a: Tensor, c: Tensor, r: Tensor) -> tuple[Tensor, ...]:
+            a = self._finite(a, "gdn input")
+            o, rows = gdn_fla.gdn_core_capture(self, kernels, a, weights, c, r, layer, cfg)
+            return (o, *[cs for cs, _ in rows], *[ss for _, ss in rows])
+
+        kernels.check()  # binding の検査（graph の再生では FLA の Python 側を通らないため、ここで毎回）
+        got = graphs.run(("gdn_rows_capture", layer), body, (x, conv_ctx, recur))
+        out_t, ctxs, ss = got[0], got[1:1 + n], got[1 + n:1 + 2 * n]
+        st.data[ctx_key] = ctxs[-1].clone()
+        st.data[s_key] = ss[-1].clone()
+        st.conversation_writes += 1
+        return out_t, [{ctx_key: c, s_key: r} for c, r in zip(ctxs, ss, strict=True)]
 
     def _gdn_graphed(self, graphs: OpGraphs, kernels: Any, x: Tensor, weights: Mapping[str, TensorHandle], state: StateHandle,
                      layer: int, cfg: Geometry) -> Tensor:
