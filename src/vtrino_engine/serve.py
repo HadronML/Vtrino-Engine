@@ -79,7 +79,7 @@ def _mlx_backend(*, dynamic_block: int = 32, fp8_kernel: bool = True, gdn_kernel
     return MLXBackend(dynamic_block=dynamic_block, fp8_kernel=fp8_kernel, gdn_kernel=gdn_kernel)
 
 
-def _torch_placement(*, root: Path, settings: Any, device: str) -> Any:
+def _torch_placement(*, root: Path, settings: Any, device: str, drafter_shared_head: bool = False) -> Any:
     """backend=torch の配置（GPU 段の slot 数の式）。CUDA の device だけ式を使い、CPU は None（従来の全 slot）。
 
     配布 config の寸法と実機の VRAM（torch.cuda.mem_get_info の total）で決める。読めなければ BLOCK（黙って 0 にしない）。
@@ -95,7 +95,7 @@ def _torch_placement(*, root: Path, settings: Any, device: str) -> Any:
     geometry = geometry_from_config(read_json(safe_path(root, "config.json")))
     hw = detect_hardware(nvme_dir=settings.nvme_dir, backend="cuda")
     execution = ResolvedExecutionPlan.from_settings(settings)
-    return resolve_placement(settings, geometry, hw, execution=execution, backend="cuda")
+    return resolve_placement(settings, geometry, hw, execution=execution, backend="cuda", drafter_shared_head=drafter_shared_head)
 
 
 def _auto_torch_kv(*, root: Path, settings: Any, device: str) -> Any:
@@ -264,7 +264,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             # 配置の GPU 段は明示で渡す（TorchDeviceBackend の既定 None に任せない。E-H15-3 段 2・案 1）。
             # 明示の gpu_slots（引数・設定）は式より優先し、無ければ CUDA の式の値、CPU の torch は 0 にしない（従来の全 slot）。
             settings = _auto_torch_kv(root=Path(root), settings=settings, device=device)
-            placement = _torch_placement(root=Path(root), settings=settings, device=device)
+            placement = _torch_placement(root=Path(root), settings=settings, device=device, drafter_shared_head=drafter_shared_head)
             explicit_slots = gpu_slots is not None
             if gpu_slots is None and placement is not None:
                 gpu_slots = placement.gpu_slots

@@ -264,6 +264,9 @@ class ResidentQSA:
         self.kv_device: torch.device = torch.device("cpu") if kv_host else self.device
         self.capacity_step = capacity_step
         self.batched_prefill = batched_prefill
+        # E-H21（実験・既定 off）: 検証 block（2 行以上）の indexer・attention も束ねた経路で計算する（Python の発行を減らす。値は
+        # 束ね方で bit 一致しない＝batched_prefill と同じ扱い）
+        self.batched_decode = False
         self.bufs: dict[int, QSABuffers] = {}
         self._issued: dict[int, _Issued] = {}
         self._mats: dict[str, tuple[Tensor, Tensor]] = {}  # indexer の射影の行列（名前 → (元の重み, FP32)）
@@ -542,7 +545,7 @@ class ResidentQSA:
         bufs = self._ensure(layer, cfg, start + n, view)
         pos = self.positions(positions)
         meta, counts = self.index_meta(positions, budget)
-        batched = self.batched_prefill and n >= BATCHED_MIN_ROWS
+        batched = (self.batched_prefill and n >= BATCHED_MIN_ROWS) or (self.batched_decode and n >= 2)
         # 1. 行ごとの mv（参照の matmul_rows と同じ 1 行の mv）。BF16 化は束ねる。batched は 1 回の matmul（値は bit 一致しない）
         a32 = a.float()
         if batched:
@@ -774,7 +777,7 @@ class ResidentQSA:
         out = None if heads else torch.zeros(n, cfg.query_heads, d, dtype=F32, device=self.device)
         qf = qt.float() if heads else qt
         flat_sel = sel.view(-1)
-        batched = self.batched_prefill and n >= BATCHED_MIN_ROWS
+        batched = (self.batched_prefill and n >= BATCHED_MIN_ROWS) or (self.batched_decode and n >= 2)
         step = BATCHED_ATTN_ROWS if batched else ATTN_ROWS
         for r0 in range(0, n, step):
             r1 = min(n, r0 + step)

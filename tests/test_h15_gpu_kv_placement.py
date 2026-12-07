@@ -95,3 +95,19 @@ def test_5070_formula_uses_its_own_total_not_12_gib() -> None:
 def test_8gb_target_exists_again() -> None:
     """8GB target は 2026-12-04 に復活（容量の判定は check が行う）。"""
     assert target_hardware("nvidia-32gb-8gb").gpu_total_bytes == 8 * 2**30
+
+
+def test_shared_drafter_head_moves_the_bf16_head_copy_into_the_gpu_segment() -> None:
+    """E-H21: drafter が target の lm_head を共有すると、CUDA の drafter の BF16 の head の複製（vocab × hidden × 2 byte）の分だけ
+    GPU 段の式の値が増える（既定の off は変わらない）。3060（RAM 上の KV）で 834 → 約 1,293 slot。"""
+    settings = VtrinoSettings(max_total_tokens=262144, max_output_tokens=65536, kv_placement="ram_pinned")
+    execution = ResolvedExecutionPlan.from_settings(settings)
+    g = target_geometry()
+    hw = target_hardware("nvidia-32gb-12gb")
+    off = resolve_placement(settings, g, hw, execution=execution, backend="cuda")
+    on = resolve_placement(settings, g, hw, execution=execution, backend="cuda", drafter_shared_head=True)
+    head = g.vocab_size * g.hidden * 2
+    assert on.fixed_gpu_bytes == off.fixed_gpu_bytes - head
+    assert on.formula_gpu_slots - off.formula_gpu_slots in (head // g.expert_nvfp4_bytes, head // g.expert_nvfp4_bytes + 1)
+    mlx = resolve_placement(settings, g, hw, execution=execution, backend="mlx", drafter_shared_head=True)
+    assert mlx.fixed_gpu_bytes == off.fixed_gpu_bytes  # CUDA だけ（MLX は E-H19 で共有済み、計上も別）

@@ -96,7 +96,7 @@ def auto_kv_placement(settings: VtrinoSettings, geometry: Geometry, hw: Hardware
 
 
 def resolve_placement(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,
-                      execution: ResolvedExecutionPlan, backend: str) -> Placement:
+                      execution: ResolvedExecutionPlan, backend: str, drafter_shared_head: bool = False) -> Placement:
     """設定と hardware から配置を決める（CUDA の 2 段 cache の GPU 段の既定を式で決める）。
 
     明示の p2t_gpu_slots（>0）は式より優先する。0 は「式で決める」ではなく、従来の既定（planner の全 slot RAM 扱い）。
@@ -104,6 +104,10 @@ def resolve_placement(settings: VtrinoSettings, geometry: Geometry, hw: Hardware
     """
     plan = compute_plan(settings, geometry, hw, execution=execution)
     gpu_fixed = sum(i.bytes for i in plan.items if i.declared == "gpu" and i.name not in ("prompt_pool_gpu", "expert_cache"))
+    if drafter_shared_head and backend == "cuda":
+        # E-H21: drafter が target の lm_head を共有すると、CUDA の drafter が持っていた BF16 の head の複製（vocab × hidden × 2 byte、
+        # 計上の外で実機の VRAM を使っていた）が無くなる。その分を GPU 段へ回す（3060 の実機: 1,290 slot で検証 forward 17% 減・OOM なし）
+        gpu_fixed -= geometry.vocab_size * geometry.hidden * 2
     cap = execution.reserve_slots + 5500
     expert = geometry.expert_nvfp4_bytes
     formula = default_gpu_slots(vram_bytes=hw.gpu_total_bytes, fixed_gpu_bytes=gpu_fixed, expert_bytes=expert, cap=cap)
