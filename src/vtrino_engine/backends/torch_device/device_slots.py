@@ -149,6 +149,10 @@ class DeviceSlotMirror:
         """slot が GPU 段か（device の row を持つか）。"""
         return slot in self._row_of
 
+    def gpu_slots_host(self) -> np.ndarray:
+        """GPU 段の slot の番号（host の int64 の配列。順は不定）。"""
+        return np.fromiter(self._row_of.keys(), dtype=np.int64, count=len(self._row_of))
+
     def _tier(self, slot: int, key: Key) -> str:
         """置く時の段（segment があれば (層, expert) の集合、無ければ slot の番号）。"""
         if self.segment is not None:

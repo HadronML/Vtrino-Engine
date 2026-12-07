@@ -680,6 +680,25 @@ class Executor:
                                   lambda x, j: b.ple(x, (tokens[j],), w, self.state, layer, cfg), len(tokens))
             else:
                 h = b.ple(h, tokens, w, self.state, layer, cfg)
+        if rowwise and not cfg.is_qsa(layer):
+            layer_region = getattr(b, "gdn_layer_region", None)
+            if callable(layer_region):
+                # E-H22（実験・既定 off）: GDN の層を丸ごと backend の区間の graph で（同じ演算・同じ順。条件が合わなければ None）
+                whole = layer_region(h, w, self.state, cfg, layer, prefetch=bool(self.prefetch))
+                if whole is not None:
+                    assert self._capture is not None
+                    h_out, logits, mass, self._capture[("gdn", layer)] = whole
+                    self._pending_observe.append((layer, mass, logits))
+                    return h_out  # type: ignore[no-any-return]
+        if cfg.is_qsa(layer):
+            qsa_region = getattr(b, "qsa_layer_region", None)
+            if callable(qsa_region):
+                # E-H22（実験・既定 off）: QSA の層を丸ごと backend の区間の graph で（条件が合わなければ None で今の経路）
+                whole_q = qsa_region(h, w, self.state, cfg, layer, positions, k_scale=self.kv_scale[layer], prefetch=bool(self.prefetch))
+                if whole_q is not None:
+                    h_out, logits, mass = whole_q
+                    self._pending_observe.append((layer, mass, logits))
+                    return h_out  # type: ignore[no-any-return]
         mixed_a, inj_a = b.hc_mix(h, w, cfg, p + "attn_hc.")
         if cfg.is_qsa(layer):
             q, k, v, gate = b.qsa_project(mixed_a, w, layer, positions, cfg)
@@ -699,6 +718,14 @@ class Executor:
         else:
             attn = b.gdn(mixed_a, w, self.state, layer, cfg)
         h = b.hc_combine(h, attn, inj_a, cfg)
+        region = getattr(b, "ffn_region", None)
+        if callable(region):
+            # E-H22（実験・既定 off）: FFN 側を backend の区間の graph で（同じ演算・同じ順。条件が合わなければ None で今の経路）
+            got = region(h, w, cfg, layer, prefetch=bool(self.prefetch))
+            if got is not None:
+                h_out, logits, mass = got
+                self._pending_observe.append((layer, mass, logits))
+                return h_out  # type: ignore[no-any-return]
         mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
         logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
         self._defer_observe(layer, logits)

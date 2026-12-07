@@ -32,3 +32,21 @@ def accumulate_top10(mass: np.ndarray, logits: np.ndarray) -> None:
     weights = np.exp(vals - vals.max(axis=1, keepdims=True))
     weights /= weights.sum(axis=1, keepdims=True)
     np.add.at(mass, top.reshape(-1), weights.reshape(-1))
+
+
+def accumulate_top10_rows(mass: np.ndarray, logits: np.ndarray) -> None:
+    """token ごとの mass（token×expert の float64）へ、各 token の上位 10 の softmax を加算する（検証 forward の位置ごとの観測）。
+
+    行 j について `accumulate_top10(mass[j], logits[j:j + 1])` を呼ぶのと同じ値（上位の選び方・softmax の式・加算は行ごとに独立で、
+    1 行の中で同じ expert は 1 回しか現れない）。3060 の検証 forward では行ごとの呼出しが 48 層 × 4 行で約 9ms かかっていた。
+    """
+    x = np.asarray(logits, dtype=np.float64)
+    if (mass.ndim != 2 or mass.dtype != np.float64 or mass.shape[1] != EXPERTS or x.shape != mass.shape or x.shape[0] < 1
+            or not np.isfinite(x).all()):
+        raise BlockError("BLOCK per-token mass and logits must be matching finite token×512 arrays (mass float64)")
+    top = np.argsort(-x, axis=1, kind="stable")[:, :TOP_K]
+    vals = np.take_along_axis(x, top, axis=1)
+    weights = np.exp(vals - vals.max(axis=1, keepdims=True))
+    weights /= weights.sum(axis=1, keepdims=True)
+    rows = np.repeat(np.arange(x.shape[0]), TOP_K)
+    np.add.at(mass, (rows, top.reshape(-1)), weights.reshape(-1))

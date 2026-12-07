@@ -94,8 +94,13 @@ class OpGraphs:
             self._pool = torch.cuda.graph_pool_handle()
         return CudaGraph(self._pool)
 
-    def run(self, key: Hashable, fn: Callable[..., Any], inputs: tuple[Tensor, ...]) -> Any:
-        """fn(*inputs) を key の graph で実行する（token 数が上限を超える・capture 中の入れ子は eager）。"""
+    def run(self, key: Hashable, fn: Callable[..., Any], inputs: tuple[Tensor, ...], *, alias: tuple[int, ...] = ()) -> Any:
+        """fn(*inputs) を key の graph で実行する（token 数が上限を超える・capture 中の入れ子は eager）。
+
+        alias（E-H22）に入れた番号の入力は、capture の時の tensor そのものを static な入力にする（写しを作らない）。呼出し側は、
+        その tensor を他の誰も後で読まないこと（前の区間の出力・自分の常駐 buffer・使い終わった一時の値）、後の回に別の tensor を
+        渡した時はその buffer へ上書きしてよいことを約束する（前の区間の出力をそのまま次の区間の入力にして、区間の間の copy をなくす）。
+        """
         if self._capturing:
             return fn(*inputs)
         if not inputs or int(inputs[0].shape[0]) > self.max_tokens:
@@ -110,7 +115,7 @@ class OpGraphs:
                 self._warm[full] = _spec_tree(result)
                 self.stats["eager"] += 1
                 return result
-            entry = self._capture(full, fn, inputs, self._warm[full])
+            entry = self._capture(full, fn, inputs, self._warm[full], alias=alias)
             fresh = True
         for static, x in zip(entry.inputs, inputs, strict=True):
             if static is not x:
@@ -124,14 +129,28 @@ class OpGraphs:
             self.guard.mark_slots()
         return entry.outputs
 
-    def _capture(self, full: Hashable, fn: Callable[..., Any], inputs: tuple[Tensor, ...], spec: Any) -> _Entry:
+    def captured(self, key: Hashable, inputs: tuple[Tensor, ...]) -> bool:
+        """key と入力の形の graph が capture 済みか（次の `run` が再生だけになるか）。"""
+        return (key, tuple((tuple(x.shape), x.dtype) for x in inputs)) in self._entries
+
+    def drop(self, match: Callable[[Hashable], bool]) -> int:
+        """match(key) が真の graph（と 1 回目の控え）を捨てる。焼き込んだ address が無効になった時に呼ぶ（戻りは捨てた数）。"""
+        stale = [full for full in self._entries if match(full[0])]  # type: ignore[index]
+        for full in stale:
+            del self._entries[full]
+        for full in [full for full in self._warm if match(full[0])]:  # type: ignore[index]
+            del self._warm[full]
+        return len(stale)
+
+    def _capture(self, full: Hashable, fn: Callable[..., Any], inputs: tuple[Tensor, ...], spec: Any, *,
+                 alias: tuple[int, ...] = ()) -> _Entry:
         """static な入力・出力を graph の外で確保し、fn を capture する。有限検査は graph の中の slot の印へ。失敗は key 名つきで BLOCK。
 
         出力は graph の外（通常の allocator）に確保した buffer へ graph の中で写す。共有 pool の中の出力は、先に capture した
         graph の中間（capture の終わりに pool へ返る）と同じ領域になりうり、その graph の再生で上書きされる（E-H9 で実測:
         add の再生が hc_mix の injection を壊した）。pool に置くのは中間だけにし、中間はどの graph でも再生の中で使い終わる。
         """
-        static = tuple(x.detach().clone() for x in inputs)
+        static = tuple(x if i in alias else x.detach().clone() for i, x in enumerate(inputs))
         outputs = _alloc_tree(spec, self.device)
         guard = self.guard
         if guard is not None:

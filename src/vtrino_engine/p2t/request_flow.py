@@ -22,7 +22,7 @@ import numpy as np
 
 from vtrino_engine.errors import BlockError
 from vtrino_engine.p2t import EFFORTS, EXPERTS, LAYERS, MIN_K, HistoryTurn, P2TParams, causal_history, decode_pool_d1, prefill_pool
-from vtrino_engine.p2t.routing_observe import accumulate_top10
+from vtrino_engine.p2t.routing_observe import accumulate_top10, accumulate_top10_rows
 from vtrino_engine.p2t.turn_store import LookupResult, TurnRecord, TurnStore, token_array
 
 
@@ -320,8 +320,7 @@ class RequestFlow:
         buf = self._verify_mass
         if buf is None:
             raise BlockError("BLOCK internal: verify forward has no observation buffer")
-        for j in range(self._forward_n):
-            accumulate_top10(buf[j, layer], x[j:j + 1])
+        accumulate_top10_rows(buf[:, layer], x)
         self._seen_layers.add(layer)
 
     def end_verify(self) -> None:

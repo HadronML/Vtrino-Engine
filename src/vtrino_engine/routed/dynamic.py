@@ -37,6 +37,29 @@ Loader = Callable[[int, int], Any]
 Hook = Callable[[int, int, int], None]  # (slot, layer, expert)
 
 
+class SlotValues(list[Any]):
+    """物理 slot の値の列。値を書くたびに、host の ndarray ならその先頭の address を `addr`（uint64）へ控える（それ以外は 0）。
+
+    E-H22: handshake の worker の表（RAM 段の expert の host の先頭）を、常駐の全件を Python で回さずに配列で作るため。
+    長さは固定（要素の代入だけを受ける。追加・削除・区間の代入は BLOCK）。
+    """
+
+    def __init__(self, n: int) -> None:
+        super().__init__([None] * n)
+        self.addr = np.zeros(n, dtype=np.uint64)
+
+    def __setitem__(self, slot: Any, value: Any) -> None:
+        if type(slot) is not int:
+            raise BlockError("BLOCK slot values accept single-slot assignment only")
+        super().__setitem__(slot, value)
+        self.addr[slot] = value.ctypes.data if isinstance(value, np.ndarray) else 0
+
+    def _fixed(self, *args: Any, **kwargs: Any) -> Any:
+        raise BlockError("BLOCK slot values have a fixed length")
+
+    append = extend = insert = pop = remove = clear = sort = reverse = __delitem__ = __iadd__ = __imul__ = _fixed
+
+
 class DynamicResident:
     """(層, expert) → 物理 slot の LRU cache。常駐の上限（capacity）は全層で共有する。"""
 
@@ -79,7 +102,7 @@ class DynamicResident:
         self._lru: OrderedDict[Key, int] = OrderedDict()  # 常駐: key → 物理 slot（先頭ほど古い＝追い出し候補）
         # E-H18 B: 層 → 常駐の expert 番号（resident_ids を全件走査しないための索引。_lru の追加・削除の全箇所で更新する）
         self._by_layer: list[set[int]] = [set() for _ in range(layers)]
-        self._values: list[Any] = [None] * self.physical_slots
+        self._values: SlotValues = SlotValues(self.physical_slots)
         self._free: list[int] = list(range(self.physical_slots))
         self._utility: np.ndarray | None = None
         self._reserve: OrderedDict[Key, int] = OrderedDict()  # 検証 block の予備: key → 物理 slot（block の間だけ）

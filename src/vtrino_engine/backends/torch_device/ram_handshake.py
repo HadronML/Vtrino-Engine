@@ -106,11 +106,14 @@ class RamHandshake:
     """GPU（または host）と C の worker の間の要求・応答の表。process に 1 つ（C の worker は 1 本）。"""
 
     def __init__(self, device: torch.device, *, layers: int, layout: ExpertLayout, max_rows: int = 8,
-                 moe: NativeMoE | None = None, source: Any = None, pool_size: int = 0, expert_bytes: int = 0) -> None:
+                 moe: NativeMoE | None = None, source: Any = None, pool_size: int = 0, expert_bytes: int = 0,
+                 expert_mmap: bool = False) -> None:
         """pinned の表を確保し、worker を起動する。max_rows は 1 回の要求の token 数の上限（検証 block）。
 
         E-H21 段 2: source（`ExpertSource`）と pool_size・expert_bytes を与えると、addr が 0 で GPU 段でもない expert（非常駐）を
         worker が file から pool の buffer へ読んで計算する。読んだ buffer は block の終わりに `take_loaded` で受け取る。
+        E-H22b: expert_mmap（source が要る）は、pool へ読まずに file の read-only の mmap から直接計算する（page cache を写さない）。
+        `take_loaded` は mmap の view（uint8[expert_bytes]、写しなし・書込み不可）を返す。計算する bytes は同じ。
         """
         if not 1 <= max_rows <= 12:
             raise BlockError("BLOCK RAM handshake max_rows must be 1..12")
@@ -144,7 +147,15 @@ class RamHandshake:
         self.hint_seq_dev = torch.zeros(1, dtype=torch.int32, device=device) if pin else None
         self.hints = 0
         self.prefetch_per_row = 4  # 予測の行ごとの上位の数（先読みの範囲。値は変えない）
+        self.prefetch_rule = False  # E-H22（実験）: 先読みを読込みの規則と同じ形で選ぶ（`hint_next` の resident・threshold・cap）
+        self.prefetch_scale = 1.0  # 規則の閾値に掛ける倍率（予測の確率のずれの分だけ緩める時は 1 未満）
         self.loaded_n = np.zeros(1, dtype=np.int32)
+        self.expert_mmap = bool(expert_mmap)
+        if self.expert_mmap and source is None:
+            raise BlockError("BLOCK expert_mmap needs worker loads (an expert source)")
+        self.map_of = np.zeros(layers * EXPERTS, dtype=np.uint64)
+        self._maps: dict[str, np.memmap[Any, Any]] = {}  # file 名 → read-only の mapping（worker を止めるまで生かす）
+        self._map_key: dict[int, tuple[str, int]] = {}
         if source is not None:
             if pool_size < 1 or self.expert_bytes < 1:
                 raise BlockError("BLOCK RAM handshake loads need pool_size >= 1 and expert_bytes")
@@ -156,15 +167,32 @@ class RamHandshake:
                     key = layer * EXPERTS + expert
                     self.fd_of[key] = source._fd(record.file)
                     self.foff[key] = int(record.offset)
-            self.pool = [np.empty(self.expert_bytes, dtype=np.uint8) for _ in range(pool_size)]
-            self.pool_addr[:] = [a.ctypes.data for a in self.pool]
+            if self.expert_mmap:
+                from vtrino_engine.dist.io import safe_path
+
+                for layer in range(layers):
+                    for expert in range(EXPERTS):
+                        record = source.record(layer, expert)
+                        mapped = self._maps.get(record.file)
+                        if mapped is None:
+                            mapped = np.memmap(safe_path(source._root, record.file), dtype=np.uint8, mode="r")
+                            self._maps[record.file] = mapped
+                        if int(record.offset) + self.expert_bytes > int(mapped.shape[0]):
+                            raise BlockError(f"BLOCK routed file is too short for the table range: {record.file}")
+                        key = layer * EXPERTS + expert
+                        self.map_of[key] = int(mapped.ctypes.data) + int(record.offset)
+                        self._map_key[key] = (record.file, int(record.offset))
+            else:
+                self.pool = [np.empty(self.expert_bytes, dtype=np.uint8) for _ in range(pool_size)]
+                self.pool_addr[:] = [a.ctypes.data for a in self.pool]
         ptr = (lambda a: a.ctypes.data) if source is not None else (lambda a: None)
         self._cfg = HandshakeConfig(self.req.data_ptr(), self.done.data_ptr(), self.ids.data_ptr(), self.xb.data_ptr(),
                                     self.resp.data_ptr(), self.ram_mask.data_ptr(), self.addr.ctypes.data,
                                     self.offsets.ctypes.data, layers, h, layout.inter, max_rows,
                                     ptr(self.gpu_of), ptr(self.fd_of), ptr(self.foff), ptr(self.pool_addr), ptr(self.loaded),
-                                    ptr(self.loaded_n), self.expert_bytes, pool_size if source is not None else 0, 0,
-                                    self.hint.data_ptr() if source is not None else None)
+                                    ptr(self.loaded_n), self.expert_bytes, pool_size if source is not None else 0,
+                                    1 if self.expert_mmap else 0, self.hint.data_ptr() if source is not None else None,
+                                    self.map_of.ctypes.data if self.expert_mmap else None)
         rc = self.moe.lib.vt_hs_start(self._cfg)
         if rc != 0:
             raise BlockError(f"BLOCK RAM handshake worker failed to start ({rc})")
@@ -203,7 +231,13 @@ class RamHandshake:
         for i in range(n):
             if not self.loaded[3 * i + 2]:
                 continue  # 先読みして使わなかった buffer は pool に残す（次の block で上書きして使う）
-            out.append(((int(self.loaded[3 * i]), int(self.loaded[3 * i + 1])), self.pool[i]))
+            key = (int(self.loaded[3 * i]), int(self.loaded[3 * i + 1]))
+            if self.expert_mmap:
+                # mmap の view を渡す（写さない。書込み不可で base を持つので、常駐の buffer の使い回しには入らない）
+                name, offset = self._map_key[key[0] * EXPERTS + key[1]]
+                out.append((key, self._maps[name][offset:offset + self.expert_bytes]))
+                continue
+            out.append((key, self.pool[i]))
             fresh = spare.pop() if spare else np.empty(self.expert_bytes, dtype=np.uint8)
             self.pool[i] = fresh
             self.pool_addr[i] = fresh.ctypes.data
@@ -254,20 +288,38 @@ class RamHandshake:
 
     def stats(self) -> dict[str, float]:
         """worker の時間の内訳（観測だけ）: 要求の数・処理・読み・計算の合計秒・読んだ expert の数。"""
-        out = np.zeros(7, dtype=np.int64)
+        out = np.zeros(12, dtype=np.int64)
         self.moe.lib.vt_hs_stats(out.ctypes.data)
+        # E-H22: pairs_cpu・pairs_gpu は畳んだ後の (token, expert) の数（CPU 段で計算した分と、GPU 段にあって計算しなかった分）。
+        # experts_cpu は CPU 段で 1 回ずつ読んだ expert の延べ数、prefetch_used は先読みのうち計算に使った数、
+        # late_experts は要求の時点で読みが終わっておらず待った expert の延べ数
         return {"requests": float(out[0]), "total_s": out[1] / 1e9, "read_s": out[2] / 1e9, "compute_s": out[3] / 1e9,
-                "reads": float(out[4]), "prefetch_s": out[5] / 1e9, "prefetched": float(out[6]), "hints": float(self.hints)}
+                "reads": float(out[4]), "prefetch_s": out[5] / 1e9, "prefetched": float(out[6]), "hints": float(self.hints),
+                "pairs_cpu": float(out[7]), "pairs_gpu": float(out[8]), "experts_cpu": float(out[9]),
+                "prefetch_used": float(out[10]), "late_experts": float(out[11])}
 
-    def hint_next(self, layer: int, logits: Tensor, per_row: int | None = None) -> None:
+    def hint_next(self, layer: int, logits: Tensor, per_row: int | None = None, *, resident: Tensor | None = None,
+                  threshold: float = 0.0, cap: int = 0) -> None:
         """E-H21 段 3: 次の層 layer の router の予測 logits（[rows, 512]、device）の行ごとの上位 per_row 個を、worker の先読みへ渡す。
 
         予測は先読みにだけ使う（routing・計算・観測は変えない）。CUDA は kernel で書き、host と同期しない。CPU は host で書く。
+        E-H22（`prefetch_rule`、既定 off）: resident（次の層の常駐の印、device の bool [512]）・threshold・cap を受けた時は、読込みの
+        規則と同じ形で選ぶ（上位 10 のうち常駐でなく、全体の softmax の確率が threshold × `prefetch_scale` 以上のものを、確率の高い順に
+        行ごとに cap 個まで）。上位 4 個をそのまま渡す形は、規則が読まない expert まで読む（3060 で先読み 136 個/forward のうち
+        使ったのは 40 個）。
         """
         if not self.loads_enabled or not 0 <= layer < self.layers:
             return
-        k = self.prefetch_per_row if per_row is None else per_row
-        top = torch.topk(logits.float(), k=k, dim=-1).indices.reshape(-1)[:128]
+        if self.prefetch_rule and resident is not None and cap > 0:
+            x = logits.float()
+            lanes = torch.topk(x, k=TOP_K, dim=-1).indices
+            probs = torch.softmax(x, dim=-1).gather(1, lanes)
+            cand = (~resident[lanes]) & (probs >= threshold * self.prefetch_scale)
+            take = cand & (torch.cumsum(cand.to(torch.int64), dim=1) <= cap)
+            top = torch.where(take, lanes, torch.full_like(lanes, -1)).reshape(-1)[:128]  # −1 は worker が読み飛ばす
+        else:
+            k = self.prefetch_per_row if per_row is None else per_row
+            top = torch.topk(logits.float(), k=k, dim=-1).indices.reshape(-1)[:128]
         self.hints += 1
         if self.device.type == "cuda":
             assert self.hint_seq_dev is not None

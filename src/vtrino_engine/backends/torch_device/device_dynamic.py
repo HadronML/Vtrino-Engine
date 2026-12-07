@@ -487,6 +487,38 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             self._plan = (layer, ids, None)  # graph の計画は予備の slot を書く前の表で作った（backend が作り直す）
         return dataclasses.replace(stacks.view(layer), ids=ids, weights=weights)
 
+    def region_step(self, layer: int) -> tuple[Callable[[Tensor, Tensor], tuple[Tensor, ...]], Tensor, tuple[Any, ...]] | None:
+        """E-H22: 層の routing の 1 段を、backend の区間の graph の中で呼ぶための口（device の関数・層の番号の tensor・graph の key）。
+
+        使えるのは、検証 block が開いていて、読込みを worker に任せる check の方式（`defer_loads`）で、融合 routed の計画を graph の中で
+        作る構成だけ（それ以外は None。backend は今の経路を使う）。host の記帳は `region_done` が行う（この関数は状態を変えない）。
+        """
+        if self._block is None or self._dblock is None or self.defer_loads is None or self._plan_fn is None:
+            return None
+        if self.optimistic_now or self._pending:
+            return None
+        block, db = self._block, self._dblock
+        if layer != block.layers_done:
+            raise BlockError(f"BLOCK verify layers must run in order: expected {block.layers_done}, got {layer}")
+        fn = self._step(db.stacks, semantics=db.semantics, count_forced_in_used=db.count_forced_in_used, optimistic=False,
+                        plan_fn=self._plan_fn)
+        key = (db.size, db.semantics, db.count_forced_in_used, self._tiers)
+        return fn, self._layer_ids[layer:layer + 1], key
+
+    def region_done(self, layer: int) -> None:
+        """E-H22: 区間の graph で層の routing を済ませた後の host の記帳（`route_block_layer` の `defer_loads` の枝と同じ）。
+
+        計画は区間の中で使い終わっているので控えない（`planned_for` は None を返す）。
+        """
+        block, db = self._open()
+        if layer != block.layers_done:
+            raise BlockError(f"BLOCK verify layers must run in order: expected {block.layers_done}, got {layer}")
+        block.layers_done += 1
+        self._plan = None
+        self.layer_tiers = None
+        self.route_steps["graph"] += 1
+        db.host_loads = True
+
     def forward_flags(self) -> Tensor | None:
         """forward の終わりに 1 回だけ読む device の値（[poison, errors]）。block が開いていなければ None。"""
         if self._dblock is None:
@@ -620,7 +652,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         if self.defer_loads is not None:
             spare = getattr(self.resident, "_spare", None)
             for _key, data in self.defer_loads.take_loaded(spare=spare):  # 読んだ bytes は使わない（使い回しへ戻す）
-                if spare is not None and len(spare) < 64:
+                if spare is not None and len(spare) < 64 and data.base is None and data.flags.writeable:  # mmap の view は入れない
                     spare.append(data)
         self._record_block(db, block.layers_done)
         self.stats.tokens += db.size

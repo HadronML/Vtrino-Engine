@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import weakref
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,7 +51,7 @@ from vtrino_engine.backends.reference.ops import (
     unpack_nibbles,
 )
 from vtrino_engine.backends.reference.state import RefState, check_state, state_nbytes
-from vtrino_engine.backends.torch_device.kv_uva import UVA_MAX_IDS, gather_rows_uva
+from vtrino_engine.backends.torch_device.kv_uva import UVA_MAX_IDS, gather_rows_uva, kv_rows_fp32_uva, scatter_rows_uva
 from vtrino_engine.errors import BlockError
 
 RING = 12  # 未完の group の ring の容量（4＋検証 block の上限 8。学生 engine の QSA の ring と同じ容量）
@@ -239,6 +239,23 @@ class _Issued:
     counts_dev: Tensor  # count の device の int64 [N]（選択の count 列が壊されていないかの印に使う）
 
 
+@dataclass(frozen=True)
+class QSARegion:
+    """E-H22: QSA の層の attention 側を区間の graph に入れるための部品（`ResidentQSA.region_plan`）。
+
+    pre（graph）: HC の mix の出力と重み → (q, gate, indexer の q の FP32)。score（graph の外）: indexer の q → 選んだ group の番号。
+    post（graph）: (q, gate, group の番号) → gate を掛けた attention の出力。done: host の記帳（KV・indexer の長さ）。
+    """
+
+    pre: Callable[[Tensor, Mapping[str, TensorHandle]], tuple[Tensor, Tensor, Tensor]]
+    score: Callable[[Tensor], Tensor]
+    post: Callable[[Tensor, Tensor, Tensor], Tensor]
+    done: Callable[[], None]
+    key_pre: tuple[Any, ...]
+    key_post: tuple[Any, ...]
+    storage: int
+
+
 class ResidentQSA:
     """常駐 buffer の経路の本体（`TorchDeviceBackend` が 1 つ持つ）。"""
 
@@ -276,6 +293,13 @@ class ResidentQSA:
         self._meta: tuple[tuple[tuple[int, ...], int], Tensor, tuple[int, ...]] | None = None  # 直前の forward の選択の数
         self._flat: dict[tuple[Any, ...], Tensor] = {}  # 直前の forward の選択の flat な位置（行の束ごと）
         self.stats: dict[str, int] = {"grow": 0, "adopt": 0, "release": 0}
+        # E-H22: 区間の graph（`region_plan`）が読む、forward ごとの値の置き場（行数 → static な buffer）と、位相ごとの定数
+        self._rctx: dict[int, dict[str, Tensor]] = {}
+        self._rctx_key: tuple[int, ...] | None = None
+        self._rconst: dict[tuple[int, int, int], tuple[Tensor, Tensor, tuple[int, ...]]] = {}
+        self._rorder: dict[int, Tensor] = {}  # 行数 → 選んだ group の番号の常駐 buffer（後半の graph の入力）
+        self._rwork: dict[int, tuple[Tensor, Tensor]] = {}  # 行数 → 選択した行の K・V の FP32 の作業領域（区間の graph が共有）
+        self.fused_kv_decode = True  # CUDA の行ごとの attention で、KV の gather と復元を 1 つの kernel にする（値は同じ。False は従来の約 11 個）
 
     # --- 前計算 -----------------------------------------------------------------------------------------
 
@@ -491,26 +515,231 @@ class ResidentQSA:
         if start + n > c.max_tokens:
             raise ValueError("exceeds the maximum KV length")
         bufs = self._ensure(layer, c, start + n, view)
-        scaled = kt.float() / k_scale
-        k_code = e4m3_encode(scaled)
-        vf = vt.float()
-        amax = vf.abs().amax(dim=-1, keepdim=True)
-        global_ = torch.where(amax > 0, amax / NVFP4_GLOBAL_DIVISOR, torch.ones_like(amax))
-        v_data, v_block = nvfp4_encode_trusted(vf, global_)
+        k_code, v_data, v_block, v_global = self._kv_codes(kt, vt, k_scale)
         if self.kv_host and self.device.type == "cuda":
             # E-H21: device → pinned の host への非同期の書出し（同じ stream。後の UVA の gather はこの書出しの後に走る。host の CPU が
             # KV を読むのは forward の後の境界だけで、その前に同期がある）。従来の代入は同期の copy で、層ごとに GPU の完了を待った
             bufs.k[start:start + n].copy_(k_code, non_blocking=True)
             bufs.v[start:start + n].copy_(v_data, non_blocking=True)
             bufs.vs[start:start + n].copy_(v_block, non_blocking=True)
-            bufs.vg[start:start + n].copy_(global_.float(), non_blocking=True)
+            bufs.vg[start:start + n].copy_(v_global, non_blocking=True)
         else:
             bufs.k[start:start + n] = k_code
             bufs.v[start:start + n] = v_data
             bufs.vs[start:start + n] = v_block
-            bufs.vg[start:start + n] = global_.float()
+            bufs.vg[start:start + n] = v_global
         bufs.record("kv", start, start + n)
         st.data[f"qsa.{layer}"] = QSAView(bufs, view.epoch, start + n, view.idx_len, k_scale, True, view.has_idx)
+
+    @staticmethod
+    def _kv_codes(kt: Tensor, vt: Tensor, k_scale: float) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """追記する行の code（K の E4M3、V の NVFP4 の data・block scale・global の FP32）。参照の `kv_append` と同じ式。"""
+        scaled = kt.float() / k_scale
+        k_code = e4m3_encode(scaled)
+        vf = vt.float()
+        amax = vf.abs().amax(dim=-1, keepdim=True)
+        global_ = torch.where(amax > 0, amax / NVFP4_GLOBAL_DIVISOR, torch.ones_like(amax))
+        v_data, v_block = nvfp4_encode_trusted(vf, global_)
+        return k_code, v_data, v_block, global_.float()
+
+    # --- E-H22: 区間の graph（位置で形が変わらない形に組んだ QSA の attention 側） -------------------------------
+
+    def _region_ctx(self, positions: tuple[int, ...], budget: int) -> dict[str, Tensor]:
+        """forward ごとの値（位置・group 数・書き先・選択の数）を、行数ごとの static な buffer へ 1 回で送る（12 層で使い回す）。
+
+        buffer の address は変わらない（graph が焼き込む）。中身だけを forward ごとに書き換える。
+        """
+        n = len(positions)
+        got = self._rctx.get(n)
+        if got is None:
+            ints = torch.zeros(8 * n + 4, dtype=torch.int64, device=self.device)
+            got = {"ints": ints, "pos_long": ints[0:n], "g_row": ints[n:2 * n], "kv_idx": ints[2 * n:3 * n], "gidx": ints[3 * n:4 * n],
+                   "meta": ints[4 * n:7 * n].view(3, n), "kv_max": ints[7 * n:7 * n + 1],
+                   "ring_rd": ints[7 * n + 1:7 * n + 4], "ring_wr": ints[7 * n + 4:8 * n + 4],
+                   "pos": torch.zeros(n, dtype=F32, device=self.device)}
+            self._rctx[n] = got
+            self._rctx_key = None
+        start = positions[0]
+        g_row = [(ps + 1) // 4 for ps in positions]
+        m4 = [4 * min(g, budget) for g in g_row]
+        base = [4 * g for g in g_row]
+        cnt = [m + (ps + 1 - b) for m, ps, b in zip(m4, positions, base, strict=True)]
+        if self._rctx_key != positions:
+            done = [ps // 4 for ps in positions if ps % 4 == 3]  # この forward で完成する group の番号（start の位相で数が決まる）
+            # ring の読み先（位置 start−3..start−1 の slot）と書き先（この forward の行の slot）。位置 mod 12 を device の値で渡す
+            ring_rd = [(start - 3 + j) % RING for j in range(3)]
+            ring_wr = [(start + row) % RING for row in range(n)]
+            values = (list(positions) + g_row + list(positions) + done + [0] * (n - len(done)) + m4 + base + cnt + [start + n - 1]
+                      + ring_rd + ring_wr)
+            got["ints"].copy_(self._host_to_device(values, torch.int64))
+            got["pos"].copy_(got["pos_long"])  # 整数 → FP32（2^24 未満は厳密。host で作る FP32 と同じ値）
+            self._rctx_key = positions
+        # 既存の関数（qsa_project の RoPE・選択 ID の組立て）が読む控えを、毎回 static な buffer に向ける（capture が一時の tensor を
+        # 焼き込まないように。間に別の位置の呼出しが控えを替えていても戻す）
+        self._pos = (positions, got["pos"])
+        self._meta = ((positions, budget), got["meta"], tuple(cnt))
+        self._flat.clear()
+        return got
+
+    def _region_const(self, n: int, phase: int, width: int, budget: int) -> tuple[Tensor, Tensor, tuple[int, ...]]:
+        """位相ごとの定数: 選択の flat な位置（row·width + j、j < count）・その行の番号（int64 [T]）・行ごとの選択の数。
+
+        group 数が budget 以上の位置では、選択の数は 4·budget + (位置 + 1) mod 4 で、start の位相だけで決まる。
+        """
+        key = (n, phase % 4, width)
+        got = self._rconst.get(key)
+        if got is None:
+            counts = tuple(4 * budget + (phase + row + 1) % 4 for row in range(n))
+            flat: list[int] = []
+            rows: list[int] = []
+            for row, c in enumerate(counts):
+                flat.extend(range(row * width, row * width + c))
+                rows.extend([row] * c)
+            got = (self._host_to_device(flat, torch.int64), self._host_to_device(rows, torch.int64), counts)
+            self._rconst[key] = got
+        return got
+
+    def region_plan(self, state: StateHandle, layer: int, positions: tuple[int, ...], cfg: Geometry, *,
+                    k_scale: float) -> QSARegion | None:
+        """E-H22: QSA の層の attention 側（射影・KV の追記・indexer・attention）を区間の graph に入れるための部品（`QSARegion`）。
+
+        式・演算の形は今の経路（`qsa_project`・`kv_append`・`qsa_index`・`qsa_attention`）と同じで、値は同じ。違いは、位置で変わる
+        値（書き先の行・位置・選択の数の表）を device の値で受けることだけ:
+        - 前半（graph）: 射影、KV の追記（同じ code を device の番号の行へ書く）、indexer の射影・norm、完成した group と ring の書込み。
+        - score と並べ替え（graph の外、行ごと）: 圧縮 key の先頭 G 行との行列の積は、G が位置で変わる。行数を変えると cuBLAS の
+          加算の順が変わり値が変わる（3060 の検査: 全行で計算して先頭 G 行を取る形は 1,424 例中 630 例で不一致）ので、今と同じ形で残す。
+        - 後半（graph）: 選択 ID の組立て、KV の gather・復元、行ごとの attention。選択の数は start の位相（mod 4）で決まる。
+        使えるのは、KV が host（UVA）・CUDA・8 行以下・位置が連続で、最初の行の group 数が budget 以上の時だけ（それ以外は None。文脈が
+        短く選択の数が位置ごとに変わる間は今の経路）。
+        """
+        import math
+
+        import numpy as np
+
+        n = len(positions)
+        budget = cfg.block_budget
+        if (not self.kv_host or self.device.type != "cuda" or self.batched_decode or not 1 <= n <= ATTN_ROWS
+                or (positions[0] + 1) // 4 < budget or 4 * budget + 3 > UVA_MAX_IDS):
+            return None
+        st = check_state(state)
+        c = st.cfg
+        view = self.view(st, layer, c)
+        start = positions[0]
+        if positions != tuple(range(start, start + n)) or view.kv_len != start or view.idx_len != start or view.scale != k_scale:
+            return None
+        if not math.isfinite(k_scale) or k_scale <= 0 or float(np.float32(k_scale)) != k_scale:
+            raise ValueError("K scale must be a positive finite FP32 value")
+        if start + n > c.max_tokens:
+            raise ValueError("exceeds the maximum KV length")
+        bufs = self._ensure(layer, c, start + n, view)
+        ctx = self._region_ctx(positions, budget)
+        phase = start % 4  # 完成する group の行・選択の数は start mod 4 で決まる（ring の slot は device の値で受ける）
+        width = budget * 4 + 4
+        flat, flat_row, counts = self._region_const(n, phase, width, budget)
+        order = self._rorder.get(n)
+        if order is None:
+            order = torch.zeros(n, budget, dtype=torch.int64, device=self.device)
+            self._rorder[n] = order
+        work = self._rwork.get(n)
+        if work is None:
+            # 選択した行の K・V の FP32 の作業領域（全層・全位相の graph が使い回す。graph ごとの private pool に置かない）
+            # 大きさは n·(4·budget+3)·kvh·d·4 byte × 2（実寸法の n=4 で 33.6MB、n=8 で 67.2MB）
+            shape = (n * (4 * budget + 3), cfg.kv_heads, cfg.head_dim)
+            work = (torch.zeros(shape, dtype=F32, device=self.device), torch.zeros(shape, dtype=F32, device=self.device))
+            self._rwork[n] = work
+        ih, idim = cfg.index_heads, cfg.index_dim
+        qh, kvh, d = cfg.query_heads, cfg.kv_heads, cfg.head_dim
+        group = qh // kvh
+        b = self.b
+        p = f"layers.{layer}.self_attn."
+        r0 = (3 - start) % 4
+        done_rows = tuple(range(r0, n, 4))
+        ng = len(done_rows)
+        # 完成する group の 4 行の出どころ: この forward の行（row）か、前の forward までの行（ring の読み先の 0〜2 番目）
+        sources = tuple(tuple(("row", r - 3 + j) if r - 3 + j >= 0 else ("ring", r + j) for j in range(4)) for r in done_rows)
+        g_end = (start + n) // 4
+        view_now = QSAView(bufs, view.epoch, start + n, start + n, k_scale, True, True)
+
+        def pre(a_in: Tensor, weights: Mapping[str, TensorHandle]) -> tuple[Tensor, Tensor, Tensor]:
+            q, k, v, gate = self.qsa_project(a_in, weights, layer, positions, cfg)
+            # --- KV の追記（同じ code、書き先は device の番号）
+            kt, vt = b._finite(k, "K"), b._finite(v, "V")
+            bad = torch.zeros(1, dtype=torch.int32, device=self.device)
+            for dst, rows in zip((bufs.k, bufs.v, bufs.vs, bufs.vg), self._kv_codes(kt, vt, k_scale), strict=True):
+                scatter_rows_uva(dst, ctx["kv_idx"], rows, bad)
+            self._selection_flags([bad[0] != 0], layer)
+            # --- indexer の射影・norm・完成した group・ring（`qsa_index` の 1〜4 と同じ順）
+            a = b._finite(a_in, "indexer input")
+            proj_w = self.matrix(weights, p + "indexer.index_qk_proj.weight")
+            q_w1 = self.norm_weight(weights, p + "indexer.q_layernorm.weight", "index q norm")
+            k_w1 = self.norm_weight(weights, p + "indexer.k_layernorm.weight", "index k norm")
+            pos = ctx["pos"]
+            a32 = a.float()
+            proj32 = torch.empty(n, proj_w.shape[0], dtype=F32, device=self.device)
+            for row in range(n):
+                torch.mv(proj_w, a32[row], out=proj32[row])
+            proj = bf(proj32)
+            qn = torch.cat([_norm_w1(proj[row, : ih * idim].reshape(1, ih, idim), q_w1, cfg.eps) for row in range(n)])
+            q32 = rope_at(qn, pos, cfg.rotary_dim, cfg.theta).float()
+            if ng:
+                lead = bufs.ring.index_select(0, ctx["ring_rd"])  # 位置 start−3..start−1 の行（書込みの前に読む）
+                normed: list[Tensor] = []
+                for src in sources:
+                    parts = [proj[i, -idim:] if kind == "row" else lead[i] for kind, i in src]
+                    pooled = bf(torch.stack(parts).float().mean(dim=0))
+                    normed.append(_norm_w1(pooled[None, None, :], k_w1, cfg.eps))
+                new_keys = rope_at(torch.cat(normed), pos[r0::4] - 3.0, cfg.rotary_dim, cfg.theta)[:, 0]
+                bufs.groups.index_copy_(0, ctx["gidx"][:ng], new_keys)
+            bufs.ring.index_copy_(0, ctx["ring_wr"], proj[:, -idim:])  # n ≤ 8 < 12 なので slot は重ならない
+            return q, bf(gate), q32
+
+        def score(q32: Tensor) -> Tensor:
+            # `qsa_index` の 5 と同じ形（先頭 G 行との積、行ごと）。graph の外（G が位置で変わる）
+            keys32 = bufs.groups[:g_end].float()
+            for row, ps in enumerate(positions):
+                g = (ps + 1) // 4
+                sc = torch.relu(keys32[:g] @ q32[row].T).sum(dim=1)
+                order[row].copy_(torch.argsort(-sc, stable=True)[:budget])
+            return order
+
+        def post(q: Tensor, gate: Tensor, order_in: Tensor) -> Tensor:
+            # --- 選択 ID の組立て（`qsa_index` の 6）
+            meta = ctx["meta"]
+            m4, base, cnt = meta[0][:, None], meta[1][:, None], meta[2][:, None]
+            col = self.columns(width - 1)
+            grp = torch.nn.functional.pad((4 * order_in[:, :, None] + self.columns(4)[None, None, :]).reshape(n, 4 * budget), (0, 3),
+                                          value=-1)
+            packed = torch.full((n, width), -1, dtype=torch.int32, device=self.device)
+            packed[:, :-1].copy_(torch.where(col < m4, grp, torch.where(col < cnt, base + col - m4, torch.full_like(grp, -1))))
+            packed[:, -1].copy_(meta[2])
+            # --- attention（`qsa_attention` の CUDA の経路と同じ順。選択の数は位相の定数）
+            qt, gt, sel = b._finite(q, "q"), b._finite(gate, "gate"), b._finite(packed, "selection")
+            raw = sel.view(-1)[flat].long()
+            flags = [(sel[:, -1].long() != meta[2]).any(), ((raw < 0) | (raw > ctx["pos_long"][flat_row])).any()]
+            kf, vf = self.gather_fp32(view_now, torch.minimum(raw.clamp(min=0), ctx["kv_max"]), out=work)
+            qf = qt.float()
+            outs: list[Tensor] = []
+            o = 0
+            for row in range(n):
+                cr = counts[row]
+                kq = kf[o:o + cr].permute(1, 0, 2)
+                vv = vf[o:o + cr].permute(1, 0, 2)
+                qq = qf[row].reshape(kvh, group, d)
+                logits = torch.bmm(qq, kq.transpose(1, 2)) * d ** -0.5
+                prob = bf(torch.softmax(logits, dim=-1))
+                outs.append(bf(torch.bmm(prob.float(), vv)))
+                o += cr
+            self._selection_flags(flags, layer)
+            full = torch.stack(outs).float().reshape(n, qh, d)
+            return bf(full * torch.sigmoid(gt.float())).reshape(n, qh * d)
+
+        def done() -> None:
+            bufs.record("kv", start, start + n)
+            bufs.record("idx", start, start + n)
+            st.data[f"qsa.{layer}"] = view_now
+
+        return QSARegion(pre=pre, score=score, post=post, done=done, key_pre=(n, phase, bufs.storage),
+                         key_post=(n, phase % 4, bufs.storage), storage=bufs.storage)
 
     def qsa_index(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
                   positions: tuple[int, ...], cfg: Geometry) -> Tensor:
@@ -742,6 +971,27 @@ class ResidentQSA:
             v = nvfp4_decode_trusted(v_raw, vs_raw, vg_raw)
         return k, v
 
+    def gather_fp32(self, view: QSAView, ids: Tensor, *, out: tuple[Tensor, Tensor] | None = None) -> tuple[Tensor, Tensor]:
+        """ID（device の int64 [T]）の K・V を FP32 [T, kvh, d] で返す。値は `gather(view, ids)` の 2 つを `.float()` したものと同じ。
+
+        CUDA は gather と復元を 1 つの kernel で行う（E-H22。`kv_rows_fp32_uva`。KV が host なら UVA で読む）。それ以外は `gather` を通す。
+        """
+        b = view.bufs
+        if view.scale is None:
+            raise ValueError("KV gather ID out of range")
+        if (self.fused_kv_decode and self.device.type == "cuda" and ids.dim() == 1
+                and (not self.kv_host or int(ids.numel()) <= UVA_MAX_IDS)):
+            bad = torch.zeros(1, dtype=torch.int32, device=self.device)
+            kf, vf = kv_rows_fp32_uva(b.k, b.v, b.vs, b.vg, ids.to(torch.int64), view.scale, bad, out=out)
+            guard = getattr(self.b, "_guard", None)
+            if guard is not None:
+                guard.check_flags(bad, "qsa kv gather ids")
+            elif int(bad.item()):
+                raise ValueError("KV gather ID out of range")
+            return kf, vf
+        keys, values = self.gather(view, ids)
+        return keys.float(), values.float()
+
     def kv_gather(self, state: StateHandle, layer: int, ids: tuple[int, ...]) -> tuple[Tensor, Tensor]:
         """protocol の `kv_gather`（host の ID）。範囲の検査は host の長さで行う。"""
         st = check_state(state)
@@ -784,7 +1034,12 @@ class ResidentQSA:
             fb = self.flat_index(positions, info.counts, width, r0, r1)
             raw = flat_sel[fb[0]].long()
             flags.append(((raw < 0) | (raw > fb[1])).any())
-            keys, values = self.gather(view, raw.clamp(0, max(view.kv_len - 1, 0)))
+            if heads and not batched:
+                # CUDA の行ごとの経路は FP32 の K・V だけを使う（KV が host なら gather と復元を 1 つの kernel で。値は同じ）
+                kf, vf = self.gather_fp32(view, raw.clamp(0, max(view.kv_len - 1, 0)))
+                keys = values = kf  # 下の分岐は kf・vf だけを読む
+            else:
+                keys, values = self.gather(view, raw.clamp(0, max(view.kv_len - 1, 0)))
             if batched:
                 # E-H17（実験）: 行の束を、最大の選択数に詰めた 1 回の einsum・mask つき softmax で計算する（bit 一致しない）
                 block = self._attention_batched(qt[r0:r1], keys, values, info.counts[r0:r1], cfg)
@@ -794,7 +1049,8 @@ class ResidentQSA:
                     assert out is not None
                     out[r0:r1] = block.reshape(r1 - r0, cfg.query_heads, d).float()
                 continue
-            kf, vf = (keys.float(), values.float()) if heads else (keys, values)
+            if not heads:
+                kf, vf = keys, values
             o = 0
             for row in range(r0, r1):
                 c = info.counts[row]

@@ -22,7 +22,7 @@ import numpy as np
 
 from vtrino_engine.errors import BlockError
 
-ABI_VERSION = 7  # 4: vt_moe_raw_pairs（E-H10）、5: handshake の worker（E-H21）、6: worker の SSD 読込み（段 2）、7: 先読み（段 3）
+ABI_VERSION = 8  # 4: vt_moe_raw_pairs（E-H10）、5: handshake の worker（E-H21）、6: worker の SSD 読込み（段 2）、7: 先読み（段 3）、8: 読込みの thread と統計 12 個（E-H22）
 PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2, "avx512": 3}
 CSRC = Path(__file__).with_name("csrc") / "vt_nvfp4_moe.c"
 # Linux の名前を `_vt_nvfp4_moe.so` にすると、pkgutil・import 系が Python の拡張 module と見なして import しようとし
@@ -108,7 +108,7 @@ class HandshakeConfig(ctypes.Structure):
                 ("layers", ctypes.c_int32), ("H", ctypes.c_int32), ("I", ctypes.c_int32), ("maxr", ctypes.c_int32),
                 ("gpu_of", ctypes.c_void_p), ("fd_of", ctypes.c_void_p), ("foff", ctypes.c_void_p), ("pool", ctypes.c_void_p),
                 ("loaded", ctypes.c_void_p), ("loaded_n", ctypes.c_void_p), ("expert_bytes", ctypes.c_int64),
-                ("npool", ctypes.c_int32), ("pad", ctypes.c_int32), ("hint", ctypes.c_void_p)]
+                ("npool", ctypes.c_int32), ("flags", ctypes.c_int32), ("hint", ctypes.c_void_p), ("map_of", ctypes.c_void_p)]
 
 
 def build(out: Path | None = None, *, cc: str | None = None, arch: str | None = None) -> Path:

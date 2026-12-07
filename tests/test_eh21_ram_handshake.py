@@ -153,9 +153,10 @@ class _FileSource:
         self._fh = os.open(path, os.O_RDONLY)
         self._ns = SimpleNamespace
         self.layers = layers
+        self._root, self._name = path.parent, path.name  # mmap の版（E-H22b）は root と file 名から開く
 
     def record(self, layer: int, expert: int) -> object:
-        return self._ns(file="f", offset=(layer * 512 + expert) * self.size, size=self.size)
+        return self._ns(file=self._name, offset=(layer * 512 + expert) * self.size, size=self.size)
 
     def _fd(self, name: str) -> int:
         return self._fh
@@ -254,5 +255,169 @@ def test_prefetch_hint_reads_ahead_and_only_used_loads_are_returned(moe: native.
         used = {int(e) for e in ids.reshape(-1)}
         assert keys == {(0, e) for e in used} | {(1, e) for e in used}
         assert (1, 15) not in keys or 15 in used  # 使わなかった先読みは返さない
+    finally:
+        hs.close()
+
+
+def test_async_reads_overlap_compute_across_many_blocks(moe: native.NativeMoE, tmp_path: Path) -> None:
+    """E-H22: 読込みは別の thread が行い、worker は常駐の expert を先に計算する。先読みの完了を待たずに次の要求・次の block へ
+    進んでも、pair の値は今の経路と bit 一致し、返る読込みは計算に使ったものだけで、bytes は file と同じ。"""
+    hidden, inter, experts, n = 64, 32, 16, 4
+    _, _, bank = _case(5, n, hidden, inter, experts)
+    buf, offsets, _ = _pack(bank)
+    layout = native.ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
+    bufs = [np.ascontiguousarray(buf[e]) for e in range(experts)]
+    src = _FileSource(tmp_path / "experts.bin", bufs, LAYERS)
+    hs = RamHandshake(torch.device("cpu"), layers=LAYERS, layout=layout, max_rows=8, moe=moe, source=src, pool_size=160,
+                      expert_bytes=src.size)
+    rng = np.random.default_rng(11)
+    try:
+        for block in range(40):
+            resident = {int(e) for e in rng.choice(experts, size=int(rng.integers(0, 6)), replace=False)}
+            gpu = {int(e) for e in rng.choice(experts, size=int(rng.integers(0, 4)), replace=False)} - resident
+            bases = {}
+            for layer in range(LAYERS):
+                file_bases = np.array([bufs[(layer * 7 + e) % experts].ctypes.data for e in range(experts)], np.uint64)
+                bases[layer] = file_bases
+                addr = np.zeros(512, np.uint64)
+                gmask = np.zeros(512, np.uint8)
+                for e in resident:
+                    addr[e] = file_bases[e]
+                for e in gpu:
+                    gmask[e] = 1
+                hs.set_layer_addresses(layer, addr)
+                hs.set_layer_gpu(layer, gmask)
+            hs.begin_block()
+            want_keys: set[tuple[int, int]] = set()
+            for layer in range(LAYERS):
+                x, route, _ = _case(1000 + block * 10 + layer, n, hidden, inter, experts)
+                ids = route.ids.numpy().copy()
+                want, mask = _expected(moe, x, ids, bases[layer], set(range(experts)) - gpu, layout)
+                pairs = torch.full((n * 10, hidden), 7.0, dtype=torch.bfloat16)
+                hs.publish(layer, torch.from_numpy(ids).to(torch.int64), x)
+                hs.collect(pairs)
+                got = pairs.float().numpy()
+                assert np.array_equal(got[mask], want[mask]), (block, layer)
+                assert np.all(got[~mask] == 7.0)
+                want_keys |= {(layer, int(e)) for e in ids.reshape(-1)} - {(layer, e) for e in resident | gpu}
+                if layer + 1 < LAYERS:
+                    logits = torch.from_numpy(rng.standard_normal((n, 512)).astype(np.float32))
+                    logits[:, experts:] = -1e9
+                    hs.hint_next(layer + 1, logits, per_row=4)  # 当たり外れの混ざった予測。完了を待たずに次の層へ
+            loaded = hs.take_loaded()
+            assert {k for k, _ in loaded} == want_keys, block
+            for (lay, e), data in loaded:
+                assert data.tobytes() == bufs[(lay * 7 + e) % experts].tobytes()
+    finally:
+        hs.close()
+
+
+def test_mmap_mode_computes_from_the_file_mapping_without_copies(moe: native.NativeMoE, tmp_path: Path) -> None:
+    """E-H22b: `expert_mmap` は非常駐の expert を pool へ読まず、file の mmap から直接計算する。pair の値は今の経路と bit 一致、
+    返るのは使った expert の mmap の view（file と同じ bytes・書込み不可・写しなし）。先読みして使わなかった分は返らない。"""
+    hidden, inter, experts, n = 64, 32, 16, 4
+    _, _, bank = _case(6, n, hidden, inter, experts)
+    buf, offsets, _ = _pack(bank)
+    layout = native.ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
+    bufs = [np.ascontiguousarray(buf[e]) for e in range(experts)]
+    src = _FileSource(tmp_path / "experts.bin", bufs, LAYERS)
+    hs = RamHandshake(torch.device("cpu"), layers=LAYERS, layout=layout, max_rows=8, moe=moe, source=src, pool_size=160,
+                      expert_bytes=src.size, expert_mmap=True)
+    assert hs.expert_mmap and hs.pool == [] and len(hs._maps) == 1
+    rng = np.random.default_rng(13)
+    try:
+        for block in range(30):
+            resident = {int(e) for e in rng.choice(experts, size=int(rng.integers(0, 6)), replace=False)}
+            gpu = {int(e) for e in rng.choice(experts, size=int(rng.integers(0, 4)), replace=False)} - resident
+            bases = {}
+            for layer in range(LAYERS):
+                file_bases = np.array([bufs[(layer * 7 + e) % experts].ctypes.data for e in range(experts)], np.uint64)
+                bases[layer] = file_bases
+                addr = np.zeros(512, np.uint64)
+                gmask = np.zeros(512, np.uint8)
+                for e in resident:
+                    addr[e] = file_bases[e]
+                for e in gpu:
+                    gmask[e] = 1
+                hs.set_layer_addresses(layer, addr)
+                hs.set_layer_gpu(layer, gmask)
+            hs.begin_block()
+            want_keys: set[tuple[int, int]] = set()
+            for layer in range(LAYERS):
+                x, route, _ = _case(2000 + block * 10 + layer, n, hidden, inter, experts)
+                ids = route.ids.numpy().copy()
+                want, mask = _expected(moe, x, ids, bases[layer], set(range(experts)) - gpu, layout)
+                pairs = torch.full((n * 10, hidden), 7.0, dtype=torch.bfloat16)
+                hs.publish(layer, torch.from_numpy(ids).to(torch.int64), x)
+                hs.collect(pairs)
+                got = pairs.float().numpy()
+                assert np.array_equal(got[mask], want[mask]), (block, layer)
+                assert np.all(got[~mask] == 7.0)
+                want_keys |= {(layer, int(e)) for e in ids.reshape(-1)} - {(layer, e) for e in resident | gpu}
+                if layer + 1 < LAYERS:
+                    logits = torch.from_numpy(rng.standard_normal((n, 512)).astype(np.float32))
+                    logits[:, experts:] = -1e9
+                    hs.hint_next(layer + 1, logits, per_row=4)
+            spare: list[np.ndarray] = [np.empty(src.size, np.uint8)]
+            loaded = hs.take_loaded(spare=spare)
+            assert len(spare) == 1  # mmap の版は使い回しの buffer を取らない
+            assert {k for k, _ in loaded} == want_keys, block
+            mapped = next(iter(hs._maps.values()))
+            lo, hi = mapped.ctypes.data, mapped.ctypes.data + mapped.shape[0]
+            for (lay, e), data in loaded:
+                assert data.dtype == np.uint8 and data.shape == (src.size,) and not data.flags.writeable and data.base is not None
+                assert lo <= data.ctypes.data and data.ctypes.data + src.size <= hi  # file の mapping を指す（写しではない）
+                assert data.tobytes() == bufs[(lay * 7 + e) % experts].tobytes()
+    finally:
+        hs.close()
+
+
+def test_mmap_mode_needs_worker_loads(moe: native.NativeMoE) -> None:
+    hidden, inter, experts = 64, 32, 16
+    _, _, bank = _case(7, 2, hidden, inter, experts)
+    _, offsets, _ = _pack(bank)
+    layout = native.ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
+    with pytest.raises(BlockError, match="expert_mmap needs worker loads"):
+        RamHandshake(torch.device("cpu"), layers=LAYERS, layout=layout, max_rows=8, moe=moe, expert_mmap=True)
+
+
+def test_prefetch_rule_reads_only_what_the_load_rule_could_read(moe: native.NativeMoE, tmp_path: Path) -> None:
+    """E-H22: `prefetch_rule` は、予測の上位 10 のうち常駐でなく・確率が閾値以上のものを、行ごとに cap 個までだけ先に読む。"""
+    import time
+
+    hidden, inter, experts, n = 64, 32, 16, 2
+    x, route, bank = _case(81, n, hidden, inter, experts)
+    buf, offsets, _ = _pack(bank)
+    layout = native.ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
+    bufs = [np.ascontiguousarray(buf[e]) for e in range(experts)]
+    src = _FileSource(tmp_path / "experts.bin", bufs, LAYERS)
+    ids = route.ids.numpy().copy()
+    hs = RamHandshake(torch.device("cpu"), layers=LAYERS, layout=layout, max_rows=8, moe=moe, source=src, pool_size=128,
+                      expert_bytes=src.size)
+    hs.prefetch_rule = True
+    try:
+        zero, nogpu = np.zeros(512, np.uint64), np.zeros(512, np.uint8)
+        for layer in range(LAYERS):
+            hs.set_layer_addresses(layer, zero)
+            hs.set_layer_gpu(layer, nogpu)
+        hs.begin_block()
+        pairs = torch.zeros((n * 10, hidden), dtype=torch.bfloat16)
+        hs.publish(0, torch.from_numpy(ids).to(torch.int64), x)
+        hs.collect(pairs)
+        base = int(hs.loaded_n[0])
+        # 行 0: 確率の高い順に 3（常駐）, 5, 9, 11（閾値未満）。行 1: 5（行 0 と重なる）, 2, 7
+        logits = torch.full((n, 512), -30.0)
+        logits[0, [3, 5, 9, 11]] = torch.tensor([6.0, 5.0, 4.0, -3.0])
+        logits[1, [5, 2, 7]] = torch.tensor([6.0, 5.5, 5.0])
+        resident = torch.zeros(512, dtype=torch.bool)
+        resident[3] = True
+        hs.hint_next(1, logits, resident=resident, threshold=0.01, cap=2)
+        for _ in range(300):
+            if int(hs.loaded_n[0]) >= base + 3:
+                break
+            time.sleep(0.01)
+        time.sleep(0.05)
+        got = {(int(hs.loaded[3 * i]), int(hs.loaded[3 * i + 1])) for i in range(base, int(hs.loaded_n[0]))}
+        assert got == {(1, 5), (1, 9), (1, 2)}  # 行 0 は 5・9（3 は常駐、11 は閾値未満）、行 1 は 5・2（cap 2。7 は入らない）
     finally:
         hs.close()

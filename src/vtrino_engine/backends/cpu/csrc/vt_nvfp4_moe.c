@@ -26,6 +26,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -42,7 +43,7 @@
 #endif
 
 #define VT_API __attribute__((visibility("default")))
-#define VT_ABI_VERSION 7 /* 4: vt_moe_raw_pairs（E-H10）、5: handshake の worker（E-H21）、6: worker の SSD 読込み（段 2）、7: 先読み（段 3） */
+#define VT_ABI_VERSION 8 /* 4: vt_moe_raw_pairs（E-H10）、5: handshake の worker（E-H21）、6: worker の SSD 読込み（段 2）、7: 先読み（段 3）、8: 読込みの thread と統計 12 個（E-H22） */
 #define MAXG 512 /* 1 行の group 数の上限（K ≤ 8192） */
 #define TAB_BYTES 64 /* E-H19: AVX-512 の符号付き 16 通り（FP32）。AVX2・scalar は先頭 8 個、NEON は先頭 32 byte を使う */
 #define MAT_TAB (256 * TAB_BYTES)
@@ -664,11 +665,13 @@ typedef struct {
     int32_t *loaded;         /* [npool*3]: 読んだ (layer, expert, used)。loaded_n[0] 件。used は計算に使った印（先読みは 0 で始まる） */
     int32_t *loaded_n;       /* [1]: block の始まりに呼出し側が 0 にする */
     int64_t expert_bytes;
-    int32_t npool, pad;
+    int32_t npool, flags;    /* flags の bit 0（E-H22b）: 非常駐の expert を pool へ読まず、file の mmap（map_of）から直接計算する */
     /* E-H21 段 3（任意、NULL なら使わない）: 次の層の予測（GPU が書く）。[seq, layer, n, ids[n]]。worker は層 L に答えた後、
      * layer が L+1 の予測の expert（非常駐・GPU 段でない）を pool へ先に読む。値は変えない（読む bytes は同じ） */
     volatile int32_t *hint;
+    const uint64_t *map_of;  /* [layers*512]（flags の bit 0 の時だけ）: expert の bytes の mmap の先頭（0 は使えない） */
 } vt_hs_cfg;
+#define HS_FLAG_MAP 1
 
 #define HS_TOPK 10
 #define HS_EXPERTS 512
@@ -681,6 +684,7 @@ static float *HS_PAIRS;
 static uint8_t *HS_SCRATCH;
 static long HS_SERVED;
 static int64_t HS_NS_READ, HS_NS_COMPUTE, HS_NS_TOTAL, HS_N_READ;  /* E-H21: worker の時間の内訳（観測だけ） */
+static int64_t HS_N_PAIRS_CPU, HS_N_PAIRS_GPU, HS_N_EXPERTS_CPU, HS_N_PREFETCH_USED, HS_N_LATE;  /* E-H22: 段ごとの pair の数（観測だけ） */
 
 static int64_t hs_now_ns(void) {
     struct timespec t;
@@ -690,9 +694,104 @@ static int64_t hs_now_ns(void) {
 
 /* 非常駐の (layer, e) に pool の番号を割り当てる（同じ block で割当て済みならそれ）。読むのは hs_read_new（並列）。
  * 戻り値は pool の番号（失敗は負）。 */
-static int HS_NEW_FROM;  /* この要求（か先読み）で新しく割り当てた番号の先頭（hs_read_one が読む範囲） */
-static atomic_int HS_READ_ERR;
+static int HS_NEW_FROM;  /* この要求（か先読み）で新しく割り当てた番号の先頭 */
 #define HS_PREFETCH_MARGIN 64  /* 先読みは pool の残りがこれ以下なら行わない（本番の読込みの分を残す） */
+
+/* ---- E-H22: 読込みの thread（計算の pool とは別）。読込みを CPU 段の計算と重ねる --------------------------------------------
+ *
+ * worker は非常駐の expert に pool の番号を割り当てるだけで、読むのは読込みの thread（割当ての順に 1 個ずつ取る）。worker は
+ * その間に、既に RAM にある expert の pair を計算し、読み終わった expert の pair を後から計算する（pair の値は expert と token の
+ * 組だけで決まるので、2 回に分けても同じ。読む bytes も同じ）。先読みも同じ列に積み、worker を止めない。
+ * 番号は block の中で増えるだけ。block の始まり（呼出し側が loaded_n を 0 に戻す）に、前の block の読みが全て終わるのを待って
+ * 列を空にする（先読みして使わなかった buffer への読みが、次の block の読みと重ならないように）。
+ */
+#define HS_IO_MAX 8
+static pthread_t HS_IO_TH[HS_IO_MAX];
+static int HS_IO_N;
+static atomic_int HS_IO_RUN, HS_IO_NEXT, HS_IO_AVAIL, HS_IO_BUSY;
+static atomic_int *HS_IO_STATE; /* [npool]: 0 は未読、1 は読み終わり、-1 は失敗 */
+static pthread_mutex_t HS_IO_MU = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t HS_IO_CV = PTHREAD_COND_INITIALIZER;
+
+/* mmap の範囲 [addr, addr+len) の page を載せる（写さない）。cache に無い page は SSD から読まれる。 */
+static int hs_populate(uint64_t addr, int64_t len) {
+    long page = sysconf(_SC_PAGESIZE);
+    uintptr_t a = (uintptr_t)addr & ~((uintptr_t)page - 1);
+    size_t n = (size_t)(((uintptr_t)addr + (uintptr_t)len) - a);
+    (void)madvise((void *)a, n, MADV_WILLNEED);  /* 範囲全体の読みを先に頼む（失敗しても下で読む） */
+#ifdef __linux__
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+    if (madvise((void *)a, n, MADV_POPULATE_READ) == 0) return 0;  /* 5.14 以降。古い kernel は下の読みへ */
+#endif
+    volatile uint8_t sink = 0;
+    for (uintptr_t q = a; q < a + n; q += (uintptr_t)page) sink ^= *(const volatile uint8_t *)q;
+    (void)sink;
+    return 0;
+}
+
+static int hs_read_slot(int idx) {
+    long key = (long)HS.loaded[3 * idx] * HS_EXPERTS + HS.loaded[3 * idx + 1];
+    if (HS.flags & HS_FLAG_MAP) return HS.map_of[key] ? hs_populate(HS.map_of[key], HS.expert_bytes) : -1;
+    int fd = HS.fd_of[key];
+    uint8_t *dst = (uint8_t *)(uintptr_t)HS.pool[idx];
+    int64_t done = 0;
+    while (done < HS.expert_bytes) {
+        ssize_t got = pread(fd, dst + done, (size_t)(HS.expert_bytes - done), (off_t)(HS.foff[key] + done));
+        if (got <= 0) return -1;
+        done += got;
+    }
+    return 0;
+}
+
+static void *hs_io_loop(void *arg) {
+    (void)arg;
+    for (;;) {
+        int i = atomic_load(&HS_IO_NEXT);
+        if (i < atomic_load(&HS_IO_AVAIL)) {
+            atomic_fetch_add(&HS_IO_BUSY, 1);
+            if (atomic_compare_exchange_strong(&HS_IO_NEXT, &i, i + 1))
+                atomic_store(&HS_IO_STATE[i], hs_read_slot(i) == 0 ? 1 : -1);
+            atomic_fetch_sub(&HS_IO_BUSY, 1);
+            continue;
+        }
+        if (!atomic_load(&HS_IO_RUN)) return NULL;
+        pthread_mutex_lock(&HS_IO_MU);
+        while (atomic_load(&HS_IO_NEXT) >= atomic_load(&HS_IO_AVAIL) && atomic_load(&HS_IO_RUN))
+            pthread_cond_wait(&HS_IO_CV, &HS_IO_MU);
+        pthread_mutex_unlock(&HS_IO_MU);
+    }
+}
+
+/* 割り当てた番号（loaded_n まで）を読込みの thread へ渡す。 */
+static void hs_io_submit(void) {
+    pthread_mutex_lock(&HS_IO_MU);
+    atomic_store(&HS_IO_AVAIL, *HS.loaded_n);
+    pthread_cond_broadcast(&HS_IO_CV);
+    pthread_mutex_unlock(&HS_IO_MU);
+}
+
+/* block の始まり（loaded_n が戻った）: 前の block の読みが全て終わるのを待ち、列と印を空にする。 */
+static void hs_io_reset_if_new_block(void) {
+    if (!HS.loaded_n || !HS_IO_STATE) return;
+    int old = atomic_load(&HS_IO_AVAIL);
+    if (*HS.loaded_n >= old) return;
+    while (atomic_load(&HS_IO_NEXT) < atomic_load(&HS_IO_AVAIL) || atomic_load(&HS_IO_BUSY) > 0) { /* 数 ms 以内 */ }
+    atomic_store(&HS_IO_AVAIL, 0);
+    atomic_store(&HS_IO_NEXT, 0);
+    for (int i = 0; i < old; i++) atomic_store(&HS_IO_STATE[i], 0);
+}
+
+/* 番号 idx の読みが終わるのを待つ。失敗していたら 1 回だけその場で読み直す。戻り値 0 が成功。 */
+static int hs_io_wait(int idx) {
+    int st;
+    while ((st = atomic_load(&HS_IO_STATE[idx])) == 0) { /* 読込みの thread が進める */ }
+    if (st == 1) return 0;
+    if (hs_read_slot(idx) != 0) return -1;
+    atomic_store(&HS_IO_STATE[idx], 1);
+    return 0;
+}
 
 static int hs_find(int layer, int e) {
     int n = *HS.loaded_n;
@@ -704,7 +803,7 @@ static int hs_find(int layer, int e) {
 static int hs_assign(int layer, int e, int used) {
     int n = *HS.loaded_n;
     if (n >= HS.npool) return -1;
-    if (HS.fd_of[(long)layer * HS_EXPERTS + e] < 0) return -2;
+    if ((HS.flags & HS_FLAG_MAP) ? HS.map_of[(long)layer * HS_EXPERTS + e] == 0 : HS.fd_of[(long)layer * HS_EXPERTS + e] < 0) return -2;
     HS.loaded[3 * n] = layer;
     HS.loaded[3 * n + 1] = e;
     HS.loaded[3 * n + 2] = used;
@@ -715,32 +814,41 @@ static int hs_assign(int layer, int e, int used) {
 static int hs_load(int layer, int e) {
     int i = hs_find(layer, e);
     if (i >= 0) {
+        if (HS.loaded[3 * i + 2] == 0) HS_N_PREFETCH_USED++;
         HS.loaded[3 * i + 2] = 1;  /* 先読み済み（か同じ要求で割当て済み）を計算に使う */
         return i;
     }
     return hs_assign(layer, e, 1);
 }
 
-static void hs_read_one(void *ctx, int i) {
-    (void)ctx;
-    int idx = HS_NEW_FROM + i;
-    long key = (long)HS.loaded[3 * idx] * HS_EXPERTS + HS.loaded[3 * idx + 1];
-    int fd = HS.fd_of[key];
-    uint8_t *dst = (uint8_t *)(uintptr_t)HS.pool[idx];
-    int64_t done = 0;
-    while (done < HS.expert_bytes) {
-        ssize_t got = pread(fd, dst + done, (size_t)(HS.expert_bytes - done), (off_t)(HS.foff[key] + done));
-        if (got <= 0) { atomic_store(&HS_READ_ERR, 1); return; }
-        done += got;
+/* 整列済みの割当て [0, na) のうち、expert の印 take[a] が want のものだけを 1 回の kernel 呼出しで計算する。 */
+static int hs_compute(int rows, int na, const int *ex_of, const int *tok_of, const int *pair_of, const uint64_t *base_of,
+                      const uint8_t *take, int want) {
+    uint64_t base[HS_TOPK * 64];
+    int32_t start[HS_TOPK * 64 + 1], tok[HS_TOPK * 64], pair[HS_TOPK * 64];
+    int k = 0, n = 0;
+    for (int a = 0; a < na; a++) {
+        if (take[a] != want) continue;
+        if (n == 0 || ex_of[a] != ex_of[a - 1] || take[a - 1] != want) { base[k] = base_of[a]; start[k] = n; k++; }
+        tok[n] = tok_of[a];
+        pair[n] = pair_of[a];
+        n++;
     }
-}
-
-static uint64_t hs_addr(int layer, int e) {
-    long key = (long)layer * HS_EXPERTS + e;
-    if (HS.addr[key]) return HS.addr[key];
-    int n = *HS.loaded_n;
-    for (int i = 0; i < n; i++)
-        if (HS.loaded[3 * i] == layer && HS.loaded[3 * i + 1] == e) return HS.pool[i];
+    if (n == 0) return 0;
+    start[k] = n;
+    HS_N_PAIRS_CPU += n;
+    HS_N_EXPERTS_CPU += k;
+    if (want) HS_N_LATE += k;
+    int64_t tc = hs_now_ns();
+    int rc = vt_moe_raw_pairs(rows, HS.H, HS.I, k, base, HS.off, start, tok, NULL, pair, HS.xb, NULL, HS_PAIRS, HS_SCRATCH);
+    HS_NS_COMPUTE += hs_now_ns() - tc;
+    if (rc != 0) return rc;
+    for (int a = 0; a < n; a++) {
+        const uint32_t *src = (const uint32_t *)(const void *)(HS_PAIRS + (long)pair[a] * HS.H);
+        uint16_t *dst = HS.resp + (long)pair[a] * HS.H;
+        for (int h = 0; h < HS.H; h++) dst[h] = (uint16_t)(src[h] >> 16);  /* 値は BF16 に丸め済み（下位 16 bit は 0）なので厳密 */
+        HS.ram_mask[pair[a]] = 1;
+    }
     return 0;
 }
 
@@ -748,9 +856,10 @@ static uint64_t hs_addr(int layer, int e) {
 static int hs_process(int layer, int rows) {
     if (layer < 0 || layer >= HS.layers || rows < 1 || rows > HS.maxr) return -11;
     int npair = rows * HS_TOPK;
-    int ex_of[HS_TOPK * 64], tok_of[HS_TOPK * 64], pair_of[HS_TOPK * 64], na = 0;
-    HS_NEW_FROM = HS.loaded_n ? *HS.loaded_n : 0;
+    int ex_of[HS_TOPK * 64], tok_of[HS_TOPK * 64], pair_of[HS_TOPK * 64], slot_of[HS_TOPK * 64], na = 0;
     if (npair > HS_TOPK * 64) return -12;
+    hs_io_reset_if_new_block();
+    HS_NEW_FROM = HS.loaded_n ? *HS.loaded_n : 0;
     for (int p = 0; p < npair; p++) HS.ram_mask[p] = 0;
     for (int t = 0; t < rows; t++) {
         for (int l = 0; l < HS_TOPK; l++) {
@@ -760,60 +869,65 @@ static int hs_process(int layer, int rows) {
             for (int q = 0; q < l; q++) dup |= HS.ids[t * HS_TOPK + q] == e;  /* 畳み: 同じ token の先頭の lane だけ */
             if (dup) continue;
             long key = (long)layer * HS_EXPERTS + e;
+            int slot = -1;
             if (HS.addr[key] == 0) {
-                if (!HS.gpu_of || HS.gpu_of[key]) continue;  /* GPU 段（または読込みを使わない構成）: 計算しない */
-                if (hs_load(layer, e) < 0) return -14;
+                if (!HS.gpu_of || HS.gpu_of[key]) { HS_N_PAIRS_GPU++; continue; }  /* GPU 段（または読込みを使わない構成）: 計算しない */
+                slot = hs_load(layer, e);
+                if (slot < 0) return -14;
             }
-            ex_of[na] = e; tok_of[na] = t; pair_of[na] = t * HS_TOPK + l; na++;
+            ex_of[na] = e; tok_of[na] = t; pair_of[na] = t * HS_TOPK + l; slot_of[na] = slot; na++;
         }
     }
-    if (HS.loaded_n && *HS.loaded_n > HS_NEW_FROM) {
-        /* この要求で新しく要る expert を pool の thread で並列に読む（NVMe の並列読み。読む bytes は同じ） */
-        int64_t t0 = hs_now_ns();
-        atomic_store(&HS_READ_ERR, 0);
-        parallel_for(hs_read_one, NULL, *HS.loaded_n - HS_NEW_FROM, 1);
-        HS_NS_READ += hs_now_ns() - t0;
-        HS_N_READ += *HS.loaded_n - HS_NEW_FROM;
-        if (atomic_load(&HS_READ_ERR)) return -15;
+    int fresh = HS.loaded_n ? *HS.loaded_n - HS_NEW_FROM : 0;
+    if (fresh > 0) {
+        hs_io_submit();  /* この要求で新しく要る expert の読みを、読込みの thread へ（計算と重ねる） */
+        HS_N_READ += fresh;
     }
     if (na == 0) return 0;
     /* expert ID 昇順、同じ expert の中は pair 番号の昇順（挿入整列、na ≤ 640） */
     for (int i = 1; i < na; i++) {
-        int e = ex_of[i], t = tok_of[i], p = pair_of[i], j = i - 1;
+        int e = ex_of[i], t = tok_of[i], p = pair_of[i], sl = slot_of[i], j = i - 1;
         while (j >= 0 && (ex_of[j] > e || (ex_of[j] == e && pair_of[j] > p))) {
-            ex_of[j + 1] = ex_of[j]; tok_of[j + 1] = tok_of[j]; pair_of[j + 1] = pair_of[j]; j--;
+            ex_of[j + 1] = ex_of[j]; tok_of[j + 1] = tok_of[j]; pair_of[j + 1] = pair_of[j]; slot_of[j + 1] = slot_of[j]; j--;
         }
-        ex_of[j + 1] = e; tok_of[j + 1] = t; pair_of[j + 1] = p;
+        ex_of[j + 1] = e; tok_of[j + 1] = t; pair_of[j + 1] = p; slot_of[j + 1] = sl;
     }
-    uint64_t base[HS_TOPK * 64];
-    int32_t start[HS_TOPK * 64 + 1], tok[HS_TOPK * 64], pair[HS_TOPK * 64];
-    int k = 0;
+    /* 今すぐ計算できる expert（RAM に常駐・読み終わった pool）と、読みを待つ expert に分ける（expert ごとに同じ印） */
+    uint64_t base_of[HS_TOPK * 64];
+    uint8_t later[HS_TOPK * 64];
+    int waiting = 0;
     for (int a = 0; a < na; a++) {
-        if (a == 0 || ex_of[a] != ex_of[a - 1]) { base[k] = hs_addr(layer, ex_of[a]); start[k] = a; k++; }
-        tok[a] = tok_of[a];
-        pair[a] = pair_of[a];
+        if (a > 0 && ex_of[a] == ex_of[a - 1]) { base_of[a] = base_of[a - 1]; later[a] = later[a - 1]; continue; }
+        if (slot_of[a] < 0) {
+            base_of[a] = HS.addr[(long)layer * HS_EXPERTS + ex_of[a]];
+            later[a] = 0;
+        } else {
+            base_of[a] = (HS.flags & HS_FLAG_MAP) ? HS.map_of[(long)layer * HS_EXPERTS + ex_of[a]] : HS.pool[slot_of[a]];
+            later[a] = atomic_load(&HS_IO_STATE[slot_of[a]]) == 1 ? 0 : 1;
+            waiting += later[a];
+        }
     }
-    start[k] = na;
-    int64_t tc = hs_now_ns();
-    int rc = vt_moe_raw_pairs(rows, HS.H, HS.I, k, base, HS.off, start, tok, NULL, pair, HS.xb, NULL, HS_PAIRS, HS_SCRATCH);
-    HS_NS_COMPUTE += hs_now_ns() - tc;
+    int rc = hs_compute(rows, na, ex_of, tok_of, pair_of, base_of, later, 0);
     if (rc != 0) return rc;
-    for (int a = 0; a < na; a++) {
-        const uint32_t *src = (const uint32_t *)(const void *)(HS_PAIRS + (long)pair[a] * HS.H);
-        uint16_t *dst = HS.resp + (long)pair[a] * HS.H;
-        for (int h = 0; h < HS.H; h++) dst[h] = (uint16_t)(src[h] >> 16);  /* 値は BF16 に丸め済み（下位 16 bit は 0）なので厳密 */
-        HS.ram_mask[pair[a]] = 1;
+    if (waiting) {
+        int64_t t0 = hs_now_ns();
+        for (int a = 0; a < na; a++)
+            if (later[a] && (a == 0 || ex_of[a] != ex_of[a - 1]) && hs_io_wait(slot_of[a]) != 0) return -15;
+        HS_NS_READ += hs_now_ns() - t0;
+        rc = hs_compute(rows, na, ex_of, tok_of, pair_of, base_of, later, 1);
     }
-    return 0;
+    return rc;
 }
 
 static int64_t HS_NS_PREFETCH, HS_N_PREFETCH;
 
-/* 層 layer の予測（hint）の expert を先に読む。読む expert は addr が 0 で GPU 段でもなく、まだ割り当てていないもの。 */
+/* 層 layer の予測（hint）の expert を先に読む。読む expert は addr が 0 で GPU 段でもなく、まだ割り当てていないもの。
+ * 読みは読込みの thread に任せ、worker は待たない（次の要求をすぐ受ける。失敗した先読みは、要る時に読み直す）。 */
 static void hs_prefetch(void) {
     if (!HS.hint || !HS.gpu_of) return;
     int layer = HS.hint[1], n = HS.hint[2];
     if (layer < 0 || layer >= HS.layers || n < 0 || n > 128) return;
+    hs_io_reset_if_new_block();
     int from = *HS.loaded_n;
     for (int i = 0; i < n; i++) {
         if (*HS.loaded_n >= HS.npool - HS_PREFETCH_MARGIN) break;
@@ -825,15 +939,7 @@ static void hs_prefetch(void) {
     }
     int added = *HS.loaded_n - from;
     if (added <= 0) return;
-    int64_t t0 = hs_now_ns();
-    HS_NEW_FROM = from;
-    atomic_store(&HS_READ_ERR, 0);
-    parallel_for(hs_read_one, NULL, added, 1);
-    if (atomic_load(&HS_READ_ERR)) {
-        *HS.loaded_n = from;  /* 読めなかった先読みは取り消す（本番の読みで改めて読み、失敗ならそこで BLOCK） */
-        return;
-    }
-    HS_NS_PREFETCH += hs_now_ns() - t0;
+    hs_io_submit();
     HS_N_PREFETCH += added;
 }
 
@@ -889,13 +995,30 @@ VT_API int vt_hs_start(const vt_hs_cfg *cfg) {
     if (!POOL_READY) return -1;
     if (HS_STARTED) return -2;
     if (cfg->maxr < 1 || cfg->maxr > 64 || cfg->H % 16 || cfg->I % 16) return -3;
+    if ((cfg->flags & HS_FLAG_MAP) && (!cfg->gpu_of || !cfg->map_of)) return -3;
     if (cfg->gpu_of && (!cfg->fd_of || !cfg->foff || !cfg->pool || !cfg->loaded || !cfg->loaded_n || cfg->npool < 1 ||
                         cfg->expert_bytes < 1)) return -6;
     HS = *cfg;
     HS_PAIRS = malloc(sizeof(float) * (size_t)cfg->maxr * HS_TOPK * cfg->H);
     HS_SCRATCH = aligned_alloc(64, ((size_t)vt_scratch_bytes(cfg->maxr, cfg->H, cfg->I, cfg->maxr * HS_TOPK, cfg->maxr * HS_TOPK) + 63) / 64 * 64);
     if (!HS_PAIRS || !HS_SCRATCH) return -4;
+    HS_N_PAIRS_CPU = HS_N_PAIRS_GPU = HS_N_EXPERTS_CPU = HS_N_PREFETCH_USED = HS_N_LATE = 0;
     HS_SERVED = 0;
+    HS_IO_N = 0;
+    HS_IO_STATE = NULL;
+    if (cfg->gpu_of) {
+        HS_IO_STATE = calloc((size_t)cfg->npool, sizeof(atomic_int));
+        if (!HS_IO_STATE) return -4;
+        atomic_store(&HS_IO_NEXT, 0);
+        atomic_store(&HS_IO_AVAIL, 0);
+        atomic_store(&HS_IO_BUSY, 0);
+        atomic_store(&HS_IO_RUN, 1);
+        for (int i = 0; i < HS_IO_MAX; i++) {
+            if (pthread_create(&HS_IO_TH[i], NULL, hs_io_loop, NULL) != 0) break;
+            HS_IO_N++;
+        }
+        if (HS_IO_N == 0) return -5;
+    }
     atomic_store(&HS_RUN, 1);
     if (pthread_create(&HS_TH, NULL, hs_loop, NULL) != 0) return -5;
     HS_STARTED = 1;
@@ -906,6 +1029,15 @@ VT_API int vt_hs_stop(void) {
     if (!HS_STARTED) return 0;
     atomic_store(&HS_RUN, 0);
     pthread_join(HS_TH, NULL);
+    if (HS_IO_N) {
+        pthread_mutex_lock(&HS_IO_MU);
+        atomic_store(&HS_IO_RUN, 0);
+        pthread_cond_broadcast(&HS_IO_CV);
+        pthread_mutex_unlock(&HS_IO_MU);
+        for (int i = 0; i < HS_IO_N; i++) pthread_join(HS_IO_TH[i], NULL);
+        HS_IO_N = 0;
+    }
+    free(HS_IO_STATE); HS_IO_STATE = NULL;
     free(HS_PAIRS); HS_PAIRS = NULL;
     free(HS_SCRATCH); HS_SCRATCH = NULL;
     HS_STARTED = 0;
@@ -918,6 +1050,7 @@ VT_API long vt_hs_served(void) { return HS_SERVED; }
 VT_API void vt_hs_stats(int64_t *out) {
     out[0] = HS_SERVED; out[1] = HS_NS_TOTAL; out[2] = HS_NS_READ; out[3] = HS_NS_COMPUTE; out[4] = HS_N_READ;
     out[5] = HS_NS_PREFETCH; out[6] = HS_N_PREFETCH;
+    out[7] = HS_N_PAIRS_CPU; out[8] = HS_N_PAIRS_GPU; out[9] = HS_N_EXPERTS_CPU; out[10] = HS_N_PREFETCH_USED; out[11] = HS_N_LATE;
 }
 
 /* host（CPU の経路・検査）からの要求: ids・x を書いた後に呼ぶ（fence の後に seq を立てる。弱い memory 順序の CPU でも
