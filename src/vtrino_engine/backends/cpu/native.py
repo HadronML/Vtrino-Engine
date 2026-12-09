@@ -22,8 +22,8 @@ import numpy as np
 
 from vtrino_engine.errors import BlockError
 
-ABI_VERSION = 8  # 4: vt_moe_raw_pairs（E-H10）、5: handshake の worker（E-H21）、6: worker の SSD 読込み（段 2）、7: 先読み（段 3）、8: 読込みの thread と統計 12 個（E-H22）
-PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2, "avx512": 3}
+ABI_VERSION = 9  # 4: vt_moe_raw_pairs、5: handshake、6: SSD 読込み、7: 先読み、8: IO thread・統計 12、9: INT8 経路・contiguous down・lock-free pool
+PATHS = {"scalar": 0, "avx2": 1, "neon_bf16": 2, "avx512": 3, "scalar_int8": 4, "avx2_int8": 5, "neon_int8": 6}
 CSRC = Path(__file__).with_name("csrc") / "vt_nvfp4_moe.c"
 # Linux の名前を `_vt_nvfp4_moe.so` にすると、pkgutil・import 系が Python の拡張 module と見なして import しようとし
 # （PyInit が無いので ImportError）、全 module を import する検査が Linux だけ落ちた。`.native.so` は module 名に
@@ -188,10 +188,24 @@ class NativeMoE:
         self.auto_path = self.path
 
     def set_path(self, name: str) -> None:
-        """経路を固定する（照合用）。この CPU で使えない経路は BLOCK。"""
+        """経路を固定する（照合用・INT8 切替用）。この CPU で使えない経路は BLOCK。"""
         if self.lib.vt_set_path(PATHS[name]) < 0:
             raise BlockError(f"BLOCK this CPU cannot use the {name} path")
         self.path = name
+
+    def set_int8(self, enabled: bool) -> str:
+        """CPU routed MoE の INT8（q8_16 × 2×E2M1）経路を有効/無効化する。選んだ経路名を返す。"""
+        if not enabled:
+            self.set_path(self.auto_path)
+            return self.path
+        candidates = ("avx2_int8", "neon_int8", "scalar_int8") if self.auto_path in ("avx2", "avx512") else (
+            ("neon_int8", "scalar_int8") if self.auto_path == "neon_bf16" else ("scalar_int8",)
+        )
+        for cand in candidates:
+            if self.lib.vt_set_path(PATHS[cand]) >= 0:
+                self.path = cand
+                return cand
+        raise BlockError("BLOCK failed to enable CPU int8 path")
 
     def dot_rows(self, codes: np.ndarray, scales: np.ndarray, glob: float, xb: np.ndarray) -> np.ndarray:
         """照合用: 現在の経路で NVFP4 行列 [O,K] と x[nt,K]（BF16 の uint16）の内積 [O,nt] を返す。"""

@@ -2332,6 +2332,7 @@ class TorchDeviceBackend(ReferenceBackend):
         self._handshake.prefetch_top_k = int(self.prefetch_top_k)
         self._handshake.prefetch_max_rows = int(self.prefetch_max_rows)
         self._handshake.prefetch_scale = float(self.prefetch_scale)
+        self._handshake.moe.set_int8(bool(self.routed_int8))
         if loads:
             self._dev_routing.defer_loads = self._handshake
 
@@ -2376,6 +2377,7 @@ class TorchDeviceBackend(ReferenceBackend):
         start, tok, pair = assignments_of(plan, ram)
         if self.ram_tier_kernel == "native":
             moe = self._cpu_moe if self._cpu_moe is not None else NativeMoE.shared(threads=None)
+            moe.set_int8(bool(self.routed_int8))
             raws = [self._host_bytes(layer, e) for e in ram]  # 計算の間、bytes を生かしておく
             bases = np.array([r.ctypes.data for r in raws], dtype=np.uint64)
             t0 = time.perf_counter()

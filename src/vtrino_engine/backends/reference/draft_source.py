@@ -178,6 +178,8 @@ class DFlashDraftSource:
                 owner[(lo + i) % window] = (lo + i, rows[i])
             self.kv_cache_stats["rows_projected"] += len(missing)
         self.kv_cache_stats["drafts"] += 1
+        if lo == 0 and len(rows) <= window:
+            return [(keys[:len(rows), layer], values[:len(rows), layer]) for layer in range(shape.layers)]
         order = torch.arange(lo, lo + len(rows), dtype=torch.long, device=device) % window
         k_all, v_all = keys.index_select(0, order), values.index_select(0, order)
         return [(k_all[:, layer], v_all[:, layer]) for layer in range(shape.layers)]

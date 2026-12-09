@@ -258,3 +258,92 @@ extern "C" int vt_routed_dp4a_run(
         reinterpret_cast<__nv_bfloat16*>(out_bf16), H, I, down_d, down_s, row_bytes);
     return (int)cudaGetLastError();
 }
+
+/* ---- DFlash2 drafter 等向け: 2D NVFP4 線形 (FP32 x[M, K] × NVFP4 W[O, K] → FP32 out[M, O], 1 <= M <= 8) ---- */
+
+__global__ void k_quantize_q8_16_f32(const float* __restrict__ x, int8_t* __restrict__ q, float* __restrict__ s, int total_groups) {
+    int g = blockIdx.x * 8 + (threadIdx.x >> 4);
+    int lane = threadIdx.x & 15;
+    if (g >= total_groups) return;
+    float v = x[(int64_t)g * 16 + lane];
+    float a = fabsf(v);
+    unsigned mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    a = fmaxf(a, __shfl_xor_sync(mask, a, 8, 16));
+    a = fmaxf(a, __shfl_xor_sync(mask, a, 4, 16));
+    a = fmaxf(a, __shfl_xor_sync(mask, a, 2, 16));
+    a = fmaxf(a, __shfl_xor_sync(mask, a, 1, 16));
+    float sc = a * (1.0f / 127.0f);
+    float inv = (a > 0.0f) ? (127.0f / a) : 0.0f;
+    int qi = max(-127, min(127, __float2int_rn(v * inv)));
+    q[(int64_t)g * 16 + lane] = (int8_t)qi;
+    if (lane == 0) s[g] = sc;
+}
+
+template <int MAX_M>
+__global__ void k_nvfp4_linear_dp4a_sw8(
+    const int8_t* __restrict__ qx, const float* __restrict__ sx,
+    const uint8_t* __restrict__ data, const uint8_t* __restrict__ block, const float* __restrict__ global_ptr,
+    float* __restrict__ out, int M, int O, int K
+) {
+    __shared__ int8_t s_e2m1[16];
+    __shared__ float s_e4m3[256];
+    init_smem_luts(s_e2m1, s_e4m3);
+
+    int sw = threadIdx.x >> 3;
+    int lane = threadIdx.x & 7;
+    int o = blockIdx.x * 16 + sw;
+    if (o >= O) return;
+
+    int G = K >> 4;
+    const uint32_t* wd = reinterpret_cast<const uint32_t*>(data + (int64_t)o * (K >> 1));
+    const uint8_t*  ws = block + (int64_t)o * G;
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    for (int g = lane; g < G; g += 8) {
+        uint32_t wlo = __ldg(wd + 2 * g), whi = __ldg(wd + 2 * g + 1);
+        int w0 = pack4_smem(wlo, s_e2m1);
+        int w1 = pack4_smem(wlo >> 16, s_e2m1);
+        int w2 = pack4_smem(whi, s_e2m1);
+        int w3 = pack4_smem(whi >> 16, s_e2m1);
+        float sw_g = s_e4m3[__ldg(ws + g)];
+        #pragma unroll
+        for (int m = 0; m < MAX_M; ++m) {
+            if (m < M) {
+                int4 qa = __ldg(reinterpret_cast<const int4*>(qx + (int64_t)m * K) + g);
+                float sa = __ldg(sx + (int64_t)m * G + g);
+                acc[m] += (float)__dp4a(qa.x, w0, __dp4a(qa.y, w1, __dp4a(qa.z, w2, __dp4a(qa.w, w3, 0)))) * (sa * sw_g);
+            }
+        }
+    }
+
+    float half_g = __ldg(global_ptr) * 0.5f;
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = subwarp8_sum(acc[m]);
+            if (lane == 0) out[(int64_t)m * O + o] = v * half_g;
+        }
+    }
+}
+
+extern "C" int vt_nvfp4_linear_dp4a_run(
+    const float* x_f32, int M, int O, int K,
+    int8_t* qx, float* sx,
+    const uint8_t* data, const uint8_t* block, const float* global_ptr,
+    float* out_f32, void* stream_ptr
+) {
+    if (M < 1 || M > 8 || (K & 15) != 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int gx = (M * (K >> 4) + 7) >> 3;
+    k_quantize_q8_16_f32<<<gx, 128, 0, stream>>>(x_f32, qx, sx, M * (K >> 4));
+    int go = (O + 15) >> 4;
+    if (M <= 4) {
+        k_nvfp4_linear_dp4a_sw8<4><<<go, 128, 0, stream>>>(qx, sx, data, block, global_ptr, out_f32, M, O, K);
+    } else {
+        k_nvfp4_linear_dp4a_sw8<8><<<go, 128, 0, stream>>>(qx, sx, data, block, global_ptr, out_f32, M, O, K);
+    }
+    return (int)cudaGetLastError();
+}

@@ -144,6 +144,29 @@ class DrafterWeights:
             return out
         return self.tensors[name].float()
 
+    def linear(self, x: Tensor, name: str) -> Tensor:
+        """線形の計算。CUDA の配布 NVFP4 重みかつ 1<=M<=8 なら FP32 全展開せず融合 `__dp4a` kernel で直接計算する。"""
+        if not self.logical and x.device.type == "cuda" and x.ndim == 2 and 1 <= int(x.shape[0]) <= 8:
+            from vtrino_engine.dist.drafter_layout import is_linear
+
+            if is_linear(name):
+                base = name.removesuffix(".weight")
+                data = self.tensors[base + ".weight"]
+                block = self.tensors[base + ".weight_scale"]
+                global_ = self.tensors[base + ".weight_scale_2"].reshape(())
+                if _CHECKED.get(id(block)) is not block:
+                    # 初回だけ NaN code を検査（以降は検査済みとして融合 kernel を直接呼ぶ）
+                    from vtrino_engine.backends.reference.ops import nvfp4_decode
+
+                    nvfp4_decode(data, block, global_)
+                    _CHECKED[id(block)] = block
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import nvfp4_linear_dp4a_cuda
+
+                got = nvfp4_linear_dp4a_cuda(x, data, block, global_)
+                if got is not None:
+                    return got
+        return F.linear(x, self[name])
+
     @classmethod
     def from_logical(cls, shape: DrafterShape, tensors: Mapping[str, Tensor]) -> DrafterWeights:
         """論理名の F32 の表を受ける（参照・テストの oracle 用）。名前と形状は shape と 1 対 1 でなければ BLOCK。"""
@@ -291,7 +314,7 @@ def project_context(weights: DrafterWeights, shape: DrafterShape, taps: Mapping[
     stacked = torch.cat([r[: anchor_pos + 1].float() for r in rows], dim=1)
     if stacked.shape[1] != shape.context_features:
         raise ValueError("BLOCK drafter context feature dim")
-    fc = F.linear(stacked, weights["fc.weight"])
+    fc = weights.linear(stacked, "fc.weight")
     return _rms(fc, weights["hidden_norm.weight"], shape.eps)
 
 
@@ -300,13 +323,13 @@ def _attention(shape: DrafterShape, weights: DrafterWeights, layer: int, x: Tens
     """self_attn（block の query・文脈＋block の key/value）。学習側 Attention・DecoderLayer._attend と同じ順。"""
     p = f"layers.{layer}.self_attn."
     n = x.shape[0]
-    q = F.linear(x, weights[p + "q_proj.weight"]).reshape(n, shape.heads, shape.head_dim)
+    q = weights.linear(x, p + "q_proj.weight").reshape(n, shape.heads, shape.head_dim)
     q = _rms(q, weights[p + "q_norm.weight"], shape.eps)
     cos, sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta)
     q = _apply_rope(q, cos, sin)
-    k_blk = _rms(F.linear(x, weights[p + "k_proj.weight"]).reshape(n, shape.kv_heads, shape.head_dim), weights[p + "k_norm.weight"], shape.eps)
+    k_blk = _rms(weights.linear(x, p + "k_proj.weight").reshape(n, shape.kv_heads, shape.head_dim), weights[p + "k_norm.weight"], shape.eps)
     k_blk = _apply_rope(k_blk, cos, sin)
-    v_blk = F.linear(x, weights[p + "v_proj.weight"]).reshape(n, shape.kv_heads, shape.head_dim)
+    v_blk = weights.linear(x, p + "v_proj.weight").reshape(n, shape.kv_heads, shape.head_dim)
     k = torch.cat([ctx_kv[0], k_blk], dim=0)
     v = torch.cat([ctx_kv[1], v_blk], dim=0)
     rep = shape.heads // shape.kv_heads
@@ -316,14 +339,14 @@ def _attention(shape: DrafterShape, weights: DrafterWeights, layer: int, x: Tens
     scores = torch.einsum("qhd,khd->hqk", q.float(), k) / math.sqrt(shape.head_dim)
     scores = scores.masked_fill(~mask[None], float("-inf"))
     out = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v)
-    return F.linear(out.reshape(n, shape.heads * shape.head_dim).to(x.dtype), weights[p + "o_proj.weight"])
+    return weights.linear(out.reshape(n, shape.heads * shape.head_dim).to(x.dtype), p + "o_proj.weight")
 
 
 def _context_kv(shape: DrafterShape, weights: DrafterWeights, layer: int, context: Tensor, positions: Tensor) -> tuple[Tensor, Tensor]:
     """文脈の K/V（層ごと。学習側 Attention.kv と同じ: k_proj → k_norm → RoPE、v_proj）。"""
     p = f"layers.{layer}.self_attn."
-    k = _rms(F.linear(context, weights[p + "k_proj.weight"]).reshape(-1, shape.kv_heads, shape.head_dim), weights[p + "k_norm.weight"], shape.eps)
-    v = F.linear(context, weights[p + "v_proj.weight"]).reshape(-1, shape.kv_heads, shape.head_dim)
+    k = _rms(weights.linear(context, p + "k_proj.weight").reshape(-1, shape.kv_heads, shape.head_dim), weights[p + "k_norm.weight"], shape.eps)
+    v = weights.linear(context, p + "v_proj.weight").reshape(-1, shape.kv_heads, shape.head_dim)
     cos, sin = _rope_cos_sin(positions, shape.head_dim, shape.rope_theta)
     return _apply_rope(k, cos, sin), v
 
@@ -336,14 +359,14 @@ def context_kv(shape: DrafterShape, weights: DrafterWeights, layer: int, context
 def _mlp(weights: DrafterWeights, layer: int, x: Tensor) -> Tensor:
     """SwiGLU（gate/up/down、bias なし）。"""
     p = f"layers.{layer}.mlp."
-    return F.linear(F.silu(F.linear(x, weights[p + "gate_proj.weight"])) * F.linear(x, weights[p + "up_proj.weight"]), weights[p + "down_proj.weight"])
+    return weights.linear(F.silu(weights.linear(x, p + "gate_proj.weight")) * weights.linear(x, p + "up_proj.weight"), p + "down_proj.weight")
 
 
 def _conv(shape: DrafterShape, weights: DrafterWeights, layer: int, name: str, x: Tensor, block: int) -> tuple[Tensor, Tensor]:
     """GroupedConv.prepare（係数の前半で畳み込み、後半の係数を返す）。"""
     p = f"layers.{layer}.{name}."
     groups = shape.hidden // shape.group
-    coef = F.linear(x, weights[p + "kernel_projection.weight"]).reshape(*x.shape[:-1], 2, shape.taps, groups)
+    coef = weights.linear(x, p + "kernel_projection.weight").reshape(*x.shape[:-1], 2, shape.taps, groups)
     base = weights[p + "base_kernel"]
     return _grouped_conv(x, coef[..., 0, :, :], base[0], block, groups, shape.group, shape.taps), coef[..., 1, :, :]
 
@@ -469,15 +492,18 @@ def draft_core(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor 
     else:
         hidden = backbone_forward(shape, weights, block_embeds, context, positions, ctx_kv=ctx_kv)
     pred_hidden = hidden[1:]
-    rank_hidden = F.linear(pred_hidden, weights["candidate_selector.hidden_projection.weight"])
+    rank_hidden = weights.linear(pred_hidden, "candidate_selector.hidden_projection.weight")
     if head_fn is not None:
         # E-H21（--drafter-shared-head、既定 off）: target の lm_head の線形（FP8 の W8A16）をそのまま使い、BF16 の複製（約 1.27GB）を
         # 持たない。草案の logits は加算順・精度の差で変わり得る（草案は提案だけで、greedy の出力は target が決める）
         logits = head_fn(pred_hidden.to(torch.bfloat16)).float()
     else:
         logits = (pred_hidden.to(lm_head.dtype) @ lm_head.T).float()
-    # MLX と同じ降順・同点は token ID 昇順（topk の同点順序は未定義）。
-    cand = torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :shape.top_k]
+    # CUDA の大語彙は topk で上位 K 個だけ抽出（全語彙 argsort を回避）。CPU・小語彙は従来の安定 argsort。
+    if logits.device.type == "cuda" and int(logits.shape[-1]) > 1024:
+        cand = torch.topk(logits, k=shape.top_k, dim=-1, largest=True, sorted=True).indices
+    else:
+        cand = torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :shape.top_k]
     unary = logits.gather(1, cand)
     scores = _selector_scores(ids[:1].to(device), cand[None], unary[None], rank_hidden[None],
                               weights["candidate_selector.predecessor_codebook"],

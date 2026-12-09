@@ -43,13 +43,25 @@
 #endif
 
 #define VT_API __attribute__((visibility("default")))
-#define VT_ABI_VERSION 8 /* 4: vt_moe_raw_pairs（E-H10）、5: handshake の worker（E-H21）、6: worker の SSD 読込み（段 2）、7: 先読み（段 3）、8: 読込みの thread と統計 12 個（E-H22） */
+#define VT_ABI_VERSION 9 /* 4: vt_moe_raw_pairs、5: handshake、6: SSD 読込み、7: 先読み、8: IO thread・統計 12、9: INT8 経路・contiguous down・lock-free pool */
 #define MAXG 512 /* 1 行の group 数の上限（K ≤ 8192） */
 #define TAB_BYTES 64 /* E-H19: AVX-512 の符号付き 16 通り（FP32）。AVX2・scalar は先頭 8 個、NEON は先頭 32 byte を使う */
 #define MAT_TAB (256 * TAB_BYTES)
 #define TOK_CHUNK 8
 
-enum { PATH_SCALAR = 0, PATH_AVX2 = 1, PATH_NEON_BF16 = 2, PATH_AVX512 = 3 };
+enum {
+    PATH_SCALAR = 0,
+    PATH_AVX2 = 1,
+    PATH_NEON_BF16 = 2,
+    PATH_AVX512 = 3,
+    PATH_SCALAR_INT8 = 4,
+    PATH_AVX2_INT8 = 5,
+    PATH_NEON_INT8 = 6,
+};
+
+static inline int is_int8_path(int path) { return path >= PATH_SCALAR_INT8; }
+
+static const int8_t E2M1_X2_S8[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
 typedef struct {
     const uint8_t *gate, *gate_s, *up, *up_s, *down, *down_s; /* codes [O, K/2]、block scale [O, K/16]（E4M3） */
@@ -319,6 +331,193 @@ static void dot_neon_bf16(const uint8_t *codes, const uint8_t *scales, int K, co
 }
 #endif
 
+/* ---- INT8（q8_16 × 2×E2M1）内積経路: 行列ごとの 16KB LUT 構築・参照を廃止し、1 命令 LUT（vpshufb / vqtbl1q）＋整数積和 ---- */
+
+static inline void quantize_group16_perm(const float *v16, int8_t *q16, float *scale_out) {
+    float amax = 0.0f;
+    for (int j = 0; j < 16; j++) {
+        float a = fabsf(v16[j]);
+        if (a > amax) amax = a;
+    }
+    if (amax == 0.0f) {
+        *scale_out = 0.0f;
+        memset(q16, 0, 16);
+        return;
+    }
+    float s = amax / 127.0f;
+    float inv = 127.0f / amax;
+    *scale_out = s;
+    for (int j = 0; j < 16; j++) {
+        int q = (int)lrintf(v16[j] * inv);
+        if (q > 127) q = 127;
+        else if (q < -127) q = -127;
+        q16[(j & 1) * 8 + (j >> 1)] = (int8_t)q;
+    }
+}
+
+static void prepare_x_int8(const uint16_t *xb, long R, int K, int8_t *xq, float *xs) {
+    int G = K / 16;
+    float tmp[16];
+    for (long r = 0; r < R; r++) {
+        const uint16_t *src = xb + r * K;
+        int8_t *dq = xq + r * K;
+        float *ds = xs + r * G;
+        for (int g = 0; g < G; g++) {
+            for (int j = 0; j < 16; j++) tmp[j] = bf16_to_f32(src[g * 16 + j]);
+            quantize_group16_perm(tmp, dq + g * 16, ds + g);
+        }
+    }
+}
+
+static void dot_scalar_int8(const uint8_t *codes, const uint8_t *scales, int K, float glob,
+                            const int8_t *const *xqs, const float *const *xss, int nt, float *acc) {
+    int G = K / 16;
+    int8_t w[16];
+    for (int t = 0; t < nt; t++) acc[t] = 0.0f;
+    for (int g = 0; g < G; g++) {
+        for (int j = 0; j < 8; j++) {
+            uint8_t b = codes[g * 8 + j];
+            w[j] = E2M1_X2_S8[b & 15];
+            w[8 + j] = E2M1_X2_S8[b >> 4];
+        }
+        float ws = E4M3[scales[g]];
+        for (int t = 0; t < nt; t++) {
+            const int8_t *q = xqs[t] + g * 16;
+            int32_t s = 0;
+            for (int j = 0; j < 16; j++) s += (int32_t)q[j] * (int32_t)w[j];
+            acc[t] += (float)s * (ws * xss[t][g]);
+        }
+    }
+    float half_g = 0.5f * glob;
+    for (int t = 0; t < nt; t++) acc[t] *= half_g;
+}
+
+#ifdef VT_X86
+__attribute__((target("avx2,fma"), always_inline))
+static inline void dot_avx2_int8_nt(const uint8_t *codes, const uint8_t *scales, int K, float glob,
+                                    const int8_t *const *xqs, const float *const *xss, float *acc, const int NT) {
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m256i lut_s8 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)E2M1_X2_S8));
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    int G = K / 16;
+    __m128 acc4[4];
+    const int8_t *qp[4];
+    const float *sp[4];
+    for (int t = 0; t < NT; t++) {
+        acc4[t] = _mm_setzero_ps();
+        qp[t] = xqs[t];
+        sp[t] = xss[t];
+    }
+    int g = 0;
+    for (; g + 3 < G; g += 4) {
+        _mm_prefetch((const char *)(codes + g * 8 + 512), _MM_HINT_T0);
+        __m128i v_a = _mm_loadu_si128((const __m128i *)(const void *)(codes + g * 8));
+        __m128i v_b = _mm_loadu_si128((const __m128i *)(const void *)(codes + g * 8 + 16));
+        __m128i lo_a = _mm_and_si128(v_a, m4), hi_a = _mm_and_si128(_mm_srli_epi16(v_a, 4), m4);
+        __m128i lo_b = _mm_and_si128(v_b, m4), hi_b = _mm_and_si128(_mm_srli_epi16(v_b, 4), m4);
+        __m256i nib_a = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo_a, hi_a)),
+                                                _mm_unpackhi_epi64(lo_a, hi_a), 1);
+        __m256i nib_b = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo_b, hi_b)),
+                                                _mm_unpackhi_epi64(lo_b, hi_b), 1);
+        __m256i ws8_a = _mm256_shuffle_epi8(lut_s8, nib_a);
+        __m256i ws8_b = _mm256_shuffle_epi8(lut_s8, nib_b);
+        __m256i wu8_a = _mm256_abs_epi8(ws8_a);
+        __m256i wu8_b = _mm256_abs_epi8(ws8_b);
+        __m128 ws4 = _mm_setr_ps(E4M3[scales[g]], E4M3[scales[g + 1]], E4M3[scales[g + 2]], E4M3[scales[g + 3]]);
+        for (int t = 0; t < NT; t++) {
+            __m256i xa = _mm256_loadu_si256((const __m256i *)(const void *)(qp[t] + g * 16));
+            __m256i xb = _mm256_loadu_si256((const __m256i *)(const void *)(qp[t] + g * 16 + 32));
+            __m256i p32_a = _mm256_madd_epi16(_mm256_maddubs_epi16(wu8_a, _mm256_sign_epi8(xa, ws8_a)), ones16);
+            __m256i p32_b = _mm256_madd_epi16(_mm256_maddubs_epi16(wu8_b, _mm256_sign_epi8(xb, ws8_b)), ones16);
+            __m256i h1 = _mm256_hadd_epi32(p32_a, p32_b);
+            __m256i h2 = _mm256_hadd_epi32(h1, h1);
+            __m128i d4 = _mm_unpacklo_epi32(_mm256_castsi256_si128(h2), _mm256_extracti128_si256(h2, 1));
+            __m128 xs4 = _mm_loadu_ps(sp[t] + g);
+            acc4[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(d4), _mm_mul_ps(ws4, xs4), acc4[t]);
+        }
+    }
+    float tail[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const __m128i lut128 = _mm_loadu_si128((const __m128i *)(const void *)E2M1_X2_S8);
+    const __m128i ones128 = _mm_set1_epi16(1);
+    for (; g < G; g++) {
+        __m128i v = _mm_loadl_epi64((const __m128i *)(const void *)(codes + g * 8));
+        __m128i lo = _mm_and_si128(v, m4), hi = _mm_and_si128(_mm_srli_epi16(v, 4), m4);
+        __m128i nib = _mm_unpacklo_epi64(lo, hi);
+        __m128i ws8 = _mm_shuffle_epi8(lut128, nib);
+        __m128i wu8 = _mm_abs_epi8(ws8);
+        float ws = E4M3[scales[g]];
+        for (int t = 0; t < NT; t++) {
+            __m128i x16 = _mm_loadu_si128((const __m128i *)(const void *)(qp[t] + g * 16));
+            __m128i p32 = _mm_madd_epi16(_mm_maddubs_epi16(wu8, _mm_sign_epi8(x16, ws8)), ones128);
+            p32 = _mm_hadd_epi32(p32, p32);
+            p32 = _mm_hadd_epi32(p32, p32);
+            tail[t] += (float)_mm_cvtsi128_si32(p32) * (ws * sp[t][g]);
+        }
+    }
+    float half_g = 0.5f * glob;
+    for (int t = 0; t < NT; t++) {
+        __m128 s = _mm_hadd_ps(acc4[t], acc4[t]);
+        s = _mm_hadd_ps(s, s);
+        acc[t] = (_mm_cvtss_f32(s) + tail[t]) * half_g;
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void dot_avx2_int8(const uint8_t *codes, const uint8_t *scales, int K, float glob,
+                          const int8_t *const *xqs, const float *const *xss, int nt, float *acc) {
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        int n = nt - t0 < 4 ? nt - t0 : 4;
+        switch (n) {
+        case 1: dot_avx2_int8_nt(codes, scales, K, glob, xqs + t0, xss + t0, acc + t0, 1); break;
+        case 2: dot_avx2_int8_nt(codes, scales, K, glob, xqs + t0, xss + t0, acc + t0, 2); break;
+        case 3: dot_avx2_int8_nt(codes, scales, K, glob, xqs + t0, xss + t0, acc + t0, 3); break;
+        default: dot_avx2_int8_nt(codes, scales, K, glob, xqs + t0, xss + t0, acc + t0, 4); break;
+        }
+    }
+}
+#endif
+
+#ifdef VT_ARM
+__attribute__((target("dotprod"), always_inline))
+static inline void dot_neon_int8_nt(const uint8_t *codes, const uint8_t *scales, int K, float glob,
+                                    const int8_t *const *xqs, const float *const *xss, float *acc, const int NT) {
+    int8x16_t lut = vld1q_s8(E2M1_X2_S8);
+    uint8x8_t m4 = vdup_n_u8(0x0F);
+    int G = K / 16;
+    float a[TOK_CHUNK];
+    const int8_t *qp[TOK_CHUNK];
+    const float *sp[TOK_CHUNK];
+    for (int t = 0; t < NT; t++) { a[t] = 0.0f; qp[t] = xqs[t]; sp[t] = xss[t]; }
+    for (int g = 0; g < G; g++) {
+        uint8x8_t v = vld1_u8(codes + g * 8);
+        uint8x16_t nib = vcombine_u8(vand_u8(v, m4), vshr_n_u8(v, 4));
+        int8x16_t w = vqtbl1q_s8(lut, nib);
+        float ws = E4M3[scales[g]];
+        for (int t = 0; t < NT; t++) {
+            int32x4_t p = vdotq_s32(vdupq_n_s32(0), w, vld1q_s8(qp[t] + g * 16));
+            a[t] += (float)vaddvq_s32(p) * (ws * sp[t][g]);
+        }
+    }
+    float half_g = 0.5f * glob;
+    for (int t = 0; t < NT; t++) acc[t] = a[t] * half_g;
+}
+
+__attribute__((target("dotprod")))
+static void dot_neon_int8(const uint8_t *codes, const uint8_t *scales, int K, float glob,
+                          const int8_t *const *xqs, const float *const *xss, int nt, float *acc) {
+    switch (nt) {
+    case 1: dot_neon_int8_nt(codes, scales, K, glob, xqs, xss, acc, 1); return;
+    case 2: dot_neon_int8_nt(codes, scales, K, glob, xqs, xss, acc, 2); return;
+    case 3: dot_neon_int8_nt(codes, scales, K, glob, xqs, xss, acc, 3); return;
+    case 4: dot_neon_int8_nt(codes, scales, K, glob, xqs, xss, acc, 4); return;
+    case 5: dot_neon_int8_nt(codes, scales, K, glob, xqs, xss, acc, 5); return;
+    case 6: dot_neon_int8_nt(codes, scales, K, glob, xqs, xss, acc, 6); return;
+    case 7: dot_neon_int8_nt(codes, scales, K, glob, xqs, xss, acc, 7); return;
+    default: dot_neon_int8_nt(codes, scales, K, glob, xqs, xss, acc, 8); return;
+    }
+}
+#endif
+
 /* ---- thread pool ------------------------------------------------------------------------------------ */
 
 typedef void (*vt_task)(void *ctx, int item);
@@ -330,6 +529,7 @@ typedef struct {
     pthread_cond_t cv;
     atomic_uint gen;             /* job 世代（増えたら新しい job） */
     atomic_int next, done;       /* 次に配る item、終えた worker 数 */
+    atomic_int sleeping;         /* condvar で眠っている worker 数（0 なら parallel_for は mutex 不要） */
     vt_task fn;
     void *ctx;
     int items, chunk;
@@ -355,10 +555,12 @@ static void *worker(void *arg) {
         unsigned g;
         int spins = 0;
         while ((g = atomic_load(&POOL.gen)) == seen && !atomic_load(&POOL.stop)) {
-            if (++spins > 200000) { /* 長く空けば眠る */
+            if (++spins > 200000) { /* 長く空けば眠る（Dekker パターンで起床漏れなし） */
+                atomic_fetch_add(&POOL.sleeping, 1);
                 pthread_mutex_lock(&POOL.mu);
                 while (atomic_load(&POOL.gen) == seen && !atomic_load(&POOL.stop)) pthread_cond_wait(&POOL.cv, &POOL.mu);
                 pthread_mutex_unlock(&POOL.mu);
+                atomic_fetch_sub(&POOL.sleeping, 1);
                 spins = 0;
             }
         }
@@ -377,10 +579,12 @@ static void parallel_for(vt_task fn, void *ctx, int items, int chunk) {
     POOL.fn = fn; POOL.ctx = ctx; POOL.items = items; POOL.chunk = chunk;
     atomic_store(&POOL.next, 0);
     atomic_store(&POOL.done, 0);
-    pthread_mutex_lock(&POOL.mu);
     atomic_fetch_add(&POOL.gen, 1);
-    pthread_cond_broadcast(&POOL.cv);
-    pthread_mutex_unlock(&POOL.mu);
+    if (atomic_load(&POOL.sleeping) > 0) {
+        pthread_mutex_lock(&POOL.mu);
+        pthread_cond_broadcast(&POOL.cv);
+        pthread_mutex_unlock(&POOL.mu);
+    }
     run_items();
     while (atomic_load(&POOL.done) < POOL.n) { /* 全 worker の終了を待つ（item は配り終えている） */ }
 }
@@ -399,9 +603,33 @@ typedef struct {
     float *out;               /* [R,H]（pairs が NULL の時の出力: expert ID 昇順の FP32 加算） */
     const int32_t *pair;      /* [A] 割当ての pair 番号（pairs 出力の行。pairs が NULL なら未使用） */
     float *pairs;             /* [P,H] pair ごとの down 出力（BF16 の値を FP32 で持つ。重みは掛けず、加算もしない。E-H10） */
+    uint16_t *pairs_bf16;     /* [P,H] pair ごとの down 出力（BF16 直接書出し。handshake の resp 用。NULL なら未使用） */
+    const float *xs;          /* [R,H/16] INT8 経路の入力 group scale */
+    float *ms;                /* [A,I/16] INT8 経路の mixed group scale */
 } moe_ctx;
 
 static inline size_t elem_bytes(int path) { return path == PATH_NEON_BF16 ? 2 : 4; }
+
+static void dot_rows_int8(int path, const uint8_t *codes, const uint8_t *scales, int K, float glob,
+                          const int8_t *qbase, const float *sbase, const int32_t *rows, int a0, int nt, float *acc) {
+    const int8_t *xqs[TOK_CHUNK];
+    const float *xss[TOK_CHUNK];
+    int G = K / 16;
+    for (int t = 0; t < nt; t++) {
+        long r = rows ? (long)rows[a0 + t] : (long)(a0 + t);
+        xqs[t] = qbase + r * K;
+        xss[t] = sbase + r * G;
+    }
+    switch (path) {
+#ifdef VT_X86
+    case PATH_AVX2_INT8: dot_avx2_int8(codes, scales, K, glob, xqs, xss, nt, acc); return;
+#endif
+#ifdef VT_ARM
+    case PATH_NEON_INT8: dot_neon_int8(codes, scales, K, glob, xqs, xss, nt, acc); return;
+#endif
+    default: dot_scalar_int8(codes, scales, K, glob, xqs, xss, nt, acc); return;
+    }
+}
 
 static void dot_rows(int path, const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T, const void *xbase,
                      const int32_t *rows, int a0, int nt, float *acc) {
@@ -458,22 +686,72 @@ static void stage_gate_up(void *p, int item) {
     }
 }
 
-/* 段 2: item = 出力列 h。expert を logical ID 昇順に回し、out = out + bf16(down)×weight。 */
+/* 段 1 (INT8): item = (expert, 中間 group ig=0..I/16-1)。16 行まとめて gate・up → silu → mixed を q8_16 へ直接量子化。 */
+static void stage_gate_up_int8(void *p, int item) {
+    const moe_ctx *c = p;
+    int IG = c->I / 16;
+    int e = item / IG, ig = item % IG, H = c->H, I = c->I;
+    const vt_expert *x = &c->ex[e];
+    int8_t *mq = (int8_t *)c->mixed;
+    float *ms = c->ms;
+    float ga[TOK_CHUNK], ua[TOK_CHUNK], m16[TOK_CHUNK][16];
+    for (int a = c->start[e]; a < c->start[e + 1]; a += TOK_CHUNK) {
+        int nt = c->start[e + 1] - a < TOK_CHUNK ? c->start[e + 1] - a : TOK_CHUNK;
+        for (int j = 0; j < 16; j++) {
+            int i = ig * 16 + j;
+            const uint8_t *gc = x->gate + (long)i * (H / 2), *gs = x->gate_s + (long)i * (H / 16);
+            const uint8_t *uc = x->up + (long)i * (H / 2), *us = x->up_s + (long)i * (H / 16);
+            dot_rows_int8(c->path, gc, gs, H, x->g_gate, (const int8_t *)c->x, c->xs, c->tok, a, nt, ga);
+            dot_rows_int8(c->path, uc, us, H, x->g_up, (const int8_t *)c->x, c->xs, c->tok, a, nt, ua);
+            for (int t = 0; t < nt; t++) {
+                float g = bf16r(ga[t]), u = bf16r(ua[t]);
+                float act = bf16r(g / (1.0f + expf(-g)));
+                m16[t][j] = bf16r(act * u);
+            }
+        }
+        for (int t = 0; t < nt; t++) {
+            long row = (long)(a + t);
+            quantize_group16_perm(m16[t], mq + row * I + ig * 16, ms + row * IG + ig);
+        }
+    }
+}
+
+/* 段 2 (pairs 専用・連続アクセス): item = (expert e, 出力列 h)。1 expert の down 行列を連続走査し、L1/L2 キャッシュ効率を最大化。 */
+static void stage_down_pairs(void *p, int item) {
+    const moe_ctx *c = p;
+    int H = c->H, I = c->I;
+    int e = item / H, h = item % H;
+    const vt_expert *x = &c->ex[e];
+    const uint8_t *dc = x->down + (long)h * (I / 2), *ds = x->down_s + (long)h * (I / 16);
+    float da[TOK_CHUNK];
+    int int8_mode = is_int8_path(c->path);
+    const uint8_t *td = int8_mode ? NULL : (c->tabs + (size_t)(e * 3 + 2) * MAT_TAB);
+    for (int a = c->start[e]; a < c->start[e + 1]; a += TOK_CHUNK) {
+        int nt = c->start[e + 1] - a < TOK_CHUNK ? c->start[e + 1] - a : TOK_CHUNK;
+        if (int8_mode) dot_rows_int8(c->path, dc, ds, I, x->g_down, (const int8_t *)c->mixed, c->ms, NULL, a, nt, da);
+        else dot_rows(c->path, dc, ds, I, td, c->mixed, NULL, a, nt, da);
+        if (c->pairs_bf16) {
+            for (int t = 0; t < nt; t++) c->pairs_bf16[(long)c->pair[a + t] * H + h] = f32_to_bf16_exact(bf16r(da[t]));
+        } else {
+            for (int t = 0; t < nt; t++) c->pairs[(long)c->pair[a + t] * H + h] = bf16r(da[t]);
+        }
+    }
+}
+
+/* 段 2 (out 加算): item = 出力列 h。expert を logical ID 昇順に回し、out = out + bf16(down)×weight。 */
 static void stage_down(void *p, int h) {
     const moe_ctx *c = p;
     int H = c->H, I = c->I;
+    int int8_mode = is_int8_path(c->path);
     float da[TOK_CHUNK];
     for (int e = 0; e < c->n_exp; e++) {
         const vt_expert *x = &c->ex[e];
-        const uint8_t *td = c->tabs + (size_t)(e * 3 + 2) * MAT_TAB;
+        const uint8_t *td = int8_mode ? NULL : (c->tabs + (size_t)(e * 3 + 2) * MAT_TAB);
         const uint8_t *dc = x->down + (long)h * (I / 2), *ds = x->down_s + (long)h * (I / 16);
         for (int a = c->start[e]; a < c->start[e + 1]; a += TOK_CHUNK) {
             int nt = c->start[e + 1] - a < TOK_CHUNK ? c->start[e + 1] - a : TOK_CHUNK;
-            dot_rows(c->path, dc, ds, I, td, c->mixed, NULL, a, nt, da);
-            if (c->pairs) { /* pair 出力: 割当てごとの bf16(down) をその pair の行へ書く（行は割当てごとに相異なる） */
-                for (int t = 0; t < nt; t++) c->pairs[(long)c->pair[a + t] * H + h] = bf16r(da[t]);
-                continue;
-            }
+            if (int8_mode) dot_rows_int8(c->path, dc, ds, I, x->g_down, (const int8_t *)c->mixed, c->ms, NULL, a, nt, da);
+            else dot_rows(c->path, dc, ds, I, td, c->mixed, NULL, a, nt, da);
             for (int t = 0; t < nt; t++) {
                 float *o = &c->out[(long)c->tok[a + t] * H + h];
                 volatile float prod = bf16r(da[t]) * c->wgt[a + t]; /* fma にしない（参照は乗算→加算） */
@@ -530,16 +808,30 @@ VT_API int vt_init(int threads) {
     return PATH;
 }
 
-/* 経路を固定する（照合用）。使えない経路は -1。AVX2 は cpuid が無いと言う環境（Rosetta）でも検査のため許す。 */
+#ifdef VT_ARM
+static int has_arm_dotprod(void) {
+#if defined(__APPLE__)
+    int v = 0;
+    size_t sz = sizeof(v);
+    if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &v, &sz, NULL, 0) == 0 && v) return 1;
+#elif defined(__linux__) && defined(HWCAP_ASIMDDP)
+    if (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) return 1;
+#endif
+    return 0;
+}
+#endif
+
+/* 経路を固定する（照合用・INT8 切替用）。使えない経路は -1。AVX2 は cpuid が無いと言う環境（Rosetta）でも検査のため許す。 */
 VT_API int vt_set_path(int path) {
     int auto_path = detect_path();
-    int ok = path == PATH_SCALAR;
+    int ok = path == PATH_SCALAR || path == PATH_SCALAR_INT8;
 #ifdef VT_X86
-    ok |= path == PATH_AVX2;
+    ok |= path == PATH_AVX2 || path == PATH_AVX2_INT8;
     ok |= path == PATH_AVX512 && auto_path == PATH_AVX512;
 #endif
 #ifdef VT_ARM
     ok |= path == PATH_NEON_BF16 && auto_path == PATH_NEON_BF16;
+    ok |= path == PATH_NEON_INT8 && has_arm_dotprod();
 #endif
     (void)auto_path;
     if (!ok) return -1;
@@ -559,23 +851,41 @@ VT_API long vt_scratch_bytes(int R, int H, int I, int n_exp, int assignments) {
  * xb: [R,H] BF16、out: [R,H] FP32（0 で初期化して渡す）、scratch: vt_scratch_bytes 以上（16 byte 境界）。
  * 戻り値 0 が成功。寸法の前提（H・I が 16 の倍数、group 数 ≤ MAXG）が崩れたら負。
  */
-/* 層 1 回の本体。pairs が NULL なら out へ expert ID 昇順の FP32 加算、そうでなければ pair ごとの down 出力を pairs へ書く。 */
+/* 層 1 回の本体。pairs/pairs_bf16 が NULL なら out へ expert ID 昇順の FP32 加算、そうでなければ pair ごとの down 出力を書く。 */
 static int moe_run(int R, int H, int I, int n_exp, const vt_expert *ex, const int32_t *start, const int32_t *tok,
-                   const float *wgt, const int32_t *pair, const uint16_t *xb, float *out, float *pairs, uint8_t *scratch) {
+                   const float *wgt, const int32_t *pair, const uint16_t *xb, float *out, float *pairs,
+                   uint16_t *pairs_bf16, uint8_t *scratch) {
     if (!POOL_READY || H % 16 || I % 16 || n_exp < 0 || H / 16 > MAXG || I / 16 > MAXG) return -1;
     int A = start[n_exp];
+    int path = PATH;
+    if (is_int8_path(path)) {
+        size_t xq_bytes = ((size_t)R * H + 15) & ~(size_t)15;
+        size_t xs_bytes = ((size_t)R * (H / 16) * sizeof(float) + 15) & ~(size_t)15;
+        size_t mq_bytes = ((size_t)A * I + 15) & ~(size_t)15;
+        uint8_t *xbuf = scratch;
+        float *xs = (float *)(void *)(xbuf + xq_bytes);
+        uint8_t *mbuf = (uint8_t *)xs + xs_bytes;
+        float *ms = (float *)(void *)(mbuf + mq_bytes);
+        moe_ctx c = {path, H, I, n_exp, ex, start, tok, wgt, xbuf, mbuf, NULL, out, pair, pairs, pairs_bf16, xs, ms};
+        prepare_x_int8(xb, R, H, (int8_t *)xbuf, xs);
+        parallel_for(stage_gate_up_int8, &c, n_exp * (I / 16), 2);
+        if (pairs || pairs_bf16) parallel_for(stage_down_pairs, &c, n_exp * H, 32);
+        else parallel_for(stage_down, &c, H, 16);
+        return 0;
+    }
     uint8_t *xbuf = scratch, *mbuf = xbuf + (size_t)R * H * 4, *tabs = mbuf + (size_t)A * I * 4;
-    moe_ctx c = {PATH, H, I, n_exp, ex, start, tok, wgt, xbuf, mbuf, tabs, out, pair, pairs};
-    prepare_x(PATH, xb, R, H, xbuf);
+    moe_ctx c = {path, H, I, n_exp, ex, start, tok, wgt, xbuf, mbuf, tabs, out, pair, pairs, pairs_bf16, NULL, NULL};
+    prepare_x(path, xb, R, H, xbuf);
     parallel_for(stage_tables, &c, n_exp * 3, 1);
     parallel_for(stage_gate_up, &c, n_exp * I, 8);
-    parallel_for(stage_down, &c, H, 16);
+    if (pairs || pairs_bf16) parallel_for(stage_down_pairs, &c, n_exp * H, 32);
+    else parallel_for(stage_down, &c, H, 16);
     return 0;
 }
 
 VT_API int vt_moe(int R, int H, int I, int n_exp, const vt_expert *ex, const int32_t *start, const int32_t *tok,
                   const float *wgt, const uint16_t *xb, float *out, uint8_t *scratch) {
-    return moe_run(R, H, I, n_exp, ex, start, tok, wgt, NULL, xb, out, NULL, scratch);
+    return moe_run(R, H, I, n_exp, ex, start, tok, wgt, NULL, xb, out, NULL, NULL, scratch);
 }
 
 /*
@@ -586,14 +896,29 @@ VT_API int vt_moe(int R, int H, int I, int n_exp, const vt_expert *ex, const int
 VT_API int vt_dot_rows(const uint8_t *codes, const uint8_t *scales, int O, int K, float glob, const uint16_t *xb, int nt,
                        float *out, uint8_t *scratch) {
     if (!POOL_READY || K % 16 || K / 16 > MAXG) return -1;
-    uint8_t *xbuf = scratch, *tab = scratch + (size_t)nt * K * 4;
-    prepare_x(PATH, xb, nt, K, xbuf);
-    build_table(glob, PATH, tab);
+    int path = PATH;
     float acc[TOK_CHUNK];
+    if (is_int8_path(path)) {
+        size_t xq_bytes = ((size_t)nt * K + 15) & ~(size_t)15;
+        int8_t *xq = (int8_t *)scratch;
+        float *xs = (float *)(void *)(scratch + xq_bytes);
+        prepare_x_int8(xb, nt, K, xq, xs);
+        for (int o = 0; o < O; o++) {
+            for (int a = 0; a < nt; a += TOK_CHUNK) {
+                int n = nt - a < TOK_CHUNK ? nt - a : TOK_CHUNK;
+                dot_rows_int8(path, codes + (long)o * (K / 2), scales + (long)o * (K / 16), K, glob, xq, xs, NULL, a, n, acc);
+                for (int t = 0; t < n; t++) out[(long)o * nt + a + t] = acc[t];
+            }
+        }
+        return 0;
+    }
+    uint8_t *xbuf = scratch, *tab = scratch + (size_t)nt * K * 4;
+    prepare_x(path, xb, nt, K, xbuf);
+    build_table(glob, path, tab);
     for (int o = 0; o < O; o++) {
         for (int a = 0; a < nt; a += TOK_CHUNK) {
             int n = nt - a < TOK_CHUNK ? nt - a : TOK_CHUNK;
-            dot_rows(PATH, codes + (long)o * (K / 2), scales + (long)o * (K / 16), K, tab, xbuf, NULL, a, n, acc);
+            dot_rows(path, codes + (long)o * (K / 2), scales + (long)o * (K / 16), K, tab, xbuf, NULL, a, n, acc);
             for (int t = 0; t < n; t++) out[(long)o * nt + a + t] = acc[t];
         }
     }
@@ -604,38 +929,36 @@ VT_API int vt_dot_rows(const uint8_t *codes, const uint8_t *scales, int O, int K
  * 常駐 pool の置き場から直接計算する口。base[e] は expert（logical ID 昇順）の連続 byte 列の先頭、off は全 expert で
  * 共通の位置（gate・gate.scale・gate.global・up・…・down.global の 9 個）。global（FP32）は置き場から読む。
  */
-VT_API int vt_moe_raw_pairs(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
-                            const int32_t *tok, const float *wgt, const int32_t *pair, const uint16_t *xb, float *out,
-                            float *pairs, uint8_t *scratch);
-
-VT_API int vt_moe_raw(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
-                      const int32_t *tok, const float *wgt, const uint16_t *xb, float *out, uint8_t *scratch) {
-    return vt_moe_raw_pairs(R, H, I, n_exp, base, off, start, tok, wgt, NULL, xb, out, NULL, scratch);
-}
-
-/*
- * 置き場から直接、pair ごとの down 出力を返す口（E-H10、2 段 cache の RAM 段）。pair[a] は割当て a の書き先の行
- * （割当てごとに相異なる）。pairs[pair[a], :] = bf16(down) を FP32 で書く（重みは掛けない・加算しない。書かない行は触らない）。
- * pairs が NULL の時は vt_moe_raw と同じ（out へ FP32 の加算、wgt を使う）。
- */
-VT_API int vt_moe_raw_pairs(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
-                            const int32_t *tok, const float *wgt, const int32_t *pair, const uint16_t *xb, float *out,
-                            float *pairs, uint8_t *scratch) {
+static int moe_raw_impl(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
+                        const int32_t *tok, const float *wgt, const int32_t *pair, const uint16_t *xb, float *out,
+                        float *pairs, uint16_t *pairs_bf16, uint8_t *scratch) {
     if (n_exp < 0 || n_exp > 1 << 16) return -1;
-    if (pairs && !pair) return -6;
-    if (!pairs && (!out || !wgt)) return -6;
-    vt_expert *ex = malloc(sizeof(vt_expert) * (size_t)(n_exp > 0 ? n_exp : 1));
+    if ((pairs || pairs_bf16) && !pair) return -6;
+    if (!pairs && !pairs_bf16 && (!out || !wgt)) return -6;
+    vt_expert ex_stack[64];
+    vt_expert *ex = n_exp <= 64 ? ex_stack : malloc(sizeof(vt_expert) * (size_t)n_exp);
     if (!ex) return -4;
     for (int e = 0; e < n_exp; e++) {
         const uint8_t *b = (const uint8_t *)(uintptr_t)base[e];
-        if (!b) { free(ex); return -5; }
+        if (!b) { if (ex != ex_stack) free(ex); return -5; }
         ex[e].gate = b + off[0]; ex[e].gate_s = b + off[1]; memcpy(&ex[e].g_gate, b + off[2], 4);
         ex[e].up = b + off[3]; ex[e].up_s = b + off[4]; memcpy(&ex[e].g_up, b + off[5], 4);
         ex[e].down = b + off[6]; ex[e].down_s = b + off[7]; memcpy(&ex[e].g_down, b + off[8], 4);
     }
-    int rc = moe_run(R, H, I, n_exp, ex, start, tok, wgt, pair, xb, out, pairs, scratch);
-    free(ex);
+    int rc = moe_run(R, H, I, n_exp, ex, start, tok, wgt, pair, xb, out, pairs, pairs_bf16, scratch);
+    if (ex != ex_stack) free(ex);
     return rc;
+}
+
+VT_API int vt_moe_raw_pairs(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
+                            const int32_t *tok, const float *wgt, const int32_t *pair, const uint16_t *xb, float *out,
+                            float *pairs, uint8_t *scratch) {
+    return moe_raw_impl(R, H, I, n_exp, base, off, start, tok, wgt, pair, xb, out, pairs, NULL, scratch);
+}
+
+VT_API int vt_moe_raw(int R, int H, int I, int n_exp, const uint64_t *base, const int64_t *off, const int32_t *start,
+                      const int32_t *tok, const float *wgt, const uint16_t *xb, float *out, uint8_t *scratch) {
+    return moe_raw_impl(R, H, I, n_exp, base, off, start, tok, wgt, NULL, xb, out, NULL, NULL, scratch);
 }
 
 
@@ -874,15 +1197,10 @@ static int hs_compute(int rows, int na, const int *ex_of, const int *tok_of, con
     HS_N_EXPERTS_CPU += k;
     if (want) HS_N_LATE += k;
     int64_t tc = hs_now_ns();
-    int rc = vt_moe_raw_pairs(rows, HS.H, HS.I, k, base, HS.off, start, tok, NULL, pair, HS.xb, NULL, HS_PAIRS, HS_SCRATCH);
+    int rc = moe_raw_impl(rows, HS.H, HS.I, k, base, HS.off, start, tok, NULL, pair, HS.xb, NULL, NULL, HS.resp, HS_SCRATCH);
     HS_NS_COMPUTE += hs_now_ns() - tc;
     if (rc != 0) return rc;
-    for (int a = 0; a < n; a++) {
-        const uint32_t *src = (const uint32_t *)(const void *)(HS_PAIRS + (long)pair[a] * HS.H);
-        uint16_t *dst = HS.resp + (long)pair[a] * HS.H;
-        for (int h = 0; h < HS.H; h++) dst[h] = (uint16_t)(src[h] >> 16);  /* 値は BF16 に丸め済み（下位 16 bit は 0）なので厳密 */
-        HS.ram_mask[pair[a]] = 1;
-    }
+    for (int a = 0; a < n; a++) HS.ram_mask[pair[a]] = 1;
     return 0;
 }
 

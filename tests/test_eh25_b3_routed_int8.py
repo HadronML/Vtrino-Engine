@@ -142,3 +142,24 @@ def test_cuda_fused_pairs_int8_matches_ref_and_supports_uva_addr(tokens: int) ->
                           shape=(uplan.blocks, tokens), addr=off_d)
     torch.cuda.synchronize()
     assert torch.equal(got_uva.cpu(), got_dev.cpu())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU が必要")
+@pytest.mark.parametrize("m", [1, 4, 8])
+def test_nvfp4_linear_dp4a_cuda_matches_ref(m: int) -> None:
+    """DFlash2 drafter 用の融合 NVFP4 `__dp4a` 線形が参照デコード＋F.linear と q8_16 誤差範囲で一致すること。"""
+    from vtrino_engine.backends.reference.ops import nvfp4_decode, nvfp4_encode
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import nvfp4_linear_dp4a_cuda
+
+    dev = torch.device("cuda")
+    torch.manual_seed(m + 100)
+    o, k = 128, 256
+    w = torch.randn(o, k, dtype=torch.float32) * 0.1
+    g = (w.abs().amax() / 2688.0).to(torch.float32)
+    data, block = nvfp4_encode(w, g)
+    x = torch.randn(m, k, dtype=torch.float32)
+    want = torch.nn.functional.linear(x, nvfp4_decode(data, block, g).float())
+    got = nvfp4_linear_dp4a_cuda(x.to(dev), data.to(dev), block.to(dev), g.reshape(1).to(dev))
+    assert got is not None
+    cos = float(torch.nn.functional.cosine_similarity(got.cpu().reshape(1, -1), want.reshape(1, -1)).item())
+    assert cos > 0.9995, f"m={m} cos={cos}"

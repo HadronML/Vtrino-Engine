@@ -35,11 +35,13 @@ E2M1_INT8: tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8
 _INT8_CACHE: dict[str, Any] = {}
 _INT8_LUT_CACHE: dict[str, Tensor] = {}
 _DP4A_LIB: Any = False  # False=未初期化, None=nvcc 無し（Triton へ）, callable=CUDA C __dp4a
+_DP4A_LINEAR_FN: Any = None
+_DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 
 
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
-    global _DP4A_LIB
+    global _DP4A_LIB, _DP4A_LINEAR_FN
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -63,8 +65,56 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         ctypes.c_void_p,
     ]
     fn.restype = ctypes.c_int
+    lin = getattr(lib, "vt_nvfp4_linear_dp4a_run", None)
+    if lin is not None:
+        lin.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        lin.restype = ctypes.c_int
+        _DP4A_LINEAR_FN = lin
     _DP4A_LIB = fn
     return fn
+
+
+def nvfp4_linear_dp4a_cuda(x: Tensor, data: Tensor, block: Tensor, global_: Tensor) -> Tensor | None:
+    """DFlash2 drafter 等向け: FP32 x[M, K] × NVFP4 (data[O, K/2], block[O, K/16], global_[1]) → FP32 out[M, O]。
+
+    1 <= M <= 8 かつ nvcc ビルド済み `__dp4a` が使える時だけ融合実行（FP32 全展開なし）。使えなければ None。
+    """
+    if x.device.type != "cuda" or x.ndim != 2 or data.ndim != 2:
+        return None
+    m, k = int(x.shape[0]), int(x.shape[1])
+    if not 1 <= m <= 8 or k % GROUP_FP4 != 0:
+        return None
+    _load_dp4a_lib(x.device)
+    lin = _DP4A_LINEAR_FN
+    if lin is None:
+        return None
+    o = int(data.shape[0])
+    xf = x.float().contiguous()
+    data_c = data.contiguous()
+    block_c = block.contiguous()
+    glob_c = global_.reshape(1).to(device=x.device, dtype=torch.float32).contiguous()
+    key = str(x.device)
+    buf = _DP4A_LIN_SCRATCH.get(key)
+    need_q = m * k
+    need_s = m * (k // GROUP_FP4)
+    if buf is None or buf[0].numel() < need_q or buf[1].numel() < need_s:
+        qx = torch.empty(max(need_q, 8 * 16384), dtype=torch.int8, device=x.device)
+        sx = torch.empty(max(need_s, 8 * 1024), dtype=torch.float32, device=x.device)
+        buf = (qx, sx)
+        _DP4A_LIN_SCRATCH[key] = buf
+    qx, sx = buf
+    out = torch.empty((m, o), dtype=torch.float32, device=x.device)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    rc = int(lin(xf.data_ptr(), m, o, k, qx.data_ptr(), sx.data_ptr(), data_c.data_ptr(), block_c.data_ptr(),
+                 glob_c.data_ptr(), out.data_ptr(), stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_nvfp4_linear_dp4a_run failed (cudaError={rc})")
+    return out
 
 
 def _int8_lut(device: torch.device) -> Tensor:
@@ -361,4 +411,4 @@ def fused_pairs_int8_cuda(
     return out
 
 
-__all__ = ["E2M1_INT8", "fused_pairs_int8_cuda", "fused_pairs_int8_ref", "quantize_q8_16"]
+__all__ = ["E2M1_INT8", "fused_pairs_int8_cuda", "fused_pairs_int8_ref", "nvfp4_linear_dp4a_cuda", "quantize_q8_16"]
