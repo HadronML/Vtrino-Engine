@@ -215,7 +215,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
                             ram_handshake_loads: bool = False, drafter_shared_head: bool = False, verify_graph: bool = False,
-                            gpu_tier_policy: str = "lfu", gpu_tier_swaps: int | None = None, pcie_share: float = 0.0) -> int:
+                            gpu_tier_policy: str = "lfu", gpu_tier_swaps: int | None = None, pcie_share: float = 0.0,
+                            prefetch_rule: bool = False, prefetch_top_k: int = 10, prefetch_max_rows: int = 0,
+                            prefetch_scale: float = 1.0) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -263,6 +265,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             raise BlockError(f"BLOCK --gpu-tier-policy must be 'lfu' or 'lru' (got {gpu_tier_policy!r})")
         if gpu_tier_swaps is not None and (not gpu_tier_adaptive or gpu_tier_swaps < 1):
             raise BlockError("BLOCK --gpu-tier-swaps requires --gpu-tier-adaptive and must be ≥ 1")
+        if not (1 <= prefetch_top_k <= 10):
+            raise BlockError(f"BLOCK --prefetch-top-k must be within [1, 10] (got {prefetch_top_k})")
+        if prefetch_max_rows < 0:
+            raise BlockError(f"BLOCK --prefetch-max-rows must be >= 0 (got {prefetch_max_rows})")
+        if prefetch_scale <= 0.0:
+            raise BlockError(f"BLOCK --prefetch-scale must be > 0 (got {prefetch_scale})")
+        if (prefetch_rule or prefetch_max_rows > 0) and not (expert_prefetch and ram_handshake_loads and backend == "torch"):
+            raise BlockError("BLOCK --prefetch-rule/--prefetch-max-rows need backend=torch, --expert-prefetch and --ram-handshake-loads")
         if gpu_slots is not None and backend != "torch":
             raise BlockError("BLOCK gpu_slots (two-tier cache) is only for backend=torch")
         if backend == "torch":
@@ -291,6 +301,13 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                                         ram_handshake=ram_handshake, ram_handshake_loads=ram_handshake_loads)
             if gpu_tier_adaptive:
                 chosen.tier_policy = gpu_tier_policy
+            if prefetch_rule or prefetch_max_rows > 0:
+                chosen.prefetch_rule = bool(prefetch_rule)
+                chosen.prefetch_top_k = int(prefetch_top_k)
+                chosen.prefetch_max_rows = int(prefetch_max_rows)
+                chosen.prefetch_scale = float(prefetch_scale)
+                print(f"vtrino serve: prefetch_narrowing rule={prefetch_rule} top_k={prefetch_top_k} "
+                      f"max_rows={prefetch_max_rows} scale={prefetch_scale:g} (B6: values unchanged)", file=sys.stderr)
             if pcie_share > 0.0:
                 if not (ram_handshake and ram_handshake_loads and str(device).startswith("cuda")):
                     raise BlockError("BLOCK --pcie-share needs CUDA and --ram-handshake --ram-handshake-loads")

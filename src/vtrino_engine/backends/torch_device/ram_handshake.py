@@ -149,6 +149,8 @@ class RamHandshake:
         self.prefetch_per_row = 4  # 予測の行ごとの上位の数（先読みの範囲。値は変えない）
         self.prefetch_rule = False  # E-H22（実験）: 先読みを読込みの規則と同じ形で選ぶ（`hint_next` の resident・threshold・cap）
         self.prefetch_scale = 1.0  # 規則の閾値に掛ける倍率（予測の確率のずれの分だけ緩める時は 1 未満）
+        self.prefetch_top_k = TOP_K  # B6: 規則先読みで候補にする最大順位（1..10、既定 10＝従来。例: 2 で順位 0〜1 だけ）
+        self.prefetch_max_rows = 0  # B6: 先読みを出す最大行数（0＝全行＝従来。例: 2 で投機 block の先頭 2 行だけ）
         self.loaded_n = np.zeros(1, dtype=np.int32)
         self.expert_mmap = bool(expert_mmap)
         if self.expert_mmap and source is None:
@@ -310,16 +312,23 @@ class RamHandshake:
         """
         if not self.loads_enabled or not 0 <= layer < self.layers:
             return
+        if not 1 <= self.prefetch_top_k <= TOP_K:
+            raise BlockError(f"BLOCK prefetch_top_k must be within [1, {TOP_K}] (got {self.prefetch_top_k})")
+        if self.prefetch_max_rows < 0:
+            raise BlockError(f"BLOCK prefetch_max_rows must be >= 0 (got {self.prefetch_max_rows})")
+        if self.prefetch_scale <= 0.0:
+            raise BlockError(f"BLOCK prefetch_scale must be > 0 (got {self.prefetch_scale})")
+        logits_in = logits[: self.prefetch_max_rows] if self.prefetch_max_rows > 0 else logits
         if self.prefetch_rule and resident is not None and cap > 0:
-            x = logits.float()
-            lanes = torch.topk(x, k=TOP_K, dim=-1).indices
+            x = logits_in.float()
+            lanes = torch.topk(x, k=self.prefetch_top_k, dim=-1).indices
             probs = torch.softmax(x, dim=-1).gather(1, lanes)
             cand = (~resident[lanes]) & (probs >= threshold * self.prefetch_scale)
             take = cand & (torch.cumsum(cand.to(torch.int64), dim=1) <= cap)
             top = torch.where(take, lanes, torch.full_like(lanes, -1)).reshape(-1)[:128]  # −1 は worker が読み飛ばす
         else:
             k = self.prefetch_per_row if per_row is None else per_row
-            top = torch.topk(logits.float(), k=k, dim=-1).indices.reshape(-1)[:128]
+            top = torch.topk(logits_in.float(), k=k, dim=-1).indices.reshape(-1)[:128]
         self.hints += 1
         if self.device.type == "cuda":
             assert self.hint_seq_dev is not None

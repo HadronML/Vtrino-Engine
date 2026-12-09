@@ -118,6 +118,17 @@ def _serve(arguments: list[str]) -> int:
                         help="experimental (E-H18 D2, default off): predict the next layer's experts with its router on the current layer's "
                              "input and read them from the file ahead of time. Values are unchanged (prefetched bytes are used only when the "
                              "cache really reads the same expert)")
+    parser.add_argument("--prefetch-rule", action="store_true",
+                        help="B6 (default off, needs --expert-prefetch --ram-handshake-loads): narrow worker prefetch to the load rule "
+                             "(non-resident, prob >= threshold * scale, per-row cap). Values unchanged")
+    parser.add_argument("--prefetch-top-k", type=int, default=10,
+                        help="B6 (default 10, range 1..10, needs --prefetch-rule): only prefetch within the top-K predicted ranks (e.g. 2 "
+                             "for ranks 0..1). Values unchanged")
+    parser.add_argument("--prefetch-max-rows", type=int, default=0,
+                        help="B6 (default 0=all rows, needs --expert-prefetch --ram-handshake-loads): only prefetch for the first N rows "
+                             "of a verify block to avoid wasted reads on rejected draft lanes. Values unchanged")
+    parser.add_argument("--prefetch-scale", type=float, default=1.0,
+                        help="B6 (default 1.0, >0, needs --prefetch-rule): multiplier on threshold for rule-based prefetch. Values unchanged")
     parser.add_argument("--mlx-dynamic-block", type=int, default=32,
                         help="experimental (E-H18, default 32): slots per block of the MLX dynamic expert store. 1 makes expert loads about "
                              "6x faster on M2, but prefill values may differ from 32 (MLX picks a different kernel). Only with --backend mlx")
@@ -159,6 +170,27 @@ def _serve(arguments: list[str]) -> int:
         return 2
     if args.gpu_tier_policy != "lfu" and not args.gpu_tier_adaptive:
         print("BLOCK --gpu-tier-policy requires --gpu-tier-adaptive.", file=sys.stderr)
+        return 2
+    if args.prefetch_rule and not (args.expert_prefetch and args.ram_handshake_loads):
+        print("BLOCK --prefetch-rule requires --expert-prefetch and --ram-handshake-loads.", file=sys.stderr)
+        return 2
+    if not (1 <= args.prefetch_top_k <= 10):
+        print(f"BLOCK --prefetch-top-k must be within [1, 10] (got {args.prefetch_top_k}).", file=sys.stderr)
+        return 2
+    if args.prefetch_top_k != 10 and not args.prefetch_rule:
+        print("BLOCK --prefetch-top-k requires --prefetch-rule.", file=sys.stderr)
+        return 2
+    if args.prefetch_max_rows < 0:
+        print(f"BLOCK --prefetch-max-rows must be >= 0 (got {args.prefetch_max_rows}).", file=sys.stderr)
+        return 2
+    if args.prefetch_max_rows > 0 and not (args.expert_prefetch and args.ram_handshake_loads):
+        print("BLOCK --prefetch-max-rows requires --expert-prefetch and --ram-handshake-loads.", file=sys.stderr)
+        return 2
+    if args.prefetch_scale <= 0.0:
+        print(f"BLOCK --prefetch-scale must be > 0 (got {args.prefetch_scale}).", file=sys.stderr)
+        return 2
+    if args.prefetch_scale != 1.0 and not args.prefetch_rule:
+        print("BLOCK --prefetch-scale requires --prefetch-rule.", file=sys.stderr)
         return 2
     if args.root is not None and args.toy:
         print("BLOCK --root and --toy cannot be specified together (the start mode must not be ambiguous).", file=sys.stderr)
@@ -205,6 +237,10 @@ def _serve(arguments: list[str]) -> int:
                                        gpu_tier_policy=args.gpu_tier_policy,
                                        gpu_tier_swaps=args.gpu_tier_swaps,
                                        pcie_share=args.pcie_share,
+                                       prefetch_rule=args.prefetch_rule,
+                                       prefetch_top_k=args.prefetch_top_k,
+                                       prefetch_max_rows=args.prefetch_max_rows,
+                                       prefetch_scale=args.prefetch_scale,
                                        ram_handshake=args.ram_handshake,
                                        ram_handshake_loads=args.ram_handshake_loads,
                                        verify_graph=args.verify_graph,

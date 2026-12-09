@@ -441,6 +441,11 @@ class TorchDeviceBackend(ReferenceBackend):
         self.pcie_share = 0.0
         self._uva: _UvaTables | None = None
         self._uva_active = False
+        # B6（先読みの絞込み。値は不変）: `attach_handshake` で RamHandshake へ引き継ぐ
+        self.prefetch_rule = False
+        self.prefetch_top_k = 10
+        self.prefetch_max_rows = 0
+        self.prefetch_scale = 1.0
         self.verify_whole_calls = 0
         self.verify_whole_misses = 0  # flag が on なのに条件が合わず層ごとの経路を使った検証 forward の数
         self._whole_storage: tuple[int, ...] | None = None
@@ -1874,7 +1879,7 @@ class TorchDeviceBackend(ReferenceBackend):
             self.region_calls += 1
 
         return body, (route_key, hint, self.routed_gemv_max_tokens, bool(hs.prefetch_rule), float(hs.prefetch_scale),
-                      float(self.pcie_share), tier, self.tier_policy), done
+                      int(hs.prefetch_top_k), int(hs.prefetch_max_rows), float(self.pcie_share), tier, self.tier_policy), done
 
     def _region_run(self, key: tuple[Any, ...], body: Callable[..., Any], inputs: tuple[Tensor, ...], *,
                     alias: tuple[int, ...] = (0,)) -> tuple[Any, bool]:
@@ -2183,6 +2188,10 @@ class TorchDeviceBackend(ReferenceBackend):
                                        pool_size=resident.reserve_slots if loads else 0,
                                        expert_bytes=resident.expert_bytes if loads else 0,
                                        expert_mmap=bool(loads and self.expert_mmap))
+        self._handshake.prefetch_rule = bool(self.prefetch_rule)
+        self._handshake.prefetch_top_k = int(self.prefetch_top_k)
+        self._handshake.prefetch_max_rows = int(self.prefetch_max_rows)
+        self._handshake.prefetch_scale = float(self.prefetch_scale)
         if loads:
             self._dev_routing.defer_loads = self._handshake
 

@@ -202,8 +202,14 @@ class Executor:
         predicted = self.backend.linear(mixed_m, self.weights, f"layers.{layer + 1}.mlp.gate.weight")
         handshake = getattr(self.dynamic, "defer_loads", None)
         if handshake is not None and callable(getattr(handshake, "hint_next", None)):
-            # E-H21 段 3: 読込みを worker に任せる構成では、予測を device のまま worker の先読みへ渡す（host へ読まない）
-            handshake.hint_next(layer + 1, predicted)
+            # E-H21 段 3 / B6: 読込みを worker に任せる構成では、予測を device のまま worker の先読みへ渡す（host へ読まない）
+            lru = getattr(self.dynamic, "lru", None)
+            policy = getattr(self.dynamic, "policy", None)
+            if lru is not None and policy is not None and hasattr(lru, "resident"):
+                handshake.hint_next(layer + 1, predicted, resident=lru.resident[layer + 1],
+                                    threshold=float(policy.threshold), cap=int(policy.layer_cap))
+            else:
+                handshake.hint_next(layer + 1, predicted)
             return
         self.dynamic.prefetch_hint(layer + 1, _host_rows(predicted))
 
