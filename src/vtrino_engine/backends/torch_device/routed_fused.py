@@ -73,6 +73,9 @@ def plan_routed(ids: list[list[int]] | list[tuple[int, ...]], weights: list[list
     """
     if not ids:
         raise BlockError("BLOCK routed plan needs at least one token")
+    n = len(ids)
+    if n >= 16 and weights is not None:
+        return _plan_routed_numpy(ids, weights)
     for row in ids:
         if len(row) != TOP_K:
             raise BlockError("BLOCK routed plan needs exactly 10 experts per token")
@@ -116,6 +119,55 @@ def plan_routed(ids: list[list[int]] | list[tuple[int, ...]], weights: list[list
         experts=tuple(sorted(by_expert)),
         token_slots=token_slots,
         folded_weights=tuple(tuple(r) for r in folded_w) if folded_w is not None else (),
+    )
+
+
+def _plan_routed_numpy(ids: Sequence[Sequence[int]], weights: Sequence[Sequence[float]]) -> Plan:
+    """多 token（prefill 等、n>=16）向けの NumPy ベクトル化 `plan_routed`（戻り値の Plan は Python 版と完全一致）。"""
+    import numpy as np
+
+    ids_arr = np.asarray(ids, dtype=np.int64)
+    w_arr = np.asarray(weights, dtype=np.float64)
+    if ids_arr.ndim != 2 or ids_arr.shape[1] != TOP_K:
+        raise BlockError("BLOCK routed plan needs exactly 10 experts per token")
+    if int(ids_arr.min()) < 0:
+        raise BlockError("BLOCK routed plan expert IDs must be non-negative integers")
+    if w_arr.shape != ids_arr.shape:
+        raise BlockError("BLOCK routed plan weights must match the ids shape")
+    n = int(ids_arr.shape[0])
+    # 重複 lane の畳み（_fold_lanes と同一）
+    eq = ids_arr[:, :, None] == ids_arr[:, None, :]  # [n, 10, 10]
+    live = ~np.tril(eq, k=-1).any(axis=2)  # [n, 10]
+    sums = (eq * w_arr[:, None, :]).sum(axis=2)
+    folded = np.where(live, sums, 0.0)
+    token_slots = tuple(tuple(r) for r in np.argsort(ids_arr, axis=1, kind="stable").tolist())
+    flat_ids = ids_arr.reshape(-1)
+    live_pairs = np.nonzero(live.reshape(-1))[0]
+    live_experts = flat_ids[live_pairs]
+    order = np.argsort(live_experts, kind="stable")
+    sorted_exp = live_experts[order]
+    sorted_pairs = live_pairs[order].tolist()
+    uniq, first, counts = np.unique(sorted_exp, return_index=True, return_counts=True)
+    row_pair: list[int] = []
+    block_expert: list[int] = []
+    for e_val, f_idx, cnt in zip(uniq.tolist(), first.tolist(), counts.tolist(), strict=True):
+        pairs = sorted_pairs[f_idx : f_idx + cnt]
+        for start in range(0, cnt, BM):
+            chunk = pairs[start : start + BM]
+            row_pair.extend(chunk + [-1] * (BM - len(chunk)))
+            block_expert.append(e_val)
+    pair_row = [0] * (n * TOP_K)
+    for r, p in enumerate(row_pair):
+        if p >= 0:
+            pair_row[p] = r
+    return Plan(
+        blocks=len(block_expert),
+        block_expert=tuple(block_expert),
+        row_pair=tuple(row_pair),
+        pair_row=tuple(pair_row),
+        experts=tuple(uniq.tolist()),
+        token_slots=token_slots,
+        folded_weights=tuple(tuple(r) for r in folded.tolist()),
     )
 
 

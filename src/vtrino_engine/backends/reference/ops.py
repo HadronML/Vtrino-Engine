@@ -583,9 +583,15 @@ class ReferenceBackend:
         if emb.shape[1] != cfg.ple_dim:
             raise ValueError("PLE embedding width does not match ple_dim")
         emb_b = bf(emb)
-        key = group_rms(bf(matmul_rows(emb_b.float(), self._dense(weights, p + "key_proj"))),
-                        self._finite(weights[p + "norm_key"], "norm_key"), cfg.hidden, cfg.eps)
-        value = bf(matmul_rows(emb_b.float(), self._dense(weights, p + "value_proj")))
+        kw, vw = self._dense(weights, p + "key_proj"), self._dense(weights, p + "value_proj")
+        if emb_b.device.type == "cuda":
+            key = group_rms(bf(torch.nn.functional.linear(emb_b.float(), kw)),
+                            self._finite(weights[p + "norm_key"], "norm_key"), cfg.hidden, cfg.eps)
+            value = bf(torch.nn.functional.linear(emb_b.float(), vw))
+        else:
+            key = group_rms(bf(matmul_rows(emb_b.float(), kw)),
+                            self._finite(weights[p + "norm_key"], "norm_key"), cfg.hidden, cfg.eps)
+            value = bf(matmul_rows(emb_b.float(), vw))
         query = group_rms(h, self._finite(weights[p + "norm_query"], "norm_query"), cfg.hidden, cfg.eps)
         key3 = key.float().reshape(n, cfg.streams, cfg.hidden)
         query3 = query.float().reshape(n, cfg.streams, cfg.hidden)

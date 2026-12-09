@@ -11,6 +11,11 @@ NaN の code の検査はしない（呼出し側が 1 回目に参照の `nvfp4
 """
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 from typing import Any
 
 import torch

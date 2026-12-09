@@ -780,8 +780,12 @@ class Executor:
                 raise BlockError("BLOCK conversation checkpoint while verify block or loads are pending")
             self.dynamic.resident._no_block_open("conversation checkpoint")
             transfers = self.dynamic.transfers
-            if transfers is not None and transfers.has_pending:
-                raise BlockError("BLOCK conversation checkpoint while transfers are pending")
+            if transfers is not None:
+                settle = getattr(transfers, "settle_retier", None)
+                if callable(settle):
+                    settle()
+                if transfers.has_pending:
+                    raise BlockError("BLOCK conversation checkpoint while transfers are pending")
 
     def _conversation_hook(self, name: str) -> Any:
         """能力不足をfull保存へfallbackせず拒否する。"""

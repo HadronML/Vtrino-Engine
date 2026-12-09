@@ -10,6 +10,11 @@
 
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 import ctypes
 import shutil
 import subprocess
@@ -36,12 +41,16 @@ _INT8_CACHE: dict[str, Any] = {}
 _INT8_LUT_CACHE: dict[str, Tensor] = {}
 _DP4A_LIB: Any = False  # False=未初期化, None=nvcc 無し（Triton へ）, callable=CUDA C __dp4a
 _DP4A_LINEAR_FN: Any = None
+_DP4A_FP8_FN: Any = None
+_DP4A_FP8_DEQ_FN: Any = None
+_DP4A_GDN_CAP_FN: Any = None
+_DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 
 
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
-    global _DP4A_LIB, _DP4A_LINEAR_FN
+    global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_HS_FNS
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -75,8 +84,112 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         ]
         lin.restype = ctypes.c_int
         _DP4A_LINEAR_FN = lin
+    hsp = getattr(lib, "vt_hs_publish_sys_run", None)
+    hsw = getattr(lib, "vt_hs_wait_sys_run", None)
+    hsc = getattr(lib, "vt_hs_copy_sys_run", None)
+    hsh = getattr(lib, "vt_hs_hint_sys_run", None)
+    if hsp is not None and hsw is not None and hsc is not None and hsh is not None:
+        hsp.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        hsp.restype = ctypes.c_int
+        hsw.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        hsw.restype = ctypes.c_int
+        hsc.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        hsc.restype = ctypes.c_int
+        hsh.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        hsh.restype = ctypes.c_int
+        _DP4A_HS_FNS = (hsp, hsw, hsc, hsh)
+    fp8 = getattr(lib, "vt_fp8_linear_run", None)
+    if fp8 is not None:
+        fp8.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+        fp8.restype = ctypes.c_int
+        _DP4A_FP8_FN = fp8
+    fp8d = getattr(lib, "vt_fp8_dequant_bf16_run", None)
+    if fp8d is not None:
+        fp8d.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        fp8d.restype = ctypes.c_int
+        _DP4A_FP8_DEQ_FN = fp8d
+    gdn_cap = getattr(lib, "vt_gdn_recur_capture_run", None)
+    if gdn_cap is not None:
+        gdn_cap.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5 + [ctypes.c_float, ctypes.c_void_p]
+        gdn_cap.restype = ctypes.c_int
+        _DP4A_GDN_CAP_FN = gdn_cap
     _DP4A_LIB = fn
     return fn
+
+
+def fp8_dequant_bf16_cuda(codes: Tensor, scale: Tensor) -> Tensor | None:
+    """Prefill 向け: FP8 (E4M3 block128) 重みを高速 CUDA C kernel で BF16 へ一括復元する（cuBLAS BF16 GEMM 用）。"""
+    if codes.device.type != "cuda" or codes.ndim != 2 or int(codes.shape[1]) % 4 != 0:
+        return None
+    _load_dp4a_lib(codes.device)
+    fn = _DP4A_FP8_DEQ_FN
+    if fn is None:
+        return None
+    n, k = int(codes.shape[0]), int(codes.shape[1])
+    cc = codes.contiguous()
+    sc = scale.contiguous()
+    out = torch.empty((n, k), dtype=BF, device=codes.device)
+    stream = int(torch.cuda.current_stream(codes.device).cuda_stream)
+    rc = int(fn(cc.data_ptr(), sc.data_ptr(), out.data_ptr(), n, k, int(sc.shape[1]), stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_fp8_dequant_bf16_run failed (cudaError={rc})")
+    return out
+
+
+def gdn_recur_capture_cuda(
+    q: Tensor, k: Tensor, v: Tensor, g: Tensor, beta: Tensor, recur: Tensor, scale: float
+) -> tuple[Tensor, Tensor] | None:
+    """D1: GDN 検証 block (1<=n<=16, kd=128, vd%32==0) の融合再帰＋位置別状態書出し（1 kernel で n step 完了）。"""
+    if q.device.type != "cuda":
+        return None
+    # q, k: [1, n, kh, kd] BF16, v: [1, n, vh, vd] BF16, g, beta: [1, n, vh] F32, recur: [vh, kd, vd] F32
+    n, kh, kd = int(q.shape[1]), int(q.shape[2]), int(q.shape[3])
+    vh, vd = int(v.shape[2]), int(v.shape[3])
+    if kd != 128 or vd % 32 != 0 or not 1 <= n <= 16:
+        return None
+    _load_dp4a_lib(q.device)
+    fn = _DP4A_GDN_CAP_FN
+    if fn is None:
+        return None
+    qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+    gc, bc, rc_in = g.float().contiguous(), beta.float().contiguous(), recur.float().contiguous()
+    u_out = torch.empty((n, vh, vd), dtype=BF, device=q.device)
+    s_out = torch.empty((n, vh, kd, vd), dtype=torch.float32, device=q.device)
+    stream = int(torch.cuda.current_stream(q.device).cuda_stream)
+    rc = int(fn(qc.data_ptr(), kc.data_ptr(), vc.data_ptr(), gc.data_ptr(), bc.data_ptr(), rc_in.data_ptr(),
+                u_out.data_ptr(), s_out.data_ptr(), n, kh, vh, kd, vd, float(scale), stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_gdn_recur_capture_run failed (cudaError={rc})")
+    return u_out, s_out
+
+
+def fp8_linear_dp4a_cuda(x: Tensor, codes: Tensor, scale: Tensor, *, out_f32: bool = False) -> Tensor | None:
+    """Dense FP8 W8A16 GEMV（1 <= M <= 8, K % 16 == 0）。uint4 16B coalesced + s_e4m3 LUT。使えなければ None。"""
+    if x.device.type != "cuda" or x.ndim != 2 or codes.ndim != 2:
+        return None
+    m, k = int(x.shape[0]), int(x.shape[1])
+    if not 1 <= m <= 8 or k % 4 != 0:
+        return None
+    _load_dp4a_lib(x.device)
+    fn = _DP4A_FP8_FN
+    if fn is None:
+        return None
+    n = int(codes.shape[0])
+    xc = x.contiguous()
+    cc = codes.contiguous()
+    sc = scale.contiguous()
+    out = torch.empty((m, n), dtype=torch.float32 if out_f32 else BF, device=x.device)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    rc = int(fn(xc.data_ptr(), cc.data_ptr(), sc.data_ptr(), out.data_ptr(), m, n, k, int(sc.shape[1]), int(out_f32), stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_fp8_linear_run failed (cudaError={rc})")
+    return out
+
+
+def hs_cuda_ops(device: torch.device) -> tuple[Any, Any, Any, Any] | None:
+    """E-H21: CUDA C の publish/wait/copy/hint 関数群を返す（使えなければ None）。"""
+    _load_dp4a_lib(device)
+    return _DP4A_HS_FNS
 
 
 def nvfp4_linear_dp4a_cuda(x: Tensor, data: Tensor, block: Tensor, global_: Tensor) -> Tensor | None:
@@ -255,6 +368,9 @@ def _int8_kernels() -> tuple[Any, ...]:
             dot_i = tl.sum(qa_g[:, None, :] * qw_g[None, :, :], axis=2).to(tl.float32)  # [BM, BN]
             acc += dot_i * (sa_g[:, None] * sw_g[None, :])
         return acc
+
+    globals()["_e4m3_to_f32"] = _e4m3_to_f32
+    globals()["_group16_dot"] = _group16_dot
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _int8_gate_up_kernel(  # type: ignore[no-untyped-def, unused-ignore]

@@ -13,6 +13,11 @@
 """
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 from typing import Any
 
 import numpy as np
@@ -260,8 +265,20 @@ class RamHandshake:
         self.calls += 1
         if self.device.type == "cuda":
             assert self.seq_dev is not None
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import hs_cuda_ops
+
+            ids64 = ids.to(torch.int64).contiguous()
+            x16 = x.contiguous().view(torch.int16)
+            ops = hs_cuda_ops(self.device)
+            if ops is not None:
+                stream = int(torch.cuda.current_stream(self.device).cuda_stream)
+                rc = int(ops[0](ids64.data_ptr(), x16.data_ptr(), self.ids.data_ptr(), self.xb.data_ptr(),
+                                self.req.data_ptr(), self.seq_dev.data_ptr(), int(layer), int(rows), int(self.hidden), stream))
+                if rc != 0:
+                    raise BlockError(f"BLOCK vt_hs_publish_sys_run failed (cudaError={rc})")
+                return
             publish, _wait, _copy = _cuda_kernels()
-            publish[(1,)](ids.to(torch.int64).contiguous(), x.contiguous().view(torch.int16), self.ids, self.xb, self.req, self.seq_dev,
+            publish[(1,)](ids64, x16, self.ids, self.xb, self.req, self.seq_dev,
                           layer, rows, H=self.hidden, BLOCK=1024, num_warps=4)
             return
         self.seq += 1
@@ -277,6 +294,16 @@ class RamHandshake:
             raise BlockError("BLOCK RAM handshake pairs must be BF16 [rows*10, hidden]")
         if self.device.type == "cuda":
             assert self.seq_dev is not None and self.err_dev is not None
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import hs_cuda_ops
+
+            ops = hs_cuda_ops(self.device)
+            if ops is not None:
+                stream = int(torch.cuda.current_stream(self.device).cuda_stream)
+                rc1 = int(ops[1](self.done.data_ptr(), self.seq_dev.data_ptr(), self.err_dev.data_ptr(), int(SPIN_LIMIT), stream))
+                rc2 = int(ops[2](self.resp.data_ptr(), self.ram_mask.data_ptr(), pairs.view(torch.int16).data_ptr(), int(n), int(self.hidden), stream))
+                if rc1 != 0 or rc2 != 0:
+                    raise BlockError(f"BLOCK vt_hs_wait/copy_sys_run failed (cudaError={rc1},{rc2})")
+                return
             _publish, wait, copy = _cuda_kernels()
             wait[(1,)](self.done, self.seq_dev, self.err_dev, LIMIT=SPIN_LIMIT, num_warps=1)
             copy[(n,)](self.resp, self.ram_mask, pairs.view(torch.int16), H=self.hidden, BLOCK=1024, num_warps=4)
@@ -332,7 +359,17 @@ class RamHandshake:
         self.hints += 1
         if self.device.type == "cuda":
             assert self.hint_seq_dev is not None
-            _cuda_hint_kernel()[(1,)](top.to(torch.int64).contiguous(), self.hint, self.hint_seq_dev, layer, int(top.numel()),
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import hs_cuda_ops
+
+            top64 = top.to(torch.int64).contiguous()
+            ops = hs_cuda_ops(self.device)
+            if ops is not None:
+                stream = int(torch.cuda.current_stream(self.device).cuda_stream)
+                rc = int(ops[3](top64.data_ptr(), self.hint.data_ptr(), self.hint_seq_dev.data_ptr(), int(layer), int(top64.numel()), stream))
+                if rc != 0:
+                    raise BlockError(f"BLOCK vt_hs_hint_sys_run failed (cudaError={rc})")
+                return
+            _cuda_hint_kernel()[(1,)](top64, self.hint, self.hint_seq_dev, layer, int(top64.numel()),
                                       num_warps=1)
             return
         n = int(top.numel())

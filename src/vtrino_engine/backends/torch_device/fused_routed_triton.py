@@ -17,6 +17,11 @@ Triton の import と kernel の定義は CUDA 呼出しでだけ行う（CPU �
 
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 from dataclasses import dataclass
 from typing import Any
 
@@ -189,6 +194,10 @@ def _kernels() -> tuple[Any, ...]:
         scale_raw = tl.load(scale_ptr + cols[None, :] * (in_dim // 16) + ks[:, None] // 16)
         scale = _e4m3_to_f32(scale_raw.to(tl.int32))
         return (val * (scale * glob_val)).to(tl.bfloat16).to(tl.float32)
+
+    globals()["_e4m3_to_f32"] = _e4m3_to_f32
+    globals()["_deq_join"] = _deq_join
+    globals()["_dequant_tile"] = _dequant_tile
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _gate_up_kernel(  # type: ignore[no-untyped-def, unused-ignore]

@@ -935,6 +935,7 @@ static int moe_raw_impl(int R, int H, int I, int n_exp, const uint64_t *base, co
     if (n_exp < 0 || n_exp > 1 << 16) return -1;
     if ((pairs || pairs_bf16) && !pair) return -6;
     if (!pairs && !pairs_bf16 && (!out || !wgt)) return -6;
+    if (n_exp == 0) return moe_run(R, H, I, 0, NULL, start, tok, wgt, pair, xb, out, pairs, pairs_bf16, scratch);
     vt_expert ex_stack[64];
     vt_expert *ex = n_exp <= 64 ? ex_stack : malloc(sizeof(vt_expert) * (size_t)n_exp);
     if (!ex) return -4;

@@ -144,6 +144,10 @@ class DrafterWeights:
             return out
         return self.tensors[name].float()
 
+    def raw(self, name: str) -> Tensor:
+        """非線形の tensor を元の dtype（BF16 等）のまま返す（巨大 codebook の全行 FP32 複製を避ける）。"""
+        return self.tensors[name]
+
     def linear(self, x: Tensor, name: str) -> Tensor:
         """線形の計算。CUDA の配布 NVFP4 重みかつ 1<=M<=8 なら FP32 全展開せず融合 `__dp4a` kernel で直接計算する。"""
         if not self.logical and x.device.type == "cuda" and x.ndim == 2 and 1 <= int(x.shape[0]) <= 8:
@@ -506,8 +510,8 @@ def draft_core(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor 
         cand = torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :shape.top_k]
     unary = logits.gather(1, cand)
     scores = _selector_scores(ids[:1].to(device), cand[None], unary[None], rank_hidden[None],
-                              weights["candidate_selector.predecessor_codebook"],
-                              weights["candidate_selector.successor_codebook"])
+                              weights.raw("candidate_selector.predecessor_codebook"),
+                              weights.raw("candidate_selector.successor_codebook"))
     idx = greedy_path(scores)[0]
     return cand, idx, logits, pred_hidden
 

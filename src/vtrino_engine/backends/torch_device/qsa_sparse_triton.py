@@ -13,6 +13,11 @@
 
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 from typing import Any
 
 import torch
@@ -45,6 +50,9 @@ def _kernel() -> Any:
         m = (idx & 1).to(tl.float32)
         mag = tl.where(idx < 2, idx.to(tl.float32) * 0.5, (1.0 + 0.5 * m) * tl.exp2((e - 1).to(tl.float32)))
         return tl.where((code & 8) != 0, -mag, mag)
+
+    globals()["e2m1_to_f32"] = e2m1_to_f32
+    globals()["e4m3_to_f32"] = e4m3_to_f32
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def qsa_sparse(q_ptr, ids_ptr, starts_ptr, counts_ptr, kc_ptr, vd_ptr, vs_ptr, vg_ptr, out_ptr, k_scale, sm_scale,  # type: ignore[no-untyped-def, unused-ignore]

@@ -347,3 +347,355 @@ extern "C" int vt_nvfp4_linear_dp4a_run(
     }
     return (int)cudaGetLastError();
 }
+
+/* ---- E-H21 RamHandshake: Triton 3.2 の sys-scope atomic 不具合を完全に回避する CUDA C publish/wait/copy/hint（CUDA graph 安全） ---- */
+
+__device__ __forceinline__ int ld_acq_sys_i32(const int* ptr) {
+    int val;
+    asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+}
+
+__device__ __forceinline__ void st_rel_sys_i32(int* ptr, int val) {
+    asm volatile("st.release.sys.global.s32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+}
+
+__global__ void k_hs_publish_sys(
+    const int64_t* __restrict__ ids_ptr, const int16_t* __restrict__ x_ptr,
+    int32_t* __restrict__ req_ids_ptr, int16_t* __restrict__ req_x_ptr,
+    int32_t* __restrict__ req_ptr, int32_t* __restrict__ seq_ptr,
+    int layer, int rows, int H
+) {
+    int tid = threadIdx.x;
+    int total_ids = rows * 10;
+    for (int i = tid; i < total_ids; i += blockDim.x) {
+        req_ids_ptr[i] = (int32_t)ids_ptr[i];
+    }
+    int total_x = rows * H;
+    for (int i = tid; i < total_x; i += blockDim.x) {
+        req_x_ptr[i] = x_ptr[i];
+    }
+    if (tid == 0) {
+        req_ptr[1] = layer;
+        req_ptr[2] = rows;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int seq = *seq_ptr + 1;
+        *seq_ptr = seq;
+        __threadfence_system();
+        st_rel_sys_i32(req_ptr, seq);
+    }
+}
+
+__global__ void k_hs_wait_sys(int* __restrict__ done_ptr, const int* __restrict__ seq_ptr, int* __restrict__ err_ptr, int limit) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    int seq = *seq_ptr;
+    int d = ld_acq_sys_i32(done_ptr);
+    int i = 0;
+    while (d != seq && d != -seq && i < limit) {
+        d = ld_acq_sys_i32(done_ptr);
+        ++i;
+    }
+    __threadfence_system();
+    *err_ptr = (d == seq) ? 0 : 1;
+}
+
+__global__ void k_hs_copy_sys(
+    const int16_t* __restrict__ resp_ptr, const int32_t* __restrict__ mask_ptr,
+    int16_t* __restrict__ pairs_ptr, int H
+) {
+    int p = blockIdx.x;
+    if (*(const volatile int32_t*)(mask_ptr + p) == 0) return;
+    const volatile int16_t* src = (const volatile int16_t*)(resp_ptr + (int64_t)p * H);
+    int16_t* dst = pairs_ptr + (int64_t)p * H;
+    for (int i = threadIdx.x; i < H; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+__global__ void k_hs_hint_sys(
+    const int64_t* __restrict__ ids_ptr, int32_t* __restrict__ hint_ptr,
+    int32_t* __restrict__ seq_ptr, int layer, int n
+) {
+    int tid = threadIdx.x;
+    for (int i = tid; i < n; i += blockDim.x) {
+        hint_ptr[3 + i] = (int32_t)ids_ptr[i];
+    }
+    if (tid == 0) {
+        hint_ptr[1] = layer;
+        hint_ptr[2] = n;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int seq = *seq_ptr + 1;
+        *seq_ptr = seq;
+        __threadfence_system();
+        st_rel_sys_i32(hint_ptr, seq);
+    }
+}
+
+extern "C" int vt_hs_publish_sys_run(
+    const void* ids_ptr, const void* x_ptr, void* req_ids_ptr, void* req_x_ptr,
+    void* req_ptr, void* seq_ptr, int layer, int rows, int H, void* stream_ptr
+) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    k_hs_publish_sys<<<1, 256, 0, stream>>>(
+        reinterpret_cast<const int64_t*>(ids_ptr), reinterpret_cast<const int16_t*>(x_ptr),
+        reinterpret_cast<int32_t*>(req_ids_ptr), reinterpret_cast<int16_t*>(req_x_ptr),
+        reinterpret_cast<int32_t*>(req_ptr), reinterpret_cast<int32_t*>(seq_ptr),
+        layer, rows, H
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int vt_hs_wait_sys_run(void* done_ptr, const void* seq_ptr, void* err_ptr, int limit, void* stream_ptr) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    k_hs_wait_sys<<<1, 1, 0, stream>>>(
+        reinterpret_cast<int*>(done_ptr),
+        reinterpret_cast<const int*>(seq_ptr),
+        reinterpret_cast<int*>(err_ptr),
+        limit
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int vt_hs_copy_sys_run(const void* resp_ptr, const void* mask_ptr, void* pairs_ptr, int n, int H, void* stream_ptr) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    k_hs_copy_sys<<<n, 256, 0, stream>>>(
+        reinterpret_cast<const int16_t*>(resp_ptr),
+        reinterpret_cast<const int32_t*>(mask_ptr),
+        reinterpret_cast<int16_t*>(pairs_ptr),
+        H
+    );
+    return (int)cudaGetLastError();
+}
+
+extern "C" int vt_hs_hint_sys_run(const void* ids_ptr, void* hint_ptr, void* seq_ptr, int layer, int n, void* stream_ptr) {
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    k_hs_hint_sys<<<1, 128, 0, stream>>>(
+        reinterpret_cast<const int64_t*>(ids_ptr),
+        reinterpret_cast<int32_t*>(hint_ptr),
+        reinterpret_cast<int32_t*>(seq_ptr),
+        layer, n
+    );
+    return (int)cudaGetLastError();
+}
+
+/* ---- Dense FP8 (E4M3 block128) W8A16 GEMV kernel（1 <= M <= 8, K % 128 == 0: 32-lane full-warp, 4 rows/block） ---- */
+
+template <int MAX_M, bool OUT_F32>
+__global__ void k_fp8_gemv_w32(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ codes,
+    const __nv_bfloat16* __restrict__ scale,
+    void* __restrict__ out,
+    int M, int N, int K, int scale_stride
+) {
+    __shared__ int8_t s_e2m1[16];
+    __shared__ float s_e4m3[256];
+    init_smem_luts(s_e2m1, s_e4m3);
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int o = blockIdx.x * 4 + warp;
+    if (o >= N) return;
+
+    float acc[MAX_M];
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) acc[m] = 0.0f;
+
+    const uint8_t* w_row = codes + (int64_t)o * K;
+    const __nv_bfloat16* s_row = scale + (int64_t)(o >> 7) * scale_stride;
+    int num_k128 = (K + 127) >> 7;
+
+    for (int b128 = 0; b128 < num_k128; ++b128) {
+        int k_base = (b128 << 7) + (lane << 2);
+        if (k_base < K) {
+            float sc = __bfloat162float(__ldg(s_row + b128));
+            uint32_t c = __ldg(reinterpret_cast<const uint32_t*>(w_row + k_base));
+            float w0 = s_e4m3[c & 0xFFu];
+            float w1 = s_e4m3[(c >> 8) & 0xFFu];
+            float w2 = s_e4m3[(c >> 16) & 0xFFu];
+            float w3 = s_e4m3[(c >> 24) & 0xFFu];
+
+            #pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < M) {
+                    const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(x + (int64_t)m * K + k_base);
+                    float2 f0 = __bfloat1622float2(__ldg(xp));
+                    float2 f1 = __bfloat1622float2(__ldg(xp + 1));
+                    acc[m] += (f0.x * w0 + f0.y * w1 + f1.x * w2 + f1.y * w3) * sc;
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < MAX_M; ++m) {
+        if (m < M) {
+            float v = acc[m];
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+            if (lane == 0) {
+                if (OUT_F32) reinterpret_cast<float*>(out)[(int64_t)m * N + o] = v;
+                else reinterpret_cast<__nv_bfloat16*>(out)[(int64_t)m * N + o] = __float2bfloat16(v);
+            }
+        }
+    }
+}
+
+extern "C" int vt_fp8_linear_run(
+    const void* x_bf16, const uint8_t* codes, const void* scale_bf16, void* out,
+    int M, int N, int K, int scale_stride, int out_f32, void* stream_ptr
+) {
+    if (M < 1 || M > 8 || (K & 3) != 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int gn = (N + 3) >> 2;
+    const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
+    const __nv_bfloat16* sc = reinterpret_cast<const __nv_bfloat16*>(scale_bf16);
+    if (M <= 4) {
+        if (out_f32) k_fp8_gemv_w32<4, true><<<gn, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        else         k_fp8_gemv_w32<4, false><<<gn, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+    } else {
+        if (out_f32) k_fp8_gemv_w32<8, true><<<gn, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        else         k_fp8_gemv_w32<8, false><<<gn, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+    }
+    return (int)cudaGetLastError();
+}
+
+/* ---- Prefill 向け高速 FP8 (E4M3 block128) → BF16 一括復元（cuBLAS BF16 Tensor Core 入力用） ---- */
+
+__global__ void k_fp8_dequant_bf16(
+    const uint8_t* __restrict__ codes,
+    const __nv_bfloat16* __restrict__ scale,
+    __nv_bfloat16* __restrict__ out,
+    int N, int K, int scale_stride
+) {
+    __shared__ int8_t s_e2m1[16];
+    __shared__ float s_e4m3[256];
+    init_smem_luts(s_e2m1, s_e4m3);
+
+    int64_t idx4 = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total4 = ((int64_t)N * K) >> 2;
+    if (idx4 >= total4) return;
+    int64_t elem = idx4 << 2;
+    int row = (int)(elem / K);
+    int col = (int)(elem - (int64_t)row * K);
+    float sc = __bfloat162float(__ldg(scale + (int64_t)(row >> 7) * scale_stride + (col >> 7)));
+    uint32_t c = __ldg(reinterpret_cast<const uint32_t*>(codes + elem));
+    __nv_bfloat162 p0 = __floats2bfloat162_rn(s_e4m3[c & 0xFFu] * sc, s_e4m3[(c >> 8) & 0xFFu] * sc);
+    __nv_bfloat162 p1 = __floats2bfloat162_rn(s_e4m3[(c >> 16) & 0xFFu] * sc, s_e4m3[(c >> 24) & 0xFFu] * sc);
+    __nv_bfloat162* dst = reinterpret_cast<__nv_bfloat162*>(out + elem);
+    dst[0] = p0;
+    dst[1] = p1;
+}
+
+extern "C" int vt_fp8_dequant_bf16_run(
+    const uint8_t* codes, const void* scale_bf16, void* out_bf16,
+    int N, int K, int scale_stride, void* stream_ptr
+) {
+    if ((K & 3) != 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int64_t total4 = ((int64_t)N * K) >> 2;
+    int grid = (int)((total4 + 255) >> 8);
+    k_fp8_dequant_bf16<<<grid, 256, 0, stream>>>(
+        codes, reinterpret_cast<const __nv_bfloat16*>(scale_bf16),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16), N, K, scale_stride
+    );
+    return (int)cudaGetLastError();
+}
+
+/* ---- D1: GDN 検証 block (n <= 8, kd=128, vd % 32 == 0) 融合再帰＋位置別状態書出し kernel ----
+ * 従来の 4 回逐次 FLA recurrent（S を 4 回読み書き）を 1 回の kernel へ統合（S の読込み 1 回、レジスタ上で n step 更新）。
+ */
+__global__ void k_gdn_recur_capture_kd128(
+    const __nv_bfloat16* __restrict__ q,    /* [n, kh, 128] */
+    const __nv_bfloat16* __restrict__ k,    /* [n, kh, 128] */
+    const __nv_bfloat16* __restrict__ v,    /* [n, vh, vd] */
+    const float* __restrict__ g,            /* [n, vh] */
+    const float* __restrict__ beta,         /* [n, vh] */
+    const float* __restrict__ s_in,         /* [vh, 128, vd] */
+    __nv_bfloat16* __restrict__ u_out,      /* [n, vh, vd] */
+    float* __restrict__ s_out,              /* [n, vh, 128, vd] */
+    int n, int kh, int vh, int vd, float scale
+) {
+    int h = blockIdx.x;
+    int v_col = blockIdx.y * 32 + (threadIdx.x & 31);
+    int ty = threadIdx.x >> 5;  /* 0..3: handles k = ty*32 .. ty*32+31 */
+    int tx = threadIdx.x & 31;
+    int kh_idx = h / (vh / kh);
+
+    __shared__ float sk[128];
+    __shared__ float sq[128];
+    __shared__ float red[4][32];
+
+    float s[32];
+    const float* s_base = s_in + ((int64_t)h * 128 * vd) + v_col;
+    #pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        s[i] = s_base[(int64_t)(ty * 32 + i) * vd];
+    }
+
+    for (int t = 0; t < n; ++t) {
+        int k_idx = threadIdx.x;  /* 0..127 */
+        sk[k_idx] = __bfloat162float(k[((int64_t)t * kh + kh_idx) * 128 + k_idx]);
+        sq[k_idx] = __bfloat162float(q[((int64_t)t * kh + kh_idx) * 128 + k_idx]) * scale;
+        __syncthreads();
+
+        float decay = expf(g[t * vh + h]);
+        float pred_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            s[i] *= decay;
+            pred_part += sk[ty * 32 + i] * s[i];
+        }
+        red[ty][tx] = pred_part;
+        __syncthreads();
+
+        float pred = red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+        float v_val = __bfloat162float(v[((int64_t)t * vh + h) * vd + v_col]);
+        float delta = beta[t * vh + h] * (v_val - pred);
+
+        float* dst_s = s_out + (((int64_t)t * vh + h) * 128 * vd) + v_col;
+        float o_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            float ns = s[i] + sk[ty * 32 + i] * delta;
+            s[i] = ns;
+            dst_s[(int64_t)(ty * 32 + i) * vd] = ns;
+            o_part += sq[ty * 32 + i] * ns;
+        }
+        red[ty][tx] = o_part;
+        __syncthreads();
+
+        if (ty == 0) {
+            float o = red[0][tx] + red[1][tx] + red[2][tx] + red[3][tx];
+            u_out[((int64_t)t * vh + h) * vd + v_col] = __float2bfloat16(o);
+        }
+        __syncthreads();
+    }
+}
+
+extern "C" int vt_gdn_recur_capture_run(
+    const void* q_bf16, const void* k_bf16, const void* v_bf16,
+    const float* g_f32, const float* beta_f32, const float* s_in,
+    void* u_out_bf16, float* s_out,
+    int n, int kh, int vh, int kd, int vd, float scale, void* stream_ptr
+) {
+    if (kd != 128 || (vd & 31) != 0 || n < 1 || n > 16) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    dim3 grid(vh, vd >> 5);
+    k_gdn_recur_capture_kd128<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(k_bf16),
+        reinterpret_cast<const __nv_bfloat16*>(v_bf16),
+        g_f32, beta_f32, s_in,
+        reinterpret_cast<__nv_bfloat16*>(u_out_bf16), s_out,
+        n, kh, vh, vd, scale
+    );
+    return (int)cudaGetLastError();
+}

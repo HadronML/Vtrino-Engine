@@ -9,6 +9,11 @@
 
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 import weakref
 from collections.abc import Callable, Iterable
 from typing import Any

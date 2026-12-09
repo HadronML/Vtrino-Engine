@@ -19,6 +19,11 @@ Triton は CUDA の呼出しでだけ遅延 import する。
 
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 from typing import Any
 
 import torch
@@ -49,6 +54,10 @@ def _kernels() -> dict[str, Any]:
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _sigmoid(x):  # type: ignore[no-untyped-def, unused-ignore]
         return 1.0 / (1.0 + libdevice.exp(-x))
+
+    globals()["libdevice"] = libdevice
+    globals()["_nonfinite"] = _nonfinite
+    globals()["_sigmoid"] = _sigmoid
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _norm_inject(s_ptr, w_ptr, inj_ptr, normed_ptr, injection_ptr, flag_ptr, eps, H: tl.constexpr, C: tl.constexpr,  # type: ignore[no-untyped-def, unused-ignore]

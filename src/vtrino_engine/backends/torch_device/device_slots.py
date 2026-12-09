@@ -281,6 +281,9 @@ class DeviceSlotMirror:
         self._retier_wait = None
         event, keep = pending
         self.stage.lane.wait(event)
+        for row, ev in list(self._pending.items()):
+            if ev is event:
+                del self._pending[row]
         spare = getattr(self.resident, "_spare", None)
         limit = int(getattr(self.resident, "SPARE_MAX", 0))
         while keep:

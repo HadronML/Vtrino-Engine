@@ -572,27 +572,25 @@ class TorchDeviceBackend(ReferenceBackend):
             return linear_cuda(a, prepared, prec=prec)
         w = weights.get(name)
         if self.device.type == "cuda" and isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
-            # BF16 の重み（router の gate・in_proj_a/b・shared_expert_gate 等）: 参照（dense_matrix の BF16 → w.float()）と同じ式。
-            # 重みと入力の有限検査は forward 末の 1 回（呼出しごとの同期をしない）。
+            # BF16 の重み（router の gate・in_proj_a/b・shared_expert_gate 等）: CUDA は cuBLAS GEMM 1 回で計算する
+            # （行ごとの torch.mv ループによる大量 kernel 発行を廃止。重みと入力の有限検査は forward 末の 1 回）。
             a = self._finite(x, "linear input")
             if a.dtype != BF or a.ndim != 2 or a.shape[1] != w.shape[1]:
                 raise ValueError("linear input must be BF16[N,I] matching the weight")
-            return bf(matmul_rows(a.float(), self._finite(w, name).float()))
+            return bf(torch.nn.functional.linear(a.float(), self._finite(w, name).float()))
         return super().linear(x, weights, name)
 
     def _hc_dense_f32(self, x: Tensor, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
-        """HC の射影の FP32 積和（丸め前）。FP8 で準備済みなら W8A16 kernel、BF16 は重みをそのまま FP32 にして行ごとの mv。
-
-        参照（`dense_matrix` → `matmul_rows`）と同じ式。違いは、FP8 の展開と BF16 厳密性の検査を呼出しごとにしないこと
-        （読込み時の 1 回で済んでいる）と、有限検査を `_finite`（CUDA は forward 末の 1 回）に回すことだけ。
-        """
+        """HC の射影の FP32 積和（丸め前）。FP8 で準備済みなら W8A16 kernel、BF16 は CUDA なら cuBLAS GEMM。"""
         prepared = self._fp8.get(name)
         if prepared is not None:
             return linear_cuda(x, prepared, prec=self.dense_prec, out_f32=True)
         w = weights[name]
         if isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
-            return matmul_rows(x.float(), self._finite(w, name).float())
-        return matmul_rows(x.float(), dense_matrix(weights, name, self.device))
+            wf = self._finite(w, name).float()
+            return torch.nn.functional.linear(x.float(), wf) if self.device.type == "cuda" else matmul_rows(x.float(), wf)
+        dm = dense_matrix(weights, name, self.device)
+        return torch.nn.functional.linear(x.float(), dm) if self.device.type == "cuda" else matmul_rows(x.float(), dm)
 
     def hc_mix(self, x: TensorHandle, weights: Mapping[str, TensorHandle], cfg: Geometry, prefix: str,
                *, final: bool = False) -> tuple[Tensor, Tensor | None]:
@@ -2417,6 +2415,15 @@ class TorchDeviceBackend(ReferenceBackend):
         view = cached[:need]
         view.copy_(values)
         return view
+
+    def observe_mass(self, logits: TensorHandle) -> Tensor:
+        """D2: CUDA かつ大 E (>=64) は FP64 全列 stable argsort を避け、FP32 top-10 + FP64 softmax で高速化。"""
+        a = self._finite(logits, "observe")
+        if a.device.type == "cuda" and a.ndim == 2 and int(a.shape[1]) >= 64:
+            top_vals, top = torch.topk(a.float(), k=10, dim=-1, largest=True, sorted=True)
+            out = torch.zeros((int(a.shape[0]), int(a.shape[1])), dtype=torch.float64, device=a.device)
+            return out.scatter(1, top, torch.softmax(top_vals.double(), dim=-1))
+        return super().observe_mass(logits)
 
     def observe_mass_sum(self, logits: TensorHandle) -> Tensor:
         """B8: P2T の観測を device 上で [1, E] の FP64 へ集計する（prefill の 330MB D2H と 512 列 FP64 argsort をなくす）。

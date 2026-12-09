@@ -8,6 +8,11 @@ KV を RAM に置く構成（`kv_host`）の QSA の gather は、従来は ID �
 """
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 from typing import Any
 
 import torch
@@ -81,6 +86,8 @@ def _kv_fp32_kernel() -> Any:
                 HEADS: tl.constexpr, D: tl.constexpr):
         p = tl.program_id(0).to(tl.int64)
         idx = tl.load(ids_ptr + p)
+        if idx == -2:  # post_static の無効 padding 行（logits で -inf mask 済み）: PCIe UVA 読込みと VRAM 書込みをスキップ
+            return
         ok = (idx >= 0) & (idx < rows)
         safe = tl.where(ok, idx, 0)
         if not ok:

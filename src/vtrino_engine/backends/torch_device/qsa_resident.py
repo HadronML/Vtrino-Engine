@@ -682,11 +682,15 @@ class ResidentQSA:
             k_w1 = self.norm_weight(weights, p + "indexer.k_layernorm.weight", "index k norm")
             pos = ctx["pos"]
             a32 = a.float()
-            proj32 = torch.empty(n, proj_w.shape[0], dtype=F32, device=self.device)
-            for row in range(n):
-                torch.mv(proj_w, a32[row], out=proj32[row])
+            if self.device.type == "cuda":
+                proj32 = torch.nn.functional.linear(a32, proj_w)
+            else:
+                proj32 = torch.empty(n, proj_w.shape[0], dtype=F32, device=self.device)
+                for row in range(n):
+                    torch.mv(proj_w, a32[row], out=proj32[row])
             proj = bf(proj32)
-            qn = torch.cat([_norm_w1(proj[row, : ih * idim].reshape(1, ih, idim), q_w1, cfg.eps) for row in range(n)])
+            qn = _norm_w1(proj[:, : ih * idim].reshape(n, ih, idim), q_w1, cfg.eps) if self.device.type == "cuda" else torch.cat(
+                [_norm_w1(proj[row, : ih * idim].reshape(1, ih, idim), q_w1, cfg.eps) for row in range(n)])
             q32 = rope_at(qn, pos, cfg.rotary_dim, cfg.theta).float()
             if ng:
                 lead = bufs.ring.index_select(0, ctx["ring_rd"])  # 位置 start−3..start−1 の行（書込みの前に読む）
@@ -755,11 +759,15 @@ class ResidentQSA:
             k_w1 = self.norm_weight(weights, p + "indexer.k_layernorm.weight", "index k norm")
             pos = ctx["pos"]
             a32 = a.float()
-            proj32 = torch.empty(n, proj_w.shape[0], dtype=F32, device=self.device)
-            for row in range(n):
-                torch.mv(proj_w, a32[row], out=proj32[row])
+            if self.device.type == "cuda":
+                proj32 = torch.nn.functional.linear(a32, proj_w)
+            else:
+                proj32 = torch.empty(n, proj_w.shape[0], dtype=F32, device=self.device)
+                for row in range(n):
+                    torch.mv(proj_w, a32[row], out=proj32[row])
             proj = bf(proj32)
-            qn = torch.cat([_norm_w1(proj[row, : ih * idim].reshape(1, ih, idim), q_w1, cfg.eps) for row in range(n)])
+            qn = _norm_w1(proj[:, : ih * idim].reshape(n, ih, idim), q_w1, cfg.eps) if self.device.type == "cuda" else torch.cat(
+                [_norm_w1(proj[row, : ih * idim].reshape(1, ih, idim), q_w1, cfg.eps) for row in range(n)])
             q32 = rope_at(qn, pos, cfg.rotary_dim, cfg.theta).float()
             lead = bufs.ring.index_select(0, ctx["ring_rd"])  # 位置 start−3..start−1 の行（書込みの前に読む）
             comb = torch.cat((lead, proj[:, -idim:]), dim=0)  # 行 r の group の 4 行は comb[r..r+3]
@@ -778,6 +786,8 @@ class ResidentQSA:
             sc = torch.relu(keys32 @ q32.reshape(n * ih, idim).T).view(cap, n, ih).sum(dim=2).T
             valid = self.columns(cap)[None, :] < ctx["g_row"][:, None]
             sc = torch.where(valid, sc, torch.full_like(sc, -math.inf))
+            if self.device.type == "cuda" and cap > budget:
+                return torch.topk(sc, k=budget, dim=1, largest=True, sorted=True).indices
             return torch.argsort(-sc, dim=1, stable=True)[:, :budget]
 
         def post_static(q: Tensor, gate: Tensor, order_in: Tensor) -> Tensor:
@@ -794,7 +804,7 @@ class ResidentQSA:
             raw = sel[:, :-1].long()
             valid = col[None, :] < cnt
             flags = [(sel[:, -1].long() != meta[2]).any(), (valid & ((raw < 0) | (raw > ctx["pos_long"][:, None]))).any()]
-            ids = torch.minimum(torch.where(valid, raw, torch.zeros_like(raw)).clamp(min=0), ctx["kv_max"]).reshape(-1)
+            ids = torch.where(valid, torch.minimum(raw.clamp(min=0), ctx["kv_max"]), torch.full_like(raw, -2)).reshape(-1)
             kf, vf = self.gather_fp32(view_now, ids, out=work)
             kq = kf.view(n, width - 1, kvh, d).permute(0, 2, 1, 3)
             vv = vf.view(n, width - 1, kvh, d).permute(0, 2, 1, 3)

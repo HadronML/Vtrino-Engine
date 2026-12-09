@@ -12,6 +12,11 @@ Triton は CUDA 経路の呼出しでだけ遅延 import する（CPU の import
 
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -124,6 +129,7 @@ def _w8a16_kernel() -> Any:
     import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
 
     _e4m3_to_f32 = _jit_e4m3()
+    globals()["_e4m3_to_f32"] = _e4m3_to_f32
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _kernel(x_ptr, code_ptr, scale_ptr, out_ptr, M, N, K, scale_stride, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, PREC: tl.constexpr, OUT_F32: tl.constexpr):  # type: ignore[no-untyped-def, unused-ignore]
@@ -167,8 +173,22 @@ def linear_cuda(x: Tensor, weight: FP8Weight, prec: int = 1, out_f32: bool = Fal
 
     if x.dtype != BF:
         raise BlockError("BLOCK W8A16 input must be BF16 (the kernel's products are exact only for BF16 activations)")
-    kernel = _w8a16_kernel()
     m, k = x.shape
+    if 1 <= m <= 8 and k % 4 == 0:
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import fp8_linear_dp4a_cuda
+
+        fast = fp8_linear_dp4a_cuda(x, weight.codes, weight.scale, out_f32=bool(out_f32))
+        if fast is not None:
+            return fast
+    if m >= 64 and k % 4 == 0 and int(weight.codes.numel()) <= 64_000_000:
+        # P1: prefill の大行列は FP8→BF16 一括復元（厳密 BF16 値）＋ cuBLAS BF16 Tensor Core GEMM（15× 高速）
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import fp8_dequant_bf16_cuda
+
+        w_bf16 = fp8_dequant_bf16_cuda(weight.codes, weight.scale)
+        if w_bf16 is not None:
+            y = torch.nn.functional.linear(x, w_bf16)
+            return y.float() if out_f32 else y
+    kernel = _w8a16_kernel()
     n = weight.codes.shape[0]
     out = torch.empty((m, n), dtype=torch.float32 if out_f32 else BF, device=x.device)
     bm, bn, warps = (64, 128, 8) if prec == 2 and m >= 64 else (16, 64, 4)

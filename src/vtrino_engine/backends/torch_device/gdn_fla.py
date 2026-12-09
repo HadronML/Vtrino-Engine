@@ -336,18 +336,26 @@ def gdn_core_capture(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapp
     dt_bias = backend._finite(weights[p + "dt_bias"], "dt_bias").float()
     g = (-torch.exp(a_log) * torch.nn.functional.softplus(a_proj + dt_bias)).reshape(1, n, vh)
     beta = torch.sigmoid(b_proj).reshape(1, n, vh)
-    state = recur.reshape(1, vh, kd, vd)
-    outs: list[Tensor] = []
-    states: list[tuple[Tensor, Tensor]] = []
-    for j in range(n):
-        # 1 行の経路と同じ連続した配置で渡す（view のままだと stride が変わり、kernel の積和の順が変わり得る）
-        u_j, state = kernels.recurrent(q[:, j:j + 1].contiguous(), k[:, j:j + 1].contiguous(), v[:, j:j + 1].contiguous(),
-                                       g[:, j:j + 1].contiguous(), beta[:, j:j + 1].contiguous(), kd ** -0.5, state)
-        if u_j.dtype != BF or tuple(u_j.shape) != (1, 1, vh, vd) or state.dtype != F32 or tuple(state.shape) != (1, vh, kd, vd):
-            raise BlockError("BLOCK GDN kernel returned an unexpected output/state shape or dtype")
-        outs.append(u_j)
-        states.append((bf(hist[j + 1:j + w].T), state[0]))
-    uf = torch.cat(outs, dim=1)[0].float()
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import gdn_recur_capture_cuda
+
+    fused = gdn_recur_capture_cuda(q, k, v, g, beta, recur, kd ** -0.5)
+    if fused is not None:
+        u_all, s_all = fused
+        states = [(bf(hist[j + 1:j + w].T), s_all[j]) for j in range(n)]
+        uf = u_all.float()
+    else:
+        state = recur.reshape(1, vh, kd, vd)
+        outs: list[Tensor] = []
+        states = []
+        for j in range(n):
+            # 1 行の経路と同じ連続した配置で渡す（view のままだと stride が変わり、kernel の積和の順が変わり得る）
+            u_j, state = kernels.recurrent(q[:, j:j + 1].contiguous(), k[:, j:j + 1].contiguous(), v[:, j:j + 1].contiguous(),
+                                           g[:, j:j + 1].contiguous(), beta[:, j:j + 1].contiguous(), kd ** -0.5, state)
+            if u_j.dtype != BF or tuple(u_j.shape) != (1, 1, vh, vd) or state.dtype != F32 or tuple(state.shape) != (1, vh, kd, vd):
+                raise BlockError("BLOCK GDN kernel returned an unexpected output/state shape or dtype")
+            outs.append(u_j)
+            states.append((bf(hist[j + 1:j + w].T), state[0]))
+        uf = torch.cat(outs, dim=1)[0].float()
     norm_w = backend._finite(weights[p + "norm.weight"], "gdn norm").float()
     y = bf(uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + cfg.eps) * norm_w * torch.sigmoid(z))
     out = backend.linear(y.reshape(n, vh * vd), weights, p + "out_proj.weight")

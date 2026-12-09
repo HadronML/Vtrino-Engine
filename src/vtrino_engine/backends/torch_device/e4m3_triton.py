@@ -12,6 +12,11 @@ Triton は CPU で動かないため、CPU の検査は同じ式の torch 版（
 
 from __future__ import annotations
 
+try:
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+except ImportError:
+    tl = None  # type: ignore[assignment, unused-ignore]
+
 from typing import Any
 
 import torch
@@ -68,6 +73,7 @@ def _probe_kernel() -> Any:
     import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
 
     helper = _jit_helper()
+    globals()["helper"] = helper
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _probe(code_ptr, out_ptr, N: tl.constexpr):  # type: ignore[no-untyped-def, unused-ignore]
