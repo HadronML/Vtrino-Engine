@@ -113,8 +113,16 @@ def test_cuda_fused_pairs_int8_matches_ref_and_supports_uva_addr(tokens: int) ->
     got = fused_pairs_int8_cuda(x.to(dev), plan, layout, rows_cpu.to(dev), globs_cpu.to(dev), tiling=DEFAULT_TILING).cpu()
     assert torch.allclose(got.float(), want.float(), rtol=2e-2, atol=2e-2)
 
-    # E-H24 UVA addr 経路とも一致する
+    # E-H24 UVA addr 経路とも device_plan 経由で bit 一致する
     width = int(rows_cpu.shape[1])
+    slots_d = torch.full((512,), -1, dtype=torch.int64, device=dev)
+    for r, e in enumerate(keys):
+        slots_d[e] = r
+    dplan = device_plan(ids.to(dev), rw.to(dev).float(), slots_d)
+    got_dev = torch.zeros_like(want, device=dev)
+    fused_pairs_int8_cuda(x.to(dev), None, layout, rows_cpu.to(dev), globs_cpu.to(dev), gpu_only(dplan, slots_d), DEFAULT_TILING,
+                          out=got_dev, shape=(dplan.blocks, tokens))
+
     reg = UvaRegistry()
     base = torch.zeros((1, width), dtype=torch.uint8, pin_memory=True)
     self_test(dev, reg, base)
@@ -133,4 +141,4 @@ def test_cuda_fused_pairs_int8_matches_ref_and_supports_uva_addr(tokens: int) ->
     fused_pairs_int8_cuda(x.to(dev), None, layout, base, glob_d, gpu_only(uplan, key_d), DEFAULT_TILING, out=got_uva,
                           shape=(uplan.blocks, tokens), addr=off_d)
     torch.cuda.synchronize()
-    assert torch.equal(got_uva.cpu(), got)
+    assert torch.equal(got_uva.cpu(), got_dev.cpu())

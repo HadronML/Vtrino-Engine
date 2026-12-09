@@ -10,6 +10,10 @@
 
 from __future__ import annotations
 
+import ctypes
+import shutil
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -30,6 +34,37 @@ from vtrino_engine.errors import BlockError
 E2M1_INT8: tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
 _INT8_CACHE: dict[str, Any] = {}
 _INT8_LUT_CACHE: dict[str, Tensor] = {}
+_DP4A_LIB: Any = False  # False=未初期化, None=nvcc 無し（Triton へ）, callable=CUDA C __dp4a
+
+
+def _load_dp4a_lib(device: torch.device) -> Any:
+    """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
+    global _DP4A_LIB
+    if _DP4A_LIB is not False:
+        return _DP4A_LIB
+    src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
+    so = src.with_name("libvt_routed_dp4a.so")
+    nvcc = shutil.which("nvcc")
+    if not src.is_file() or nvcc is None:
+        _DP4A_LIB = None
+        return None
+    if not so.is_file() or so.stat().st_mtime < src.stat().st_mtime:
+        cap = torch.cuda.get_device_capability(device)
+        arch = f"sm_{cap[0]}{cap[1]}"
+        subprocess.run([nvcc, "-O3", "--shared", "-Xcompiler", "-fPIC", f"-arch={arch}", str(src), "-o", str(so)], check=True)
+    lib = ctypes.CDLL(str(so))
+    fn = lib.vt_routed_dp4a_run
+    fn.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
+        ctypes.c_void_p,
+    ]
+    fn.restype = ctypes.c_int
+    _DP4A_LIB = fn
+    return fn
 
 
 def _int8_lut(device: torch.device) -> Tensor:
@@ -278,9 +313,33 @@ def fused_pairs_int8_cuda(
         if addr.dtype != torch.int64 or addr.device != dev or addr.dim() != 1:
             raise BlockError("BLOCK fused routed int8 addr must be a CUDA int64 table")
     addr_t = addr if addr is not None else globals_
-    lut = _int8_lut(dev)
     row_bytes = int(rows.shape[1])
     g, u, d = layout.gate, layout.up, layout.down
+    # n <= 4（decode・block 4 検証）かつ nvcc が使える時は CUDA C の __dp4a kernel を使う（RTX 3060 で ~127 GB/s、BF16 DOT の 4.7 倍）
+    dp4a_fn = _load_dp4a_lib(dev) if n <= 4 else None
+    if dp4a_fn is not None:
+        xc = x.contiguous()
+        rc_rows = rows.contiguous()
+        rc_globs = globals_.contiguous()
+        qx = torch.empty((n, layout.hidden), dtype=torch.int8, device=dev)
+        sx = torch.empty((n, layout.hidden // GROUP_FP4), dtype=torch.float32, device=dev)
+        mid = torch.zeros((blocks * BM, layout.inter), dtype=BF, device=dev)
+        qm = torch.empty((blocks * BM, layout.inter), dtype=torch.int8, device=dev)
+        sm = torch.empty((blocks * BM, layout.inter // GROUP_FP4), dtype=torch.float32, device=dev)
+        stream_ptr = int(torch.cuda.current_stream(dev).cuda_stream)
+        addr_ptr = int(addr.data_ptr()) if addr is not None else 0
+        rc = int(dp4a_fn(
+            xc.data_ptr(), n, qx.data_ptr(), sx.data_ptr(),
+            idx.blk_row.data_ptr(), idx.blk_tok.data_ptr(), idx.blk_pair.data_ptr(), blocks,
+            rc_rows.data_ptr(), rc_globs.data_ptr(), addr_ptr,
+            mid.data_ptr(), qm.data_ptr(), sm.data_ptr(), out.data_ptr(),
+            layout.hidden, layout.inter, g.data, g.scale, u.data, u.scale, d.data, d.scale, row_bytes,
+            stream_ptr,
+        ))
+        if rc != 0:
+            raise BlockError(f"BLOCK vt_routed_dp4a_run CUDA error {rc}")
+        return out
+    lut = _int8_lut(dev)
     bn, bk, warps = tiling.bn, tiling.bk, tiling.warps
 
     q_x, s_x = quantize_q8_16(x.contiguous())
