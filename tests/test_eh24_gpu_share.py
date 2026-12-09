@@ -161,7 +161,6 @@ def test_retier_uva_runs_demote_then_promote_async_and_settle_returns_spare(monk
     from types import SimpleNamespace
 
     from tests.test_torch_device_gpu_segment_mirror import _setup
-    from vtrino_engine.backends.torch_device import uva_host
 
     util = np.zeros((2, 8), dtype=np.float64)
     util[0, 0] = 10.0
@@ -211,11 +210,6 @@ def test_retier_uva_runs_demote_then_promote_async_and_settle_returns_spare(monk
         events.append(("exit_stream", s is fake_stream))
 
     monkeypatch.setattr(torch.cuda, "stream", _fake_stream_ctx)
-    monkeypatch.setattr(
-        uva_host,
-        "copy_rows_uva",
-        lambda buf, rows, base, addrs, *, to_host: events.append(("copy", ("to_host" if to_host else "to_dev", list(rows), len(addrs)))),
-    )
 
     # (0, 1) を外し、(0, 2) を GPU 段へ入れる
     seg.adjust(frozenset({(0, 2)}), frozenset({(0, 1)}))
@@ -223,20 +217,23 @@ def test_retier_uva_runs_demote_then_promote_async_and_settle_returns_spare(monk
     uva = SimpleNamespace(registry=reg, base=torch.zeros((1, 8), dtype=torch.uint8))
     promoted_buf = resident._values[s2]
     assert isinstance(promoted_buf, np.ndarray)
+    expected_demoted = mirror.read(s1).numpy().copy()
+    expected_promoted = promoted_buf.copy()
 
     moved = mirror.retier(uva=uva)
     assert moved == {"promoted": 1, "demoted": 1}
     assert not mirror.is_gpu(s1) and mirror.is_gpu(s2)
     # retier 中に host で lane.wait していない
     assert not any(k == "lane_wait" for k, _ in events)
-    # 順序: mark_compute → wait_event → stream 内で demote(to_host) → promote(to_dev) → mark_copy
+    # 順序: mark_compute → wait_event → stream 内で DMA copy（bytes が正しく往復）→ mark_copy
     names = [k for k, _ in events]
-    assert names == ["mark_compute", "wait_event", "enter_stream", "copy", "copy", "exit_stream", "mark_copy"]
-    assert events[3][1][0] == "to_host" and events[4][1][0] == "to_dev"
+    assert names == ["mark_compute", "wait_event", "enter_stream", "exit_stream", "mark_copy"]
+    assert isinstance(resident._values[s1], np.ndarray) and np.array_equal(resident._values[s1], expected_demoted)
     assert len(resident._spare) == 0  # type: ignore[attr-defined]  # まだ copy 完了前なので返却しない
 
-    mirror.settle_retier()
+    mirror.settle()
     assert ("lane_wait", "copy_ev") in events
+    assert np.array_equal(mirror.read(s2).numpy(), expected_promoted)
     assert len(resident._spare) == 1 and resident._spare[0] is promoted_buf  # type: ignore[attr-defined]
 
 

@@ -366,23 +366,23 @@ class DeviceSlotMirror:
         return {"promoted": len(promote), "demoted": len(demote)}
 
     def _retier_uva(self, demote: list[int], promote: list[int], uva: Any) -> dict[str, int]:
-        """E-H24 A: `retier` の非同期の版（読み戻しと発行を専用 stream の UVA の copy kernel で。host は待たない）。
+        """E-H24 A: `retier` の非同期の版（pinned 登録済みの host buffer との D2H/H2D を専用 stream の非同期 DMA で行う）。
 
+        RTX 3060 実測で Triton の `copy_rows_uva`（6.7 GB/s・8 byte 整列必須）より `cudaMemcpyAsync` DMA（10.8 GB/s・1.61 倍速、
+        実配布の 2,764,812 byte〈%8==4〉にも対応）が速く安全なため、DMA を用いる。
         順序: 専用 stream は直前の計算（row を読んだ forward）の後に始め、外す row の device → host を先に、入れる row の host → device を
         後に積む（外した row へ入れる copy は読み戻しの後）。外した expert の host の buffer は、使い回し（`_spare`）か新しい確保で、
         pinned に登録してから書く。入れた expert の元の host の buffer は copy が読み終わるまで生かす（`settle_retier` で使い回しへ）。
         """
-        from vtrino_engine.backends.torch_device.uva_host import copy_rows_uva
-
         resident = self.resident
         lane = self.stage.lane
         registry = uva.registry
         nbytes = int(resident.expert_bytes)
         spare = getattr(resident, "_spare", [])
         d_rows: list[int] = []
-        d_addrs: list[int] = []
+        d_bufs: list[np.ndarray] = []
         p_rows: list[int] = []
-        p_addrs: list[int] = []
+        p_bufs: list[np.ndarray] = []
         keep: list[np.ndarray] = []
         self._table_batch = True
         try:
@@ -395,7 +395,7 @@ class DeviceSlotMirror:
                     buf = spare.pop() if spare else np.empty(nbytes, dtype=np.uint8)
                     registry.ensure([buf])
                     d_rows.append(row)
-                    d_addrs.append(int(buf.ctypes.data))
+                    d_bufs.append(buf)
                     resident._values[slot] = buf  # 中身は copy の後（settle_retier の後に読む）
                 self._release_row(slot)
             for slot in promote:
@@ -408,7 +408,7 @@ class DeviceSlotMirror:
                 arr = value if value.ndim == 1 and value.flags.c_contiguous else np.ascontiguousarray(value.reshape(-1))
                 registry.ensure([arr])
                 p_rows.append(row)
-                p_addrs.append(int(arr.ctypes.data))
+                p_bufs.append(arr)
                 keep.append(arr)
                 self._issued.add(row)
                 if self.release_host:
@@ -419,8 +419,10 @@ class DeviceSlotMirror:
         stream = getattr(lane, "stream")  # noqa: B009  （CudaLane だけ。is_async の lane で呼ばれる）
         stream.wait_event(lane.mark_compute())
         with torch.cuda.stream(stream):
-            copy_rows_uva(self.buffer, d_rows, uva.base, d_addrs, to_host=True)
-            copy_rows_uva(self.buffer, p_rows, uva.base, p_addrs, to_host=False)
+            for row, buf in zip(d_rows, d_bufs, strict=True):
+                torch.from_numpy(buf).copy_(self.buffer[row], non_blocking=True)
+            for row, arr in zip(p_rows, p_bufs, strict=True):
+                self.buffer[row].copy_(torch.from_numpy(arr), non_blocking=True)
         event = lane.mark()
         for row in p_rows:
             self._pending[row] = event
