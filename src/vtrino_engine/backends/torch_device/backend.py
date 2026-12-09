@@ -454,6 +454,8 @@ class TorchDeviceBackend(ReferenceBackend):
         self._uva_active = False
         # B3（実験・既定 off）: GPU 段の routed MoE を q8_16 活性 × 2×E2M1 重みの整数積和 kernel で計算する
         self.routed_int8 = False
+        # B8（実験・既定 off）: prefill（9 行以上）の P2T 観測を device 上で [1, E] FP64 へ集計する（330MB D2H 削減）
+        self.prefill_observe_gpu = False
         # B6（先読みの絞込み。値は不変）: `attach_handshake` で RamHandshake へ引き継ぐ
         self.prefetch_rule = False
         self.prefetch_top_k = 10
@@ -2366,21 +2368,49 @@ class TorchDeviceBackend(ReferenceBackend):
         view.copy_(values)
         return view
 
-    def _staged_ram_pairs(self, pairs: Tensor, x: Tensor, plan: Plan, layout: Layout, ram: list[int], *, layer: int) -> None:
-        """RAM 段の expert を device の staging（48 expert の tile）へ送り、融合 kernel で pair 表へ書く（多 token の prefill）。
+    def observe_mass_sum(self, logits: TensorHandle) -> Tensor:
+        """B8: P2T の観測を device 上で [1, E] の FP64 へ集計する（prefill の 330MB D2H と 512 列 FP64 argsort をなくす）。
 
-        bytes は host の RAM 段の bytes（file から黙って読まない）。tile の slot の再利用は、前の計算の完了（guard）の後に copy する。
+        上位 10 の softmax（FP64）を `[1, E]` の FP64 配列へ `index_add_` で直接合算する（`[N, E]` の中間を作らず、
+        forward 末の D2H は 48 層 × 512 × 8B = 192KB だけ）。加算順と同点時の順序が `observe_mass` とわずかに異なり得る。
+        """
+        a = self._finite(logits, "observe")
+        if a.ndim != 2 or a.shape[1] < 10:
+            raise ValueError("observe requires [N,E] with E>=10")
+        top_vals, top_idx = torch.topk(a.float(), k=10, dim=-1, largest=True, sorted=True)
+        probs = torch.softmax(top_vals.double(), dim=-1)
+        out = torch.zeros((1, int(a.shape[1])), dtype=torch.float64, device=a.device)
+        out[0].index_add_(0, top_idx.reshape(-1), probs.reshape(-1))
+        return out
+
+    def _staged_ram_pairs(self, pairs: Tensor, x: Tensor, plan: Plan, layout: Layout, ram: list[int], *, layer: int) -> None:
+        """RAM 段の expert を device の staging へ送り、融合 kernel で pair 表へ書く（多 token の prefill）。
+
+        B8: 48 slot の staging を前後 24 slot ずつの 2 面（ping-pong）に分け、今の面を GPU で計算している間に次の面の
+        H2D copy を先行投入して PCIe と計算を重ねる（VRAM 増なし・値は bit 一致）。
         """
         stage = self._device_stage()
-        for tile in expert_tiles(ram, tile=DEVICE_TILE_EXPERTS):
-            copies = [self._submit_expert(stage, layer, e, slot=i) for i, e in enumerate(tile)]
-            for event in copies:
+        half = max(1, DEVICE_TILE_EXPERTS // 2)
+        tiles = expert_tiles(ram, tile=half)
+        if not tiles:
+            return
+        cur_off = 0
+        cur_copies = [self._submit_expert(stage, layer, e, slot=cur_off + i) for i, e in enumerate(tiles[0])]
+        for idx, tile in enumerate(tiles):
+            for event in cur_copies:
                 stage.lane.wait_for_copy(event)
-            rows = stage.buffer[:len(tile)]
+            next_off = half - cur_off
+            next_copies = (
+                [self._submit_expert(stage, layer, e, slot=next_off + i) for i, e in enumerate(tiles[idx + 1])]
+                if idx + 1 < len(tiles)
+                else []
+            )
+            rows = stage.buffer[cur_off:cur_off + len(tile)]
             self._pairs_into(pairs, x, subset_plan(plan, tile), layout, rows)
             mark = stage.lane.mark_compute()
             for i in range(len(tile)):
-                self._guards[i] = mark  # slot i はこの計算が読み終えてから次に上書きする
+                self._guards[cur_off + i] = mark  # slot (cur_off + i) はこの計算が読み終えてから次に上書きする
+            cur_off, cur_copies = next_off, next_copies
         stage.ring.drain()
 
     def _fused_layout(self) -> Layout:

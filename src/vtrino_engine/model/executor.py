@@ -227,6 +227,10 @@ class Executor:
             if self.observer is not None:
                 self.observer(layer, logits)
             return
+        observe_sum = getattr(b, "observe_mass_sum", None)
+        if getattr(b, "prefill_observe_gpu", False) and callable(observe_sum) and getattr(logits, "shape", (0,))[0] > 8:
+            self._pending_observe.append((layer, observe_sum(logits), logits))
+            return
         self._pending_observe.append((layer, observe_mass(logits), logits))
 
     def _flush_finite(self) -> None:

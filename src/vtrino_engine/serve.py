@@ -213,6 +213,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             mlx_dynamic_block: int = 32, mlx_fp8_kernel: bool = True,
                             mlx_gdn_kernel: bool = False, spec_state_capture: bool = False,
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
+                            prefill_observe_gpu: bool = False,
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
                             ram_handshake_loads: bool = False, drafter_shared_head: bool = False, verify_graph: bool = False,
                             gpu_tier_policy: str = "lfu", gpu_tier_swaps: int | None = None, pcie_share: float = 0.0,
@@ -264,6 +265,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             raise BlockError("BLOCK --pcie-share is only for backend=torch")
         if routed_int8 and backend != "torch":
             raise BlockError("BLOCK --routed-int8 is only for backend=torch")
+        if prefill_observe_gpu and backend != "torch":
+            raise BlockError("BLOCK --prefill-observe-gpu is only for backend=torch")
         if gpu_tier_policy not in ("lfu", "lru"):
             raise BlockError(f"BLOCK --gpu-tier-policy must be 'lfu' or 'lru' (got {gpu_tier_policy!r})")
         if gpu_tier_swaps is not None and (not gpu_tier_adaptive or gpu_tier_swaps < 1):
@@ -343,6 +346,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             if routed_prefill_bf16:
                 print("vtrino serve: routed_prefill_bf16=on (experimental E-H19: prefill routed MoE on BF16 tensor cores; values may "
                       "change by rounding)", file=sys.stderr)
+            if prefill_observe_gpu:
+                chosen.prefill_observe_gpu = True
+                print("vtrino serve: prefill_observe_gpu=on (experimental B8: prefill P2T observations aggregated to [1, E] FP64 on "
+                      "device; 192KB D2H per chunk)", file=sys.stderr)
             if qsa_triton_attention:
                 print("vtrino serve: qsa_triton_attention=on (experimental E-H19: prefill QSA attention in one Triton sparse kernel; "
                       "values may change by rounding)", file=sys.stderr)

@@ -84,6 +84,12 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--prefill-bf16", action="store_true",
                         help="experimental (E-H19, default off, CUDA): run the fused routed MoE and the dense FP8 linear for prefill (9 or "
                              "more rows) on BF16 tensor cores with larger tiles. Values may change by rounding")
+    parser.add_argument("--prefill-observe-gpu", action="store_true",
+                        help="experimental (B8, default off, backend=torch): aggregate prefill P2T observations into [1, E] FP64 on device "
+                             "(cuts 330MB D2H per chunk to 192KB). Summation order may differ slightly in FP64")
+    parser.add_argument("--prefill-fast", action="store_true",
+                        help="experimental (B8 preset, default off, CUDA): enable --qsa-prefill-batched, --qsa-triton-attention, "
+                             "--prefill-bf16 and --prefill-observe-gpu together")
     parser.add_argument("--ram-handshake", action="store_true",
                         help="experimental (E-H21, default off, CUDA two-tier cache): compute RAM-tier experts of verify blocks in a C "
                              "worker that exchanges pinned tables with the GPU (values unchanged)")
@@ -158,6 +164,12 @@ def _serve(arguments: list[str]) -> int:
         return 2
     if args.qsa_prefill_batched and args.backend != "torch":
         print("BLOCK --qsa-prefill-batched can only be specified with --backend torch.", file=sys.stderr)
+        return 2
+    if args.prefill_observe_gpu and args.backend != "torch":
+        print("BLOCK --prefill-observe-gpu can only be specified with --backend torch.", file=sys.stderr)
+        return 2
+    if args.prefill_fast and args.backend != "torch":
+        print("BLOCK --prefill-fast can only be specified with --backend torch.", file=sys.stderr)
         return 2
     if args.gpu_slots is not None and args.backend != "torch":
         print("BLOCK --gpu-slots can only be specified with --backend torch.", file=sys.stderr)
@@ -234,11 +246,13 @@ def _serve(arguments: list[str]) -> int:
                                        backend=args.backend, device=args.device, p2t_mode=args.p2t_mode,
                                        speculative=speculative, speculative_explicit=args.speculative is not None,
                                        gpu_slots=args.gpu_slots, settings_path=args.config,
-                                       qsa_prefill_batched=args.qsa_prefill_batched, malloc_policy=args.malloc,
+                                       qsa_prefill_batched=args.qsa_prefill_batched or args.prefill_fast,
+                                       malloc_policy=args.malloc,
                                        expert_prefetch=args.expert_prefetch, mlx_dynamic_block=args.mlx_dynamic_block,
                                        spec_state_capture=args.spec_state_capture,
-                                       qsa_triton_attention=args.qsa_triton_attention,
-                                       routed_prefill_bf16=args.prefill_bf16,
+                                       qsa_triton_attention=args.qsa_triton_attention or args.prefill_fast,
+                                       routed_prefill_bf16=args.prefill_bf16 or args.prefill_fast,
+                                       prefill_observe_gpu=args.prefill_observe_gpu or args.prefill_fast,
                                        gpu_tier_adaptive=args.gpu_tier_adaptive,
                                        gpu_tier_policy=args.gpu_tier_policy,
                                        gpu_tier_swaps=args.gpu_tier_swaps,
