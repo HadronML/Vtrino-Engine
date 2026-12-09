@@ -688,6 +688,13 @@ class Executor:
         if callable(hook):
             hook()
 
+    def prefetch_ple(self, tokens: tuple[int, ...]) -> int:
+        """B4: 草案の生成中・直後に PLE N-gram の行を背景 thread で先読みする（値・state は不変）。"""
+        hook = getattr(self.backend, "prefetch_ple_rows", None)
+        if callable(hook):
+            return int(hook(tokens, self.weights, self.state, self.cfg))
+        return 0
+
     def _verify_layer(self, layer: int, h: TensorHandle, tokens: tuple[int, ...], positions: tuple[int, ...]) -> TensorHandle:
         """検証 forward の 1 層。routing だけが block 規則になる（`_layer` と同じ手順）。"""
         b, cfg, w = self.backend, self.cfg, self.weights

@@ -806,9 +806,14 @@ class Engine:
             # anchor は確定済み（生成に入れ済み・KV には未入力）。草案は drafter が確定済みの文脈から作る。
             # 草案の位置は anchor の絶対位置（prompt 長＋生成上の index）。上流の推論の block の RoPE の起点（E-F3d）。
             anchor_pos = prompt_len + len(generated) - 1
+            # B4: 草案生成（GPU 約 28ms）と重ねて anchor の PLE N-gram 行を背景で先読みする（値不変）
+            executor.prefetch_ple((anchor,))
             drafts: tuple[int, ...] = self.draft_source.draft(anchor, spec.block, anchor_pos) if spec.block > 1 else ()
             if len(drafts) != spec.block - 1:
                 raise BlockError("BLOCK draft source must return block-1 tokens")
+            if drafts:
+                # B4: 草案が確定した直後に block 全体の PLE 行を背景で先読みする（verify_whole / _rowwise がそのまま再利用）
+                executor.prefetch_ple((anchor, *drafts))
             base = len(generated)  # anchor は既に generated に入っている（確定列の i 番目の生成長は base+i+1）
             histories = [tuple(generated) + tuple(drafts[:i]) for i in range(len(drafts) + 1)]
 

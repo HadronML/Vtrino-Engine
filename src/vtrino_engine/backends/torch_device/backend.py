@@ -228,6 +228,17 @@ _GATHER_THREADS = 16
 _GATHER_SMALL_MIN_ROWS = 8  # 大きい表（SSD の memmap）は、この行数から thread で分ける（decode・検証 block の N-gram の行）
 _GATHER_SMALL_TABLE_BYTES = 4 << 30  # 「大きい表」の下限（N-gram の表は約 51GB。RAM にある小さい表は 1 回で引く）
 _GATHER_POOL: Any = None
+_PLE_PREFETCH_POOL: Any = None
+
+
+def _ple_prefetch_pool() -> Any:
+    """B4: PLE N-gram の草案時先読み用の常駐 thread 群（2 本）。`_GATHER_POOL` と別に持ち、先読みが並列 gather を塞がないようにする。"""
+    global _PLE_PREFETCH_POOL
+    if _PLE_PREFETCH_POOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        _PLE_PREFETCH_POOL = ThreadPoolExecutor(2, thread_name_prefix="vt-ple-pf")
+    return _PLE_PREFETCH_POOL
 
 
 def _gather_pool() -> Any:
@@ -446,6 +457,10 @@ class TorchDeviceBackend(ReferenceBackend):
         self.prefetch_top_k = 10
         self.prefetch_max_rows = 0
         self.prefetch_scale = 1.0
+        # B4（PLE N-gram の草案時先読み。値は不変）: (table_id, row_ids) → (Future[Tensor], start, end)
+        self._ple_prefetch: dict[tuple[int, tuple[int, ...]], tuple[Any, int, int]] = {}
+        self.ple_prefetch_submitted = 0
+        self.ple_prefetch_hits = 0
         self.verify_whole_calls = 0
         self.verify_whole_misses = 0  # flag が on なのに条件が合わず層ごとの経路を使った検証 forward の数
         self._whole_storage: tuple[int, ...] | None = None
@@ -1068,7 +1083,9 @@ class TorchDeviceBackend(ReferenceBackend):
         if isinstance(table, Tensor) and table.device.type == "cpu":
             if self._host_checked.get(id(table)) is table:
                 host_ids = ids.to("cpu")
-                rows = check_tensor(_gather_rows(check_handle(table, name, torch.device("cpu")), host_ids), name, torch.device("cpu"))
+                prefetched = self._take_ple_prefetch(table, host_ids) if name == "ple table" and self._ple_prefetch else None
+                raw = prefetched if prefetched is not None else _gather_rows(check_handle(table, name, torch.device("cpu")), host_ids)
+                rows = check_tensor(raw, name, torch.device("cpu"))
             elif self.device.type != "cpu":
                 rows = check_tensor(table, name, torch.device("cpu"))[ids.to("cpu")]
             else:
@@ -1101,6 +1118,68 @@ class TorchDeviceBackend(ReferenceBackend):
         ids = torch.tensor(rows, dtype=torch.int64).reshape(-1)
         _gather_rows(table, ids)
         return int(ids.numel())
+
+    def _take_ple_prefetch(self, table: Tensor, host_ids: Tensor) -> Tensor | None:
+        """B4: 草案時に先読みした PLE 行が一致すれば、その Future を待って再利用する（失敗時は None で通常経路へ）。"""
+        if host_ids.numel() > 256:
+            return None
+        key = (id(table), tuple(int(v) for v in host_ids.reshape(-1).tolist()))
+        entry = self._ple_prefetch.pop(key, None)
+        if entry is None:
+            return None
+        fut, start, end = entry
+        try:
+            gathered = cast(Tensor, fut.result())
+        except Exception:  # noqa: BLE001  先読みの失敗は通常経路の gather・検査へ任せる
+            return None
+        self.ple_prefetch_hits += 1
+        return gathered[start:end] if (start != 0 or end != int(gathered.shape[0])) else gathered
+
+    def prefetch_ple_rows(self, tokens: tuple[int, ...], weights: Mapping[str, TensorHandle], state: StateHandle,
+                          cfg: Geometry) -> int:
+        """B4: 草案の生成中・直後に、次の検証 block の PLE N-gram 行を背景 thread で先に集めて控える（値・state は不変）。
+
+        1 回の `_gather_rows` の結果（Future）を、block 全体（`verify_whole` 用）と token ごとの slice（`_rowwise` 用）の両方の
+        key で引けるように登録する。次の `host_rows(..., "ple table")` がそのまま再利用するため、二重の gather と GPU の待ちを省く。
+        """
+        if not self.ple_warm or not tokens:
+            return 0
+        st = check_state(state)
+        submitted = 0
+        # 古い round の未消費 entry が溜まらないよう、新しい block の先読み前に整理する
+        if len(self._ple_prefetch) > 16:
+            self._ple_prefetch.clear()
+        pool = _ple_prefetch_pool()
+        for layer in cfg.ple_layers:
+            table = weights.get(f"layers.{layer}.ple.table")
+            if (not isinstance(table, Tensor) or table.device.type != "cpu"
+                    or self._host_checked.get(id(table)) is not table):
+                continue
+            history = list(cast(list[int], st.data.get(f"ngram.{layer}.history", [cfg.eos] * (cfg.ngram_size - 1))))
+            per_tok: list[tuple[int, ...]] = []
+            all_ids_list: list[int] = []
+            for t in tokens:
+                rows_t, history = ngram_row_ids(cfg, (t,), history)
+                flat_t = tuple(int(v) for row in rows_t for v in row)
+                per_tok.append(flat_t)
+                all_ids_list.extend(flat_t)
+            all_key = (id(table), tuple(all_ids_list))
+            if all_key in self._ple_prefetch:
+                continue
+            ids_t = torch.tensor(all_ids_list, dtype=torch.int64)
+            fut = pool.submit(_gather_rows, table, ids_t)
+            total = len(all_ids_list)
+            self._ple_prefetch[all_key] = (fut, 0, total)
+            if len(tokens) > 1:
+                cursor = 0
+                for flat_t in per_tok:
+                    step = len(flat_t)
+                    sub_key = (id(table), flat_t)
+                    self._ple_prefetch.setdefault(sub_key, (fut, cursor, cursor + step))
+                    cursor += step
+            self.ple_prefetch_submitted += 1
+            submitted += total
+        return submitted
 
     def attach_residency(self, resident: ResidentPool | SourceDynamicResident, cpu_moe: NativeMoE | None = None) -> None:
         """decode の CPU 経路が読む常駐 pool を結び付ける。cpu_moe は省略時に共有 instance を使う。
