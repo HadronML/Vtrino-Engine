@@ -452,6 +452,8 @@ class TorchDeviceBackend(ReferenceBackend):
         self.pcie_share = 0.0
         self._uva: _UvaTables | None = None
         self._uva_active = False
+        # B3（実験・既定 off）: GPU 段の routed MoE を q8_16 活性 × 2×E2M1 重みの整数積和 kernel で計算する
+        self.routed_int8 = False
         # B6（先読みの絞込み。値は不変）: `attach_handshake` で RamHandshake へ引き継ぐ
         self.prefetch_rule = False
         self.prefetch_top_k = 10
@@ -1765,7 +1767,7 @@ class TorchDeviceBackend(ReferenceBackend):
             blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, globals_ = pre[:8]
             gpu_index = DeviceIndex(blk_row=blk_row, blk_tok=blk_tok, blk_pair=blk_pair, slot_index=slot_index, pair_tok=pair_tok,
                                     pair_row=pair_row)
-            fused_pairs_cuda(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
+            self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
                              shape=(int(blk_row.shape[0]), n))
             self._uva_pairs(x, ids, rw, layer, pairs)
             return pairs, gpu_index, folded
@@ -1775,10 +1777,18 @@ class TorchDeviceBackend(ReferenceBackend):
         rows = slots if table is None else tier_rows(slots, table)
         plan = device_plan(ids, rw.float(), rows)
         globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
-        fused_pairs_cuda(x, None, layout, mirror.buffer, globals_, gpu_only(plan, rows), self._routed_tiling(n), out=pairs,
+        self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_only(plan, rows), self._routed_tiling(n), out=pairs,
                          shape=(plan.blocks, n))
         self._uva_pairs(x, ids, rw, layer, pairs)
         return pairs, plan.index, plan.weights
+
+    def _pairs_fn(self) -> Any:
+        """B3: `routed_int8` が on なら整数積和 kernel、off なら従来の BF16 復元 kernel を返す。"""
+        if self.routed_int8:
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import fused_pairs_int8_cuda
+
+            return fused_pairs_int8_cuda
+        return fused_pairs_cuda
 
     def _uva_tables(self) -> _UvaTables:
         """E-H24 C: PCIe share の表を作る（1 回。登録の口と UVA の読みの自己検査を含む。CUDA と worker の読込みが前提）。"""
@@ -1863,7 +1873,7 @@ class TorchDeviceBackend(ReferenceBackend):
         n = int(x.shape[0])
         keys = uva.key_dev[layer * 512:(layer + 1) * 512]
         plan = device_plan(ids, rw.float(), keys)
-        fused_pairs_cuda(x, None, self._fused_layout(), uva.base, uva.glob_dev, gpu_only(plan, keys), DEFAULT_TILING, out=pairs,
+        self._pairs_fn()(x, None, self._fused_layout(), uva.base, uva.glob_dev, gpu_only(plan, keys), DEFAULT_TILING, out=pairs,
                          shape=(plan.blocks, n), addr=uva.off_dev)
 
     def _handshake_end(self, pairs: Tensor, index: Any, folded: Tensor) -> Tensor:
@@ -1958,7 +1968,8 @@ class TorchDeviceBackend(ReferenceBackend):
             self.region_calls += 1
 
         return body, (route_key, hint, self.routed_gemv_max_tokens, bool(hs.prefetch_rule), float(hs.prefetch_scale),
-                      int(hs.prefetch_top_k), int(hs.prefetch_max_rows), float(self.pcie_share), tier, self.tier_policy), done
+                      int(hs.prefetch_top_k), int(hs.prefetch_max_rows), float(self.pcie_share), bool(self.routed_int8),
+                      tier, self.tier_policy), done
 
     def _region_run(self, key: tuple[Any, ...], body: Callable[..., Any], inputs: tuple[Tensor, ...], *,
                     alias: tuple[int, ...] = (0,)) -> tuple[Any, bool]:

@@ -216,6 +216,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
                             ram_handshake_loads: bool = False, drafter_shared_head: bool = False, verify_graph: bool = False,
                             gpu_tier_policy: str = "lfu", gpu_tier_swaps: int | None = None, pcie_share: float = 0.0,
+                            routed_int8: bool = False,
                             prefetch_rule: bool = False, prefetch_top_k: int = 10, prefetch_max_rows: int = 0,
                             prefetch_scale: float = 1.0) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
@@ -261,6 +262,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             raise BlockError(f"BLOCK --pcie-share must be within [0, 1] (got {pcie_share})")
         if pcie_share > 0.0 and backend != "torch":
             raise BlockError("BLOCK --pcie-share is only for backend=torch")
+        if routed_int8 and backend != "torch":
+            raise BlockError("BLOCK --routed-int8 is only for backend=torch")
         if gpu_tier_policy not in ("lfu", "lru"):
             raise BlockError(f"BLOCK --gpu-tier-policy must be 'lfu' or 'lru' (got {gpu_tier_policy!r})")
         if gpu_tier_swaps is not None and (not gpu_tier_adaptive or gpu_tier_swaps < 1):
@@ -314,6 +317,12 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 chosen.pcie_share = float(pcie_share)
                 print(f"vtrino serve: pcie_share={pcie_share:g} (experimental E-H24 C: compute that share of RAM-tier experts on the "
                       "GPU via UVA from pinned host buffers; values change by rounding)", file=sys.stderr)
+            if routed_int8:
+                if not str(device).startswith("cuda"):
+                    raise BlockError("BLOCK --routed-int8 needs CUDA")
+                chosen.routed_int8 = True
+                print("vtrino serve: routed_int8=on (experimental B3: q8_16 int8 activation x 2*E2M1 int8 integer dot products for "
+                      "GPU routed MoE; values change by rounding, judge by KL)", file=sys.stderr)
             if verify_graph:
                 # E-H23: 前提が揃わない時は起動しない（検証ごとに黙って層ごとの経路へ戻さない）
                 if not (ram_handshake and ram_handshake_loads and spec_state_capture and kv_host and str(device).startswith("cuda")):

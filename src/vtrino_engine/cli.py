@@ -107,6 +107,9 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--pcie-share", type=float, default=0.0,
                         help="experimental (E-H24 C, default 0.0, CUDA; needs --ram-handshake --ram-handshake-loads): fraction [0, 1] of "
                              "RAM-tier experts computed on the GPU via UVA from pinned host buffers. Values change by rounding")
+    parser.add_argument("--routed-int8", action="store_true",
+                        help="experimental (B3, default off, CUDA): compute GPU-tier routed MoE with q8_16 int8 activation x 2*E2M1 int8 "
+                             "integer dot products instead of elementwise BF16 dequant. Values change by rounding (judge by KL)")
     parser.add_argument("--qsa-triton-attention", action="store_true",
                         help="experimental (E-H19, default off, CUDA): compute the prefill QSA attention (9 or more rows) with one "
                              "Triton sparse-gather kernel instead of a per-row loop. Values may change by rounding")
@@ -164,6 +167,9 @@ def _serve(arguments: list[str]) -> int:
         return 2
     if args.pcie_share > 0.0 and args.backend != "torch":
         print("BLOCK --pcie-share can only be specified with --backend torch.", file=sys.stderr)
+        return 2
+    if args.routed_int8 and args.backend != "torch":
+        print("BLOCK --routed-int8 can only be specified with --backend torch.", file=sys.stderr)
         return 2
     if args.gpu_tier_swaps is not None and (not args.gpu_tier_adaptive or args.gpu_tier_swaps < 1):
         print("BLOCK --gpu-tier-swaps requires --gpu-tier-adaptive and must be ≥ 1.", file=sys.stderr)
@@ -237,6 +243,7 @@ def _serve(arguments: list[str]) -> int:
                                        gpu_tier_policy=args.gpu_tier_policy,
                                        gpu_tier_swaps=args.gpu_tier_swaps,
                                        pcie_share=args.pcie_share,
+                                       routed_int8=args.routed_int8,
                                        prefetch_rule=args.prefetch_rule,
                                        prefetch_top_k=args.prefetch_top_k,
                                        prefetch_max_rows=args.prefetch_max_rows,

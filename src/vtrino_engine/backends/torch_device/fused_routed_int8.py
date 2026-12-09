@@ -1,0 +1,305 @@
+"""B3: GPU 段の routed MoE を int8 活性化（q8_16）× int8 重み（2×E2M1）の整数積和で計算する実験 kernel（既定 off）。
+
+仕組み:
+- NVFP4 の重みの 16 値 E2M1（±{0, 0.5, 1, 1.5, 2, 3, 4, 6}）は、2 倍すると全て厳密な int8 整数（±{0, 1, 2, 3, 4, 6, 8, 12}）になる。
+- 活性化（入力 x・SwiGLU 中間 mid）を NVFP4 と同じ 16 要素の block ごとに symmetric int8（q8_16: int8 と FP32 scale = amax/127）へ量子化する。
+- 16 要素ごとの内積を int32（16 × 127 × 12 = 24,384 で overflow しない）で計算し、浮動小数の乗算（s_w × s_a）は 16 要素に 1 回だけ、
+  0.5 × global は K loop の外で 1 回だけ掛ける。重み file の形式は変えない。
+- 活性化の量子化により値は BF16 参照と丸めの範囲で変わる（品質は実機の teacher-forced KL で判定する）。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+from torch import Tensor
+
+from vtrino_engine.backends.reference.ops import BF, GROUP_FP4
+from vtrino_engine.backends.torch_device.fused_routed_triton import (
+    DEFAULT_TILING,
+    DeviceIndex,
+    Tiling,
+    check_cuda_dims,
+    make_device_index,
+)
+from vtrino_engine.backends.torch_device.routed_fused import BM, TOP_K, Layout, Plan
+from vtrino_engine.errors import BlockError
+
+# 2 × E2M1 の厳密な int8 表現（下位 3 bit が大きさ、bit 3 が符号）
+E2M1_INT8: tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12)
+_INT8_CACHE: dict[str, Any] = {}
+_INT8_LUT_CACHE: dict[str, Tensor] = {}
+
+
+def _int8_lut(device: torch.device) -> Tensor:
+    """2 × E2M1 の 16 値（int8）の表。device ごとに 1 回作る。"""
+    key = str(device)
+    cached = _INT8_LUT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    lut = torch.tensor(E2M1_INT8, dtype=torch.int8, device=device)
+    _INT8_LUT_CACHE[key] = lut
+    return lut
+
+
+def quantize_q8_16(x: Tensor) -> tuple[Tensor, Tensor]:
+    """2 次元 tensor [M, K] を 16 要素ごとの symmetric int8（q8_16）へ量子化する。
+
+    戻りは (q: int8[M, K], scales: float32[M, K // 16])。全 0 の group は scale=0・q=0（NaN を出さない）。
+    """
+    if x.dim() != 2 or int(x.shape[1]) % GROUP_FP4 != 0:
+        raise BlockError(f"BLOCK quantize_q8_16 needs 2D tensor with K % {GROUP_FP4} == 0 (got {tuple(x.shape)})")
+    m, k = int(x.shape[0]), int(x.shape[1])
+    g = x.float().reshape(m, k // GROUP_FP4, GROUP_FP4)
+    amax = g.abs().amax(dim=-1)  # [M, K // 16]
+    scales = amax / 127.0
+    inv = torch.where(amax > 0.0, 127.0 / torch.where(amax > 0.0, amax, torch.ones_like(amax)), torch.zeros_like(amax))
+    q = torch.round(g * inv.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8).reshape(m, k)
+    return q.contiguous(), scales.contiguous()
+
+
+def _e4m3_bytes_to_f32(raw: Tensor) -> Tensor:
+    """uint8（E4M3FN）の tensor を FP32 へ復元する（CPU 参照用）。"""
+    return raw.view(torch.float8_e4m3fn).to(torch.float32)
+
+
+def _int8_proj_ref(q_a: Tensor, s_a: Tensor, data: Tensor, scale: Tensor, glob: float) -> Tensor:
+    """1 行分の q8_16 活性 [M, K] × NVFP4 重み（data [N, K//2], scale [N, K//16]）の整数積和（CPU 参照）。"""
+    m, k = int(q_a.shape[0]), int(q_a.shape[1])
+    n = int(data.shape[0])
+    groups = k // GROUP_FP4
+    lut = _int8_lut(data.device).to(torch.int32)
+    b = data.to(torch.int32)
+    lo = lut[b & 15]
+    hi = lut[(b >> 4) & 15]
+    q_w = torch.stack((lo, hi), dim=-1).reshape(n, groups, GROUP_FP4)  # [N, G, 16] int32
+    s_w = _e4m3_bytes_to_f32(scale).reshape(n, groups)  # [N, G] fp32
+    qa_g = q_a.to(torch.int32).reshape(m, groups, GROUP_FP4)  # [M, G, 16] int32
+    # group ごとの整数内積 [M, N, G] → FP32 で s_a × s_w を掛けて和を取る
+    dots = torch.einsum("mgp,ngp->mng", qa_g, q_w).to(torch.float32)
+    acc = (dots * (s_a[:, None, :] * s_w[None, :, :])).sum(dim=-1)
+    return acc * (0.5 * float(glob))
+
+
+def fused_pairs_int8_ref(
+    x: Tensor,
+    plan: Plan,
+    layout: Layout,
+    rows: Tensor,
+    globals_: Tensor,
+    out: Tensor | None = None,
+) -> Tensor:
+    """B3 の CPU 参照実装: q8_16 × (2×E2M1) の整数積和で pair 出力 [N*10, H]（BF16）を作る。"""
+    n = len(plan.token_slots)
+    out_t = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=x.device) if out is None else out
+    if plan.blocks == 0:
+        return out_t
+    q_x, s_x = quantize_q8_16(x)
+    g, u, d = layout.gate, layout.up, layout.down
+    block_row = plan.row_of_block()
+    for blk in range(plan.blocks):
+        pairs = [plan.row_pair[blk * BM + r] for r in range(BM) if plan.row_pair[blk * BM + r] >= 0]
+        if not pairs:
+            continue
+        toks = [p // TOP_K for p in pairs]
+        row = block_row[blk]
+        raw = rows[row]
+        gw = float(globals_[row, 0].item())
+        uw = float(globals_[row, 1].item())
+        dw = float(globals_[row, 2].item())
+        gd = raw[g.data:g.data + layout.inter * (layout.hidden // 2)].reshape(layout.inter, layout.hidden // 2)
+        gs = raw[g.scale:g.scale + layout.inter * (layout.hidden // 16)].reshape(layout.inter, layout.hidden // 16)
+        ud = raw[u.data:u.data + layout.inter * (layout.hidden // 2)].reshape(layout.inter, layout.hidden // 2)
+        us = raw[u.scale:u.scale + layout.inter * (layout.hidden // 16)].reshape(layout.inter, layout.hidden // 16)
+        dd = raw[d.data:d.data + layout.hidden * (layout.inter // 2)].reshape(layout.hidden, layout.inter // 2)
+        ds = raw[d.scale:d.scale + layout.hidden * (layout.inter // 16)].reshape(layout.hidden, layout.inter // 16)
+
+        idx_t = torch.tensor(toks, dtype=torch.int64, device=x.device)
+        vg = _int8_proj_ref(q_x[idx_t], s_x[idx_t], gd, gs, gw).to(BF).float()
+        vu = _int8_proj_ref(q_x[idx_t], s_x[idx_t], ud, us, uw).to(BF).float()
+        silu = (vg * torch.sigmoid(vg)).to(BF).float()
+        mid = (silu * vu).to(BF)
+        q_m, s_m = quantize_q8_16(mid)
+        vd = _int8_proj_ref(q_m, s_m, dd, ds, dw).to(BF)
+        for j, p in enumerate(pairs):
+            out_t[p] = vd[j]
+    return out_t
+
+
+def _int8_kernels() -> tuple[Any, ...]:
+    """B3 の Triton 整数積和 kernel（gate-up・down）。初回の CUDA 呼出しで 1 回だけ定義してキャッシュする。"""
+    cached: tuple[Any, ...] | None = _INT8_CACHE.get("int8")
+    if cached is not None:
+        return cached
+    import triton  # type: ignore[import-not-found, unused-ignore]
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+
+    from vtrino_engine.backends.torch_device.fp8_linear import _jit_e4m3
+
+    _e4m3_to_f32 = _jit_e4m3()
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def _group16_dot(  # type: ignore[no-untyped-def, unused-ignore]
+        qa_ptr, sa_ptr, data_ptr, scale_ptr, lut_ptr, tok_rows, cols, k0, in_dim,
+        BM_: tl.constexpr, BN_: tl.constexpr, BK_: tl.constexpr,
+    ):
+        """[BM, BK] の int8 活性と [BN, BK] の 2×E2M1 int8 重みを 16 要素 group ごとに int32 で内積し、scale 積を FP32 で合算する。"""
+        G_: tl.constexpr = BK_ // 16
+        # 重み: byte を [BN, BK/2] でベクトル読み → nibble [BN, BK] → int8 LUT → [BN, G, 16] int32
+        half = tl.arange(0, BK_ // 2)
+        b = tl.load(data_ptr + cols[:, None] * (in_dim // 2) + (k0 // 2 + half)[None, :]).to(tl.int32)
+        nib = tl.reshape(tl.join(b & 15, (b >> 4) & 15), (BN_, BK_))
+        qw = tl.reshape(tl.load(lut_ptr + nib).to(tl.int32), (BN_, G_, 16))
+        # scale_w: [BN, G] FP32
+        g_idx = (k0 // 16) + tl.arange(0, G_)
+        sw_raw = tl.load(scale_ptr + cols[:, None] * (in_dim // 16) + g_idx[None, :])
+        sw = _e4m3_to_f32(sw_raw.to(tl.int32))
+        # 活性: qa [BM, G, 16] int32、sa [BM, G] FP32
+        ks = k0 + tl.arange(0, BK_)
+        qa = tl.reshape(tl.load(qa_ptr + tok_rows[:, None] * in_dim + ks[None, :]).to(tl.int32), (BM_, G_, 16))
+        sa = tl.load(sa_ptr + tok_rows[:, None] * (in_dim // 16) + g_idx[None, :])
+        # group ごとに int32 積和 → 16 要素に 1 回だけ FP32 scale を掛けて合算
+        acc = tl.zeros((BM_, BN_), dtype=tl.float32)
+        for gg in tl.static_range(G_):
+            # 16 要素の整数内積: [BM, 16] × [16, BN]
+            qa_g = tl.sum(tl.where(tl.arange(0, G_)[None, :, None] == gg, qa, 0), axis=1)  # [BM, 16] int32
+            qw_g = tl.sum(tl.where(tl.arange(0, G_)[None, :, None] == gg, qw, 0), axis=1)  # [BN, 16] int32
+            sa_g = tl.sum(tl.where(tl.arange(0, G_)[None, :] == gg, sa, 0.0), axis=1)  # [BM] fp32
+            sw_g = tl.sum(tl.where(tl.arange(0, G_)[None, :] == gg, sw, 0.0), axis=1)  # [BN] fp32
+            dot_i = tl.sum(qa_g[:, None, :] * qw_g[None, :, :], axis=2).to(tl.float32)  # [BM, BN]
+            acc += dot_i * (sa_g[:, None] * sw_g[None, :])
+        return acc
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def _int8_gate_up_kernel(  # type: ignore[no-untyped-def, unused-ignore]
+        qx_ptr, sx_ptr, blk_row_ptr, blk_tok_ptr, bytes_ptr, glob_ptr, lut_ptr, mid_ptr, addr_ptr,
+        H: tl.constexpr, I: tl.constexpr, BM_: tl.constexpr, BN_: tl.constexpr, BK_: tl.constexpr,
+        GATE_D: tl.constexpr, GATE_S: tl.constexpr, UP_D: tl.constexpr, UP_S: tl.constexpr, ROW_BYTES: tl.constexpr,
+        ADDR: tl.constexpr = False,
+    ):
+        """block（pid0）× 出力列タイル（pid1）。q8_16 活性 × 2×E2M1 重みの整数積和で SwiGLU 中間（BF16）を書く。"""
+        blk = tl.program_id(0)
+        nb = tl.program_id(1)
+        pair_rows = tl.arange(0, BM_)
+        tok = tl.load(blk_tok_ptr + blk * BM_ + pair_rows)
+        if tl.max(tok, axis=0) >= 0:
+            row = tl.load(blk_row_ptr + blk).to(tl.int64)
+            if ADDR:
+                base = bytes_ptr + tl.load(addr_ptr + row)
+            else:
+                base = bytes_ptr + row * ROW_BYTES
+            valid = tok >= 0
+            tok_s = tl.where(valid, tok, 0).to(tl.int64)
+            cols = nb * BN_ + tl.arange(0, BN_)
+            g_gate = tl.load(glob_ptr + row * 3) * 0.5
+            g_up = tl.load(glob_ptr + row * 3 + 1) * 0.5
+            acc_g = tl.zeros((BM_, BN_), dtype=tl.float32)
+            acc_u = tl.zeros((BM_, BN_), dtype=tl.float32)
+            for k0 in range(0, H, BK_):
+                acc_g += _group16_dot(qx_ptr, sx_ptr, base + GATE_D, base + GATE_S, lut_ptr, tok_s, cols, k0, H, BM_, BN_, BK_)
+                acc_u += _group16_dot(qx_ptr, sx_ptr, base + UP_D, base + UP_S, lut_ptr, tok_s, cols, k0, H, BM_, BN_, BK_)
+            g_bf = (acc_g * g_gate).to(tl.bfloat16).to(tl.float32)
+            silu = (g_bf * tl.sigmoid(g_bf)).to(tl.bfloat16).to(tl.float32)
+            u_bf = (acc_u * g_up).to(tl.bfloat16).to(tl.float32)
+            mixed = (silu * u_bf).to(tl.bfloat16)
+            tl.store(mid_ptr + (blk * BM_ + pair_rows[:, None]) * I + cols[None, :], mixed,
+                     mask=valid[:, None] & (cols[None, :] < I))
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def _int8_down_kernel(  # type: ignore[no-untyped-def, unused-ignore]
+        qm_ptr, sm_ptr, blk_row_ptr, blk_pair_ptr, bytes_ptr, glob_ptr, lut_ptr, out_ptr, addr_ptr,
+        H: tl.constexpr, I: tl.constexpr, BM_: tl.constexpr, BN_: tl.constexpr, BK_: tl.constexpr,
+        DOWN_D: tl.constexpr, DOWN_S: tl.constexpr, ROW_BYTES: tl.constexpr,
+        ADDR: tl.constexpr = False,
+    ):
+        """block（pid0）× 出力列タイル（pid1）。q8_16 中間 × 2×E2M1 down 重みの整数積和で pair 出力（BF16）を書く。"""
+        blk = tl.program_id(0)
+        nb = tl.program_id(1)
+        pair_rows = tl.arange(0, BM_)
+        pair = tl.load(blk_pair_ptr + blk * BM_ + pair_rows)
+        if tl.max(pair, axis=0) >= 0:
+            row = tl.load(blk_row_ptr + blk).to(tl.int64)
+            if ADDR:
+                base = bytes_ptr + tl.load(addr_ptr + row)
+            else:
+                base = bytes_ptr + row * ROW_BYTES
+            valid = pair >= 0
+            mid_rows = (blk * BM_ + pair_rows).to(tl.int64)
+            cols = nb * BN_ + tl.arange(0, BN_)
+            g_down = tl.load(glob_ptr + row * 3 + 2) * 0.5
+            acc = tl.zeros((BM_, BN_), dtype=tl.float32)
+            for k0 in range(0, I, BK_):
+                acc += _group16_dot(qm_ptr, sm_ptr, base + DOWN_D, base + DOWN_S, lut_ptr, mid_rows, cols, k0, I, BM_, BN_, BK_)
+            tl.store(out_ptr + pair[:, None].to(tl.int64) * H + cols[None, :], (acc * g_down).to(tl.bfloat16),
+                     mask=valid[:, None] & (cols[None, :] < H))
+
+    kernels: tuple[Any, ...] = (_int8_gate_up_kernel, _int8_down_kernel)
+    _INT8_CACHE["int8"] = kernels
+    return kernels
+
+
+def fused_pairs_int8_cuda(
+    x: Tensor,
+    plan: Plan | None,
+    layout: Layout,
+    rows: Tensor,
+    globals_: Tensor,
+    index: DeviceIndex | None = None,
+    tiling: Tiling = DEFAULT_TILING,
+    out: Tensor | None = None,
+    *,
+    shape: tuple[int, int] | None = None,
+    addr: Tensor | None = None,
+) -> Tensor:
+    """B3（実験・既定 off）: q8_16 活性 × 2×E2M1 重みの整数積和で pair 出力 [N*10, H]（BF16）を計算する CUDA 経路。"""
+    import triton  # type: ignore[import-not-found, unused-ignore]
+
+    if x.device.type != "cuda":
+        raise BlockError("BLOCK fused_pairs_int8_cuda requires a CUDA tensor")
+    check_cuda_dims(layout)
+    if plan is None:
+        if index is None or shape is None:
+            raise BlockError("BLOCK device-planned fused_pairs_int8_cuda requires index and shape=(blocks, n)")
+        blocks, n = shape
+        idx = index
+    else:
+        blocks, n = plan.blocks, len(plan.token_slots)
+        idx = make_device_index(plan, x.device) if index is None else index
+    dev = x.device
+    pairs = n * TOP_K
+    if out is None:
+        out = torch.zeros((pairs, layout.hidden), dtype=BF, device=dev)
+    if blocks == 0:
+        return out
+    use_addr = addr is not None
+    if use_addr:
+        assert addr is not None
+        if addr.dtype != torch.int64 or addr.device != dev or addr.dim() != 1:
+            raise BlockError("BLOCK fused routed int8 addr must be a CUDA int64 table")
+    addr_t = addr if addr is not None else globals_
+    lut = _int8_lut(dev)
+    row_bytes = int(rows.shape[1])
+    g, u, d = layout.gate, layout.up, layout.down
+    bn, bk, warps = tiling.bn, tiling.bk, tiling.warps
+
+    q_x, s_x = quantize_q8_16(x.contiguous())
+    mid = torch.zeros((blocks * BM, layout.inter), dtype=BF, device=dev)
+    gate_up, down = _int8_kernels()
+    gate_up[(blocks, triton.cdiv(layout.inter, bn))](
+        q_x, s_x, idx.blk_row, idx.blk_tok, rows.contiguous(), globals_.contiguous(), lut, mid, addr_t,
+        H=layout.hidden, I=layout.inter, BM_=BM, BN_=bn, BK_=bk,
+        GATE_D=g.data, GATE_S=g.scale, UP_D=u.data, UP_S=u.scale, ROW_BYTES=row_bytes,
+        ADDR=use_addr, num_warps=warps,
+    )
+    q_m, s_m = quantize_q8_16(mid)
+    down[(blocks, triton.cdiv(layout.hidden, bn))](
+        q_m, s_m, idx.blk_row, idx.blk_pair, rows.contiguous(), globals_.contiguous(), lut, out, addr_t,
+        H=layout.hidden, I=layout.inter, BM_=BM, BN_=bn, BK_=bk,
+        DOWN_D=d.data, DOWN_S=d.scale, ROW_BYTES=row_bytes,
+        ADDR=use_addr, num_warps=warps,
+    )
+    return out
+
+
+__all__ = ["E2M1_INT8", "fused_pairs_int8_cuda", "fused_pairs_int8_ref", "quantize_q8_16"]
