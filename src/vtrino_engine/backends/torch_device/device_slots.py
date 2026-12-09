@@ -132,6 +132,8 @@ class DeviceSlotMirror:
         if segment is not None:
             self.row_table = torch.full((resident.physical_slots,), -1, dtype=torch.int64, device=stage.buffer.device)
         self._table_batch = False  # retier の最中は 1 件ずつ書かず、最後に一括で書く
+        # E-H24 A: 非同期の入替え（`retier(uva=...)`）の完了 event と、copy が読み終わるまで生かす host の buffer
+        self._retier_wait: tuple[Any, list[np.ndarray]] | None = None
         resident._place = self._place  # 既存の口（DynamicResident の hook）
         resident._vacate = self._vacate
         resident._settle = self.settle  # 入替えの終わりに、置き場の copy を host で完了させる
@@ -268,11 +270,30 @@ class DeviceSlotMirror:
                 self.stage.lane.wait_for_copy(event)
             del self._pending[row]
 
+    def settle_retier(self) -> None:
+        """E-H24 A: 非同期の入替えの copy を host で待つ（外した expert の host の bytes を読む前、次の検証 block の前）。
+
+        入れた expert の元の host の buffer（copy が読み終わった）は、置き場の使い回し（`_spare`）へ戻す（登録済みのまま再利用）。
+        """
+        pending = self._retier_wait
+        if pending is None:
+            return
+        self._retier_wait = None
+        event, keep = pending
+        self.stage.lane.wait(event)
+        spare = getattr(self.resident, "_spare", None)
+        limit = int(getattr(self.resident, "SPARE_MAX", 0))
+        while keep:
+            buf = keep.pop()
+            if spare is not None and len(spare) < limit and buf.base is None and buf.flags.writeable:
+                spare.append(buf)
+
     def settle(self) -> None:
         """置き場の入替え（初期配置・pool 切替え・checkpoint 復元）の後に呼ぶ。未完了の copy を host で全て待つ。
 
         入替えは計算より前に確定させる（入替え途中の row を計算に使わない）。route 中の読込みは await_loads が待つ。
         """
+        self.settle_retier()
         for row, event in list(self._pending.items()):
             self.stage.lane.wait(event)
             del self._pending[row]
@@ -302,21 +323,27 @@ class DeviceSlotMirror:
         """row の bytes を host へ読み戻す（同期。RAM 段へ戻す expert の bytes。値は発行した bytes と同じ）。"""
         return np.array(self.buffer[row].to("cpu").numpy(), dtype=np.uint8, copy=True)
 
-    def retier(self) -> dict[str, int]:
+    def retier(self, *, uva: Any = None) -> dict[str, int]:
         """turn の始まりの段の選び直し（`GpuSegment.begin_turn` の後に呼ぶ）。動的 cache の状態機械は変えない。
 
         GPU 段から外れた常駐の expert は、row から host へ bytes を読み戻して RAM 段へ（row は空きへ）。
         新たに GPU 段に入った常駐の expert は、空き row へ発行して host の bytes を手放す（release_host の時）。
         外す方を先に行う（入れる方の row を空ける）。最後に copy を host で全て待つ。戻りは件数。検証 block の最中は BLOCK。
+
+        uva（E-H24 A、`registry`・`base` を持つ）を与えると、読み戻しと発行を専用 stream の UVA の copy kernel で行い、host は待たない
+        （外した expert の host の bytes は、次の `settle_retier` の後に読める。入れた row は `_pending` の event で守る）。
         """
         segment = self.segment
         if segment is None:
             raise BlockError("BLOCK retier needs the GPU segment (two-tier cache)")
         if self.resident.reserve_open():
             raise BlockError("BLOCK the GPU segment cannot be re-chosen while a verify block is open")
+        self.settle_retier()
         occupied = sorted(self.resident.occupied_slots())
         demote = [s for s in occupied if s in self._row_of and segment.tier_of(self._key_of[s]) != "gpu"]
         promote = [s for s in occupied if s not in self._row_of and segment.tier_of(self._key_of[s]) == "gpu"]
+        if uva is not None and getattr(self.stage.lane, "is_async", False):
+            return self._retier_uva(demote, promote, uva)
         self._table_batch = True
         try:
             for slot in demote:
@@ -334,6 +361,72 @@ class DeviceSlotMirror:
             self._table_batch = False
             self._write_table()  # E-H13 (2): device の row の表を 1 回で書く
         self.settle()
+        self.promoted += len(promote)
+        self.demoted += len(demote)
+        return {"promoted": len(promote), "demoted": len(demote)}
+
+    def _retier_uva(self, demote: list[int], promote: list[int], uva: Any) -> dict[str, int]:
+        """E-H24 A: `retier` の非同期の版（読み戻しと発行を専用 stream の UVA の copy kernel で。host は待たない）。
+
+        順序: 専用 stream は直前の計算（row を読んだ forward）の後に始め、外す row の device → host を先に、入れる row の host → device を
+        後に積む（外した row へ入れる copy は読み戻しの後）。外した expert の host の buffer は、使い回し（`_spare`）か新しい確保で、
+        pinned に登録してから書く。入れた expert の元の host の buffer は copy が読み終わるまで生かす（`settle_retier` で使い回しへ）。
+        """
+        from vtrino_engine.backends.torch_device.uva_host import copy_rows_uva
+
+        resident = self.resident
+        lane = self.stage.lane
+        registry = uva.registry
+        nbytes = int(resident.expert_bytes)
+        spare = getattr(resident, "_spare", [])
+        d_rows: list[int] = []
+        d_addrs: list[int] = []
+        p_rows: list[int] = []
+        p_addrs: list[int] = []
+        keep: list[np.ndarray] = []
+        self._table_batch = True
+        try:
+            for slot in demote:
+                row = self._row_of[slot]
+                event = self._pending.pop(row, None)
+                if event is not None:
+                    lane.wait(event)
+                if isinstance(resident._values[slot], OnDevice):
+                    buf = spare.pop() if spare else np.empty(nbytes, dtype=np.uint8)
+                    registry.ensure([buf])
+                    d_rows.append(row)
+                    d_addrs.append(int(buf.ctypes.data))
+                    resident._values[slot] = buf  # 中身は copy の後（settle_retier の後に読む）
+                self._release_row(slot)
+            for slot in promote:
+                row = self._take_row(slot)
+                self._set_row(slot, row)
+                value = resident._values[slot]
+                if not isinstance(value, np.ndarray):
+                    raise BlockError(f"BLOCK device slot payload missing on the host for slot {slot}")
+                # 1 次元連続ならそのまま使う（reshape(-1) は view を作り buf.base is not None になって _spare へ戻らない）
+                arr = value if value.ndim == 1 and value.flags.c_contiguous else np.ascontiguousarray(value.reshape(-1))
+                registry.ensure([arr])
+                p_rows.append(row)
+                p_addrs.append(int(arr.ctypes.data))
+                keep.append(arr)
+                self._issued.add(row)
+                if self.release_host:
+                    resident._values[slot] = OnDevice(row)
+        finally:
+            self._table_batch = False
+            self._write_table()
+        stream = getattr(lane, "stream")  # noqa: B009  （CudaLane だけ。is_async の lane で呼ばれる）
+        stream.wait_event(lane.mark_compute())
+        with torch.cuda.stream(stream):
+            copy_rows_uva(self.buffer, d_rows, uva.base, d_addrs, to_host=True)
+            copy_rows_uva(self.buffer, p_rows, uva.base, p_addrs, to_host=False)
+        event = lane.mark()
+        for row in p_rows:
+            self._pending[row] = event
+        self._retier_wait = (event, keep)
+        self.issued += len(p_rows)
+        self.issued_async += len(p_rows)
         self.promoted += len(promote)
         self.demoted += len(demote)
         return {"promoted": len(promote), "demoted": len(demote)}

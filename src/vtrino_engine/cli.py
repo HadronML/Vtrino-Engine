@@ -100,6 +100,13 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--gpu-tier-adaptive", action="store_true",
                         help="experimental (E-H20, default off, backend=torch two-tier cache): swap GPU-tier experts by recent use "
                              "within a turn (after each verify block). Values may change by rounding (RAM vs GPU kernels)")
+    parser.add_argument("--gpu-tier-policy", choices=("lfu", "lru"), default="lfu",
+                        help="experimental (E-H22c/E-H24 A, default lfu): eviction policy for --gpu-tier-adaptive")
+    parser.add_argument("--gpu-tier-swaps", type=int, default=None,
+                        help="experimental (E-H24 A, default 32): maximum GPU-tier expert swaps per adaptive step (requires --gpu-tier-adaptive)")
+    parser.add_argument("--pcie-share", type=float, default=0.0,
+                        help="experimental (E-H24 C, default 0.0, CUDA; needs --ram-handshake --ram-handshake-loads): fraction [0, 1] of "
+                             "RAM-tier experts computed on the GPU via UVA from pinned host buffers. Values change by rounding")
     parser.add_argument("--qsa-triton-attention", action="store_true",
                         help="experimental (E-H19, default off, CUDA): compute the prefill QSA attention (9 or more rows) with one "
                              "Triton sparse-gather kernel instead of a per-row loop. Values may change by rounding")
@@ -140,6 +147,18 @@ def _serve(arguments: list[str]) -> int:
         return 2
     if args.gpu_slots is not None and args.backend != "torch":
         print("BLOCK --gpu-slots can only be specified with --backend torch.", file=sys.stderr)
+        return 2
+    if not (0.0 <= args.pcie_share <= 1.0):
+        print(f"BLOCK --pcie-share must be within [0, 1] (got {args.pcie_share}).", file=sys.stderr)
+        return 2
+    if args.pcie_share > 0.0 and args.backend != "torch":
+        print("BLOCK --pcie-share can only be specified with --backend torch.", file=sys.stderr)
+        return 2
+    if args.gpu_tier_swaps is not None and (not args.gpu_tier_adaptive or args.gpu_tier_swaps < 1):
+        print("BLOCK --gpu-tier-swaps requires --gpu-tier-adaptive and must be ≥ 1.", file=sys.stderr)
+        return 2
+    if args.gpu_tier_policy != "lfu" and not args.gpu_tier_adaptive:
+        print("BLOCK --gpu-tier-policy requires --gpu-tier-adaptive.", file=sys.stderr)
         return 2
     if args.root is not None and args.toy:
         print("BLOCK --root and --toy cannot be specified together (the start mode must not be ambiguous).", file=sys.stderr)
@@ -183,6 +202,9 @@ def _serve(arguments: list[str]) -> int:
                                        qsa_triton_attention=args.qsa_triton_attention,
                                        routed_prefill_bf16=args.prefill_bf16,
                                        gpu_tier_adaptive=args.gpu_tier_adaptive,
+                                       gpu_tier_policy=args.gpu_tier_policy,
+                                       gpu_tier_swaps=args.gpu_tier_swaps,
+                                       pcie_share=args.pcie_share,
                                        ram_handshake=args.ram_handshake,
                                        ram_handshake_loads=args.ram_handshake_loads,
                                        verify_graph=args.verify_graph,

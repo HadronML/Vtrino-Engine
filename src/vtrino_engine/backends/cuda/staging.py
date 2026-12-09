@@ -167,6 +167,11 @@ class CudaLane:
             self.buffer[dst_slot].copy_(self._host[src_row], non_blocking=True)
         return self.mark()
 
+    @property
+    def stream(self) -> Any:
+        """専用 stream（E-H24: GPU 段の入替えの copy kernel もここに積む）。"""
+        return self._stream
+
     def is_done(self, event: Any) -> bool:
         """event の完了を問い合わせる（ブロックしない）。"""
         return bool(event.query())

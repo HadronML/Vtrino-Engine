@@ -214,7 +214,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             mlx_gdn_kernel: bool = False, spec_state_capture: bool = False,
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
-                            ram_handshake_loads: bool = False, drafter_shared_head: bool = False, verify_graph: bool = False) -> int:
+                            ram_handshake_loads: bool = False, drafter_shared_head: bool = False, verify_graph: bool = False,
+                            gpu_tier_policy: str = "lfu", gpu_tier_swaps: int | None = None, pcie_share: float = 0.0) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -254,6 +255,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         if gpu_slots is None and "p2t_gpu_slots" in settings.model_fields_set and settings.p2t_gpu_slots > 0:
             gpu_slots = settings.p2t_gpu_slots
         chosen: Any = None
+        if not (0.0 <= pcie_share <= 1.0):
+            raise BlockError(f"BLOCK --pcie-share must be within [0, 1] (got {pcie_share})")
+        if pcie_share > 0.0 and backend != "torch":
+            raise BlockError("BLOCK --pcie-share is only for backend=torch")
+        if gpu_tier_policy not in ("lfu", "lru"):
+            raise BlockError(f"BLOCK --gpu-tier-policy must be 'lfu' or 'lru' (got {gpu_tier_policy!r})")
+        if gpu_tier_swaps is not None and (not gpu_tier_adaptive or gpu_tier_swaps < 1):
+            raise BlockError("BLOCK --gpu-tier-swaps requires --gpu-tier-adaptive and must be ≥ 1")
         if gpu_slots is not None and backend != "torch":
             raise BlockError("BLOCK gpu_slots (two-tier cache) is only for backend=torch")
         if backend == "torch":
@@ -274,10 +283,20 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                        "applied_source": "explicit" if explicit_slots else "formula"}
                 print(f"vtrino serve: placement {doc}", file=sys.stderr)
             kv_host = settings.kv_placement == "ram_pinned"
+            tier_cfg = (GPU_TIER_ADAPTIVE[0], gpu_tier_swaps if gpu_tier_swaps is not None else GPU_TIER_ADAPTIVE[1],
+                        GPU_TIER_ADAPTIVE[2]) if gpu_tier_adaptive else None
             chosen = TorchDeviceBackend(device, gpu_slots=gpu_slots, qsa_prefill_batched=qsa_prefill_batched, kv_host=kv_host,
                                         qsa_triton_attention=qsa_triton_attention, routed_prefill_bf16=routed_prefill_bf16,
-                                        tier_adaptive=GPU_TIER_ADAPTIVE if gpu_tier_adaptive else None,
+                                        tier_adaptive=tier_cfg,
                                         ram_handshake=ram_handshake, ram_handshake_loads=ram_handshake_loads)
+            if gpu_tier_adaptive:
+                chosen.tier_policy = gpu_tier_policy
+            if pcie_share > 0.0:
+                if not (ram_handshake and ram_handshake_loads and str(device).startswith("cuda")):
+                    raise BlockError("BLOCK --pcie-share needs CUDA and --ram-handshake --ram-handshake-loads")
+                chosen.pcie_share = float(pcie_share)
+                print(f"vtrino serve: pcie_share={pcie_share:g} (experimental E-H24 C: compute that share of RAM-tier experts on the "
+                      "GPU via UVA from pinned host buffers; values change by rounding)", file=sys.stderr)
             if verify_graph:
                 # E-H23: 前提が揃わない時は起動しない（検証ごとに黙って層ごとの経路へ戻さない）
                 if not (ram_handshake and ram_handshake_loads and spec_state_capture and kv_host and str(device).startswith("cuda")):
@@ -293,8 +312,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 print("vtrino serve: ram_handshake_loads=on (experimental E-H21 stage 2: the worker also reads missing experts, no "
                       "per-layer host sync in the routing; values unchanged)", file=sys.stderr)
             if gpu_tier_adaptive:
-                print(f"vtrino serve: gpu_tier_adaptive=on {GPU_TIER_ADAPTIVE} (experimental E-H20: swap GPU-tier experts by use within a "
-                      "turn; values may change by rounding)", file=sys.stderr)
+                print(f"vtrino serve: gpu_tier_adaptive=on {tier_cfg} policy={gpu_tier_policy} (experimental E-H20/E-H24 A: swap "
+                      "GPU-tier experts by use within a turn; values may change by rounding)", file=sys.stderr)
             if routed_prefill_bf16:
                 print("vtrino serve: routed_prefill_bf16=on (experimental E-H19: prefill routed MoE on BF16 tensor cores; values may "
                       "change by rounding)", file=sys.stderr)

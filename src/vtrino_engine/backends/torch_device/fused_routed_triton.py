@@ -97,9 +97,10 @@ def _kernels() -> tuple[Any, ...]:
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _gemv_gate_up(  # type: ignore[no-untyped-def, unused-ignore]
-        x_ptr, pair_tok_ptr, pair_row_ptr, bytes_ptr, glob_ptr, lut_ptr, mid_ptr,
+        x_ptr, pair_tok_ptr, pair_row_ptr, bytes_ptr, glob_ptr, lut_ptr, mid_ptr, addr_ptr,
         H: tl.constexpr, I: tl.constexpr, BN_: tl.constexpr, BK_: tl.constexpr,
         GATE_D: tl.constexpr, GATE_S: tl.constexpr, UP_D: tl.constexpr, UP_S: tl.constexpr, ROW_BYTES: tl.constexpr,
+        ADDR: tl.constexpr = False,
     ):
         """pair（pid0）× 出力列タイル（pid1）。1 launch で全 pair の gate・up を積和し、SwiGLU の中間（BF16）を pair の行へ書く。"""
         p = tl.program_id(0)
@@ -108,7 +109,10 @@ def _kernels() -> tuple[Any, ...]:
         valid = tok >= 0
         tok_s = tl.where(valid, tok, 0)
         row = tl.load(pair_row_ptr + p).to(tl.int64)
-        base = bytes_ptr + row * ROW_BYTES
+        if ADDR:  # E-H24: row は (層, expert) の番号、重みの先頭は bytes_ptr からの byte の差の表（UVA の host の buffer）
+            base = bytes_ptr + tl.load(addr_ptr + tl.maximum(row, 0))
+        else:
+            base = bytes_ptr + row * ROW_BYTES
         cols = nb * BN_ + tl.arange(0, BN_)
         g_gate = tl.load(glob_ptr + row * 3)
         g_up = tl.load(glob_ptr + row * 3 + 1)
@@ -129,9 +133,10 @@ def _kernels() -> tuple[Any, ...]:
 
     @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
     def _gemv_down(  # type: ignore[no-untyped-def, unused-ignore]
-        mid_ptr, pair_tok_ptr, pair_row_ptr, bytes_ptr, glob_ptr, lut_ptr, out_ptr,
+        mid_ptr, pair_tok_ptr, pair_row_ptr, bytes_ptr, glob_ptr, lut_ptr, out_ptr, addr_ptr,
         H: tl.constexpr, I: tl.constexpr, BN_: tl.constexpr, BK_: tl.constexpr,
         DOWN_D: tl.constexpr, DOWN_S: tl.constexpr, ROW_BYTES: tl.constexpr,
+        ADDR: tl.constexpr = False,
     ):
         """pair（pid0）× 出力列タイル（pid1）。1 launch で全 pair の down を積和し、pair 番号の行（out）へ書く。"""
         p = tl.program_id(0)
@@ -139,7 +144,10 @@ def _kernels() -> tuple[Any, ...]:
         tok = tl.load(pair_tok_ptr + p)
         valid = tok >= 0
         row = tl.load(pair_row_ptr + p).to(tl.int64)
-        base = bytes_ptr + row * ROW_BYTES
+        if ADDR:  # E-H24: row は (層, expert) の番号、重みの先頭は bytes_ptr からの byte の差の表（UVA の host の buffer）
+            base = bytes_ptr + tl.load(addr_ptr + tl.maximum(row, 0))
+        else:
+            base = bytes_ptr + row * ROW_BYTES
         cols = nb * BN_ + tl.arange(0, BN_)
         g_down = tl.load(glob_ptr + row * 3 + 2)
         acc = tl.zeros((BN_,), dtype=tl.float32)
@@ -191,6 +199,7 @@ def _kernels() -> tuple[Any, ...]:
         glob_ptr,
         lut_ptr,
         mid_ptr,
+        addr_ptr,
         H: tl.constexpr,
         I: tl.constexpr,
         BM_: tl.constexpr,
@@ -202,6 +211,7 @@ def _kernels() -> tuple[Any, ...]:
         UP_S: tl.constexpr,
         ROW_BYTES: tl.constexpr,
         PREC: tl.constexpr,
+        ADDR: tl.constexpr = False,
     ):
         """block（pid0）× 出力列タイル（pid1）。gate・up を K 方向に積和し、SwiGLU の中間（BF16）を書く。
 
@@ -214,7 +224,10 @@ def _kernels() -> tuple[Any, ...]:
         tok = tl.load(blk_tok_ptr + blk * BM_ + pair_rows)
         if tl.max(tok, axis=0) >= 0:
             row = tl.load(blk_row_ptr + blk).to(tl.int64)
-            base = bytes_ptr + row * ROW_BYTES
+            if ADDR:  # E-H24: row は (層, expert) の番号、重みの先頭は bytes_ptr からの byte の差の表（UVA の host の buffer）
+                base = bytes_ptr + tl.load(addr_ptr + row)
+            else:
+                base = bytes_ptr + row * ROW_BYTES
             valid = tok >= 0
             cols = nb * BN_ + tl.arange(0, BN_)
             g_gate = tl.load(glob_ptr + row * 3)
@@ -250,6 +263,7 @@ def _kernels() -> tuple[Any, ...]:
         glob_ptr,
         lut_ptr,
         out_ptr,
+        addr_ptr,
         H: tl.constexpr,
         I: tl.constexpr,
         BM_: tl.constexpr,
@@ -259,6 +273,7 @@ def _kernels() -> tuple[Any, ...]:
         DOWN_S: tl.constexpr,
         ROW_BYTES: tl.constexpr,
         PREC: tl.constexpr,
+        ADDR: tl.constexpr = False,
     ):
         """block（pid0）× 出力列タイル（pid1）。中間 × down（復元）を K 方向に積和し、pair 番号の行（out）へ書く。
 
@@ -270,7 +285,10 @@ def _kernels() -> tuple[Any, ...]:
         pair = tl.load(blk_pair_ptr + blk * BM_ + pair_rows)
         if tl.max(pair, axis=0) >= 0:
             row = tl.load(blk_row_ptr + blk).to(tl.int64)
-            base = bytes_ptr + row * ROW_BYTES
+            if ADDR:  # E-H24: row は (層, expert) の番号、重みの先頭は bytes_ptr からの byte の差の表（UVA の host の buffer）
+                base = bytes_ptr + tl.load(addr_ptr + row)
+            else:
+                base = bytes_ptr + row * ROW_BYTES
             valid = pair >= 0
             cols = nb * BN_ + tl.arange(0, BN_)
             g_down = tl.load(glob_ptr + row * 3 + 2)
@@ -425,6 +443,7 @@ def fused_pairs_cuda(
     out: Tensor | None = None,
     *,
     shape: tuple[int, int] | None = None,
+    addr: Tensor | None = None,
 ) -> Tensor:
     """融合 kernel の pair 出力の口（E-H10）: gate・up・SwiGLU・down を計算し、pair（token×10＋slot）の行へ down の出力
     （BF16）を書く。重みは掛けず、加算もしない（combine の前で止める）。
@@ -433,6 +452,8 @@ def fused_pairs_cuda(
     out は書き先（BF16[N*10, hidden]）。省略時は 0 で作る。戻りは out。
     E-H12: device の計画（`device_plan`）は plan=None・shape=(固定の block 数, token 数) で渡す（index は device の値、
     空き block は全行 −1 で何も書かない。rows は device slot の buffer 全体）。
+    E-H24（addr）: 計画の行は (層, expert) の番号で、重みの先頭は `rows` の先頭からの byte の差 addr[行]（int64、CUDA）。rows は
+    pinned の host の基準の tensor（UVA。差は負でもよい）で、globals_ も同じ番号で引く（PCIe share）。
     """
     import triton
 
@@ -457,6 +478,12 @@ def fused_pairs_cuda(
         return out
     lut = _lut(dev)
     row_bytes = int(rows.shape[1])
+    use_addr = addr is not None
+    if use_addr:
+        assert addr is not None
+        if addr.dtype != torch.int64 or addr.device != dev or addr.dim() != 1:
+            raise BlockError("BLOCK fused routed addr must be a CUDA int64 table")
+    addr_t = addr if addr is not None else globals_
     g, u, d = layout.gate, layout.up, layout.down
     bn, bk, warps = tiling.bn, tiling.bk, tiling.warps
     if uses_gemv(n, tiling):
@@ -464,14 +491,14 @@ def fused_pairs_cuda(
         gbk, gw = tiling.gemv_bk, tiling.gemv_warps
         mid_p = torch.empty((pairs, layout.inter), dtype=BF, device=dev)
         gemv_gate_kernel[(pairs, triton.cdiv(layout.inter, bn))](
-            x.contiguous(), idx.pair_tok, idx.pair_row, rows.contiguous(), globals_.contiguous(), lut, mid_p,
+            x.contiguous(), idx.pair_tok, idx.pair_row, rows.contiguous(), globals_.contiguous(), lut, mid_p, addr_t,
             H=layout.hidden, I=layout.inter, BN_=bn, BK_=gbk,
-            GATE_D=g.data, GATE_S=g.scale, UP_D=u.data, UP_S=u.scale, ROW_BYTES=row_bytes, num_warps=gw,
+            GATE_D=g.data, GATE_S=g.scale, UP_D=u.data, UP_S=u.scale, ROW_BYTES=row_bytes, ADDR=use_addr, num_warps=gw,
         )
         gemv_down_kernel[(pairs, triton.cdiv(layout.hidden, bn))](
-            mid_p, idx.pair_tok, idx.pair_row, rows.contiguous(), globals_.contiguous(), lut, out,
+            mid_p, idx.pair_tok, idx.pair_row, rows.contiguous(), globals_.contiguous(), lut, out, addr_t,
             H=layout.hidden, I=layout.inter, BN_=bn, BK_=gbk, DOWN_D=d.data, DOWN_S=d.scale, ROW_BYTES=row_bytes,
-            num_warps=gw,
+            ADDR=use_addr, num_warps=gw,
         )
         return out
     mid = torch.empty((blocks * BM, layout.inter), dtype=BF, device=dev)
@@ -483,6 +510,7 @@ def fused_pairs_cuda(
         globals_.contiguous(),
         lut,
         mid,
+        addr_t,
         H=layout.hidden,
         I=layout.inter,
         BM_=BM,
@@ -494,6 +522,7 @@ def fused_pairs_cuda(
         UP_S=u.scale,
         ROW_BYTES=row_bytes,
         PREC=tiling.prec,
+        ADDR=use_addr,
         num_warps=warps,
     )
     down[(blocks, triton.cdiv(layout.hidden, bn))](
@@ -504,6 +533,7 @@ def fused_pairs_cuda(
         globals_.contiguous(),
         lut,
         out,
+        addr_t,
         H=layout.hidden,
         I=layout.inter,
         BM_=BM,
@@ -513,6 +543,7 @@ def fused_pairs_cuda(
         DOWN_S=d.scale,
         ROW_BYTES=row_bytes,
         PREC=tiling.prec,
+        ADDR=use_addr,
         num_warps=warps,
     )
     return out

@@ -124,6 +124,27 @@ class _GDNBuffers:
 ROUTING_REQUESTS: tuple[str, ...] = ("host", "check", "optimistic")  # device_routing の明示の語彙（None は既定）
 
 
+@dataclass
+class _UvaTables:
+    """E-H24 C: PCIe share の表（device は address 固定で graph に焼ける。host は pinned の書き場）。
+
+    key は (層×512＋expert) → 自分の番号（GPU が読む expert）か −1、off は基準 tensor（base）の先頭からの byte の差（既定 0 は
+    base 自身を指す。読み飛ばす行の読みが安全な先頭になる）、glob は gate・up・down の global（FP32）。
+    """
+
+    registry: Any
+    base: Tensor
+    key_dev: Tensor
+    off_dev: Tensor
+    glob_dev: Tensor
+    key_host: Tensor
+    off_host: Tensor
+    glob_host: Tensor
+    glob_cache: dict[int, tuple[float, float, float]]
+    selected: int = 0
+    blocks: int = 0
+
+
 @dataclass(frozen=True)
 class WholeVerify:
     """E-H23: 検証 forward 全体の graph の結果（logits・tap・層の順の観測 (層, mass, logits)・投機の採用で使う行ごとの状態）。"""
@@ -415,6 +436,11 @@ class TorchDeviceBackend(ReferenceBackend):
         # E-H23（既定 off）: 検証 forward 全体（48 層・final・lm_head）を 1 つの CUDA graph で再生する（`verify_whole`）。QSA の score と
         # attention は static な形（値は bit 一致しない。品質で判定）
         self.verify_graph = False
+        # E-H24 C（既定 0）: PCIe share。RAM 段の常駐の expert のうち、(層, expert) の hash で選んだ割合を、GPU が host の buffer から
+        # UVA で直接読んで計算する（worker は計算しない）。検証 block の中だけ。値は段の kernel の違いの範囲で変わる
+        self.pcie_share = 0.0
+        self._uva: _UvaTables | None = None
+        self._uva_active = False
         self.verify_whole_calls = 0
         self.verify_whole_misses = 0  # flag が on なのに条件が合わず層ごとの経路を使った検証 forward の数
         self._whole_storage: tuple[int, ...] | None = None
@@ -450,6 +476,8 @@ class TorchDeviceBackend(ReferenceBackend):
         self.tier_policy = "lfu"
         self._tier_last: Tensor | None = None  # E-H22c: (層 × expert) を最後に使った検証 block の番号（device、-1 は未使用）
         self._tier_forwards = 0
+        self._tier_now: Tensor | None = None  # E-H24: 今の block の番号（device。lru の記録を graph の中で書く）
+        self.tier_async_copy = True  # E-H24 A: 入替えの copy を UVA の kernel で非同期に（CUDA・worker の読込みの時）
         self._dense_cache: dict[str, tuple[Any, Tensor]] = {}  # E-H19: CUDA の dense_matrix の結果（重みの object ごと）
         # E-H20（観測・既定 None）: 2 段 cache の routing の記録（turn の始まりの D1 の有用度と、層ごとの routing の ID）。
         # GPU 段の選び方（静的・適応）を記録で比べるため。list を与えた時だけ追記する
@@ -1114,24 +1142,40 @@ class TorchDeviceBackend(ReferenceBackend):
         if self.route_trace is not None:
             self.route_trace.append(("turn", np.asarray(utility, dtype=np.float32).copy()))
         self._segment.begin_turn(np.asarray(utility, dtype=np.float64))
-        moved = self._transfers.retier()
+        moved = self._transfers.retier(uva=self._retier_uva())
         self.tier_moves["turns"] += 1
         self.tier_moves["promoted"] += moved["promoted"]
         self.tier_moves["demoted"] += moved["demoted"]
         return moved
 
-    def _tier_count(self, ids: Tensor, layer: int) -> None:
-        """E-H20: 層の routing の ID を (層, expert) の使用回数へ足す（device の index_add。host と同期しない）。"""
+    def _tier_buffers(self) -> None:
+        """E-H20/E-H24: 使用回数・最後に使った block の番号・今の番号の device の buffer（graph の外で 1 回確保。address 固定）。"""
         assert self._segment is not None
         layers, experts = self._segment.shape
         if self._tier_score is None:
             self._tier_score = torch.zeros(layers * experts, dtype=torch.float32, device=self.device)
+        if self._tier_last is None:
+            self._tier_last = torch.full((layers * experts,), -1, dtype=torch.int64, device=self.device)
+        if self._tier_now is None:
+            self._tier_now = torch.full((), self._tier_forwards, dtype=torch.int64, device=self.device)
+
+    def _retier_uva(self) -> Any:
+        """E-H24 A: GPU 段の入替えを UVA の copy kernel で非同期にする口（CUDA・worker の読込みの時。それ以外は None で従来の経路）。"""
+        if self.device.type != "cuda" or self._handshake is None or not self._handshake.loads_enabled or not self.tier_async_copy:
+            return None
+        return self._uva_tables()
+
+    def _tier_count(self, ids: Tensor, layer: int) -> None:
+        """E-H20: 層の routing の ID を (層, expert) の使用回数へ足す（device の index_add。host と同期しない。graph の中でもよい）。"""
+        assert self._segment is not None
+        experts = self._segment.shape[1]
+        self._tier_buffers()
+        assert self._tier_score is not None and self._tier_last is not None and self._tier_now is not None
         keys = ids.reshape(-1).to(torch.int64) + layer * experts
         self._tier_score.index_add_(0, keys, torch.ones(keys.shape, dtype=torch.float32, device=self.device))
         if self.tier_policy == "lru":
-            if self._tier_last is None:
-                self._tier_last = torch.full((layers * experts,), -1, dtype=torch.int64, device=self.device)
-            self._tier_last.index_fill_(0, keys, self._tier_forwards)
+            # E-H24: `index_fill_(..., Tensor)` は CUDA で `.item()` の host 同期になり graph capture で落ちるため `scatter_` で書く
+            self._tier_last.scatter_(0, keys, self._tier_now.expand_as(keys))
 
     def tier_step(self) -> dict[str, int] | None:
         """E-H20: 検証 block を閉じた後（executor の commit_verify）に呼ぶ。tier_adaptive でなければ何もしない。
@@ -1145,6 +1189,8 @@ class TorchDeviceBackend(ReferenceBackend):
         if self.tier_policy not in ("lfu", "lru"):
             raise BlockError(f"BLOCK tier_policy must be 'lfu' or 'lru' (got {self.tier_policy!r})")
         self._tier_forwards += 1
+        if self._tier_now is not None:
+            self._tier_now.fill_(self._tier_forwards)
         self._tier_score.mul_(float(decay))
         if self._tier_forwards % window or not self._segment.in_turn or self._transfers.resident.reserve_open():
             return None
@@ -1183,7 +1229,7 @@ class TorchDeviceBackend(ReferenceBackend):
         if not add:
             return None
         self._segment.adjust(frozenset(add), frozenset(remove))
-        moved = self._transfers.retier()
+        moved = self._transfers.retier(uva=self._retier_uva())
         self.tier_moves["adaptive_steps"] += 1
         self.tier_moves["adaptive_swaps"] += len(add)
         self.tier_moves["promoted"] += moved["promoted"]
@@ -1551,6 +1597,7 @@ class TorchDeviceBackend(ReferenceBackend):
         """handshake の host の準備: worker の表（RAM 段の expert の host の先頭・GPU 段の印）を、block の始まりに 48 層分まとめて書く。"""
         assert self._transfers is not None and self._dev_routing is not None and isinstance(self._resident, SourceDynamicResident)
         mirror, resident = self._transfers, self._resident
+        mirror.settle_retier()  # E-H24 A: 入替えの copy の完了（外した expert の host の bytes を worker が読む前）
         if self._handshake is None:
             self.attach_handshake()
         hs = self._handshake
@@ -1559,6 +1606,7 @@ class TorchDeviceBackend(ReferenceBackend):
         if block is None:
             # 検証 block の外（8 行以下の prefill の chunk）: 常駐は層ごとに変わり得るので、この層の表を毎回作る
             self._hs_block = None
+            self._uva_active = False  # E-H24: PCIe share は検証 block の中だけ（表は block の始めに作る）
             addr = np.zeros(experts, dtype=np.uint64)
             gpu = np.zeros(experts, dtype=np.uint8)
             for e in resident._by_layer[layer]:
@@ -1589,6 +1637,8 @@ class TorchDeviceBackend(ReferenceBackend):
             is_gpu = on_gpu[slots]
             addr_all[flat] = np.where(is_gpu, np.uint64(0), resident._values.addr[slots])
             gpu_all[flat] = is_gpu
+            if self.pcie_share > 0:
+                self._uva_select(flat, slots, is_gpu, gpu_all, experts)
             hs.addr[:] = addr_all
             if hs.loads_enabled:
                 hs.gpu_of[:] = gpu_all
@@ -1633,6 +1683,7 @@ class TorchDeviceBackend(ReferenceBackend):
                                     pair_row=pair_row)
             fused_pairs_cuda(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
                              shape=(int(blk_row.shape[0]), n))
+            self._uva_pairs(x, ids, rw, layer, pairs)
             return pairs, gpu_index, folded
         experts = int(self._dev_routing.lru.experts)
         slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
@@ -1642,7 +1693,94 @@ class TorchDeviceBackend(ReferenceBackend):
         globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         fused_pairs_cuda(x, None, layout, mirror.buffer, globals_, gpu_only(plan, rows), self._routed_tiling(n), out=pairs,
                          shape=(plan.blocks, n))
+        self._uva_pairs(x, ids, rw, layer, pairs)
         return pairs, plan.index, plan.weights
+
+    def _uva_tables(self) -> _UvaTables:
+        """E-H24 C: PCIe share の表を作る（1 回。登録の口と UVA の読みの自己検査を含む。CUDA と worker の読込みが前提）。"""
+        if self._uva is not None:
+            return self._uva
+        from vtrino_engine.backends.torch_device.uva_host import UvaRegistry, self_test
+
+        if self.device.type != "cuda" or self._handshake is None or not self._handshake.loads_enabled:
+            raise BlockError("BLOCK pcie_share needs CUDA and the RAM handshake with worker loads (--ram-handshake-loads)")
+        assert isinstance(self._resident, SourceDynamicResident)
+        layers = int(self._handshake.layers)
+        keys = layers * 512
+        registry = UvaRegistry()
+        base = torch.zeros((1, int(self._resident.expert_bytes)), dtype=torch.uint8, pin_memory=True)
+        self_test(self.device, registry, base)
+        dev = self.device
+        self._uva = _UvaTables(
+            registry=registry, base=base,
+            key_dev=torch.full((keys,), -1, dtype=torch.int64, device=dev),
+            off_dev=torch.zeros(keys, dtype=torch.int64, device=dev),
+            glob_dev=torch.zeros((keys, 3), dtype=torch.float32, device=dev),
+            key_host=torch.full((keys,), -1, dtype=torch.int64, pin_memory=True),
+            off_host=torch.zeros(keys, dtype=torch.int64, pin_memory=True),
+            glob_host=torch.zeros((keys, 3), dtype=torch.float32, pin_memory=True),
+            glob_cache={})
+        return self._uva
+
+    def _uva_select(self, flat: np.ndarray, slots: np.ndarray, is_gpu: np.ndarray, gpu_all: np.ndarray, experts: int) -> None:
+        """E-H24 C: 検証 block の始めに、RAM 段の常駐の expert から PCIe share の分を選び、worker の表（gpu_of=2）と device の表を書く。
+
+        選んだ expert の host の buffer は pinned に登録する（未登録の分だけ）。表は host の pinned へ書いて 1 回ずつ非同期に送る
+        （前の block の graph の再生は forward 末の同期で終わっている）。
+        """
+        from vtrino_engine.backends.torch_device.uva_host import pcie_select
+
+        del experts
+        assert isinstance(self._resident, SourceDynamicResident)
+        uva = self._uva_tables()
+        resident = self._resident
+        values = resident._values
+        ram = ~is_gpu & (values.addr[slots] != 0)
+        pick = ram & pcie_select(flat, float(self.pcie_share))
+        sel_flat, sel_slots = flat[pick], slots[pick]
+        arrays = [values[int(s)] for s in sel_slots]
+        uva.registry.ensure(arrays)
+        base_addr = int(uva.base.data_ptr())
+        key_h, off_h, glob_h = uva.key_host.numpy(), uva.off_host.numpy(), uva.glob_host.numpy()
+        key_h.fill(-1)
+        off_h.fill(0)
+        layout = self._fused_layout()
+        offs = (layout.gate.glob, layout.up.glob, layout.down.glob)
+        cache = uva.glob_cache
+        if len(cache) > 50_000:
+            cache.clear()
+        for k, arr in zip(sel_flat.tolist(), arrays, strict=True):
+            addr = int(arr.ctypes.data)
+            ck = addr * 32768 + k  # buffer は使い回されるので (address, 番号) で控える
+            g = cache.get(ck)
+            if g is None:
+                g = (float(arr[offs[0]:offs[0] + 4].view(np.float32)[0]), float(arr[offs[1]:offs[1] + 4].view(np.float32)[0]),
+                     float(arr[offs[2]:offs[2] + 4].view(np.float32)[0]))
+                cache[ck] = g
+            key_h[k] = k
+            off_h[k] = addr - base_addr
+            glob_h[k] = g
+        gpu_all[sel_flat] = 2  # worker は 0 以外を計算しない（vt_nvfp4_moe.c の hs の計算の分岐）
+        uva.key_dev.copy_(uva.key_host, non_blocking=True)
+        uva.off_dev.copy_(uva.off_host, non_blocking=True)
+        uva.glob_dev.copy_(uva.glob_host, non_blocking=True)
+        uva.selected = int(sel_flat.size)
+        uva.blocks += 1
+        self._uva_active = True
+
+    def _uva_pairs(self, x: Tensor, ids: Tensor, rw: Tensor, layer: int, pairs: Tensor) -> None:
+        """E-H24 C: PCIe share の expert の pair を、host の buffer から UVA で読む融合 kernel で計算して pair 表へ書く。"""
+        if not (self.pcie_share > 0 and self._uva_active and self._uva is not None):
+            return
+        from vtrino_engine.backends.torch_device.device_plan import device_plan, gpu_only
+        from vtrino_engine.backends.torch_device.fused_routed_triton import DEFAULT_TILING
+
+        uva = self._uva
+        n = int(x.shape[0])
+        keys = uva.key_dev[layer * 512:(layer + 1) * 512]
+        plan = device_plan(ids, rw.float(), keys)
+        fused_pairs_cuda(x, None, self._fused_layout(), uva.base, uva.glob_dev, gpu_only(plan, keys), DEFAULT_TILING, out=pairs,
+                         shape=(plan.blocks, n), addr=uva.off_dev)
 
     def _handshake_end(self, pairs: Tensor, index: Any, folded: Tensor) -> Tensor:
         """handshake の後半: worker の応答を待って RAM 段の pair を写し、expert ID 昇順で combine する。"""
@@ -1677,7 +1815,7 @@ class TorchDeviceBackend(ReferenceBackend):
         """
         routing, graphs = self._dev_routing, self._graphs
         if (not (self.verify_graph if ahead else self.region_graphs) or graphs is None or routing is None or self.device.type != "cuda" or self._segment is None
-                or not self.ram_handshake or self.tier_adaptive is not None or self.route_trace is not None):
+                or not self.ram_handshake or self.route_trace is not None):
             return None
         if n > min(8, graphs.max_tokens, self.ram_tier_cpu_max_tokens):
             return None
@@ -1695,6 +1833,9 @@ class TorchDeviceBackend(ReferenceBackend):
         lru_resident = self._dev_routing.lru.resident
         pf_policy = self._dev_routing.policy
         pf_threshold, pf_cap = float(np.float32(pf_policy.threshold)), int(pf_policy.layer_cap)
+        tier = self.tier_adaptive is not None and self._segment is not None
+        if tier:
+            self._tier_buffers()  # graph の外で確保（E-H24: 使用回数を graph の中で数える）
 
         def body(a: Tensor) -> tuple[Tensor, Tensor, Tensor]:
             mixed_m, inj_m = self.hc_mix(a, weights, cfg, p + "mlp_hc.")
@@ -1702,6 +1843,8 @@ class TorchDeviceBackend(ReferenceBackend):
             mass = self.observe_mass(logits)
             out = fn_route(logits, layer_t)
             ids, rw = out[0], out[1]
+            if tier:
+                self._tier_count(ids, layer)
             plan = tuple(out[2:-1]) if tiered else tuple(out[2:])
             if guard is not None:
                 guard.check(mixed_m, "routed input")
@@ -1730,7 +1873,8 @@ class TorchDeviceBackend(ReferenceBackend):
             self.two_tier_plans["handshake"] = self.two_tier_plans.get("handshake", 0) + 1
             self.region_calls += 1
 
-        return body, (route_key, hint, self.routed_gemv_max_tokens, bool(hs.prefetch_rule), float(hs.prefetch_scale)), done
+        return body, (route_key, hint, self.routed_gemv_max_tokens, bool(hs.prefetch_rule), float(hs.prefetch_scale),
+                      float(self.pcie_share), tier, self.tier_policy), done
 
     def _region_run(self, key: tuple[Any, ...], body: Callable[..., Any], inputs: tuple[Tensor, ...], *,
                     alias: tuple[int, ...] = (0,)) -> tuple[Any, bool]:
