@@ -144,12 +144,8 @@ class DFlashDraftSource:
                           lm_head=self.lm_head, block=block, context_start=lo, head_fn=self.head_fn)
         return out.draft_tokens
 
-    def _context_kv_cached(self, rows: Sequence[dict[int, Tensor]], lo: int) -> list[tuple[Tensor, Tensor]]:
-        """E-H23b: 文脈（位置 lo から rows の行）の層ごとの K/V。控えに無い行（位置と tap の行の組が違う行）だけを射影して書く。
-
-        控えは位置 mod window の slot（[window, 層, kv_heads, head_dim] の FP32）。行の同一性は tap の dict の同一性で見る（確定した
-        位置の tap は書き換わらない。会話の復元・reset は別の dict になるので射影し直す）。
-        """
+    def _update_kv_cache(self, rows: Sequence[dict[int, Tensor]], lo: int) -> tuple[Tensor, Tensor]:
+        """E-H23b: 文脈の K/V リングバッファを更新し（未射影の行のみ射影）、`(keys, values)` を返す。"""
         shape = self.shape
         window = shape.window
         device = rows[0][shape.layer_ids[0]].device
@@ -178,9 +174,20 @@ class DFlashDraftSource:
                 owner[(lo + i) % window] = (lo + i, rows[i])
             self.kv_cache_stats["rows_projected"] += len(missing)
         self.kv_cache_stats["drafts"] += 1
+        return keys, values
+
+    def _context_kv_cached(self, rows: Sequence[dict[int, Tensor]], lo: int) -> list[tuple[Tensor, Tensor]]:
+        """E-H23b: 文脈（位置 lo から rows の行）の層ごとの K/V。控えに無い行（位置と tap の行の組が違う行）だけを射影して書く。
+
+        控えは位置 mod window の slot（[window, 層, kv_heads, head_dim] の FP32）。行の同一性は tap の dict の同一性で見る（確定した
+        位置の tap は書き換わらない。会話の復元・reset は別の dict になるので射影し直す）。
+        """
+        shape = self.shape
+        window = shape.window
+        keys, values = self._update_kv_cache(rows, lo)
         if lo == 0 and len(rows) <= window:
             return [(keys[:len(rows), layer], values[:len(rows), layer]) for layer in range(shape.layers)]
-        order = torch.arange(lo, lo + len(rows), dtype=torch.long, device=device) % window
+        order = torch.arange(lo, lo + len(rows), dtype=torch.long, device=keys.device) % window
         k_all, v_all = keys.index_select(0, order), values.index_select(0, order)
         return [(k_all[:, layer], v_all[:, layer]) for layer in range(shape.layers)]
 
@@ -190,14 +197,45 @@ class DFlashDraftSource:
             raise ValueError("BLOCK drafter block must be 4 or 8")
         if not 0 <= anchor < self.shape.vocab:
             raise ValueError("BLOCK drafter anchor id outside vocabulary")
-        ctx_kv = self._context_kv_cached(rows, lo)
         device = self.lm_head.device
+        graphs = self.graphs_of() if callable(self.graphs_of) else None
+        if graphs is not None and device.type == "cuda":
+            self._update_kv_cache(rows, lo)
+            if self._kv_cache is not None and self._kv_cache[0].device == device:
+                return self._draft_cached_graph(graphs, anchor, block, lo, len(rows))
+        ctx_kv = self._context_kv_cached(rows, lo)
         ids = torch.tensor(block_input_ids(anchor, self.shape.mask_id, block), dtype=torch.long, device=device)
         block_embeds = self.embed[ids.to(self.embed.device)].to(device=device, dtype=torch.float32)
         positions = torch.arange(lo, lo + len(rows) + block, dtype=torch.long, device=device)
         cand, idx, _logits, _hidden = draft_core(self.weights, self.shape, context=None, block_embeds=block_embeds, ids=ids,
                                                  positions=positions, lm_head=self.lm_head, head_fn=self.head_fn, ctx_kv=ctx_kv)
         return tuple(int(t) for t in cand.gather(1, idx[:, None])[:, 0].tolist())
+
+    def _draft_cached_graph(self, graphs: Any, anchor: int, block: int, lo: int, n_rows: int) -> tuple[int, ...]:
+        """常駐 KV リングバッファ `[window, layers, kv_heads, head_dim]` を固定形状のまま参照して Drafter を CUDA Graph で再生する。"""
+        assert self._kv_cache is not None
+        keys, values = self._kv_cache
+        device = self.lm_head.device
+        window = self.shape.window
+        ids = torch.tensor(block_input_ids(anchor, self.shape.mask_id, block), dtype=torch.long, device=device)
+        block_embeds = self.embed[ids.to(self.embed.device)].to(device=device, dtype=torch.float32)
+        lo_t = torch.tensor([lo], dtype=torch.long, device=device)
+        n_rows_t = torch.tensor([n_rows], dtype=torch.long, device=device)
+        weights, shape, lm_head, head_fn = self.weights, self.shape, self.lm_head, self.head_fn
+        ctx_kv = [(keys[:, layer], values[:, layer]) for layer in range(shape.layers)]
+
+        def fn(embeds: Tensor, ids_t: Tensor, lo_in: Tensor, n_in: Tensor) -> Tensor:
+            slot_idx = torch.arange(window, dtype=torch.long, device=device)
+            ctx_mask = ((slot_idx - lo_in) % window) < n_in
+            blk_pos = torch.arange(block, dtype=torch.long, device=device) + (lo_in + n_in)
+            cand, idx, _logits, _hidden = draft_core(weights, shape, context=None, block_embeds=embeds, ids=ids_t,
+                                                     positions=blk_pos, lm_head=lm_head, head_fn=head_fn,
+                                                     ctx_kv=ctx_kv, ctx_mask=ctx_mask)
+            return cand.gather(1, idx[:, None])[:, 0]
+
+        key = ("drafter_cached", block, keys.data_ptr(), values.data_ptr())
+        tokens = graphs.run(key, fn, (block_embeds, ids, lo_t, n_rows_t))
+        return tuple(int(t) for t in tokens.tolist())
 
     def _draft_graph(self, graphs: Any, stacked: Mapping[int, Tensor], anchor: int, block: int, lo: int, n_rows: int) -> tuple[int, ...]:
         """E-H22c: `draft` の device の計算（文脈の射影・backbone・head・候補の選択）を 1 つの graph で再生する。

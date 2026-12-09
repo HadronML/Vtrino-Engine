@@ -44,13 +44,14 @@ _DP4A_LINEAR_FN: Any = None
 _DP4A_FP8_FN: Any = None
 _DP4A_FP8_DEQ_FN: Any = None
 _DP4A_GDN_CAP_FN: Any = None
+_DP4A_UVA_STAGE_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 
 
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
-    global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_HS_FNS
+    global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN, _DP4A_HS_FNS
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -113,8 +114,33 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         gdn_cap.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5 + [ctypes.c_float, ctypes.c_void_p]
         gdn_cap.restype = ctypes.c_int
         _DP4A_GDN_CAP_FN = gdn_cap
+    uva_st = getattr(lib, "vt_uva_stage_copy_run", None)
+    if uva_st is not None:
+        uva_st.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int, ctypes.c_int64, ctypes.c_void_p]
+        uva_st.restype = ctypes.c_int
+        _DP4A_UVA_STAGE_FN = uva_st
     _DP4A_LIB = fn
     return fn
+
+
+def uva_stage_copy_cuda(uva_base: Tensor, off_dev: Tensor, glob_dev: Tensor, blk_row: Tensor, blk_tok: Tensor,
+                        stage_buf: Tensor, stage_glob: Tensor, stage_blk_row: Tensor) -> bool:
+    """CUDA Graph 対応の PCIe-share staging コピー。有効ブロックだけを UVA → VRAM staging へ一括転送する。"""
+    _load_dp4a_lib(stage_buf.device)
+    if _DP4A_UVA_STAGE_FN is None:
+        return False
+    blocks = int(blk_row.shape[0])
+    expert_bytes = int(stage_buf.shape[1])
+    stream = int(torch.cuda.current_stream(stage_buf.device).cuda_stream)
+    rc = _DP4A_UVA_STAGE_FN(
+        int(uva_base.data_ptr()), int(off_dev.data_ptr()), int(glob_dev.data_ptr()),
+        int(blk_row.data_ptr()), int(blk_tok.data_ptr()),
+        int(stage_buf.data_ptr()), int(stage_glob.data_ptr()), int(stage_blk_row.data_ptr()),
+        blocks, expert_bytes, stream,
+    )
+    if rc != 0:
+        raise BlockError(f"BLOCK uva_stage_copy_cuda failed (cudaError={rc})")
+    return True
 
 
 def fp8_dequant_bf16_cuda(codes: Tensor, scale: Tensor) -> Tensor | None:

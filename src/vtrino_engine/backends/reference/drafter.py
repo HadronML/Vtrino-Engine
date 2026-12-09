@@ -323,13 +323,14 @@ def project_context(weights: DrafterWeights, shape: DrafterShape, taps: Mapping[
 
 
 def _attention(shape: DrafterShape, weights: DrafterWeights, layer: int, x: Tensor, ctx_kv: tuple[Tensor, Tensor],
-               positions: Tensor, ctx: int, block: int) -> Tensor:
+               positions: Tensor, ctx: int, block: int, *, ctx_mask: Tensor | None = None) -> Tensor:
     """self_attn（block の query・文脈＋block の key/value）。学習側 Attention・DecoderLayer._attend と同じ順。"""
     p = f"layers.{layer}.self_attn."
     n = x.shape[0]
     q = weights.linear(x, p + "q_proj.weight").reshape(n, shape.heads, shape.head_dim)
     q = _rms(q, weights[p + "q_norm.weight"], shape.eps)
-    cos, sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta)
+    blk_pos = positions if positions.shape[0] == n else positions[ctx:]
+    cos, sin = _rope_cos_sin(blk_pos, shape.head_dim, shape.rope_theta)
     q = _apply_rope(q, cos, sin)
     k_blk = _rms(weights.linear(x, p + "k_proj.weight").reshape(n, shape.kv_heads, shape.head_dim), weights[p + "k_norm.weight"], shape.eps)
     k_blk = _apply_rope(k_blk, cos, sin)
@@ -337,12 +338,20 @@ def _attention(shape: DrafterShape, weights: DrafterWeights, layer: int, x: Tens
     k = torch.cat([ctx_kv[0], k_blk], dim=0)
     v = torch.cat([ctx_kv[1], v_blk], dim=0)
     rep = shape.heads // shape.kv_heads
-    k = k.repeat_interleave(rep, dim=1).float()
-    v = v.repeat_interleave(rep, dim=1).float()
-    mask = _block_mask(n, block, shape.window, ctx, x.device)
-    scores = torch.einsum("qhd,khd->hqk", q.float(), k) / math.sqrt(shape.head_dim)
-    scores = scores.masked_fill(~mask[None], float("-inf"))
-    out = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v)
+    if ctx_mask is not None:
+        # GQA: 固定長リングバッファ（window=2048）の repeat_interleave 複製（168 MB/draft）を回避
+        q_gqa = q.float().reshape(n, shape.kv_heads, rep, shape.head_dim)
+        scores = torch.einsum("qgrd,kgd->grqk", q_gqa, k.float()) / math.sqrt(shape.head_dim)
+        mask = torch.cat([ctx_mask, torch.ones(n, dtype=torch.bool, device=x.device)], dim=0)
+        scores = scores.masked_fill(~mask[None, None, None, :], float("-inf"))
+        out = torch.einsum("grqk,kgd->qgrd", torch.softmax(scores, dim=-1), v.float()).reshape(n, shape.heads, shape.head_dim)
+    else:
+        k = k.repeat_interleave(rep, dim=1).float()
+        v = v.repeat_interleave(rep, dim=1).float()
+        mask = _block_mask(n, block, shape.window, ctx, x.device)
+        scores = torch.einsum("qhd,khd->hqk", q.float(), k) / math.sqrt(shape.head_dim)
+        scores = scores.masked_fill(~mask[None], float("-inf"))
+        out = torch.einsum("hqk,khd->qhd", torch.softmax(scores, dim=-1), v)
     return weights.linear(out.reshape(n, shape.heads * shape.head_dim).to(x.dtype), p + "o_proj.weight")
 
 
@@ -383,7 +392,8 @@ def _conv_finish(shape: DrafterShape, weights: DrafterWeights, layer: int, name:
 
 
 def _decoder_layer(shape: DrafterShape, weights: DrafterWeights, layer: int, positions: Tensor, x: Tensor,
-                   ctx_kv: tuple[Tensor, Tensor], ctx: int, block: int, residual: Tensor | None) -> tuple[Tensor, Tensor]:
+                   ctx_kv: tuple[Tensor, Tensor], ctx: int, block: int, residual: Tensor | None, *,
+                   ctx_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
     """1 層。学習側 DecoderLayer.forward の残差融合の順序をそのまま書く。"""
     p = f"layers.{layer}."
     if residual is None:
@@ -393,7 +403,7 @@ def _decoder_layer(shape: DrafterShape, weights: DrafterWeights, layer: int, pos
         residual = x + residual
         x = _rms(residual, weights[p + "input_layernorm.weight"], shape.eps)
     conv, coef = _conv(shape, weights, layer, "attention_conv", x, block)
-    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block)
+    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block, ctx_mask=ctx_mask)
     attn = _conv_finish(shape, weights, layer, "attention_conv", attn_out, coef, block)
     residual = attn + residual
     x = _rms(residual, weights[p + "post_attention_layernorm.weight"], shape.eps)
@@ -403,10 +413,12 @@ def _decoder_layer(shape: DrafterShape, weights: DrafterWeights, layer: int, pos
 
 
 def backbone_forward(shape: DrafterShape, weights: DrafterWeights, block_embeds: Tensor, context: Tensor | None,
-                     positions: Tensor, *, ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None) -> Tensor:
+                     positions: Tensor, *, ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None,
+                     ctx_mask: Tensor | None = None) -> Tensor:
     """backbone の forward。block_embeds [B, H]、context [ctx, H]（project_context 済み）、positions [ctx+B]。戻り [B, H]。
 
     ctx_kv（E-H23b）: 層ごとの文脈の K/V（`_context_kv` の値）を外から渡す（草案ごとに文脈全体を射影し直さない）。context は使わない。
+    ctx_mask: 固定長 KV キャッシュ用の有効マスク `[ctx]`（bool）。指定時は `positions` は `[B]` でも可（CUDA Graph 用）。
     """
     if ctx_kv is not None:
         if len(ctx_kv) != shape.layers:
@@ -417,7 +429,8 @@ def backbone_forward(shape: DrafterShape, weights: DrafterWeights, block_embeds:
     else:
         raise ValueError("BLOCK drafter backbone needs the context or its K/V")
     block = block_embeds.shape[0]
-    if block not in BLOCK_CHOICES or positions.shape != (ctx + block,):
+    valid_pos = positions.shape == (ctx + block,) or (ctx_mask is not None and positions.shape == (block,))
+    if block not in BLOCK_CHOICES or not valid_pos:
         raise ValueError("BLOCK drafter block size (4 or 8) / positions must cover context and block")
     x = block_embeds
     residual: Tensor | None = None
@@ -427,7 +440,7 @@ def backbone_forward(shape: DrafterShape, weights: DrafterWeights, block_embeds:
         else:
             assert context is not None
             kv = _context_kv(shape, weights, layer, context, positions[:ctx])
-        x, residual = _decoder_layer(shape, weights, layer, positions, x, kv, ctx, block, residual)
+        x, residual = _decoder_layer(shape, weights, layer, positions, x, kv, ctx, block, residual, ctx_mask=ctx_mask)
     total = x + residual if residual is not None else x
     return _rms(total, weights["norm.weight"], shape.eps)
 
@@ -484,17 +497,18 @@ def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor
 
 def draft_core(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor | None, block_embeds: Tensor, ids: Tensor,
                positions: Tensor, lm_head: Tensor, head_fn: Any = None,
-               ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+               ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None,
+               ctx_mask: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """`draft_block` の device の計算（host と同期しない。CUDA graph に入れられる）。戻りは (候補, 経路, logits, hidden)。
 
-    ids は block の入力 ID（先頭が anchor）、positions は文脈＋block の絶対位置。値は `draft_block` と同じ式・同じ順。
+    ids は block の入力 ID（先頭が anchor）、positions は文脈＋block の絶対位置（ctx_mask 指定時は block のみ可）。
     ctx_kv（E-H23b）は `backbone_forward` と同じ（文脈の K/V を外から渡す）。
     """
     device = block_embeds.device
     if ctx_kv is None:
         hidden = backbone_forward(shape, weights, block_embeds, context, positions)
     else:
-        hidden = backbone_forward(shape, weights, block_embeds, context, positions, ctx_kv=ctx_kv)
+        hidden = backbone_forward(shape, weights, block_embeds, context, positions, ctx_kv=ctx_kv, ctx_mask=ctx_mask)
     pred_hidden = hidden[1:]
     rank_hidden = weights.linear(pred_hidden, "candidate_selector.hidden_projection.weight")
     if head_fn is not None:

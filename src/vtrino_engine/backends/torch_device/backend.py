@@ -141,6 +141,8 @@ class _UvaTables:
     off_host: Tensor
     glob_host: Tensor
     glob_cache: dict[int, tuple[float, float, float]]
+    stage_glob: Tensor | None = None
+    stage_blk_row: Tensor | None = None
     host_by_layer: dict[int, dict[int, tuple[np.ndarray, tuple[float, float, float]]]] = field(default_factory=dict)
     selected: int = 0
     blocks: int = 0
@@ -1730,6 +1732,7 @@ class TorchDeviceBackend(ReferenceBackend):
             gpu_all[flat] = is_gpu
             if self.pcie_share > 0:
                 self._uva_select(flat, slots, is_gpu, gpu_all, experts)
+                addr_all[gpu_all == 2] = 0
             hs.addr[:] = addr_all
             if hs.loads_enabled:
                 hs.gpu_of[:] = gpu_all
@@ -1818,7 +1821,9 @@ class TorchDeviceBackend(ReferenceBackend):
             key_host=torch.full((keys,), -1, dtype=torch.int64, pin_memory=True),
             off_host=torch.zeros(keys, dtype=torch.int64, pin_memory=True),
             glob_host=torch.zeros((keys, 3), dtype=torch.float32, pin_memory=True),
-            glob_cache={})
+            glob_cache={},
+            stage_glob=torch.zeros((DEVICE_TILE_EXPERTS, 3), dtype=torch.float32, device=dev),
+            stage_blk_row=torch.zeros((DEVICE_TILE_EXPERTS,), dtype=torch.int64, device=dev))
         return self._uva
 
     def _uva_select(self, flat: np.ndarray, slots: np.ndarray, is_gpu: np.ndarray, gpu_all: np.ndarray, experts: int) -> None:
@@ -1883,13 +1888,43 @@ class TorchDeviceBackend(ReferenceBackend):
             self._dma_pcie_pairs(x, ids, rw, layer, pairs)
             return
         from vtrino_engine.backends.torch_device.device_plan import device_plan, gpu_only
-        from vtrino_engine.backends.torch_device.fused_routed_triton import DEFAULT_TILING
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import uva_stage_copy_cuda
+        from vtrino_engine.backends.torch_device.fused_routed_triton import DEFAULT_TILING, DeviceIndex
 
         uva = self._uva
         n = int(x.shape[0])
         keys = uva.key_dev[layer * 512:(layer + 1) * 512]
         plan = device_plan(ids, rw.float(), keys)
-        self._pairs_fn()(x, None, self._fused_layout(), uva.base, uva.glob_dev, gpu_only(plan, keys), DEFAULT_TILING, out=pairs,
+        idx = gpu_only(plan, keys)
+        if self.pcie_share_dma and uva.stage_glob is not None and uva.stage_blk_row is not None:
+            stage = self._device_stage()
+            cap = int(stage.buffer.shape[0])
+            layout = self._fused_layout()
+            tiling = self._routed_tiling(n)
+            fn = self._pairs_fn()
+            bm = int(idx.blk_tok.shape[1])
+            staged = True
+            for off in range(0, plan.blocks, cap):
+                cnt = min(cap, plan.blocks - off)
+                if not uva_stage_copy_cuda(
+                    uva.base, uva.off_dev, uva.glob_dev,
+                    idx.blk_row[off:off + cnt], idx.blk_tok[off:off + cnt],
+                    stage.buffer[:cnt], uva.stage_glob[:cnt], uva.stage_blk_row[:cnt],
+                ):
+                    staged = False
+                    break
+                sub_idx = DeviceIndex(
+                    blk_row=uva.stage_blk_row[:cnt],
+                    blk_tok=idx.blk_tok[off:off + cnt],
+                    blk_pair=idx.blk_pair[off * bm:(off + cnt) * bm],
+                    slot_index=idx.slot_index,
+                    pair_tok=idx.pair_tok,
+                    pair_row=idx.pair_row,
+                )
+                fn(x, None, layout, stage.buffer[:cnt], uva.stage_glob[:cnt], sub_idx, tiling, out=pairs, shape=(cnt, n))
+            if staged:
+                return
+        self._pairs_fn()(x, None, self._fused_layout(), uva.base, uva.glob_dev, idx, DEFAULT_TILING, out=pairs,
                          shape=(plan.blocks, n), addr=uva.off_dev)
 
     def _dma_pcie_pairs(self, x: Tensor, ids: Tensor, rw: Tensor, layer: int, pairs: Tensor) -> None:
@@ -1978,6 +2013,8 @@ class TorchDeviceBackend(ReferenceBackend):
         tier = self.tier_adaptive is not None and self._segment is not None
         if tier:
             self._tier_buffers()  # graph の外で確保（E-H24: 使用回数を graph の中で数える）
+        if self.pcie_share > 0 and self.pcie_share_dma:
+            self._device_stage()  # graph の外で既存 staging を確保（capture 内の確保を避ける）
 
         def body(a: Tensor) -> tuple[Tensor, Tensor, Tensor]:
             mixed_m, inj_m = self.hc_mix(a, weights, cfg, p + "mlp_hc.")

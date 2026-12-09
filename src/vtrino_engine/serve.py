@@ -332,6 +332,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                     raise BlockError("BLOCK --verify-graph needs CUDA, --ram-handshake --ram-handshake-loads, --spec-state-capture "
                                      "and kv_placement=ram_pinned")
                 chosen.verify_graph = True
+                chosen.drafter_graph = True
                 print("vtrino serve: verify_graph=on (experimental E-H23: the whole verify forward is one CUDA graph; QSA score/attention "
                       "in a static form, values change by rounding)", file=sys.stderr)
             if ram_handshake:

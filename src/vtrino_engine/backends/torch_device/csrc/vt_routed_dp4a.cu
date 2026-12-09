@@ -699,3 +699,98 @@ extern "C" int vt_gdn_recur_capture_run(
     );
     return (int)cudaGetLastError();
 }
+
+/* ---------- E-H26: CUDA Graph 対応の PCIe-share ベクトル化 staging コピー ----------
+ *
+ * `verify_whole` の CUDA Graph 内では host が `ids` を読んで `cudaMemcpyAsync` できないため、
+ * `device_plan` + `gpu_only` が確定した有効ブロック（`blk_tok[b * 16] >= 0`）だけを
+ * pinned host UVA（`uva_base + off_dev[key]`）から VRAM の既存 staging buffer（`stage_buf[b]`）へ
+ * コアレスド一括コピーし、直後の `__dp4a` が VRAM 帯域（204 GB/s）で読めるようにする。
+ */
+__global__ void k_uva_stage_copy(
+    const uint8_t* __restrict__ uva_base,
+    const int64_t* __restrict__ off_dev,
+    const float* __restrict__ glob_dev,
+    const int64_t* __restrict__ blk_row,
+    const int32_t* __restrict__ blk_tok,
+    uint8_t* __restrict__ stage_buf,
+    float* __restrict__ stage_glob,
+    int64_t* __restrict__ stage_blk_row,
+    int64_t expert_bytes
+) {
+    int b = blockIdx.x;
+    if (blk_tok[b * 16] < 0) {
+        if (blockIdx.y == 0 && threadIdx.x == 0) {
+            stage_blk_row[b] = 0;
+        }
+        return;
+    }
+    int64_t key = blk_row[b];
+    const uint8_t* src = uva_base + off_dev[key];
+    uint8_t* dst = stage_buf + (int64_t)b * expert_bytes;
+    if (blockIdx.y == 0 && threadIdx.x == 0) {
+        stage_blk_row[b] = b;
+        stage_glob[b * 3 + 0] = glob_dev[key * 3 + 0];
+        stage_glob[b * 3 + 1] = glob_dev[key * 3 + 1];
+        stage_glob[b * 3 + 2] = glob_dev[key * 3 + 2];
+    }
+    int64_t tid = (int64_t)blockIdx.y * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.y * blockDim.x;
+    if ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0) {
+        int64_t n16 = expert_bytes >> 4;
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint4* d16 = reinterpret_cast<uint4*>(dst);
+        for (int64_t i = tid; i < n16; i += stride) {
+            d16[i] = s16[i];
+        }
+        int64_t tail = n16 << 4;
+        for (int64_t i = tail + tid; i < expert_bytes; i += stride) {
+            dst[i] = src[i];
+        }
+    } else if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
+        int64_t n4 = expert_bytes >> 2;
+        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+        int64_t i = tid;
+        for (; i + 3 * stride < n4; i += 4 * stride) {
+            uint32_t v0 = s4[i];
+            uint32_t v1 = s4[i + stride];
+            uint32_t v2 = s4[i + 2 * stride];
+            uint32_t v3 = s4[i + 3 * stride];
+            d4[i] = v0;
+            d4[i + stride] = v1;
+            d4[i + 2 * stride] = v2;
+            d4[i + 3 * stride] = v3;
+        }
+        for (; i < n4; i += stride) {
+            d4[i] = s4[i];
+        }
+        int64_t tail = n4 << 2;
+        for (int64_t j = tail + tid; j < expert_bytes; j += stride) {
+            dst[j] = src[j];
+        }
+    } else {
+        for (int64_t i = tid; i < expert_bytes; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+extern "C" int vt_uva_stage_copy_run(
+    const void* uva_base, const int64_t* off_dev, const float* glob_dev,
+    const int64_t* blk_row, const int32_t* blk_tok,
+    void* stage_buf, float* stage_glob, int64_t* stage_blk_row,
+    int blocks, int64_t expert_bytes, void* stream_ptr
+) {
+    if (blocks <= 0 || expert_bytes <= 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int chunks = expert_bytes >= 65536 ? 32 : 4;
+    dim3 grid(blocks, chunks);
+    k_uva_stage_copy<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(uva_base),
+        off_dev, glob_dev, blk_row, blk_tok,
+        reinterpret_cast<uint8_t*>(stage_buf), stage_glob, stage_blk_row,
+        expert_bytes
+    );
+    return (int)cudaGetLastError();
+}

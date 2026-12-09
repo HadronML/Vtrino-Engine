@@ -1224,8 +1224,9 @@ static int hs_process(int layer, int rows) {
             if (dup) continue;
             long key = (long)layer * HS_EXPERTS + e;
             int slot = -1;
+            if (HS.gpu_of && HS.gpu_of[key]) { HS_N_PAIRS_GPU++; continue; }  /* GPU 段・PCIe-share: worker は計算しない */
             if (HS.addr[key] == 0) {
-                if (!HS.gpu_of || HS.gpu_of[key]) { HS_N_PAIRS_GPU++; continue; }  /* GPU 段（または読込みを使わない構成）: 計算しない */
+                if (!HS.gpu_of) { HS_N_PAIRS_GPU++; continue; }  /* 読込みを使わない構成の非常駐: 計算しない */
                 slot = hs_load(layer, e);
                 if (slot < 0) return -14;
             }
