@@ -252,6 +252,57 @@ def test_cli_blocks_invalid_eh24_options(capsys: pytest.CaptureFixture[str]) -> 
         assert want in capsys.readouterr().err
 
 
+def test_dma_pcie_pairs_stages_active_experts_into_vram_and_runs_vram_kernel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """E-H24 C (DMA staging): `_uva_pairs` は graph 外では選択済みの active expert だけを staging へ DMA 転送して VRAM 経路で計算する。"""
+    from types import SimpleNamespace
+
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend, _UvaTables
+    from vtrino_engine.backends.torch_device.routed_fused import layout_sequential
+
+    layout = layout_sequential(hidden=64, inter=32)
+    nbytes = layout.nbytes
+    b = TorchDeviceBackend("cpu", fused_routed=False)
+    b.pcie_share = 0.5
+    b.pcie_share_dma = True
+    b._uva_active = True
+    b._fused_layout = lambda: layout  # type: ignore[method-assign]
+
+    arr2 = np.full(nbytes, 22, dtype=np.uint8)
+    arr5 = np.full(nbytes, 55, dtype=np.uint8)
+    arr9 = np.full(nbytes, 99, dtype=np.uint8)
+    reg = UvaRegistry(register=lambda a, n, f: 0, unregister=lambda a: 0)
+    base = torch.zeros((1, nbytes), dtype=torch.uint8)
+    b._uva = _UvaTables(
+        registry=reg, base=base,
+        key_dev=torch.full((1024,), -1, dtype=torch.int64),
+        off_dev=torch.zeros(1024, dtype=torch.int64),
+        glob_dev=torch.zeros((1024, 3), dtype=torch.float32),
+        key_host=torch.full((1024,), -1, dtype=torch.int64),
+        off_host=torch.zeros(1024, dtype=torch.int64),
+        glob_host=torch.zeros((1024, 3), dtype=torch.float32),
+        glob_cache={},
+        host_by_layer={0: {2: (arr2, (1.0, 2.0, 3.0)), 5: (arr5, (4.0, 5.0, 6.0)), 9: (arr9, (7.0, 8.0, 9.0))}},
+    )
+    stage = SimpleNamespace(buffer=torch.zeros((48, nbytes), dtype=torch.uint8))
+    monkeypatch.setattr(b, "_device_stage", lambda: stage)
+    calls: list[tuple[int, int, tuple[float, ...]]] = []
+
+    def fake_pairs_fn(x: Any, plan: Any, lay: Any, rows: torch.Tensor, globs: torch.Tensor, **kwargs: Any) -> None:
+        assert kwargs.get("addr") is None  # UVA ではなく VRAM staging 経路
+        calls.append((int(rows.shape[0]), int(plan.blocks), tuple(float(v) for v in globs.reshape(-1).tolist())))
+
+    monkeypatch.setattr(b, "_pairs_fn", lambda: fake_pairs_fn)
+    # 層 0 で expert 2・5 は active、expert 9 は未使用
+    ids = torch.tensor([[0, 1, 2, 3, 4, 5, 6, 7, 8, 10]], dtype=torch.int64)
+    rw = torch.full((1, 10), 0.1, dtype=torch.float32)
+    b._uva_pairs(torch.zeros((1, 64), dtype=torch.bfloat16), ids, rw, layer=0, pairs=torch.zeros((10, 64), dtype=torch.bfloat16))
+    assert len(calls) == 1
+    assert calls[0] == (2, 2, (1.0, 2.0, 3.0, 4.0, 5.0, 6.0))
+    assert torch.equal(stage.buffer[0], torch.from_numpy(arr2))
+    assert torch.equal(stage.buffer[1], torch.from_numpy(arr5))
+    assert b._uva.dma_calls == 1 and b._uva.dma_experts == 2
+
+
 def _need_cuda() -> torch.device:
     if not torch.cuda.is_available():
         pytest.skip("CUDA が無い（GPU host で流す）")

@@ -141,8 +141,11 @@ class _UvaTables:
     off_host: Tensor
     glob_host: Tensor
     glob_cache: dict[int, tuple[float, float, float]]
+    host_by_layer: dict[int, dict[int, tuple[np.ndarray, tuple[float, float, float]]]] = field(default_factory=dict)
     selected: int = 0
     blocks: int = 0
+    dma_calls: int = 0
+    dma_experts: int = 0
 
 
 @dataclass(frozen=True)
@@ -447,9 +450,11 @@ class TorchDeviceBackend(ReferenceBackend):
         # E-H23（既定 off）: 検証 forward 全体（48 層・final・lm_head）を 1 つの CUDA graph で再生する（`verify_whole`）。QSA の score と
         # attention は static な形（値は bit 一致しない。品質で判定）
         self.verify_graph = False
-        # E-H24 C（既定 0）: PCIe share。RAM 段の常駐の expert のうち、(層, expert) の hash で選んだ割合を、GPU が host の buffer から
-        # UVA で直接読んで計算する（worker は計算しない）。検証 block の中だけ。値は段の kernel の違いの範囲で変わる
+        # E-H24 C（既定 0）: PCIe share。RAM 段の常駐の expert のうち、(層, expert) の hash で選んだ割合を GPU で計算する
+        # （worker は計算しない）。既定 `pcie_share_dma=True` は既存の 48 slot staging へ cudaMemcpyAsync DMA（10.8 GB/s）してから
+        # VRAM 上で計算する（UVA 直接読み 0.5〜4.0 GB/s の 2.7〜20 倍速）。CUDA graph capture 中は自動で固定 address の UVA 経路を使う
         self.pcie_share = 0.0
+        self.pcie_share_dma = True
         self._uva: _UvaTables | None = None
         self._uva_active = False
         # B3（実験・既定 off）: GPU 段の routed MoE を q8_16 活性 × 2×E2M1 重みの整数積和 kernel で計算する
@@ -1845,6 +1850,8 @@ class TorchDeviceBackend(ReferenceBackend):
         cache = uva.glob_cache
         if len(cache) > 50_000:
             cache.clear()
+        by_layer = uva.host_by_layer
+        by_layer.clear()
         for k, arr in zip(sel_flat.tolist(), arrays, strict=True):
             addr = int(arr.ctypes.data)
             ck = addr * 32768 + k  # buffer は使い回されるので (address, 番号) で控える
@@ -1856,6 +1863,7 @@ class TorchDeviceBackend(ReferenceBackend):
             key_h[k] = k
             off_h[k] = addr - base_addr
             glob_h[k] = g
+            by_layer.setdefault(k // 512, {})[k % 512] = (arr, g)
         gpu_all[sel_flat] = 2  # worker は 0 以外を計算しない（vt_nvfp4_moe.c の hs の計算の分岐）
         uva.key_dev.copy_(uva.key_host, non_blocking=True)
         uva.off_dev.copy_(uva.off_host, non_blocking=True)
@@ -1865,8 +1873,16 @@ class TorchDeviceBackend(ReferenceBackend):
         self._uva_active = True
 
     def _uva_pairs(self, x: Tensor, ids: Tensor, rw: Tensor, layer: int, pairs: Tensor) -> None:
-        """E-H24 C: PCIe share の expert の pair を、host の buffer から UVA で読む融合 kernel で計算して pair 表へ書く。"""
+        """E-H24 C: PCIe share の expert の pair を GPU で計算して pair 表へ書く。
+
+        graph capture の外かつ `pcie_share_dma=True`（既定）は、既存 staging へ `cudaMemcpyAsync` DMA（10.8 GB/s）してから
+        VRAM 上で計算する（UVA 直接読み 0.5〜4.0 GB/s より高速・VRAM 増なし）。graph capture 中は固定 address の UVA 経路を使う。
+        """
         if not (self.pcie_share > 0 and self._uva_active and self._uva is not None):
+            return
+        capturing = self.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        if self.pcie_share_dma and not capturing:
+            self._dma_pcie_pairs(x, ids, rw, layer, pairs)
             return
         from vtrino_engine.backends.torch_device.device_plan import device_plan, gpu_only
         from vtrino_engine.backends.torch_device.fused_routed_triton import DEFAULT_TILING
@@ -1877,6 +1893,38 @@ class TorchDeviceBackend(ReferenceBackend):
         plan = device_plan(ids, rw.float(), keys)
         self._pairs_fn()(x, None, self._fused_layout(), uva.base, uva.glob_dev, gpu_only(plan, keys), DEFAULT_TILING, out=pairs,
                          shape=(plan.blocks, n), addr=uva.off_dev)
+
+    def _dma_pcie_pairs(self, x: Tensor, ids: Tensor, rw: Tensor, layer: int, pairs: Tensor) -> None:
+        """E-H24 C (DMA staging): 層で実際に選ばれた PCIe share の expert だけを pinned host → staging（VRAM）へ非同期 DMA 転送し、
+        VRAM 上の融合 kernel（`__dp4a` 等）で計算する。既存 48 slot staging を再利用するため VRAM 増なし。
+        """
+        assert self._uva is not None
+        uva = self._uva
+        layer_map = uva.host_by_layer.get(layer)
+        if not layer_map:
+            return
+        ids_list = ids.detach().to("cpu").tolist()
+        active = sorted({int(e) for row in ids_list for e in row if int(e) in layer_map})
+        if not active:
+            return
+        rw_list = rw.detach().float().to("cpu").tolist()
+        full_plan = plan_routed(ids_list, rw_list)
+        stage = self._device_stage()
+        layout = self._fused_layout()
+        n = int(x.shape[0])
+        tiling = self._routed_tiling(n)
+        fn = self._pairs_fn()
+        for tile in expert_tiles(active, tile=DEVICE_TILE_EXPERTS):
+            globs_list: list[tuple[float, float, float]] = []
+            for i, e in enumerate(tile):
+                arr, g = layer_map[e]
+                stage.buffer[i].copy_(torch.from_numpy(arr), non_blocking=True)
+                globs_list.append(g)
+            globs_dev = torch.tensor(globs_list, dtype=torch.float32, device=self.device)
+            sub_plan = subset_plan(full_plan, tile)
+            fn(x, sub_plan, layout, stage.buffer[:len(tile)], globs_dev, tiling=tiling, out=pairs)
+        uva.dma_calls += 1
+        uva.dma_experts += len(active)
 
     def _handshake_end(self, pairs: Tensor, index: Any, folded: Tensor) -> Tensor:
         """handshake の後半: worker の応答を待って RAM 段の pair を写し、expert ID 昇順で combine する。"""
