@@ -12,6 +12,8 @@ from vtrino_engine.backends.reference.drafter import (
     DrafterWeights,
     block_input_ids,
     draft_core,
+    draft_core_candidates,
+    select_draft_path,
 )
 
 
@@ -58,6 +60,17 @@ def test_drafter_ring_buffer_ctx_mask_matches_cached_eager_both_linear_and_wrapp
         )
         masked_tokens = tuple(int(t) for t in cand.gather(1, idx[:, None])[:, 0].tolist())
         assert masked_tokens == eager_tokens
+        # 分割版（draft_core_candidates + select_draft_path）とも完全一致する
+        cand2, unary2, rank2, _l2, _h2 = draft_core_candidates(
+            weights, shape, context=None, block_embeds=embeds, positions=blk_pos,
+            lm_head=lm_head, ctx_kv=ctx_kv, ctx_mask=ctx_mask,
+        )
+        idx2 = select_draft_path(
+            ids[:1], cand2, unary2, rank2,
+            weights.raw("candidate_selector.predecessor_codebook"),
+            weights.raw("candidate_selector.successor_codebook"),
+        )
+        assert tuple(int(t) for t in cand2.gather(1, idx2[:, None])[:, 0].tolist()) == eager_tokens
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

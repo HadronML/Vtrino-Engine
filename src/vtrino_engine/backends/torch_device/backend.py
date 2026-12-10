@@ -1239,6 +1239,10 @@ class TorchDeviceBackend(ReferenceBackend):
         self.tier_moves["turns"] += 1
         self.tier_moves["promoted"] += moved["promoted"]
         self.tier_moves["demoted"] += moved["demoted"]
+        # Decode で pcie_share を使わない場合は Prefill 用の 48 slot staging（約 127 MiB）を解放して VRAM 余裕を広げる
+        if self.device.type == "cuda" and self.pcie_share == 0.0 and self._stage is not None:
+            self._stage = None
+            self._guards = []
         return moved
 
     def _tier_buffers(self) -> None:

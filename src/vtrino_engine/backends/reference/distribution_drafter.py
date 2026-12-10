@@ -35,12 +35,20 @@ def _bf16_head_on(target_weights: Mapping[str, Tensor], name: str, device: torch
     return out
 
 
+# 巨大 codebook（BF16 約 244 MiB）は毎 draft で上位 K 行（数 KB）しか参照しないため、CUDA では CPU に置き VRAM を節約する
+_HOST_CODEBOOKS: frozenset[str] = frozenset({
+    "candidate_selector.predecessor_codebook",
+    "candidate_selector.successor_codebook",
+})
+
+
 def distribution_drafter(*, weights: DrafterWeights, shape: DrafterShape,
                           target_weights: Mapping[str, Tensor], head_fn: Any = None) -> DFlashDraftSource:
     """targetのheadのdeviceへdrafterと表をそろえる。codeをそのまま行列として使わない。
 
     embed は target の BF16 をそのまま参照する（複製しない。CUDA では host に置かれ、草案の数行だけ device へ送る）。
     lm_head は行の区切りごとに BF16 へ厳密復元して head の device に置く（全量 FP32 の一時領域を作らない）。
+    CUDA では `candidate_selector.{predecessor,successor}_codebook`（約 244 MiB）を CPU に置き、VRAM を GPU 段 expert 枠へ回す。
     """
     device = target_weights["lm_head.weight"].device
     embed = target_weights["embed.weight"]
@@ -50,7 +58,10 @@ def distribution_drafter(*, weights: DrafterWeights, shape: DrafterShape,
     # E-H21: head_fn（target の lm_head の線形）を与えれば BF16 の head の複製（約 1.27GB）を作らない（lm_head は device を示すだけ）
     head = target_weights["lm_head.weight"] if head_fn is not None else _bf16_head_on(target_weights, "lm_head.weight", device)
     matrices: dict[str, Tensor] = {"embed.weight": embed, "lm_head.weight": head}
-    placed = {name: value.to(device) for name, value in weights.tensors.items()}
+    placed = {
+        name: (value.to("cpu") if device.type == "cuda" and name in _HOST_CODEBOOKS else value.to(device))
+        for name, value in weights.tensors.items()
+    }
     # 有限性は浮動小数の tensor だけ検査する（NVFP4 の packed U8 と block code は有限性の対象外。scale の NaN は読込み時に検査済み）。
     if any(value.is_floating_point() and not bool(torch.isfinite(value.float()).all()) for value in placed.values()):
         raise BlockError("BLOCK non-finite drafter weights")

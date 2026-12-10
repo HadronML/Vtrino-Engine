@@ -495,16 +495,29 @@ def draft_block(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor
     return DraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(idx.tolist()), logits=logits, hidden=pred_hidden)
 
 
-def draft_core(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor | None, block_embeds: Tensor, ids: Tensor,
-               positions: Tensor, lm_head: Tensor, head_fn: Any = None,
-               ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None,
-               ctx_mask: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    """`draft_block` の device の計算（host と同期しない。CUDA graph に入れられる）。戻りは (候補, 経路, logits, hidden)。
+def select_draft_path(anchor_id: Tensor, cand: Tensor, unary: Tensor, rank_hidden: Tensor,
+                      pred_table: Tensor, succ_table: Tensor) -> Tensor:
+    """候補 (cand, unary, rank_hidden) と codebook から greedy 経路 `idx`（`[E]`）を選ぶ。
 
-    ids は block の入力 ID（先頭が anchor）、positions は文脈＋block の絶対位置（ctx_mask 指定時は block のみ可）。
-    ctx_kv（E-H23b）は `backbone_forward` と同じ（文脈の K/V を外から渡す）。
+    codebook が CPU に退避されている場合（CUDA 時の VRAM 節約）は、数 KB の入力だけ CPU へ移して計算する。
     """
-    device = block_embeds.device
+    tdev = pred_table.device
+    if tdev != cand.device:
+        anchor_c = anchor_id.to(tdev)
+        cand_c = cand.to(tdev)
+        unary_c = unary.to(tdev)
+        rank_c = rank_hidden.to(tdev)
+        scores = _selector_scores(anchor_c, cand_c[None], unary_c[None], rank_c[None], pred_table, succ_table)
+        return greedy_path(scores)[0]
+    scores = _selector_scores(anchor_id.to(tdev), cand[None], unary[None], rank_hidden[None], pred_table, succ_table)
+    return greedy_path(scores)[0]
+
+
+def draft_core_candidates(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor | None, block_embeds: Tensor,
+                          positions: Tensor, lm_head: Tensor, head_fn: Any = None,
+                          ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None,
+                          ctx_mask: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """`draft_core` の codebook 参照前まで（backbone・lm_head・top-K・rank_hidden）。host 同期なし・CUDA Graph 対応。"""
     if ctx_kv is None:
         hidden = backbone_forward(shape, weights, block_embeds, context, positions)
     else:
@@ -523,12 +536,30 @@ def draft_core(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor 
     else:
         cand = torch.argsort(logits, dim=-1, descending=True, stable=True)[:, :shape.top_k]
     unary = logits.gather(1, cand)
-    scores = _selector_scores(ids[:1].to(device), cand[None], unary[None], rank_hidden[None],
-                              weights.raw("candidate_selector.predecessor_codebook"),
-                              weights.raw("candidate_selector.successor_codebook"))
-    idx = greedy_path(scores)[0]
+    return cand, unary, rank_hidden, logits, pred_hidden
+
+
+def draft_core(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor | None, block_embeds: Tensor, ids: Tensor,
+               positions: Tensor, lm_head: Tensor, head_fn: Any = None,
+               ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None,
+               ctx_mask: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """`draft_block` の device の計算（codebook が同一 device なら host と同期しない）。戻りは (候補, 経路, logits, hidden)。
+
+    ids は block の入力 ID（先頭が anchor）、positions は文脈＋block の絶対位置（ctx_mask 指定時は block のみ可）。
+    ctx_kv（E-H23b）は `backbone_forward` と同じ（文脈の K/V を外から渡す）。
+    """
+    cand, unary, rank_hidden, logits, pred_hidden = draft_core_candidates(
+        weights, shape, context=context, block_embeds=block_embeds, positions=positions,
+        lm_head=lm_head, head_fn=head_fn, ctx_kv=ctx_kv, ctx_mask=ctx_mask,
+    )
+    pred_table = weights.raw("candidate_selector.predecessor_codebook")
+    succ_table = weights.raw("candidate_selector.successor_codebook")
+    idx = select_draft_path(ids[:1], cand, unary, rank_hidden, pred_table, succ_table)
+    if idx.device != cand.device:
+        idx = idx.to(cand.device)
     return cand, idx, logits, pred_hidden
 
 
 __all__ = ["BLOCK_CHOICES", "DraftResult", "DrafterShape", "DrafterWeights", "backbone_forward", "block_input_ids",
-           "context_kv", "draft_block", "draft_core", "greedy_path", "hc_mean", "project_context"]
+           "context_kv", "draft_block", "draft_core", "draft_core_candidates", "greedy_path", "hc_mean",
+           "project_context", "select_draft_path"]

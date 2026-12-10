@@ -30,7 +30,9 @@ from vtrino_engine.backends.reference.drafter import (
     context_kv,
     draft_block,
     draft_core,
+    draft_core_candidates,
     project_context,
+    select_draft_path,
 )
 from vtrino_engine.errors import BlockError
 
@@ -223,6 +225,27 @@ class DFlashDraftSource:
         n_rows_t = torch.tensor([n_rows], dtype=torch.long, device=device)
         weights, shape, lm_head, head_fn = self.weights, self.shape, self.lm_head, self.head_fn
         ctx_kv = [(keys[:, layer], values[:, layer]) for layer in range(shape.layers)]
+        pred_table = weights.raw("candidate_selector.predecessor_codebook")
+        succ_table = weights.raw("candidate_selector.successor_codebook")
+        if pred_table.device != device:
+            # codebook が CPU に退避されている場合は、graph で (cand, unary, rank_hidden) 計数 KB だけを出し、
+            # greedy_path を CPU で実行する（CUDA Graph の host 同期禁止を守りつつ VRAM 244 MiB を節約）
+            def fn_host_cb(embeds: Tensor, lo_in: Tensor, n_in: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+                slot_idx = torch.arange(window, dtype=torch.long, device=device)
+                ctx_mask = ((slot_idx - lo_in) % window) < n_in
+                blk_pos = torch.arange(block, dtype=torch.long, device=device) + (lo_in + n_in)
+                cand, unary, rank_hidden, _logits, _hidden = draft_core_candidates(
+                    weights, shape, context=None, block_embeds=embeds, positions=blk_pos,
+                    lm_head=lm_head, head_fn=head_fn, ctx_kv=ctx_kv, ctx_mask=ctx_mask,
+                )
+                return cand, unary, rank_hidden
+
+            key_h = ("drafter_cached_host_cb", block, keys.data_ptr(), values.data_ptr())
+            cand, unary, rank_hidden = graphs.run(key_h, fn_host_cb, (block_embeds, lo_t, n_rows_t))
+            anchor_cpu = torch.tensor([anchor], dtype=torch.long, device=pred_table.device)
+            cand_cpu = cand.to(pred_table.device)
+            idx = select_draft_path(anchor_cpu, cand_cpu, unary, rank_hidden, pred_table, succ_table)
+            return tuple(int(t) for t in cand_cpu.gather(1, idx[:, None])[:, 0].tolist())
 
         def fn(embeds: Tensor, ids_t: Tensor, lo_in: Tensor, n_in: Tensor) -> Tensor:
             slot_idx = torch.arange(window, dtype=torch.long, device=device)
@@ -253,6 +276,27 @@ class DFlashDraftSource:
         start = torch.tensor([lo], dtype=torch.long, device=device)
         layer_ids = tuple(self.shape.layer_ids)
         weights, shape, lm_head, head_fn = self.weights, self.shape, self.lm_head, self.head_fn
+
+        pred_table = weights.raw("candidate_selector.predecessor_codebook")
+        succ_table = weights.raw("candidate_selector.successor_codebook")
+        if pred_table.device != device:
+            def fn_host_cb(embeds: Tensor, start_t: Tensor, *taps: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+                context = project_context(weights, shape, dict(zip(layer_ids, taps, strict=True)), anchor_pos=n_rows - 1)
+                positions = torch.arange(n_rows + block, dtype=torch.long, device=device) + start_t
+                cand, unary, rank_hidden, _logits, _hidden = draft_core_candidates(
+                    weights, shape, context=context, block_embeds=embeds, positions=positions,
+                    lm_head=lm_head, head_fn=head_fn,
+                )
+                return cand, unary, rank_hidden
+
+            cand, unary, rank_hidden = graphs.run(
+                ("drafter_host_cb", n_rows, block), fn_host_cb,
+                (block_embeds, start, *(stacked[k] for k in layer_ids)),
+            )
+            anchor_cpu = torch.tensor([anchor], dtype=torch.long, device=pred_table.device)
+            cand_cpu = cand.to(pred_table.device)
+            idx = select_draft_path(anchor_cpu, cand_cpu, unary, rank_hidden, pred_table, succ_table)
+            return tuple(int(t) for t in cand_cpu.gather(1, idx[:, None])[:, 0].tolist())
 
         def fn(embeds: Tensor, ids_t: Tensor, start_t: Tensor, *taps: Tensor) -> Tensor:
             context = project_context(weights, shape, dict(zip(layer_ids, taps, strict=True)), anchor_pos=n_rows - 1)
