@@ -61,6 +61,7 @@ BATCHED_ATTN_ROWS = 32  # 束ねた attention の 1 回の行数（[32, 2,052, 2
 BATCHED_SCORE_ROWS = 64  # 束ねた score の 1 回の行数（[G, 64×heads] の FP32 の一時領域を抑える。G=65,536 で 64MiB）
 LOG_LIMIT = 256  # 軽い checkpoint の鮮度の判定に使う書込みの記録の数
 TRITON_MIN_ROWS = 9  # E-H19: Triton の sparse attention を使う最小の行数（decode・検証 block は従来の経路）
+KV_HOST_TRITON_CONTIG_ROWS = 16384  # E-H29: kv_host 時、有効長がこの行数以下なら先頭連続 slice を 1 回 DMA 転送して Triton sparse kernel で計算（16,384 行 ≒ 13.2 MB）
 ATTN_ROWS = 8  # attention の KV の gather・復元を束ねる行の数（B=8 の decode は 1 束。prefill は 8 行ずつで一時領域を抑える）
 
 
@@ -281,8 +282,9 @@ class ResidentQSA:
         self.b = backend
         self.device: torch.device = backend.device
         self.kv_host = kv_host
-        # E-H19（実験・既定 off）: prefill（TRITON_MIN_ROWS 行以上）の attention を Triton の sparse kernel で 1 回に計算する
-        self.triton_attention = triton_attention and self.device.type == "cuda" and not kv_host
+        # E-H19/E-H29: prefill（TRITON_MIN_ROWS 行以上）の attention を Triton の sparse kernel で 1 回に計算する
+        # kv_host=True でも有効長（または unique 行）だけを 1 回 device へ転送して Triton kernel を回せる（重複 gather を排除）
+        self.triton_attention = triton_attention and self.device.type == "cuda"
         # KV の code の置き場（会話の boundary の検査が使う）。圧縮 key・ring・小状態は device のまま
         self.kv_device: torch.device = torch.device("cpu") if kv_host else self.device
         self.capacity_step = capacity_step
@@ -1188,7 +1190,33 @@ class ResidentQSA:
         b = view.bufs
         ids = raw.clamp(0, max(view.kv_len - 1, 0))
         q3 = qt.reshape(n, cfg.query_heads, cfg.head_dim)
-        out = qsa_sparse_attention(q3, ids, counts, b.k, view.scale, b.v, b.vs, b.vg, kv_heads=cfg.kv_heads)
+        if self.kv_host:
+            # E-H29: KV が pinned host RAM にある場合、全選択 ID（最大 ~860K 重複）を毎回 UVA gather せず、
+            # 有効長が短い間は先頭 [:kv_len] の連続 slice を非同期 DMA で 1 回だけ転送（2,318 tok で 1.87 MB/層）。
+            # 長文脈（kv_len > KV_HOST_TRITON_CONTIG_ROWS）では unique 行だけを転送し inv で引かせる。
+            kl = max(view.kv_len, 1)
+            if kl <= KV_HOST_TRITON_CONTIG_ROWS:
+                kc = b.k[:kl].to(self.device, non_blocking=True)
+                vd = b.v[:kl].to(self.device, non_blocking=True)
+                vs = b.vs[:kl].to(self.device, non_blocking=True)
+                vg = b.vg[:kl].to(self.device, non_blocking=True)
+                attn_ids = ids
+            else:
+                u_ids, attn_ids = torch.unique(ids, return_inverse=True)
+                if int(u_ids.numel()) <= UVA_MAX_IDS:
+                    bad = torch.zeros(1, dtype=torch.int32, device=self.device)
+                    kc, vd, vs, vg = (gather_rows_uva(t, u_ids, bad) for t in (b.k, b.v, b.vs, b.vg))
+                    guard = getattr(self.b, "_guard", None)
+                    if guard is not None:
+                        guard.check_flags(bad, "qsa kv gather ids")
+                    elif int(bad.item()):
+                        raise ValueError("KV gather ID out of range")
+                else:
+                    hid = u_ids.to("cpu")
+                    kc, vd, vs, vg = (t[hid].pin_memory().to(self.device, non_blocking=True) for t in (b.k, b.v, b.vs, b.vg))
+            out = qsa_sparse_attention(q3, attn_ids, counts, kc, view.scale, vd, vs, vg, kv_heads=cfg.kv_heads)
+        else:
+            out = qsa_sparse_attention(q3, ids, counts, b.k, view.scale, b.v, b.vs, b.vg, kv_heads=cfg.kv_heads)
         gated = bf(out.float() * torch.sigmoid(gt.float()))
         self.stats["triton_attention"] = self.stats.get("triton_attention", 0) + 1
         return gated.reshape(n, cfg.query_heads * cfg.head_dim)

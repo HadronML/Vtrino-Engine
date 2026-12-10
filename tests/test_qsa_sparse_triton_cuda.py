@@ -78,3 +78,35 @@ def test_resident_qsa_with_the_triton_attention_is_close_and_keeps_the_state() -
         diff = (attn_old.float() - attn_new.float()).abs()
         assert float(diff.max()) <= 0.02 * float(attn_old.float().abs().max()) + 1e-3
     assert_same(qsa_snapshot(old, so), qsa_snapshot(new, sn), "state")
+
+
+@needs_cuda
+@pytest.mark.parametrize("contig_limit", [16384, 512])
+def test_resident_qsa_kv_host_triton_attention_matches_reference(monkeypatch: pytest.MonkeyPatch, contig_limit: int) -> None:
+    """E-H29: kv_host=True でも Triton sparse attention（連続 DMA 経路と unique gather 経路）が参照と一致する。"""
+    import dataclasses
+
+    from tests.test_qsa_resident import LAYER, assert_same, drive, qsa_snapshot, qsa_weights
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.torch_device import qsa_resident as qr
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+
+    monkeypatch.setattr(qr, "KV_HOST_TRITON_CONTIG_ROWS", contig_limit)
+    cfg = dataclasses.replace(Geometry(), hidden=256, block_budget=512)
+    w = qsa_weights(cfg, LAYER, seed=61, device="cuda:0")
+
+    def backend(triton: bool) -> TorchDeviceBackend:
+        return TorchDeviceBackend("cuda:0", gdn_kernel="reference", hc_kernel="torch", cuda_graphs=False, fused_routed=False,
+                                  qsa_resident=True, kv_host=True, qsa_triton_attention=triton)
+
+    old, new = backend(False), backend(True)
+    chunks = (1100, 1100, 1, 4)
+    so, sn = old.new_state(cfg, "o"), new.new_state(cfg, "n")
+    got_old = drive(old, so, chunks, cfg, w, seed=62)
+    got_new = drive(new, sn, chunks, cfg, w, seed=62)
+    assert new._qsa is not None and new._qsa.stats.get("triton_attention", 0) >= 2
+    for a, b in zip(got_old, got_new, strict=True):
+        attn_old, attn_new = a[-1], b[-1]
+        diff = (attn_old.float() - attn_new.float()).abs()
+        assert float(diff.max()) <= 0.02 * float(attn_old.float().abs().max()) + 1e-3
+    assert_same(qsa_snapshot(old, so), qsa_snapshot(new, sn), "state")
