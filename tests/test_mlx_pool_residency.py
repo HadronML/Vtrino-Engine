@@ -144,7 +144,7 @@ def test_pool_resident_all_uses_measured_reserves_unless_explicit() -> None:
     s2 = _settings(workspace_reserve_gib=1.0)
     assert s2.workspace_reserve_gib == 1.0  # type: ignore[attr-defined]
     partial = load_settings(None, {"backend": "mlx"})
-    assert (partial.workspace_reserve_gib, partial.pool_resident_bytes) == (1.0, 9 * GiB)  # 部分常駐の既定は従来どおり
+    assert (partial.workspace_reserve_gib, partial.pool_resident_bytes) == (0.65, 9 * GiB)  # E-H28: 部分常駐も 0.65 GiB へ圧縮
 
 
 def test_m6_32gib_final_policy_and_legacy_6300_are_blocked(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -159,7 +159,9 @@ def test_m6_32gib_final_policy_and_legacy_6300_are_blocked(tmp_path: Path, capsy
                               "host_ram_bytes": 34_359_738_368, "nvme_free_bytes": 0, "unified": True,
                               "device_name": "M6 after sysctl", "metal_working_set_bytes": 27_197 * MIB,
                               "nvme_capacity_known": False}))
-    assert run(["--target", "apple-32gb", "--vtrino-p2t-budget-slots", str(LEGACY_SLOTS), "--hardware-json", str(hw), "--json"]) != 0
+    # E-H28 で MLX Drafter を −0.85 GiB 削減した結果、6,300 枠も理論 30.95/32 GiB に収まるため、
+    # 統合メモリ総量を超える 7,000 枠で BLOCK されることを確認する
+    assert run(["--target", "apple-32gb", "--vtrino-p2t-budget-slots", "7000", "--hardware-json", str(hw), "--json"]) != 0
     out_legacy = json.loads(capsys.readouterr().out)
     reason = out_legacy["capacity_block_reason"]
     assert "unified RAM (total)" in reason  # 統合メモリの総量が超過（sysctl では解決しない）
