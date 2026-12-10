@@ -32,22 +32,72 @@ GREEDY = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, 
 
 def _peak_bytes() -> dict[str, int]:
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss  # macOS は bytes
-    return {"max_rss_bytes": int(rss), "mlx_peak_bytes": int(mx.get_peak_memory())}
+    return {
+        "max_rss_bytes": int(rss),
+        "mlx_peak_bytes": int(mx.get_peak_memory()),
+        "mlx_active_bytes": int(mx.get_active_memory()),
+        "mlx_cache_bytes": int(mx.get_cache_memory()),
+    }
+
+
+def _auto_expert_cache_bytes(root: Path, *, budget: int, speculative_off: bool) -> int | None:
+    """実機の空き RAM（`detect_hardware(backend="mlx")`）から、スワップを起こさない安全な常駐 expert 枠（bytes）を算出する。"""
+    from vtrino_engine.config import load_settings
+    from vtrino_engine.config.hardware import detect_hardware
+    from vtrino_engine.config.memory import compute_plan, geometry_from_config
+    from vtrino_engine.dist.io import read_json, safe_path
+
+    cfg_path = safe_path(root, "config.json")
+    if not cfg_path.is_file():
+        return None
+    hw = detect_hardware(backend="mlx")
+    if not hw.unified or hw.host_available_bytes is None:
+        return None
+    geom = geometry_from_config(read_json(cfg_path))
+    expert_b = geom.expert_nvfp4_bytes
+    # まず pool 以外（non_routed・KV・Drafter・verify_reserve・作業領域・OS 予約）の合計を求める
+    s = load_settings(None, {
+        "backend": "mlx",
+        "pool_resident_bytes": 0,
+        "p2t_budget_slots": budget,
+        "speculative_block": 0 if speculative_off else 4,
+    })
+    plan = compute_plan(s, geom, hw)
+    non_pool = sum(i.bytes for i in plan.items if i.location == "unified" and i.name != "prompt_pool")
+    avail = hw.host_ram_bytes - non_pool
+    if avail <= 0:
+        return expert_b * 256
+    safe_slots = min(budget, avail // expert_b)
+    return int(safe_slots * expert_b)
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
     """配布を読み、warm の後に 1 回の generate を測って結果の dict を返す。"""
+    if args.cache_limit_mb is not None and args.cache_limit_mb >= 0:
+        mx.set_cache_limit(int(args.cache_limit_mb) * 2**20)
     t0 = time.perf_counter()
     backend = MLXBackend(fp8_kernel=args.fp8_kernel == "on", gdn_kernel=args.gdn_kernel == "on")
     config_kwargs: dict[str, Any] = {"speculative": None if args.speculative == "off" else SPECULATIVE_AUTO}
     if args.budget is not None:
         config_kwargs["p2t_budget_slots"] = args.budget
+    budget = args.budget if args.budget is not None else 5500
+    expert_cache_bytes: int | None = None
+    if args.resident_slots is not None:
+        from vtrino_engine.config.memory import geometry_from_config
+        from vtrino_engine.dist.io import read_json, safe_path
+
+        geom = geometry_from_config(read_json(safe_path(Path(args.root), "config.json")))
+        expert_cache_bytes = int(args.resident_slots) * geom.expert_nvfp4_bytes
+    elif not args.no_auto_resident:
+        expert_cache_bytes = _auto_expert_cache_bytes(Path(args.root), budget=budget, speculative_off=args.speculative == "off")
     eng = Engine.from_distribution(Path(args.root), manifest_sha256=args.manifest_sha256, config=EngineConfig(**config_kwargs),
-                                   backend=backend, procedural_routed=args.procedural)
+                                   backend=backend, expert_cache_bytes=expert_cache_bytes, procedural_routed=args.procedural)
+    mx.clear_cache()
     load_s = time.perf_counter() - t0
     messages = [{"role": "user", "content": args.prompt}]
     t1 = time.perf_counter()
     eng.generate(messages, sampling=GREEDY, max_tokens=4, stop=(), request_id="warm")
+    mx.clear_cache()
     warm_s = time.perf_counter() - t1
     # on_delta は文字列の区切りでまとめて呼ばれることがあるので使わない。1 token と N token の 2 回の差で decode を出す。
     t2 = time.perf_counter()
@@ -58,8 +108,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     end = time.perf_counter()
     n = len(out.generated)
     decode_s = (end - t3) - one_s
+    res_slots = getattr(getattr(eng, "resident", None), "capacity", None)
     return {
-        "root": str(args.root), "fp8_kernel": args.fp8_kernel, "gdn_kernel": args.gdn_kernel, "speculative": args.speculative, "procedural": args.procedural,
+        "root": str(args.root), "fp8_kernel": args.fp8_kernel, "gdn_kernel": args.gdn_kernel, "speculative": args.speculative,
+        "procedural": args.procedural, "cache_limit_mb": args.cache_limit_mb, "resident_slots": res_slots,
         "load_s": round(load_s, 2), "warm_s": round(warm_s, 2), "prompt_tokens": len(out.prompt_ids), "generated": n,
         "first_output_s": round(one_s, 3), "prefill_tok_per_s": round(len(out.prompt_ids) / one_s, 1),
         "decode_tok_per_s": None if n < 2 or decode_s <= 0 else round((n - 1) / decode_s, 3),
@@ -79,6 +131,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--speculative", choices=("auto", "off"), default="auto")
     p.add_argument("--procedural", action="store_true")
     p.add_argument("--budget", type=int, default=None, help="P2T の slot 数（既定は Engine の既定 5500。配布の budget と一致させる）")
+    p.add_argument("--resident-slots", type=int, default=None, help="RAM 常駐の expert slot 数（省略時は空き RAM から自動算出）")
+    p.add_argument("--no-auto-resident", action="store_true", help="空き RAM からの自動常駐枠調整を無効化し全 budget 枠を常駐する")
+    p.add_argument("--cache-limit-mb", type=int, default=256, help="MLX Metal allocator cache 上限 MiB（既定 256、負数で無制限）")
     p.add_argument("--prompt", default="Write a short Python function that reverses a string, and explain it.")
     p.add_argument("--json", default=None)
     args = p.parse_args(argv)

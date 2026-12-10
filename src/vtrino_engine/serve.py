@@ -361,6 +361,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 print("vtrino serve: qsa_prefill_batched=on (experimental E-H17: prefill QSA is batched; not bit-identical to the row-wise path)",
                       file=sys.stderr)
         elif backend == "mlx":
+            import mlx.core as mx
+
+            mx.set_cache_limit(256 * 2**20)
             chosen = _mlx_backend(dynamic_block=mlx_dynamic_block, fp8_kernel=mlx_fp8_kernel, gdn_kernel=mlx_gdn_kernel)
             plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,
                                      settings=settings, execution=engine_config.execution_plan)
