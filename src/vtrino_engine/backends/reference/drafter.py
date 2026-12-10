@@ -502,14 +502,10 @@ def select_draft_path(anchor_id: Tensor, cand: Tensor, unary: Tensor, rank_hidde
     codebook が CPU に退避されている場合（CUDA 時の VRAM 節約）は、数 KB の入力だけ CPU へ移して計算する。
     """
     tdev = pred_table.device
-    if tdev != cand.device:
-        anchor_c = anchor_id.to(tdev)
-        cand_c = cand.to(tdev)
-        unary_c = unary.to(tdev)
-        rank_c = rank_hidden.to(tdev)
-        scores = _selector_scores(anchor_c, cand_c[None], unary_c[None], rank_c[None], pred_table, succ_table)
-        return greedy_path(scores)[0]
-    scores = _selector_scores(anchor_id.to(tdev), cand[None], unary[None], rank_hidden[None], pred_table, succ_table)
+    scores = _selector_scores(
+        anchor_id.to(tdev), cand.to(tdev)[None], unary.to(tdev)[None], rank_hidden.to(tdev)[None],
+        pred_table, succ_table,
+    )
     return greedy_path(scores)[0]
 
 
