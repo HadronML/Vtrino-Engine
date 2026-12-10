@@ -219,6 +219,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
                             ram_handshake_loads: bool = False, drafter_shared_head: bool = False, verify_graph: bool = False,
                             gpu_tier_policy: str = "lfu", gpu_tier_swaps: int | None = None, pcie_share: float = 0.0,
+                            gpu_standin: int = 0,
                             routed_int8: bool = False,
                             prefetch_rule: bool = False, prefetch_top_k: int = 10, prefetch_max_rows: int = 0,
                             prefetch_scale: float = 1.0) -> int:
@@ -265,6 +266,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             raise BlockError(f"BLOCK --pcie-share must be within [0, 1] (got {pcie_share})")
         if pcie_share > 0.0 and backend != "torch":
             raise BlockError("BLOCK --pcie-share is only for backend=torch")
+        if not (0 <= gpu_standin <= 9):
+            raise BlockError(f"BLOCK --gpu-standin must be within [0, 9] (got {gpu_standin})")
+        if gpu_standin > 0 and backend != "torch":
+            raise BlockError("BLOCK --gpu-standin is only for backend=torch")
         if routed_int8 and backend != "torch":
             raise BlockError("BLOCK --routed-int8 is only for backend=torch")
         if prefill_observe_gpu and backend != "torch":
@@ -324,6 +329,12 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 chosen.pcie_share = float(pcie_share)
                 print(f"vtrino serve: pcie_share={pcie_share:g} (experimental E-H24 C: compute that share of RAM-tier experts on the "
                       "GPU via UVA from pinned host buffers; values change by rounding)", file=sys.stderr)
+            if gpu_standin > 0:
+                if not str(device).startswith("cuda"):
+                    raise BlockError("BLOCK --gpu-standin needs CUDA")
+                chosen.gpu_standin_rank = int(gpu_standin)
+                print(f"vtrino serve: gpu_standin={gpu_standin} (experimental E-H32: Strata-HotRod GPU stand-in; keeps top-{gpu_standin} "
+                      "ranks exact and substitutes lower-rank VRAM misses with GPU-resident experts; values change)", file=sys.stderr)
             if routed_int8:
                 if not str(device).startswith("cuda"):
                     raise BlockError("BLOCK --routed-int8 needs CUDA")

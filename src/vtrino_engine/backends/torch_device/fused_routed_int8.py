@@ -51,6 +51,7 @@ _DP4A_MUL_SIG_FN: Any = None
 _DP4A_RMS_W1_FN: Any = None
 _DP4A_DEQ_EXP_FN: Any = None
 _DP4A_H2D_FN: Any = None
+_DP4A_BLK_ROUTE_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
@@ -59,7 +60,7 @@ _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
-    global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_HS_FNS
+    global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -157,8 +158,69 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         h2d.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
         h2d.restype = ctypes.c_int
         _DP4A_H2D_FN = h2d
+    broute = getattr(lib, "vt_device_block_route_run", None)
+    if broute is not None:
+        broute.argtypes = [ctypes.c_void_p] * 25 + [ctypes.c_int, ctypes.c_int, ctypes.c_float] + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+        broute.restype = ctypes.c_int
+        _DP4A_BLK_ROUTE_FN = broute
     _DP4A_LIB = fn
     return fn
+
+
+def device_block_route_fused_cuda(
+    raw: Tensor, resident_all: Tensor, used_io: Tensor, slots_all: Tensor, row_table: Tensor | None,
+    layer_t: Tensor, errors: Tensor, fields: dict[str, Tensor], record: Tensor, *,
+    lmax: int, thr: float, token_cap: int, layer_cap: int,
+    semantics_union: bool, count_forced_in_used: bool, standin_rank: int,
+) -> bool:
+    """E-H32: device_block_route ＋ stacks 書込みを単一 CUDA C カーネルで実行（約 8,880 → 48 カーネル起動）。"""
+    if raw.device.type != "cuda" or raw.dtype != BF or not (1 <= int(raw.shape[0]) <= 8) or not (1 <= lmax <= 12):
+        return False
+    _load_dp4a_lib(raw.device)
+    fn = _DP4A_BLK_ROUTE_FN
+    if fn is None:
+        return False
+    raw_c = raw.contiguous()
+    stream = int(torch.cuda.current_stream(raw.device).cuda_stream)
+    rc = int(fn(
+        ctypes.c_void_p(int(raw_c.data_ptr())),
+        ctypes.c_void_p(int(resident_all.data_ptr())),
+        ctypes.c_void_p(int(used_io.data_ptr())),
+        ctypes.c_void_p(int(slots_all.data_ptr())),
+        ctypes.c_void_p(int(row_table.data_ptr()) if row_table is not None else 0),
+        ctypes.c_void_p(int(layer_t.data_ptr())),
+        ctypes.c_void_p(int(errors.data_ptr())),
+        ctypes.c_void_p(int(fields["ids"].data_ptr())),
+        ctypes.c_void_p(int(fields["weights"].data_ptr())),
+        ctypes.c_void_p(int(fields["token_loads"].data_ptr())),
+        ctypes.c_void_p(int(fields["used_ids"].data_ptr())),
+        ctypes.c_void_p(int(fields["used_out"].data_ptr())),
+        ctypes.c_void_p(int(fields["loads"].data_ptr())),
+        ctypes.c_void_p(int(fields["n_loads"].data_ptr())),
+        ctypes.c_void_p(int(fields["added"].data_ptr())),
+        ctypes.c_void_p(int(fields["forced"].data_ptr())),
+        ctypes.c_void_p(int(fields["hits"].data_ptr())),
+        ctypes.c_void_p(int(fields["misses"].data_ptr())),
+        ctypes.c_void_p(int(fields["refilled"].data_ptr())),
+        ctypes.c_void_p(int(fields["dropped"].data_ptr())),
+        ctypes.c_void_p(int(fields["retention"].data_ptr())),
+        ctypes.c_void_p(int(fields["lanes"].data_ptr())),
+        ctypes.c_void_p(int(fields["lane_probs"].data_ptr())),
+        ctypes.c_void_p(int(fields["keep"].data_ptr())),
+        ctypes.c_void_p(int(record.data_ptr())),
+        int(raw_c.shape[0]),
+        int(lmax),
+        float(thr),
+        int(token_cap),
+        int(layer_cap),
+        1 if semantics_union else 0,
+        1 if count_forced_in_used else 0,
+        int(standin_rank),
+        ctypes.c_void_p(stream),
+    ))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_device_block_route_run failed (cudaError={rc})")
+    return True
 
 
 def h2d_copy_async_cuda(dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int, device: torch.device) -> bool:

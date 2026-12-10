@@ -101,7 +101,8 @@ def _scatter_mask(index: Tensor, values: Tensor, size: int) -> Tensor:
 
 
 def device_block_route(raw: Tensor, *, resident_row: Tensor, used: Tensor, policy: DynamicPolicy, semantics: str,
-                       count_forced_in_used: bool, errors: Tensor | None = None) -> DeviceBlockRoute:
+                       count_forced_in_used: bool, errors: Tensor | None = None,
+                       gpu_row: Tensor | None = None, gpu_standin_rank: int = 0) -> DeviceBlockRoute:
     """検証 block の 1 層の routing（reference `block_route` と同じ演算列、host への読出しなし）。
 
     raw は [B,512] の mask 前 logit（B は 1〜8）、resident_row はこの層の常駐の印 [512] bool、used は token ごとの
@@ -127,6 +128,10 @@ def device_block_route(raw: Tensor, *, resident_row: Tensor, used: Tensor, polic
     res_lane = resident_row[lanes]
     thr = float(np.float32(policy.threshold))  # 閾値は確率と同じ FP32 に丸めてから比べる（plan_block と同じ）
     cand = (~res_lane) & (probs >= thr) & (probs > 0)
+    use_standin = gpu_row is not None and 0 < gpu_standin_rank < TOP
+    if use_standin:
+        # E-H32 (Strata-HotRod GPU stand-in, opt-in): 上位 K 順位だけ SSD 読込候補とし、下位順位のミスは GPU 常駐で代用する
+        cand = cand & (torch.arange(TOP, device=dev)[None, :] < gpu_standin_rank)
     order = _probability_order(probs, lanes)
     lanes_o = lanes.gather(1, order)
     cand_o = cand.gather(1, order)
@@ -198,6 +203,11 @@ def device_block_route(raw: Tensor, *, resident_row: Tensor, used: Tensor, polic
         refilled = torch.zeros(n, dtype=torch.int64, device=dev)
     else:
         available = resident_row.unsqueeze(0) | torch.stack(visible_rows)
+        if use_standin and gpu_row is not None:
+            top_k_mask = torch.zeros((n, EXPERTS), dtype=torch.bool, device=dev)
+            top_k_mask.scatter_(1, lanes[:, :gpu_standin_rank], True)
+            standin_avail = (available & top_k_mask) | gpu_row.unsqueeze(0)
+            available = torch.where(gpu_row.sum() >= TOP, standin_avail, available)
         if errors is not None:
             errors.bitwise_or_(torch.where(available.any(1).all(), 0, ERR_NO_AVAILABLE))
         ids, weights, usable = refill_select_core(x, available)

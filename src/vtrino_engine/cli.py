@@ -113,6 +113,9 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--pcie-share", type=float, default=0.0,
                         help="experimental (E-H24 C, default 0.0, CUDA; needs --ram-handshake --ram-handshake-loads): fraction [0, 1] of "
                              "RAM-tier experts computed on the GPU via UVA from pinned host buffers. Values change by rounding")
+    parser.add_argument("--gpu-standin", type=int, default=0,
+                        help="experimental (E-H32, default 0=off, CUDA two-tier): Strata-HotRod GPU stand-in rank K in [0, 9]; "
+                             "keeps top-K ranks exact on GPU/RAM/SSD and substitutes lower-rank misses with top-logit GPU-resident experts")
     parser.add_argument("--routed-int8", action="store_true",
                         help="experimental (B3, default off, CUDA): compute GPU-tier routed MoE with q8_16 int8 activation x 2*E2M1 int8 "
                              "integer dot products instead of elementwise BF16 dequant. Values change by rounding (judge by KL)")
@@ -179,6 +182,12 @@ def _serve(arguments: list[str]) -> int:
         return 2
     if args.pcie_share > 0.0 and args.backend != "torch":
         print("BLOCK --pcie-share can only be specified with --backend torch.", file=sys.stderr)
+        return 2
+    if not (0 <= args.gpu_standin <= 9):
+        print(f"BLOCK --gpu-standin must be within [0, 9] (got {args.gpu_standin}).", file=sys.stderr)
+        return 2
+    if args.gpu_standin > 0 and args.backend != "torch":
+        print("BLOCK --gpu-standin can only be specified with --backend torch.", file=sys.stderr)
         return 2
     if args.routed_int8 and args.backend != "torch":
         print("BLOCK --routed-int8 can only be specified with --backend torch.", file=sys.stderr)
@@ -257,6 +266,7 @@ def _serve(arguments: list[str]) -> int:
                                        gpu_tier_policy=args.gpu_tier_policy,
                                        gpu_tier_swaps=args.gpu_tier_swaps,
                                        pcie_share=args.pcie_share,
+                                       gpu_standin=args.gpu_standin,
                                        routed_int8=args.routed_int8,
                                        prefetch_rule=args.prefetch_rule,
                                        prefetch_top_k=args.prefetch_top_k,

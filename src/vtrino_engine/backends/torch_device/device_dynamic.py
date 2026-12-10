@@ -194,6 +194,9 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self.route_steps: dict[str, int] = {"graph": 0, "eager": 0}  # 層の routing を graph の口・eager で走らせた回数
         # E-H13 (2): 2 段 cache の段の数（plan_fn の戻りの末尾）を check の読出しに載せるか、直前の層の (層, n_ram, n_gpu)
         self._tiers = False
+        # E-H32 (Strata-HotRod GPU stand-in, 既定 0=off): 上位 K 順位のみ RAM/SSD を許可し下位を GPU 常駐で代用する
+        self._gpu_standin_rank: int = 0
+        self._gpu_row_table: Tensor | None = None
         # E-H21 段 2（実験・既定 None）: 読込みを C の worker に任せる handshake（`RamHandshake`、読込みあり）。設定されていれば
         # route_block_layer は層ごとの読出し（読込みの数・段の数）をせず、読込みの記録は block の終わりに worker から受け取る
         self.defer_loads: Any = None
@@ -395,8 +398,13 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         routing の forward では表が古いことがあるので、backend は block の中だけ device の計画を使う（E-H12b）。"""
         return self._dblock is not None
 
+    def set_gpu_standin(self, *, rank: int, row_table: Tensor | None) -> None:
+        """E-H32: Strata-HotRod 型の GPU stand-in を設定する（rank=0 は off、1..9 で上位 rank 個のみ RAM/SSD を許可）。"""
+        self._gpu_standin_rank = int(rank)
+        self._gpu_row_table = row_table
+
     def _step(self, stacks: _Stacks, *, semantics: str, count_forced_in_used: bool, optimistic: bool,
-              plan_fn: PlanFn | None) -> Callable[[Tensor, Tensor], tuple[Tensor, ...]]:
+              plan_fn: PlanFn | None, static_layer: int | None = None) -> Callable[[Tensor, Tensor], tuple[Tensor, ...]]:
         """層の routing の 1 段（graph に capture する関数）。入力は router の logits [B,512] と層の番号 [1]（device）。
 
         読む・書く外の tensor（常駐の印・slot の表・積み場・既使用数・印・error）は全てアドレスが固定。戻りは
@@ -404,11 +412,43 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         expert（層の最小 ID）で代用したもの（計算は捨てる前提）、それ以外は routing の ids と同じ値。
         """
         lru, policy, errors = self.lru, self.policy, self.errors
+        standin_rank = self._gpu_standin_rank
+        row_table = self._gpu_row_table
+        slots_2d = lru.slot[: lru.keys].view(lru.layers, lru.experts)
+        lmax = int(stacks.fields["token_loads"].shape[2])
+        use_fused = (not optimistic and policy.selection == "refill" and lru.resident.device.type == "cuda"
+                     and 1 <= stacks.size <= 8 and 1 <= lmax <= 12)
 
         def fn(raw: Tensor, layer_t: Tensor) -> tuple[Tensor, ...]:
+            if use_fused:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import device_block_route_fused_cuda
+
+                if device_block_route_fused_cuda(
+                    raw, lru.resident, stacks.used, slots_2d, row_table, layer_t, errors,
+                    stacks.fields, stacks.record,
+                    lmax=lmax, thr=float(policy.threshold), token_cap=int(policy.token_cap),
+                    layer_cap=int(policy.layer_cap), semantics_union=(semantics == "union"),
+                    count_forced_in_used=count_forced_in_used, standin_rank=standin_rank,
+                ):
+                    if static_layer is not None:
+                        ids = stacks.fields["ids"][static_layer]
+                        weights = stacks.fields["weights"][static_layer]
+                        slots = slots_2d[static_layer]
+                    else:
+                        ids = stacks.fields["ids"].index_select(0, layer_t).squeeze(0)
+                        weights = stacks.fields["weights"].index_select(0, layer_t).squeeze(0)
+                        slots = slots_2d.index_select(0, layer_t).reshape(-1)
+                    if plan_fn is None:
+                        return ids, weights
+                    return (ids, weights, *plan_fn(ids, weights, slots))
             row = lru.resident.index_select(0, layer_t).reshape(-1)
+            slots = slots_2d.index_select(0, layer_t).reshape(-1)
+            gpu_row: Tensor | None = None
+            if standin_rank > 0 and row_table is not None:
+                gpu_row = torch.where(slots >= 0, row_table[slots.clamp(min=0)], -1) >= 0
             route = device_block_route(raw, resident_row=row, used=stacks.used, policy=policy, semantics=semantics,
-                                       count_forced_in_used=count_forced_in_used, errors=errors)
+                                       count_forced_in_used=count_forced_in_used, errors=errors,
+                                       gpu_row=gpu_row, gpu_standin_rank=standin_rank)
             stacks.used.copy_(route.used_out)
             for name in ROUTE_FIELDS:
                 stacks.fields[name].index_copy_(0, layer_t, getattr(route, name).unsqueeze(0))
@@ -421,7 +461,6 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 ids = torch.where(stacks.poison >= 0, anchor, route.ids)
             if plan_fn is None:
                 return ids, route.weights
-            slots = lru.slot[: lru.keys].view(lru.layers, lru.experts).index_select(0, layer_t).reshape(-1)
             return (ids, route.weights, *plan_fn(ids, route.weights, slots))
 
         return fn
@@ -502,8 +541,8 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         if (layer < block.layers_done) if ahead else (layer != block.layers_done):
             raise BlockError(f"BLOCK verify layers must run in order: expected {block.layers_done}, got {layer}")
         fn = self._step(db.stacks, semantics=db.semantics, count_forced_in_used=db.count_forced_in_used, optimistic=False,
-                        plan_fn=self._plan_fn)
-        key = (db.size, db.semantics, db.count_forced_in_used, self._tiers)
+                        plan_fn=self._plan_fn, static_layer=layer if ahead else None)
+        key = (db.size, db.semantics, db.count_forced_in_used, self._tiers, self._gpu_standin_rank)
         return fn, self._layer_ids[layer:layer + 1], key
 
     def region_done(self, layer: int) -> None:

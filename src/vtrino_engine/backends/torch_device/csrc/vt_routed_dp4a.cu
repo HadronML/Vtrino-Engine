@@ -1120,3 +1120,436 @@ extern "C" int vt_h2d_copy_async(void* dst, const void* src, int64_t nbytes, voi
     if (nbytes <= 0) return 0;
     return (int)cudaMemcpyAsync(dst, src, (size_t)nbytes, cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
+
+/* ---------- E-H32: device_block_route + stacks 書込みを単一ブロックカーネルへ融合（~8,880 → 48 launches） ---------- */
+
+__global__ void k_device_block_route(
+    const __nv_bfloat16* __restrict__ raw,
+    const uint8_t* __restrict__ resident_all,
+    int64_t* __restrict__ used_io,
+    const int64_t* __restrict__ slots_all,
+    const int64_t* __restrict__ row_table,
+    const int64_t* __restrict__ layer_t,
+    int64_t* __restrict__ errors,
+    /* stacks.fields[name] の先頭ポインタ（layer 軸が stride 0） */
+    int64_t* __restrict__ out_ids,
+    float* __restrict__ out_weights,
+    int64_t* __restrict__ out_token_loads,
+    int64_t* __restrict__ out_used_ids,
+    int64_t* __restrict__ out_used_out,
+    uint8_t* __restrict__ out_loads,
+    int64_t* __restrict__ out_n_loads,
+    int64_t* __restrict__ out_added,
+    uint8_t* __restrict__ out_forced,
+    int64_t* __restrict__ out_hits,
+    int64_t* __restrict__ out_misses,
+    int64_t* __restrict__ out_refilled,
+    float* __restrict__ out_dropped,
+    double* __restrict__ out_retention,
+    int64_t* __restrict__ out_lanes,
+    float* __restrict__ out_lane_probs,
+    uint8_t* __restrict__ out_keep,
+    int64_t* __restrict__ out_record,
+    /* 実行パラメータ */
+    int N, int lmax, float thr, int token_cap, int layer_cap,
+    int semantics_union, int count_forced_in_used, int standin_rank
+) {
+    constexpr int E = 512;
+    constexpr int TOP = 10;
+    int tid = threadIdx.x;
+    int64_t layer = layer_t[0];
+    const uint8_t* resident = resident_all + layer * E;
+    const int64_t* slots = slots_all + layer * E;
+
+    __shared__ float s_x[8][E];
+    __shared__ float s_work[E];
+    __shared__ float s_red_val[256];
+    __shared__ int s_red_idx[256];
+    __shared__ uint8_t s_res[E];
+    __shared__ uint8_t s_gpu[E];
+    __shared__ int s_gpu_cnt;
+    __shared__ int s_nonfinite;
+    __shared__ int s_lanes[8][TOP];
+    __shared__ float s_orig[8][TOP];
+    __shared__ float s_lprobs[8][TOP];
+    __shared__ int s_order[8][TOP];
+    __shared__ uint8_t s_cand[8][TOP];
+    __shared__ uint8_t s_loaded[E];
+    __shared__ uint8_t s_mine[8][E];
+    __shared__ uint8_t s_visible[8][E];
+    __shared__ uint8_t s_keep[8][TOP];
+    __shared__ uint8_t s_forced[8];
+    __shared__ int64_t s_added[8];
+    __shared__ int64_t s_used_out[8];
+    __shared__ int64_t s_hits[8];
+    __shared__ int64_t s_misses[8];
+    __shared__ float s_dropped[8];
+    __shared__ double s_retention[8];
+    __shared__ int64_t s_tloads[8][12]; /* lmax <= 11 */
+    __shared__ int s_no_avail;
+
+    if (tid == 0) {
+        s_nonfinite = 0;
+        s_no_avail = 0;
+        s_gpu_cnt = 0;
+    }
+    /* resident / gpu_row / loaded 初期化 */
+    for (int e = tid; e < E; e += blockDim.x) {
+        s_res[e] = resident[e];
+        s_loaded[e] = 0;
+        uint8_t g = 0;
+        if (standin_rank > 0 && row_table != nullptr) {
+            int64_t sl = slots[e];
+            if (sl >= 0 && row_table[sl] >= 0) g = 1;
+        }
+        s_gpu[e] = g;
+        for (int j = 0; j < N; ++j) {
+            s_mine[j][e] = 0;
+            s_visible[j][e] = 0;
+        }
+    }
+    __syncthreads();
+    if (standin_rank > 0 && row_table != nullptr) {
+        int c = (int)s_gpu[tid] + (int)s_gpu[tid + 256];
+        s_red_idx[tid] = c;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) s_red_idx[tid] += s_red_idx[tid + off];
+            __syncthreads();
+        }
+        if (tid == 0) s_gpu_cnt = s_red_idx[0];
+        __syncthreads();
+    }
+
+    /* 1. raw 読込 + full-512 softmax + top-10 lanes + original softmax */
+    for (int j = 0; j < N; ++j) {
+        float v0 = __bfloat162float(raw[j * E + tid]);
+        float v1 = __bfloat162float(raw[j * E + tid + 256]);
+        s_x[j][tid] = v0;
+        s_x[j][tid + 256] = v1;
+        if (!isfinite(v0) || !isfinite(v1)) atomicOr(&s_nonfinite, 1);
+        s_work[tid] = v0;
+        s_work[tid + 256] = v1;
+        float mx = fmaxf(v0, v1);
+        s_red_val[tid] = mx;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) s_red_val[tid] = fmaxf(s_red_val[tid], s_red_val[tid + off]);
+            __syncthreads();
+        }
+        float row_max = s_red_val[0];
+        float e0 = expf(v0 - row_max);
+        float e1 = expf(v1 - row_max);
+        s_red_val[tid] = e0 + e1;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) s_red_val[tid] += s_red_val[tid + off];
+            __syncthreads();
+        }
+        float inv_sum = 1.0f / s_red_val[0];
+        /* top-10 抽出（値降順、同点は ID 昇順） */
+        for (int k = 0; k < TOP; ++k) {
+            float a = s_work[tid], b = s_work[tid + 256];
+            if (a >= b) { s_red_val[tid] = a; s_red_idx[tid] = tid; }
+            else { s_red_val[tid] = b; s_red_idx[tid] = tid + 256; }
+            __syncthreads();
+            for (int off = 128; off > 0; off >>= 1) {
+                if (tid < off) {
+                    float va = s_red_val[tid], vb = s_red_val[tid + off];
+                    int ia = s_red_idx[tid], ib = s_red_idx[tid + off];
+                    if (vb > va || (vb == va && ib < ia)) {
+                        s_red_val[tid] = vb;
+                        s_red_idx[tid] = ib;
+                    }
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                int best = s_red_idx[0];
+                s_lanes[j][k] = best;
+                s_lprobs[j][k] = expf(s_x[j][best] - row_max) * inv_sum;
+                s_work[best] = -INFINITY;
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            float m10 = s_x[j][s_lanes[j][0]];
+            for (int k = 1; k < TOP; ++k) m10 = fmaxf(m10, s_x[j][s_lanes[j][k]]);
+            float s10 = 0.0f;
+            for (int k = 0; k < TOP; ++k) {
+                s_orig[j][k] = expf(s_x[j][s_lanes[j][k]] - m10);
+                s10 += s_orig[j][k];
+            }
+            float inv10 = 1.0f / s10;
+            for (int k = 0; k < TOP; ++k) {
+                s_orig[j][k] *= inv10;
+                int e = s_lanes[j][k];
+                float p = s_lprobs[j][k];
+                uint8_t c = (!s_res[e]) && (p >= thr) && (p > 0.0f);
+                if (standin_rank > 0 && row_table != nullptr && k >= standin_rank) c = 0;
+                s_cand[j][k] = c;
+                s_order[j][k] = k;
+            }
+            /* _probability_order: 確率降順・同点は ID 昇順 */
+            for (int a = 1; a < TOP; ++a) {
+                int key = s_order[j][a];
+                float kp = s_lprobs[j][key];
+                int ke = s_lanes[j][key];
+                int b = a - 1;
+                while (b >= 0) {
+                    int cur = s_order[j][b];
+                    float cp = s_lprobs[j][cur];
+                    int ce = s_lanes[j][cur];
+                    if (kp > cp || (kp == cp && ke < ce)) {
+                        s_order[j][b + 1] = cur;
+                        --b;
+                    } else break;
+                }
+                s_order[j][b + 1] = key;
+            }
+        }
+        __syncthreads();
+    }
+
+    /* 2. token 逐次: 読込み決定 → 救済 → visible / stats（thread 0） */
+    if (tid == 0) {
+        if (s_nonfinite) atomicOr((unsigned long long*)errors, 1ULL);
+        for (int j = 0; j < N; ++j) {
+            for (int c = 0; c < lmax; ++c) s_tloads[j][c] = -1;
+            int64_t rem = (int64_t)token_cap - used_io[j];
+            if (rem < 0) rem = 0;
+            if (rem > layer_cap) rem = layer_cap;
+            int cnt = 0;
+            for (int idx = 0; idx < TOP; ++idx) {
+                int k = s_order[j][idx];
+                int e = s_lanes[j][k];
+                if (s_cand[j][k] && !s_loaded[e] && cnt < rem) {
+                    s_loaded[e] = 1;
+                    s_mine[j][e] = 1;
+                    s_tloads[j][cnt++] = e;
+                }
+            }
+            s_added[j] = cnt;
+        }
+        uint8_t prefix[E];
+        for (int e = 0; e < E; ++e) prefix[e] = 0;
+        for (int j = 0; j < N; ++j) {
+            if (!semantics_union) {
+                for (int e = 0; e < E; ++e) prefix[e] |= s_mine[j][e];
+            }
+            const uint8_t* vis_src = semantics_union ? s_loaded : prefix;
+            int any_k = 0;
+            for (int k = 0; k < TOP; ++k) {
+                int e = s_lanes[j][k];
+                uint8_t kp = s_res[e] || vis_src[e];
+                s_keep[j][k] = kp;
+                if (kp) any_k = 1;
+            }
+            uint8_t frc = any_k ? 0 : 1;
+            s_forced[j] = frc;
+            int cnt = (int)s_added[j];
+            if (frc) {
+                int top_k = s_order[j][0];
+                int top_e = s_lanes[j][top_k];
+                s_keep[j][top_k] = 1;
+                s_loaded[top_e] = 1;
+                prefix[top_e] = 1;
+                if (cnt < lmax) s_tloads[j][cnt] = top_e;
+            }
+            for (int e = 0; e < E; ++e) {
+                s_visible[j][e] = semantics_union ? s_loaded[e] : prefix[e];
+            }
+            s_added[j] = cnt + frc;
+            s_used_out[j] = used_io[j] + (count_forced_in_used ? (cnt + frc) : cnt);
+            double tot_p = 0.0, keep_p = 0.0;
+            float drop_s = 0.0f;
+            int64_t h_cnt = 0, m_cnt = 0;
+            for (int k = 0; k < TOP; ++k) {
+                int e = s_lanes[j][k];
+                double pk = (double)s_lprobs[j][k];
+                tot_p += pk;
+                if (s_keep[j][k]) keep_p += pk;
+                else drop_s += s_orig[j][k];
+                if (s_res[e] && s_keep[j][k]) ++h_cnt;
+                if (!s_res[e]) ++m_cnt;
+            }
+            s_retention[j] = (tot_p > 0.0) ? (keep_p / tot_p) : 0.0;
+            s_dropped[j] = drop_s;
+            s_hits[j] = h_cnt;
+            s_misses[j] = m_cnt;
+        }
+    }
+    __syncthreads();
+
+    /* 3. refill_select_core（＋任意 GPU stand-in）を並列 top-10 抽出して stacks へ直接書込み */
+    int use_st = (standin_rank > 0 && row_table != nullptr && s_gpu_cnt >= TOP) ? 1 : 0;
+    int64_t* ids_dst = out_ids + layer * N * TOP;
+    float* w_dst = out_weights + layer * N * TOP;
+    int64_t* uids_dst = out_used_ids + layer * N * TOP;
+    int64_t* ref_dst = out_refilled + layer * N;
+
+    for (int j = 0; j < N; ++j) {
+        /* available マスク作成 */
+        for (int e = tid; e < E; e += blockDim.x) {
+            uint8_t av = s_res[e] | s_visible[j][e];
+            if (use_st) {
+                uint8_t in_tk = 0;
+                for (int k = 0; k < standin_rank; ++k) {
+                    if (s_lanes[j][k] == e) { in_tk = 1; break; }
+                }
+                av = (av & in_tk) | s_gpu[e];
+            }
+            s_work[e] = av ? s_x[j][e] : -INFINITY;
+        }
+        __syncthreads();
+        /* 並列 top-10 抽出 */
+        int picked[TOP];
+        for (int k = 0; k < TOP; ++k) {
+            float a = s_work[tid], b = s_work[tid + 256];
+            if (a >= b) { s_red_val[tid] = a; s_red_idx[tid] = tid; }
+            else { s_red_val[tid] = b; s_red_idx[tid] = tid + 256; }
+            __syncthreads();
+            for (int off = 128; off > 0; off >>= 1) {
+                if (tid < off) {
+                    float va = s_red_val[tid], vb = s_red_val[tid + off];
+                    int ia = s_red_idx[tid], ib = s_red_idx[tid + off];
+                    if (vb > va || (vb == va && ib < ia)) {
+                        s_red_val[tid] = vb;
+                        s_red_idx[tid] = ib;
+                    }
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                int best = s_red_idx[0];
+                picked[k] = best;
+                if (s_red_val[0] == -INFINITY) {
+                    if (k == 0) s_no_avail = 1;
+                    picked[k] = -1;
+                } else {
+                    s_work[best] = -INFINITY;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            int first_ok = (picked[0] >= 0) ? picked[0] : 0;
+            float m10 = -INFINITY;
+            for (int k = 0; k < TOP; ++k) {
+                if (picked[k] >= 0) m10 = fmaxf(m10, s_x[j][picked[k]]);
+            }
+            float ex[TOP];
+            float sum_ex = 0.0f;
+            for (int k = 0; k < TOP; ++k) {
+                if (picked[k] >= 0) {
+                    ex[k] = expf(s_x[j][picked[k]] - m10);
+                    sum_ex += ex[k];
+                } else {
+                    ex[k] = 0.0f;
+                }
+            }
+            float inv = (sum_ex > 0.0f) ? (1.0f / sum_ex) : 0.0f;
+            int64_t ref_cnt = 0;
+            for (int k = 0; k < TOP; ++k) {
+                int p = picked[k];
+                ids_dst[j * TOP + k] = (p >= 0) ? p : first_ok;
+                uids_dst[j * TOP + k] = (p >= 0) ? p : -1;
+                w_dst[j * TOP + k] = (p >= 0) ? (ex[k] * inv) : 0.0f;
+                if (p >= 0) {
+                    int in_orig = 0;
+                    for (int q = 0; q < TOP; ++q) {
+                        if (s_lanes[j][q] == p) { in_orig = 1; break; }
+                    }
+                    if (!in_orig) ++ref_cnt;
+                }
+            }
+            ref_dst[j] = ref_cnt;
+        }
+        __syncthreads();
+    }
+
+    /* 4. 残りの stacks フィールドと record 行を一括書込み */
+    int64_t* rec_dst = out_record + layer * (E + 6 * N);
+    for (int e = tid; e < E; e += blockDim.x) {
+        out_loads[layer * E + e] = s_loaded[e];
+        rec_dst[e] = (int64_t)s_loaded[e];
+    }
+    if (tid == 0) {
+        if (s_no_avail) atomicOr((unsigned long long*)errors, 2ULL);
+        int64_t nl = 0;
+        for (int e = 0; e < E; ++e) nl += (int64_t)s_loaded[e];
+        out_n_loads[layer] = nl;
+        for (int j = 0; j < N; ++j) {
+            used_io[j] = s_used_out[j];
+            out_used_out[layer * N + j] = s_used_out[j];
+            out_added[layer * N + j] = s_added[j];
+            out_forced[layer * N + j] = s_forced[j];
+            out_hits[layer * N + j] = s_hits[j];
+            out_misses[layer * N + j] = s_misses[j];
+            out_dropped[layer * N + j] = s_dropped[j];
+            out_retention[layer * N + j] = s_retention[j];
+            for (int c = 0; c < lmax; ++c) {
+                out_token_loads[(layer * N + j) * lmax + c] = s_tloads[j][c];
+            }
+            for (int k = 0; k < TOP; ++k) {
+                out_lanes[(layer * N + j) * TOP + k] = s_lanes[j][k];
+                out_lane_probs[(layer * N + j) * TOP + k] = s_lprobs[j][k];
+                out_keep[(layer * N + j) * TOP + k] = s_keep[j][k];
+            }
+            /* record 行: [loads(512), forced(N), hits(N), misses(N), refilled(N), added(N), dropped_bits(N)] */
+            rec_dst[E + 0 * N + j] = (int64_t)s_forced[j];
+            rec_dst[E + 1 * N + j] = s_hits[j];
+            rec_dst[E + 2 * N + j] = s_misses[j];
+            rec_dst[E + 3 * N + j] = ref_dst[j];
+            rec_dst[E + 4 * N + j] = s_added[j];
+            int32_t dbits;
+            memcpy(&dbits, &s_dropped[j], sizeof(int32_t));
+            rec_dst[E + 5 * N + j] = (int64_t)dbits;
+        }
+    }
+}
+
+extern "C" int vt_device_block_route_run(
+    const void* raw, const void* resident_all, void* used_io,
+    const void* slots_all, const void* row_table, const void* layer_t, void* errors,
+    void* out_ids, void* out_weights, void* out_token_loads, void* out_used_ids,
+    void* out_used_out, void* out_loads, void* out_n_loads, void* out_added,
+    void* out_forced, void* out_hits, void* out_misses, void* out_refilled,
+    void* out_dropped, void* out_retention, void* out_lanes, void* out_lane_probs,
+    void* out_keep, void* out_record,
+    int N, int lmax, float thr, int token_cap, int layer_cap,
+    int semantics_union, int count_forced_in_used, int standin_rank, void* stream_ptr
+) {
+    if (N < 1 || N > 8 || lmax < 1 || lmax > 12) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    k_device_block_route<<<1, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(raw),
+        reinterpret_cast<const uint8_t*>(resident_all),
+        reinterpret_cast<int64_t*>(used_io),
+        reinterpret_cast<const int64_t*>(slots_all),
+        reinterpret_cast<const int64_t*>(row_table),
+        reinterpret_cast<const int64_t*>(layer_t),
+        reinterpret_cast<int64_t*>(errors),
+        reinterpret_cast<int64_t*>(out_ids),
+        reinterpret_cast<float*>(out_weights),
+        reinterpret_cast<int64_t*>(out_token_loads),
+        reinterpret_cast<int64_t*>(out_used_ids),
+        reinterpret_cast<int64_t*>(out_used_out),
+        reinterpret_cast<uint8_t*>(out_loads),
+        reinterpret_cast<int64_t*>(out_n_loads),
+        reinterpret_cast<int64_t*>(out_added),
+        reinterpret_cast<uint8_t*>(out_forced),
+        reinterpret_cast<int64_t*>(out_hits),
+        reinterpret_cast<int64_t*>(out_misses),
+        reinterpret_cast<int64_t*>(out_refilled),
+        reinterpret_cast<float*>(out_dropped),
+        reinterpret_cast<double*>(out_retention),
+        reinterpret_cast<int64_t*>(out_lanes),
+        reinterpret_cast<float*>(out_lane_probs),
+        reinterpret_cast<uint8_t*>(out_keep),
+        reinterpret_cast<int64_t*>(out_record),
+        N, lmax, thr, token_cap, layer_cap,
+        semantics_union, count_forced_in_used, standin_rank
+    );
+    return (int)cudaGetLastError();
+}

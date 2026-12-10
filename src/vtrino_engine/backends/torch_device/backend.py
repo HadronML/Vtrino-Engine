@@ -504,6 +504,8 @@ class TorchDeviceBackend(ReferenceBackend):
         self._stage_uva: Any = None
         self._stage_uva_disabled = False
         self.direct_h2d_copies = 0
+        # E-H32 (Strata-HotRod GPU stand-in, 実験・既定 0=off): Decode 検証で上位 K 順位のみ RAM/SSD を許可し下位を GPU 常駐で代用
+        self.gpu_standin_rank: int = 0
         self._tier_score: Tensor | None = None  # E-H20: (層 × expert) の使用回数（device、tier_adaptive の時だけ）
         # E-H22c（実験・既定 "lfu"＝従来）: 入替えの選び方。"lru" は直前の検証 block で使った GPU 段の外の key を、最も昔に使った
         # 中の key と入れ替える（routing の記録の再生で、3060 の 1,290 slot の GPU 段の pair の割合が lfu 32 個の 0.566 に対し
@@ -1384,6 +1386,10 @@ class TorchDeviceBackend(ReferenceBackend):
                 attach(graphs=self._graphs, plan_fn=plan_fn)
         if self.ram_handshake and self._segment is not None and isinstance(self._resident, SourceDynamicResident):
             self.attach_handshake()  # E-H21: 最初の block の前に（block の途中で方式を替えない）
+        if self.gpu_standin_rank > 0 and self._transfers is not None and self._transfers.row_table is not None:
+            set_standin = getattr(routing, "set_gpu_standin", None)
+            if callable(set_standin):
+                set_standin(rank=self.gpu_standin_rank, row_table=self._transfers.row_table)
 
     def _graph_plan(self, ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tensor, ...]:
         """E-H12c: 層の routing の graph の中で作る融合 routed の計画（`device_plan` の index・畳んだ重み）と、slot の buffer 全体の
