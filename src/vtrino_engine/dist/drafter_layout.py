@@ -127,18 +127,19 @@ PRODUCTION_DRAFTER_GEOMETRY: dict[str, object] = {
 
 
 def production_drafter_mlx_bytes() -> tuple[int, int]:
-    """MLX の drafter の常駐 bytes（E-H19）: (Metal 側, host 側)。
+    """MLX の drafter の常駐 bytes（E-H28）: (Metal 側, host 側)。
 
-    Metal 側は線形（NVFP4 を BF16 へ復元して常駐、`backends/mlx/drafter.py` の mlx_weights）と残りの FP32、host 側は selector の
-    codebook 2 本（FP32 の numpy 1 本ずつ、`draft_source.py`）。embed・lm_head は target を共有するので含まない。
+    Metal 側は線形 36 本を NVFP4 のまま常駐（`MLXPackedWeights`、0.273 GiB）＋残りの FP32、host 側は selector の
+    codebook 2 本（BF16 raw `uint16` numpy、0.237 GiB）。embed・lm_head は target を共有するので含まない。
     """
     import math
 
     shapes = logical_shapes(PRODUCTION_DRAFTER_GEOMETRY)
-    linear = sum(math.prod(v) for k, v in shapes.items() if is_linear(k))
+    linear_shapes = {k: v for k, v in shapes.items() if is_linear(k)}
+    linear_nvfp4 = file_bytes(file_layout(linear_shapes))
     codebook = sum(math.prod(v) for k, v in shapes.items() if k.endswith("_codebook"))
     rest = sum(math.prod(v) for k, v in shapes.items() if not is_linear(k) and not k.endswith("_codebook"))
-    return linear * 2 + rest * 4, codebook * 4
+    return linear_nvfp4 + rest * 4, codebook * 2
 
 
 def production_drafter_nvfp4_bytes() -> int:

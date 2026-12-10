@@ -2414,6 +2414,11 @@ class TorchDeviceBackend(ReferenceBackend):
     def _pairs_into(self, pairs: Tensor, x: Tensor, sub: Plan, layout: Layout, rows: Tensor) -> None:
         """部分計画（一方の段）の pair の down 出力を pair 表の同じ行へ書く。CUDA は融合 kernel、CPU は同じ式の torch の模倣。"""
         if self.device.type == "cuda":
+            if self.routed_prefill_bf16 and int(x.shape[0]) >= ROUTED_BF16_MIN_ROWS:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import prefill_routed_cublas_cuda
+
+                if prefill_routed_cublas_cuda(x, sub, layout, rows, pairs):
+                    return
             fused_pairs_cuda(x, sub, layout, rows, _globals_of_rows(rows, layout), make_device_index(sub, self.device),
                              self._routed_tiling(int(x.shape[0])), out=pairs)
             return

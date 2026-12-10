@@ -49,14 +49,16 @@ _DP4A_DEV_PLAN_FN: Any = None
 _DP4A_SILU_MUL_FN: Any = None
 _DP4A_MUL_SIG_FN: Any = None
 _DP4A_RMS_W1_FN: Any = None
+_DP4A_DEQ_EXP_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
+_PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
 
 
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
-    global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_HS_FNS
+    global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_HS_FNS
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -144,8 +146,86 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         rmsw.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_void_p]
         rmsw.restype = ctypes.c_int
         _DP4A_RMS_W1_FN = rmsw
+    deqe = getattr(lib, "vt_nvfp4_dequant_expert_bf16_run", None)
+    if deqe is not None:
+        deqe.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 9 + [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        deqe.restype = ctypes.c_int
+        _DP4A_DEQ_EXP_FN = deqe
     _DP4A_LIB = fn
     return fn
+
+
+def prefill_routed_cublas_cuda(x: Tensor, sub: Plan, layout: Layout, rows: Tensor, out_pairs: Tensor) -> bool:
+    """E-H28: Prefill 向け Routed MoE の Tensor Core cuBLAS 経路（NVFP4→BF16 一括展開＋F.linear＋融合 silu_mul）。
+
+    作業領域は 1 expert 分（`w_gu [2*I, H]`＋`w_down [H, I]`、実寸法で 9.8 MiB）だけを再利用するため VRAM 圧迫なし。
+    """
+    if x.device.type != "cuda" or x.dtype != BF or (layout.hidden & 15) != 0 or (layout.inter & 15) != 0:
+        return False
+    _load_dp4a_lib(x.device)
+    if _DP4A_DEQ_EXP_FN is None:
+        return False
+    dev = x.device
+    h, inter = layout.hidden, layout.inter
+    skey = (str(dev), inter, h)
+    scratch = _PREFILL_EXP_SCRATCH.get(skey)
+    if scratch is None:
+        scratch = (
+            torch.empty((2 * inter, h), dtype=BF, device=dev),
+            torch.empty((h, inter), dtype=BF, device=dev),
+        )
+        _PREFILL_EXP_SCRATCH[skey] = scratch
+    w_gu, w_down = scratch
+    # sub の block 群を expert 行（0..len(sub.experts)-1）ごとにまとめる
+    n_exp = len(sub.experts)
+    if n_exp == 0:
+        return True
+    row_of_blk = sub.row_of_block()
+    by_row_pairs: list[list[int]] = [[] for _ in range(n_exp)]
+    rp = sub.row_pair
+    for b, r_idx in enumerate(row_of_blk):
+        base = b * BM
+        lst = by_row_pairs[r_idx]
+        for j in range(BM):
+            p = rp[base + j]
+            if p >= 0:
+                lst.append(p)
+    flat_p: list[int] = []
+    offsets: list[tuple[int, int, int]] = []
+    for r_idx, plist in enumerate(by_row_pairs):
+        if plist:
+            off = len(flat_p)
+            flat_p.extend(plist)
+            offsets.append((r_idx, off, len(plist)))
+    if not flat_p:
+        return True
+    all_p = torch.tensor(flat_p, dtype=torch.int64, device=dev)
+    all_t = all_p // TOP_K
+    base_ptr = int(rows.data_ptr())
+    row_stride = int(rows.stride(0))
+    stream = int(torch.cuda.current_stream(dev).cuda_stream)
+    w_gu_ptr, w_dn_ptr = int(w_gu.data_ptr()), int(w_down.data_ptr())
+    g, u, d = layout.gate, layout.up, layout.down
+    for r_idx, off, m in offsets:
+        rc = _DP4A_DEQ_EXP_FN(
+            base_ptr + r_idx * row_stride,
+            g.data, g.scale, g.glob,
+            u.data, u.scale, u.glob,
+            d.data, d.scale, d.glob,
+            w_gu_ptr, w_dn_ptr, h, inter, stream,
+        )
+        if rc != 0:
+            raise BlockError(f"BLOCK nvfp4_dequant_expert_bf16 failed (cudaError={rc})")
+        p_t = all_p[off:off + m]
+        t_t = all_t[off:off + m]
+        xe = x.index_select(0, t_t)
+        gu = torch.nn.functional.linear(xe, w_gu)
+        mid = silu_mul_bf16_cuda(gu[:, :inter], gu[:, inter:])
+        if mid is None:
+            mid = (torch.nn.functional.silu(gu[:, :inter].float()).to(BF).float() * gu[:, inter:].float()).to(BF)
+        out_e = torch.nn.functional.linear(mid, w_down)
+        out_pairs.index_copy_(0, p_t, out_e)
+    return True
 
 
 def device_plan_cuda(ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tensor, ...] | None:

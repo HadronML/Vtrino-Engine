@@ -1370,8 +1370,10 @@ def _resolve_mlx_speculation(config: EngineConfig, root: Path, manifest_sha256: 
                          "use --speculative off explicitly for a comparison run without speculation")
     checked, source = got
     block = checked["block"]
-    if isinstance(spec, SpeculativeConfig) and spec.block != block:
-        raise BlockError(f"BLOCK speculative block {spec.block} does not match the distribution drafter block {block}")
+    if isinstance(spec, SpeculativeConfig):
+        if spec.block not in (4, 8):
+            raise BlockError(f"BLOCK speculative block {spec.block} does not match the distribution drafter block {block}")
+        block = spec.block
     return SpeculativeConfig(block=block), source
 
 
@@ -1392,8 +1394,11 @@ def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, A
     if drafter is None:
         raise BlockError("BLOCK the distribution has no DFlash2 drafter (drafter/ and manifest drafter item); "
                          "use --speculative off explicitly for a comparison run without speculation")
-    if isinstance(spec, SpeculativeConfig) and spec.block != drafter.block:
-        raise BlockError(f"BLOCK speculative block {spec.block} does not match the distribution drafter block {drafter.block}")
+    chosen_block = drafter.block
+    if isinstance(spec, SpeculativeConfig):
+        if spec.block not in (4, 8):
+            raise BlockError(f"BLOCK speculative block {spec.block} does not match the distribution drafter block {drafter.block}")
+        chosen_block = spec.block
     from vtrino_engine.backends.reference.distribution_drafter import distribution_drafter
 
     head_fn = None
@@ -1410,7 +1415,7 @@ def _resolve_speculation(config: EngineConfig, loaded: Any, weights: dict[str, A
     if getattr(backend, "drafter_graph", False):
         # E-H22c（既定 off）: 草案の device の計算を backend の CUDA graph（OpGraphs）で再生する（草案は eager と同じ）
         source.graphs_of = lambda: getattr(backend, "_graphs", None)
-    return SpeculativeConfig(block=drafter.block), source
+    return SpeculativeConfig(block=chosen_block), source
 
 
 def _p2t_effort(kwargs: dict[str, Any]) -> str:

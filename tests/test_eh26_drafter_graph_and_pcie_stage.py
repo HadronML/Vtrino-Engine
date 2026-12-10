@@ -203,3 +203,54 @@ def test_cuda_eh27b_fused_kernels_match_reference() -> None:
     got_rn = rms_norm_w1_bf16_cuda(x, w1, 1e-6)
     assert got_rn is not None
     assert (got_rn.float() - ref_rn.float()).abs().max().item() <= 2e-2
+
+
+def test_resolve_speculation_allows_explicit_block8_on_block4_drafter() -> None:
+    """E-H28: 配布既定が block=4 の drafter でも明示の `SpeculativeConfig(block=8)` を受理する。"""
+    from types import SimpleNamespace
+
+    from vtrino_engine.engine import EngineConfig, _resolve_speculation
+    from vtrino_engine.speculative import SpeculativeConfig
+
+    shape, weights, embed, lm_head = _toy_drafter(window=8)
+    loaded = SimpleNamespace(drafter=SimpleNamespace(block=4, shape=shape, weights=weights))
+    spec, _src = _resolve_speculation(
+        EngineConfig(speculative=SpeculativeConfig(block=8)),
+        loaded,
+        {"embed.weight": embed, "lm_head.weight": lm_head},
+    )
+    assert spec is not None and spec.block == 8
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_prefill_routed_cublas_matches_emulate_pairs() -> None:
+    """E-H28: `prefill_routed_cublas_cuda`（NVFP4→BF16 一括展開＋cuBLAS）が参照 `emulate_pairs` と一致する。"""
+    from tests.test_torch_device_routed_fused import _expert
+    from vtrino_engine.backends.reference.ops import BF
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import prefill_routed_cublas_cuda
+    from vtrino_engine.backends.torch_device.routed_fused import (
+        TOP_K,
+        emulate_pairs,
+        layout_sequential,
+        pack_expert_bytes,
+        plan_routed,
+    )
+
+    dev = torch.device("cuda")
+    h, inter = 64, 32
+    layout = layout_sequential(hidden=h, inter=inter)
+    g = torch.Generator().manual_seed(2028)
+    n = 24
+    x_cpu = (torch.randn((n, h), generator=g) * 0.2).to(BF)
+    ids = [[(t + s * 3) % 12 for s in range(TOP_K)] for t in range(n)]
+    w = [[0.1] * TOP_K for _ in range(n)]
+    plan = plan_routed(ids, w)
+    rows_cpu = torch.stack([pack_expert_bytes(_expert(g, h, inter), layout) for _ in plan.experts])
+    ref = emulate_pairs(x_cpu, plan, layout, rows_cpu, torch.device("cpu"))
+    out = torch.zeros((n * TOP_K, h), dtype=BF, device=dev)
+    ok = prefill_routed_cublas_cuda(x_cpu.to(dev), plan, layout, rows_cpu.to(dev), out)
+    assert ok is True
+    torch.cuda.synchronize()
+    live = torch.tensor([p for p in plan.row_pair if p >= 0], dtype=torch.int64)
+    diff = (out.cpu()[live].float() - ref[live].float()).abs().max().item()
+    assert diff <= 2e-2

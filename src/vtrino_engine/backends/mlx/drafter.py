@@ -94,16 +94,76 @@ class MLXDrafterShape:
         return shapes
 
 
-MLXWeights = dict[str, mx.array]
+class MLXPackedWeights(Mapping[str, mx.array]):
+    """E-H28: MLX drafter の重みを NVFP4（線形 36 本）＋BF16 raw（codebook）のまま省メモリ常駐する Mapping。
+
+    従来の BF16 全展開（0.918 GiB）＋FP32 codebook（0.474 GiB）＝ 1.392 GiB から、
+    NVFP4 常駐（0.273 GiB）＋BF16 codebook（0.237 GiB）＝ 0.510 GiB（−0.882 GiB）へ削減する（値は bit 完全一致）。
+    """
+
+    def __init__(
+        self,
+        *,
+        nvfp4: dict[str, tuple[mx.array, mx.array, mx.array]],
+        bf16_raw: dict[str, mx.array],
+        dense: dict[str, mx.array],
+    ) -> None:
+        self._nvfp4 = nvfp4
+        self._bf16_raw = bf16_raw
+        self._dense = dense
+
+    def __getitem__(self, name: str) -> mx.array:
+        if name in self._nvfp4:
+            from vtrino_engine.backends.mlx.quant import nvfp4_decode
+
+            data, scale, global_ = self._nvfp4[name]
+            return nvfp4_decode(data, scale, global_)
+        if name in self._bf16_raw:
+            return self._bf16_raw[name].astype(mx.float32)
+        return self._dense[name]
+
+    def __iter__(self) -> Any:
+        yield from self._nvfp4
+        yield from self._bf16_raw
+        yield from self._dense
+
+    def __len__(self) -> int:
+        return len(self._nvfp4) + len(self._bf16_raw) + len(self._dense)
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._nvfp4 or name in self._bf16_raw or name in self._dense
+
+    def pop(self, name: str) -> mx.array:
+        """非線形の tensor を取り出す（codebook 退避用）。"""
+        if name in self._bf16_raw:
+            return self._bf16_raw.pop(name)
+        return self._dense.pop(name)
+
+    def pop_codebook_numpy(self, name: str) -> np.ndarray:
+        """codebook を BF16 の raw `uint16`（半分の RAM）または FP32 numpy として取り出す。"""
+        if name in self._bf16_raw:
+            arr = self._bf16_raw.pop(name)
+            if arr.dtype == mx.bfloat16:
+                out = np.array(arr.view(mx.uint16), copy=True)
+                out.setflags(write=False)
+                return out
+            out = np.array(arr.astype(mx.float32), copy=True)
+            out.setflags(write=False)
+            return out
+        out = np.array(self._dense.pop(name), copy=True)
+        out.setflags(write=False)
+        return out
 
 
-def mlx_weights(shape: MLXDrafterShape, tensors: Mapping[str, Any]) -> MLXWeights:
-    """配布の形式（NVFP4 の線形 36 本＋BF16）を検査し、論理名の mx 配列を作る（E-H15-3 段 2a）。
+MLXWeights = Mapping[str, mx.array]
+
+
+def mlx_weights(shape: MLXDrafterShape, tensors: Mapping[str, Any]) -> MLXPackedWeights:
+    """配布の形式（NVFP4 の線形 36 本＋BF16）を検査し、省メモリ常駐の `MLXPackedWeights` を作る（E-H28）。
 
     名前・形・dtype は `dist.drafter_layout` と 1 対 1（欠落・余剰・形状違い・dtype 違いは BLOCK）。
-    線形は既存の MLX の復元式（backends/mlx/quant.nvfp4_decode）で BF16 にし、計算の dtype は reference と同じ規則にそろえる。
+    線形 36 本は NVFP4 のまま常駐して参照時に `nvfp4_decode` で BF16 復元（bit 完全一致）、codebook は BF16 raw のまま保持する。
     """
-    from vtrino_engine.backends.mlx.quant import nvfp4_decode
     from vtrino_engine.dist.drafter_layout import file_layout, is_linear
 
     logical = shape.tensor_shapes()
@@ -118,21 +178,30 @@ def mlx_weights(shape: MLXDrafterShape, tensors: Mapping[str, Any]) -> MLXWeight
     for name, want in expected.items():
         if actual[name] != want:
             raise BlockError(f"BLOCK drafter tensor {name} is {actual[name]}, expected {want}")
-    out: MLXWeights = {}
+    nvfp4: dict[str, tuple[mx.array, mx.array, mx.array]] = {}
+    bf16_raw: dict[str, mx.array] = {}
+    dense: dict[str, mx.array] = {}
     for name in logical:
         if is_linear(name):
             base = name.removesuffix(".weight")
+            data = tensors[base + ".weight"]
+            scale = tensors[base + ".weight_scale"]
             global_ = mx.array(np.asarray(tensors[base + ".weight_scale_2"], dtype=np.float32)).reshape(())
-            value = nvfp4_decode(mx.array(np.asarray(tensors[base + ".weight"])),
-                                 mx.array(np.asarray(tensors[base + ".weight_scale"])), global_)
-            # E-H19: 復元値は BF16 へ丸めた値（quant.nvfp4_decode）なので BF16 のまま常駐する（FP32 の半分）。使う側は全て
-            # FP32 の左辺（`x.astype(F32) @ w.T`）で、MLX の型昇格で FP32 に広げてから掛ける（広げは厳密・積は従来と bit 一致）
-            out[name] = value
+            data_mx = data if isinstance(data, mx.array) else mx.array(np.asarray(data))
+            scale_mx = scale if isinstance(scale, mx.array) else mx.array(np.asarray(scale))
+            nvfp4[name] = (data_mx, scale_mx, global_)
+        elif name.endswith("_codebook"):
+            val = tensors[name]
+            arr = val if isinstance(val, mx.array) else mx.array(np.asarray(val))
+            if tuple(arr.shape) != logical[name]:
+                raise BlockError(f"BLOCK drafter tensor shape {name}={tuple(arr.shape)} expected {logical[name]}")
+            bf16_raw[name] = arr
         else:
-            out[name] = _as_f32(tensors[name])
-        if tuple(out[name].shape) != logical[name]:
-            raise BlockError(f"BLOCK drafter tensor shape {name}={tuple(out[name].shape)} expected {logical[name]}")
-    return out
+            arr = _as_f32(tensors[name])
+            if tuple(arr.shape) != logical[name]:
+                raise BlockError(f"BLOCK drafter tensor shape {name}={tuple(arr.shape)} expected {logical[name]}")
+            dense[name] = arr
+    return MLXPackedWeights(nvfp4=nvfp4, bf16_raw=bf16_raw, dense=dense)
 
 
 def _as_f32(value: Any) -> mx.array:
@@ -443,17 +512,27 @@ def topk_stable_desc(values: np.ndarray, k: int) -> np.ndarray:
     return out
 
 
+def _decode_codebook_rows(table: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    """codebook の引いた行だけを FP32 へ厳密変換する（raw BF16 `uint16` は 16bit 左シフトで bit 完全一致）。"""
+    rows = table[idx]
+    if rows.dtype == np.uint16:
+        out: np.ndarray = (rows.astype(np.uint32) << 16).view(np.float32)
+        return out
+    out_f32: np.ndarray = rows.astype(np.float32, copy=False)
+    return out_f32
+
+
 def _selector_scores(anchor: int, cand: np.ndarray, unary: np.ndarray, hidden: np.ndarray,
                      pred_table: np.ndarray, succ_table: np.ndarray) -> np.ndarray:
     """score[e,p,c] = unary[e,c] + <pred_table[pred[e,p]] ⊙ hidden[e], succ_table[cand[e,c]]>（reference と同じ）。"""
     _e, k = cand.shape
     pred_ids = np.concatenate([np.full((1, k), anchor, dtype=np.int64), cand[:-1]], axis=0)
-    predecessors = pred_table[pred_ids]  # [e, k(p), r]
-    successors = succ_table[cand]  # [e, k(c), r]
+    predecessors = _decode_codebook_rows(pred_table, pred_ids)  # [e, k(p), r]
+    successors = _decode_codebook_rows(succ_table, cand)  # [e, k(c), r]
     interaction: np.ndarray = np.einsum("epr,ecr->epc", predecessors * hidden[:, None, :], successors)
     out: np.ndarray = unary[:, None, :] + interaction
     return out
 
 
-__all__ = ["BLOCK_CHOICES", "MLXDraftResult", "MLXDrafterShape", "MLXWeights", "mlx_backbone_forward",
+__all__ = ["BLOCK_CHOICES", "MLXDraftResult", "MLXDrafterShape", "MLXPackedWeights", "MLXWeights", "mlx_backbone_forward",
            "mlx_draft_block", "mlx_project_context", "mlx_weights"]

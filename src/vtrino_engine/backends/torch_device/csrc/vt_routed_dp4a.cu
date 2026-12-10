@@ -1060,3 +1060,58 @@ extern "C" int vt_rms_norm_w1_bf16_run(const void* x, const float* w1, void* out
     );
     return (int)cudaGetLastError();
 }
+
+/* ---------- E-H28: Prefill Routed MoE 向け NVFP4 → BF16 高速一括展開（cuBLAS Tensor Core GEMM 用） ---------- */
+
+__global__ void k_nvfp4_dequant_mat_bf16(
+    const uint8_t* __restrict__ row_ptr,
+    int data_off, int scale_off, int glob_off,
+    __nv_bfloat16* __restrict__ out,
+    int total_groups
+) {
+    __shared__ int8_t s_e2m1[16];
+    __shared__ float s_e4m3[256];
+    init_smem_luts(s_e2m1, s_e4m3);
+
+    int g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= total_groups) return;
+
+    float gscale = 0.5f * (*reinterpret_cast<const float*>(row_ptr + glob_off));
+    float sc = s_e4m3[row_ptr[scale_off + g]] * gscale;
+    const uint8_t* dp = row_ptr + data_off + (int64_t)g * 8;
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(out + (int64_t)g * 16);
+
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        uint8_t b = dp[j];
+        float v0 = (float)s_e2m1[b & 15u] * sc;
+        float v1 = (float)s_e2m1[(b >> 4) & 15u] * sc;
+        op[j] = __floats2bfloat162_rn(v0, v1);
+    }
+}
+
+extern "C" int vt_nvfp4_dequant_expert_bf16_run(
+    const uint8_t* row_ptr,
+    int gate_d, int gate_s, int gate_g,
+    int up_d, int up_s, int up_g,
+    int down_d, int down_s, int down_g,
+    void* w_gu_bf16, void* w_down_bf16,
+    int H, int I, void* stream_ptr
+) {
+    if ((H & 15) != 0 || (I & 15) != 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int gu_groups = I * (H >> 4);
+    int dn_groups = H * (I >> 4);
+    __nv_bfloat16* w_gu = reinterpret_cast<__nv_bfloat16*>(w_gu_bf16);
+    __nv_bfloat16* w_dn = reinterpret_cast<__nv_bfloat16*>(w_down_bf16);
+    k_nvfp4_dequant_mat_bf16<<<(gu_groups + 255) >> 8, 256, 0, stream>>>(
+        row_ptr, gate_d, gate_s, gate_g, w_gu, gu_groups
+    );
+    k_nvfp4_dequant_mat_bf16<<<(gu_groups + 255) >> 8, 256, 0, stream>>>(
+        row_ptr, up_d, up_s, up_g, w_gu + (int64_t)I * H, gu_groups
+    );
+    k_nvfp4_dequant_mat_bf16<<<(dn_groups + 255) >> 8, 256, 0, stream>>>(
+        row_ptr, down_d, down_s, down_g, w_dn, dn_groups
+    );
+    return (int)cudaGetLastError();
+}

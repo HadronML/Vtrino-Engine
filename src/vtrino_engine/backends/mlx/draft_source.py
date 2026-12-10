@@ -59,11 +59,9 @@ class MLXDraftSource:
         embed・lm_head は mx 配列のまま BF16 へ揃える（numpy を経由しない。bf16 は numpy の buffer で読めない）。
         """
         weights = mlx_weights(shape, tensors)
-        # E-H19: selector の codebook は host の計算でしか使わないので、numpy の写し 1 本だけを持つ（mx の FP32 は捨てる）
-        codebooks = tuple(np.array(weights.pop(n)) for n in ("candidate_selector.predecessor_codebook",
-                                                             "candidate_selector.successor_codebook"))
-        for c in codebooks:
-            c.setflags(write=False)
+        # E-H28: selector の codebook は BF16 raw `uint16` の numpy 1 本だけを持つ（FP32 全展開を避け 0.474 → 0.237 GiB）
+        codebooks = tuple(weights.pop_codebook_numpy(n) for n in ("candidate_selector.predecessor_codebook",
+                                                                  "candidate_selector.successor_codebook"))
         return cls(weights=weights, shape=shape, embed=embed if callable(embed) else _to_bf16(embed),
                    lm_head=lm_head if callable(lm_head) else _to_bf16(lm_head),
                    codebooks=(codebooks[0], codebooks[1]))

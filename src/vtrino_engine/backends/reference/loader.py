@@ -59,6 +59,7 @@ class DrafterSpec:
     block: int
     shape: DrafterShape
     weights: DrafterWeights
+    supported_blocks: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -440,7 +441,9 @@ def _load_drafter(root: Path, manifest: dict[str, Any], files: dict[str, Any], c
         weights = DrafterWeights.from_tensors(shape, tensors)
     except ValueError as exc:
         raise BlockError(str(exc)) from exc
-    return DrafterSpec(repo_id=checked["repo_id"], revision=checked["revision"], block=checked["block"], shape=shape, weights=weights)
+    supported = tuple(int(b) for b in checked.get("supported_blocks", (checked["block"],)))
+    return DrafterSpec(repo_id=checked["repo_id"], revision=checked["revision"], block=checked["block"],
+                       shape=shape, weights=weights, supported_blocks=supported)
 
 
 def _drafter_shape(doc: dict[str, Any]) -> DrafterShape:
