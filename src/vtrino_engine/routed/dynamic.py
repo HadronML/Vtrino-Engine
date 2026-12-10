@@ -593,7 +593,7 @@ class DynamicLayer(Mapping[int, Any]):
 class SourceDynamicResident(DynamicResident):
     """配布の ExpertSource と既存 staging/raw MoE が共有する動的 bytes 置き場。固定 pool は作らない。"""
 
-    READ_WORKERS = 8  # E-H18 D1: 1 呼出しの複数 expert を同時に読む本数（NVMe の並列読み。値は変わらない）
+    READ_WORKERS = 16  # E-H18 D1 / E-H31: 1 呼出しの複数 expert を同時に読む本数（NVMe キュー深度引き上げ。値は変わらない）
 
     def __init__(self, source: ExpertSource, store: SharedStore, *, read_workers: int = READ_WORKERS) -> None:
         """全 expert の同一 byte 数を検査し、既存の source 読みを loader にする。予備の物理 slot は store.reserve。
@@ -640,6 +640,32 @@ class SourceDynamicResident(DynamicResident):
             if not isinstance(data, np.ndarray) or data.dtype != np.uint8 or data.shape != (self.expert_bytes,):
                 raise BlockError(f"BLOCK injected expert bytes must be uint8[{self.expert_bytes}]: {key}")
             self._injected[key] = data
+
+    def _read_values(self, keys: list[Key]) -> list[Any]:
+        """E-H31: 複数 expert の読込を (file, offset) 昇順に並べて並列 pread し、NVMe のランダムリードをシーケンシャル化する。
+
+        戻り値は必ず元の `keys` の順で返すため、スロット配置・数値ともに bit 完全一致。
+        """
+        pool = self._read_pool
+        if pool is None or len(keys) < 4:
+            return super()._read_values(keys)
+        src = self.source
+        order = sorted(range(len(keys)), key=lambda i: ((r := src.record(keys[i][0], keys[i][1])).file, r.offset))
+        loader = self._loader
+        assert loader is not None
+        futures = [(idx, pool.submit(loader, keys[idx][0], keys[idx][1])) for idx in order]
+        out: list[Any] = [None] * len(keys)
+        try:
+            for idx, f in futures:
+                out[idx] = f.result()
+            return out
+        except BaseException:
+            for _, f in futures:
+                f.cancel()
+            for _, f in futures:
+                if not f.cancelled():
+                    f.exception()
+            raise
 
     def _read(self, layer: int, expert: int) -> np.ndarray:
         """cache の読み（loader）。先読み済みならその bytes（同じ関数で同じ範囲を読んだもの）を使い、無ければ file を読む。"""
