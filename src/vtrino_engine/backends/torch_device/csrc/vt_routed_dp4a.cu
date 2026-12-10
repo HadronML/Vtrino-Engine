@@ -1123,6 +1123,30 @@ extern "C" int vt_h2d_copy_async(void* dst, const void* src, int64_t nbytes, voi
 
 /* ---------- E-H32: device_block_route + stacks 書込みを単一ブロックカーネルへ融合（~8,880 → 48 launches） ---------- */
 
+__device__ __forceinline__ void warp_argmax_f32(float& v, int& idx) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffffu, v, off);
+        int oi = __shfl_down_sync(0xffffffffu, idx, off);
+        if (ov > v || (ov == v && oi < idx)) {
+            v = ov;
+            idx = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, off));
+    return v;
+}
+
+__device__ __forceinline__ float warp_sum_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    return v;
+}
+
 __global__ void k_device_block_route(
     const __nv_bfloat16* __restrict__ raw,
     const uint8_t* __restrict__ resident_all,
@@ -1157,14 +1181,16 @@ __global__ void k_device_block_route(
     constexpr int E = 512;
     constexpr int TOP = 10;
     int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
     int64_t layer = layer_t[0];
     const uint8_t* resident = resident_all + layer * E;
     const int64_t* slots = slots_all + layer * E;
 
     __shared__ float s_x[8][E];
     __shared__ float s_work[E];
-    __shared__ float s_red_val[256];
-    __shared__ int s_red_idx[256];
+    __shared__ float s_wval[8];
+    __shared__ int s_widx[8];
     __shared__ uint8_t s_res[E];
     __shared__ uint8_t s_gpu[E];
     __shared__ int s_gpu_cnt;
@@ -1211,17 +1237,20 @@ __global__ void k_device_block_route(
     __syncthreads();
     if (standin_rank > 0 && row_table != nullptr) {
         int c = (int)s_gpu[tid] + (int)s_gpu[tid + 256];
-        s_red_idx[tid] = c;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) c += __shfl_down_sync(0xffffffffu, c, off);
+        if (lane == 0) s_widx[wid] = c;
         __syncthreads();
-        for (int off = 128; off > 0; off >>= 1) {
-            if (tid < off) s_red_idx[tid] += s_red_idx[tid + off];
-            __syncthreads();
+        if (tid == 0) {
+            int tot = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_widx[w];
+            s_gpu_cnt = tot;
         }
-        if (tid == 0) s_gpu_cnt = s_red_idx[0];
         __syncthreads();
     }
 
-    /* 1. raw 読込 + full-512 softmax + top-10 lanes + original softmax */
+    /* 1. raw 読込 + full-512 softmax + top-10 lanes + original softmax（warp shuffle 集約） */
     for (int j = 0; j < N; ++j) {
         float v0 = __bfloat162float(raw[j * E + tid]);
         float v1 = __bfloat162float(raw[j * E + tid + 256]);
@@ -1230,45 +1259,40 @@ __global__ void k_device_block_route(
         if (!isfinite(v0) || !isfinite(v1)) atomicOr(&s_nonfinite, 1);
         s_work[tid] = v0;
         s_work[tid + 256] = v1;
-        float mx = fmaxf(v0, v1);
-        s_red_val[tid] = mx;
+        float mx = warp_max_f32(fmaxf(v0, v1));
+        if (lane == 0) s_wval[wid] = mx;
         __syncthreads();
-        for (int off = 128; off > 0; off >>= 1) {
-            if (tid < off) s_red_val[tid] = fmaxf(s_red_val[tid], s_red_val[tid + off]);
-            __syncthreads();
-        }
-        float row_max = s_red_val[0];
-        float e0 = expf(v0 - row_max);
-        float e1 = expf(v1 - row_max);
-        s_red_val[tid] = e0 + e1;
+        float row_max = s_wval[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) row_max = fmaxf(row_max, s_wval[w]);
+        float sm = warp_sum_f32(expf(v0 - row_max) + expf(v1 - row_max));
+        if (lane == 0) s_wval[wid] = sm;
         __syncthreads();
-        for (int off = 128; off > 0; off >>= 1) {
-            if (tid < off) s_red_val[tid] += s_red_val[tid + off];
-            __syncthreads();
-        }
-        float inv_sum = 1.0f / s_red_val[0];
-        /* top-10 抽出（値降順、同点は ID 昇順） */
+        float sum_exp = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) sum_exp += s_wval[w];
+        float inv_sum = 1.0f / sum_exp;
+        /* top-10 抽出（warp shuffle で 2 sync/pass） */
         for (int k = 0; k < TOP; ++k) {
             float a = s_work[tid], b = s_work[tid + 256];
-            if (a >= b) { s_red_val[tid] = a; s_red_idx[tid] = tid; }
-            else { s_red_val[tid] = b; s_red_idx[tid] = tid + 256; }
+            float bv = (a >= b) ? a : b;
+            int bi = (a >= b) ? tid : (tid + 256);
+            warp_argmax_f32(bv, bi);
+            if (lane == 0) { s_wval[wid] = bv; s_widx[wid] = bi; }
             __syncthreads();
-            for (int off = 128; off > 0; off >>= 1) {
-                if (tid < off) {
-                    float va = s_red_val[tid], vb = s_red_val[tid + off];
-                    int ia = s_red_idx[tid], ib = s_red_idx[tid + off];
-                    if (vb > va || (vb == va && ib < ia)) {
-                        s_red_val[tid] = vb;
-                        s_red_idx[tid] = ib;
+            if (tid == 0) {
+                float best_v = s_wval[0];
+                int best_i = s_widx[0];
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (s_wval[w] > best_v || (s_wval[w] == best_v && s_widx[w] < best_i)) {
+                        best_v = s_wval[w];
+                        best_i = s_widx[w];
                     }
                 }
-                __syncthreads();
-            }
-            if (tid == 0) {
-                int best = s_red_idx[0];
-                s_lanes[j][k] = best;
-                s_lprobs[j][k] = expf(s_x[j][best] - row_max) * inv_sum;
-                s_work[best] = -INFINITY;
+                s_lanes[j][k] = best_i;
+                s_lprobs[j][k] = expf(s_x[j][best_i] - row_max) * inv_sum;
+                s_work[best_i] = -INFINITY;
             }
             __syncthreads();
         }
@@ -1332,7 +1356,9 @@ __global__ void k_device_block_route(
             s_added[j] = cnt;
         }
         uint8_t prefix[E];
-        for (int e = 0; e < E; ++e) prefix[e] = 0;
+        if (!semantics_union) {
+            for (int e = 0; e < E; ++e) prefix[e] = 0;
+        }
         for (int j = 0; j < N; ++j) {
             if (!semantics_union) {
                 for (int e = 0; e < E; ++e) prefix[e] |= s_mine[j][e];
@@ -1353,11 +1379,11 @@ __global__ void k_device_block_route(
                 int top_e = s_lanes[j][top_k];
                 s_keep[j][top_k] = 1;
                 s_loaded[top_e] = 1;
-                prefix[top_e] = 1;
+                if (!semantics_union) prefix[top_e] = 1;
                 if (cnt < lmax) s_tloads[j][cnt] = top_e;
             }
-            for (int e = 0; e < E; ++e) {
-                s_visible[j][e] = semantics_union ? s_loaded[e] : prefix[e];
+            if (!semantics_union) {
+                for (int e = 0; e < E; ++e) s_visible[j][e] = prefix[e];
             }
             s_added[j] = cnt + frc;
             s_used_out[j] = used_io[j] + (count_forced_in_used ? (cnt + frc) : cnt);
@@ -1381,7 +1407,7 @@ __global__ void k_device_block_route(
     }
     __syncthreads();
 
-    /* 3. refill_select_core（＋任意 GPU stand-in）を並列 top-10 抽出して stacks へ直接書込み */
+    /* 3. refill_select_core（＋任意 GPU stand-in）を warp shuffle で並列 top-10 抽出して stacks へ直接書込み */
     int use_st = (standin_rank > 0 && row_table != nullptr && s_gpu_cnt >= TOP) ? 1 : 0;
     int64_t* ids_dst = out_ids + layer * N * TOP;
     float* w_dst = out_weights + layer * N * TOP;
@@ -1389,9 +1415,9 @@ __global__ void k_device_block_route(
     int64_t* ref_dst = out_refilled + layer * N;
 
     for (int j = 0; j < N; ++j) {
-        /* available マスク作成 */
+        const uint8_t* vis_j = semantics_union ? s_loaded : s_visible[j];
         for (int e = tid; e < E; e += blockDim.x) {
-            uint8_t av = s_res[e] | s_visible[j][e];
+            uint8_t av = s_res[e] | vis_j[e];
             if (use_st) {
                 uint8_t in_tk = 0;
                 for (int k = 0; k < standin_rank; ++k) {
@@ -1402,32 +1428,30 @@ __global__ void k_device_block_route(
             s_work[e] = av ? s_x[j][e] : -INFINITY;
         }
         __syncthreads();
-        /* 並列 top-10 抽出 */
         int picked[TOP];
         for (int k = 0; k < TOP; ++k) {
             float a = s_work[tid], b = s_work[tid + 256];
-            if (a >= b) { s_red_val[tid] = a; s_red_idx[tid] = tid; }
-            else { s_red_val[tid] = b; s_red_idx[tid] = tid + 256; }
+            float bv = (a >= b) ? a : b;
+            int bi = (a >= b) ? tid : (tid + 256);
+            warp_argmax_f32(bv, bi);
+            if (lane == 0) { s_wval[wid] = bv; s_widx[wid] = bi; }
             __syncthreads();
-            for (int off = 128; off > 0; off >>= 1) {
-                if (tid < off) {
-                    float va = s_red_val[tid], vb = s_red_val[tid + off];
-                    int ia = s_red_idx[tid], ib = s_red_idx[tid + off];
-                    if (vb > va || (vb == va && ib < ia)) {
-                        s_red_val[tid] = vb;
-                        s_red_idx[tid] = ib;
+            if (tid == 0) {
+                float best_v = s_wval[0];
+                int best_i = s_widx[0];
+                #pragma unroll
+                for (int w = 1; w < 8; ++w) {
+                    if (s_wval[w] > best_v || (s_wval[w] == best_v && s_widx[w] < best_i)) {
+                        best_v = s_wval[w];
+                        best_i = s_widx[w];
                     }
                 }
-                __syncthreads();
-            }
-            if (tid == 0) {
-                int best = s_red_idx[0];
-                picked[k] = best;
-                if (s_red_val[0] == -INFINITY) {
+                if (best_v == -INFINITY) {
                     if (k == 0) s_no_avail = 1;
                     picked[k] = -1;
                 } else {
-                    s_work[best] = -INFINITY;
+                    picked[k] = best_i;
+                    s_work[best_i] = -INFINITY;
                 }
             }
             __syncthreads();
