@@ -702,6 +702,15 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._plan = None
         self._pending = []
 
+    def rejected_loads(self, k: int) -> tuple[Key, ...]:
+        """E-H33: 不採用 token（位置 k 以降）の読込み key だけを読む。読込みが無い block や k>=B では host 転送ゼロ。"""
+        block, db = self._open()
+        if k >= block.size or not db.host_loads:
+            return ()
+        self._read("block_layers")
+        loads = db.stacks.fields["token_loads"][:block.layers_done, k:].to("cpu").tolist()
+        return tuple(sorted({(layer, int(e)) for layer, layer_rows in enumerate(loads) for row in layer_rows for e in row if e >= 0}))
+
     def block_layers(self) -> list[tuple[int, Any]]:
         """開いている block の層ごとの routing（host の `BlockRoute`）。投機の再 forward・観測に使う。
 

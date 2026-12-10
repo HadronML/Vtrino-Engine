@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import torch
@@ -57,15 +59,33 @@ class FiniteGuard:
         self._sums: list[Tensor] = []
         self._sum_sites: list[str] = []
         self._capture: list[tuple[Tensor, str]] | None = None
+        self._capture_sums: list[tuple[Tensor, str]] | None = None
+        self._capture_flags: list[tuple[Tensor, str]] | None = None
+        self._capture_flag_ids: set[int] | None = None
+        self._defer_checks = False
         self._slot_buf: Tensor | None = None
         self._slot_sites: list[str] = []
         self._slots_dirty = False
 
+    @contextmanager
+    def defer_checks(self) -> Iterator[None]:
+        """E-H33: 全体の graph（verify_whole）の中で中間の `check` を省き、出入口の検査と kernel 内の `check_flags` へ集約する。"""
+        prev = self._defer_checks
+        self._defer_checks = True
+        try:
+            yield
+        finally:
+            self._defer_checks = prev
+
     def check(self, value: Tensor, site: str) -> Tensor:
         """値を返す（同じ tensor）。浮動小数でなければ何もしない。非有限の判定だけを累積へ積む。"""
-        if not value.is_floating_point():
+        if not value.is_floating_point() or self._defer_checks:
             return value
         if self._capture is not None:
+            if value.dtype in (torch.float32, torch.bfloat16, torch.float16):
+                assert self._capture_sums is not None
+                self._capture_sums.append((value.sum(dtype=torch.float32), site))
+                return value
             self._capture.append(((~torch.isfinite(value)).any(), site))
             return value
         if value.dtype in (torch.float32, torch.bfloat16, torch.float16):
@@ -78,11 +98,14 @@ class FiniteGuard:
 
     def check_flags(self, flags: Tensor, site: str) -> None:
         """融合 kernel が書いた非有限の印（整数の配列、0 以外が非有限）を積む（E-H9）。値の走査は kernel の中で済んでいる。"""
-        bad = flags.any()
         if self._capture is not None:
-            self._capture.append((bad, site))
+            assert self._capture_flags is not None and self._capture_flag_ids is not None
+            fid = id(flags)
+            if fid not in self._capture_flag_ids:
+                self._capture_flag_ids.add(fid)
+                self._capture_flags.append((flags.reshape(-1), site))
             return
-        self._bad.append(bad)
+        self._bad.append(flags.any())
         self._sites.append(site)
 
     def slot_buffer(self, device: torch.device) -> Tensor:
@@ -96,17 +119,28 @@ class FiniteGuard:
         if self._capture is not None:
             raise BlockError("BLOCK nested finite-check capture")
         self._capture = []
+        self._capture_sums = []
+        self._capture_flags = []
+        self._capture_flag_ids = set()
 
     def abort_capture(self) -> None:
         """capture の失敗時に、積みかけの検査を捨てる。"""
         self._capture = None
+        self._capture_sums = None
+        self._capture_flags = None
+        self._capture_flag_ids = None
 
     def end_capture(self, label: str) -> int | None:
         """capture 中に積んだ検査を 1 つの slot へ OR する演算を出して終える（graph の中で呼ぶ）。戻りは slot（検査が無ければ None）。"""
         items, self._capture = self._capture, None
+        sums, self._capture_sums = self._capture_sums, None
+        flags, self._capture_flags = self._capture_flags, None
+        self._capture_flag_ids = None
         if items is None:
             raise BlockError("BLOCK end_capture without begin_capture")
-        if not items:
+        sums = sums or []
+        flags = flags or []
+        if not items and not sums and not flags:
             return None
         buf = self._slot_buf
         if buf is None:
@@ -114,8 +148,23 @@ class FiniteGuard:
         slot = len(self._slot_sites)
         if slot >= buf.numel():
             raise BlockError("BLOCK too many graph finite-check slots")
-        self._slot_sites.append(f"{label}: {', '.join(dict.fromkeys(site for _, site in items))}")
-        buf.narrow(0, slot, 1).logical_or_(torch.stack([b for b, _ in items]).any().reshape(1))
+        all_sites = [site for _, site in items] + [site for _, site in sums] + [site for _, site in flags]
+        self._slot_sites.append(f"{label}: {', '.join(dict.fromkeys(all_sites))}")
+        parts: list[Tensor] = []
+        if items:
+            parts.append(torch.stack([b for b, _ in items]).any().reshape(1))
+        if sums:
+            parts.append((~torch.isfinite(torch.stack([s for s, _ in sums]))).any().reshape(1))
+        if flags:
+            # E-H33: 1 要素ずつの flags.any()（250 回超）を dtype 別の cat+any 1 回へ畳む（値は同じ）。
+            int_flags = [f for f, _ in flags if f.dtype != torch.bool]
+            bool_flags = [f for f, _ in flags if f.dtype == torch.bool]
+            if int_flags:
+                parts.append(torch.cat(int_flags).any().reshape(1))
+            if bool_flags:
+                parts.append(torch.cat(bool_flags).any().reshape(1))
+        merged = parts[0] if len(parts) == 1 else torch.cat(parts).any().reshape(1)
+        buf.narrow(0, slot, 1).logical_or_(merged)
         return slot
 
     def mark_slots(self) -> None:

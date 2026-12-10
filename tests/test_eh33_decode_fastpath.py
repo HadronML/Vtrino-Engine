@@ -1,0 +1,125 @@
+"""E-H33: GPU greedy 採否・FiniteGuard capture 畳み込み・16-lane FP8 GEMV の検査。"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+
+from vtrino_engine.backends.base import Sampling
+from vtrino_engine.backends.reference.state import FiniteGuard
+from vtrino_engine.errors import BlockError
+from vtrino_engine.model.executor import _greedy_argmax_rows
+from vtrino_engine.speculative import decide_round, decide_round_greedy_ids
+
+
+def test_greedy_ids_matches_decide_round_including_ties() -> None:
+    """同点（ID 昇順最小）・途中不一致・全採用で `decide_round_greedy_ids` が `decide_round` と一致する。"""
+    # 行 0 は index 3 と index 7 が同点最大 → 最小の 3 を選ぶ
+    logits = torch.tensor(
+        [
+            [0.0, 1.0, 2.0, 5.0, 1.0, 2.0, 5.0, 5.0],
+            [0.0, 4.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            [9.0, 1.0, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 0.0],
+        ],
+        dtype=torch.bfloat16,
+    )
+    policy = Sampling(temperature=0.0, repetition=1.0, presence=0.0, frequency=0.0)
+    histories: list[tuple[int, ...]] = [(0,), (0, 3), (0, 3, 1), (0, 3, 1, 0)]
+    rows = logits.double().numpy()
+    for drafts in ((3, 1, 0), (3, 2, 0), (7, 1, 0)):
+        ref = decide_round(rows, drafts, policy=policy, histories=histories, rng=None)
+        got_ids = _greedy_argmax_rows(logits)
+        assert got_ids is not None
+        vocab, top_ids = got_ids
+        fast = decide_round_greedy_ids(top_ids, vocab, drafts, policy=policy, histories=histories)
+        assert fast == ref
+
+
+def test_greedy_ids_validates_history_and_policy() -> None:
+    """範囲外の history や不正な policy は `decide_round` と同じく BLOCK する。"""
+    policy = Sampling(temperature=0.0, repetition=1.0, presence=0.0, frequency=0.0)
+    with pytest.raises(BlockError):
+        decide_round_greedy_ids([1, 2], 8, (1,), policy=policy, histories=[(99,), (0,)])
+    with pytest.raises(BlockError):
+        decide_round_greedy_ids([1, 2], 8, (1,), policy=Sampling(temperature=0.0, repetition=1.1), histories=[(0,), (0,)])
+
+
+def test_finite_guard_defer_and_batched_capture_flags() -> None:
+    """`defer_checks` 中の中間 check は省略し、kernel 内 `check_flags` と出入口 check は従来どおり BLOCK する。"""
+    g = FiniteGuard()
+    g.slot_buffer(torch.device("cpu"))
+    shared_err = torch.zeros(1, dtype=torch.int32)
+    ok_flag = torch.zeros(1, dtype=torch.int32)
+    bad_bool = torch.tensor([True], dtype=torch.bool)
+
+    g.begin_capture()
+    g.check(torch.tensor([1.0, 2.0], dtype=torch.bfloat16), "entry")
+    with g.defer_checks():
+        # 中間 check は defer されるが、check_flags は有効のまま（同じ tensor の重複登録も 1 回に畳む）
+        g.check(torch.tensor([float("nan")], dtype=torch.bfloat16), "ignored_mid")
+        g.check_flags(shared_err, "handshake")
+        g.check_flags(shared_err, "handshake")
+        g.check_flags(ok_flag, "hc_mix")
+        g.check_flags(bad_bool, "qsa_sel")
+    g.check(torch.tensor([3.0, 4.0], dtype=torch.bfloat16), "exit")
+    slot = g.end_capture("verify_whole")
+    assert slot == 0
+    g.mark_slots()
+    with pytest.raises(BlockError, match="qsa_sel"):
+        g.flush()
+
+    # 出入口の NaN も capture_sums 経路で確実に BLOCK する
+    g2 = FiniteGuard()
+    g2.slot_buffer(torch.device("cpu"))
+    g2.begin_capture()
+    with g2.defer_checks():
+        g2.check_flags(shared_err, "handshake")
+    g2.check(torch.tensor([1.0, float("nan")], dtype=torch.bfloat16), "exit_logits")
+    g2.end_capture("verify_whole")
+    g2.mark_slots()
+    with pytest.raises(BlockError, match="exit_logits"):
+        g2.flush()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_argmax_tiebreak_and_fp8_w16_u2_accuracy() -> None:
+    """CUDA 上で argmax の最小 ID 同点規則と、FP8 w16_u2 カーネルの数値一致を検証する。"""
+    from vtrino_engine.backends.torch_device.fp8_linear import linear_cuda, prepare_fp8_weights
+
+    # 1. argmax tie-break on CUDA ([4, 262144] BF16)
+    logits = torch.full((4, 262144), -1.0, dtype=torch.bfloat16, device="cuda")
+    logits[0, 1234] = 5.0
+    logits[0, 200000] = 5.0
+    logits[1, 0] = 3.0
+    logits[1, 1] = 3.0
+    logits[2, 262143] = 7.0
+    logits[3, 555] = 2.5
+    logits[3, 556] = 2.5
+    got = _greedy_argmax_rows(logits)
+    assert got == (262144, [1234, 0, 262143, 555])
+
+    # 2. FP8 w16_u2 (large-N / K%8==0) & smalln_sk (N<512, K>=1024, e.g. hc_mix.down [320, 10240]) accuracy
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    for n, k in ((1024, 2048), (320, 10240), (2560, 320)):
+        exps = torch.randint(-10, -4, (-(-n // 128), -(-k // 128)), generator=gen, device="cuda")
+        scale = (2.0 ** exps.float()).to(torch.bfloat16)
+        codes = torch.randint(0, 120, (n, k), generator=gen, device="cuda", dtype=torch.uint8)
+        signs = torch.randint(0, 2, (n, k), generator=gen, device="cuda", dtype=torch.uint8) << 7
+        codes = (codes | signs).contiguous()
+        q = codes.view(torch.float8_e4m3fn).float()
+        sc_exp = scale.float().repeat_interleave(128, dim=0)[:n].repeat_interleave(128, dim=1)[:, :k]
+        w_ref = q * sc_exp
+
+        prepared = prepare_fp8_weights({"w": codes, "w.scale": scale.contiguous()}, device=torch.device("cuda:0"))["w"]
+        for m in (1, 2, 3, 4, 8):
+            x = torch.randn((m, k), generator=gen, device="cuda", dtype=torch.bfloat16)
+            ref = torch.matmul(x.float(), w_ref.t())
+            out_f32 = linear_cuda(x, prepared, prec=1, out_f32=True)
+            out_bf16 = linear_cuda(x, prepared, prec=1, out_f32=False)
+            err_f32 = float((out_f32 - ref).abs().max().item())
+            err_bf16 = float((out_bf16.float() - ref.to(torch.bfloat16).float()).abs().max().item())
+            assert err_f32 < 3e-3, f"(N={n},K={k}) M={m} err_f32={err_f32}"
+            assert err_bf16 <= 0.125, f"(N={n},K={k}) M={m} err_bf16={err_bf16}"
+            assert np.isfinite(err_f32)

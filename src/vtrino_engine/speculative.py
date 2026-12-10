@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -122,6 +123,38 @@ def sample_dense(dist: np.ndarray, uniform: float) -> int:
     positive = int(np.count_nonzero(dist))
     index = int(np.searchsorted(cum, uniform, side="right"))
     return int(order[min(index, positive - 1)])
+
+
+def decide_round_greedy_ids(top_ids: Sequence[int], vocab: int, drafts: tuple[int, ...], *, policy: Sampling,
+                            histories: list[tuple[int, ...]]) -> RoundDecision:
+    """E-H33: penalty なし greedy（temperature=0）の採否を、device 上で計算した argmax ID 列だけで決める。
+
+    `decide_round` と同じ入力検査・同点規則（ID 昇順最小）を満たし、[B, V] の FP64 変換と host 転送を省く。
+    """
+    n = len(top_ids)
+    if n != len(drafts) + 1 or len(histories) != n:
+        raise BlockError("BLOCK verify rows must be one more than the drafts, with one history per row")
+    if any(type(t) is not int for t in drafts):
+        raise BlockError("BLOCK draft tokens must be integers")
+    if vocab < 1:
+        raise BlockError("BLOCK distribution needs a 1-D logits row")
+    if policy.temperature != 0 or not 0 < policy.top_p <= 1 or not 0 <= policy.min_p <= 1 or policy.repetition != 1.0:
+        raise BlockError("BLOCK invalid sampling policy")
+    if policy.presence != 0.0 or policy.frequency != 0.0 or type(policy.top_k) is not int or policy.top_k < 0:
+        raise BlockError("BLOCK invalid sampling policy")
+    tokens: list[int] = []
+    for i, d in enumerate(drafts):
+        if any(type(t) is not int or not 0 <= t < vocab for t in histories[i]):
+            raise BlockError("BLOCK history token ID out of range")
+        top = int(top_ids[i])
+        if top != d:
+            tokens.append(top)
+            return RoundDecision(accepted=i, tokens=tuple(tokens))
+        tokens.append(d)
+    if any(type(t) is not int or not 0 <= t < vocab for t in histories[n - 1]):
+        raise BlockError("BLOCK history token ID out of range")
+    tokens.append(int(top_ids[n - 1]))
+    return RoundDecision(accepted=len(drafts), tokens=tuple(tokens))
 
 
 def decide_round(rows: Any, drafts: tuple[int, ...], *, policy: Sampling, histories: list[tuple[int, ...]], rng: Any,
@@ -248,6 +281,7 @@ __all__ = [
     "SpecStats",
     "SpeculativeConfig",
     "decide_round",
+    "decide_round_greedy_ids",
     "sample_dense",
     "stop_index",
     "stop_text_hits",

@@ -14,6 +14,7 @@ from __future__ import annotations
 import time
 import weakref
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -2302,41 +2303,47 @@ class TorchDeviceBackend(ReferenceBackend):
         tap_set = tuple(sorted(taps))
 
         def body(*xs: Tensor) -> tuple[Tensor, ...]:
-            h = xs[0]
+            h = self._finite(xs[0], "verify_whole input")
             outs_layers: list[Tensor] = []
             extra: list[Tensor] = []
             tap_out: list[Tensor] = []
-            for kind, layer, info in steps:
-                if kind == "ple":
-                    at, heads, _hists, _hk, _ck = info
-                    rows_all, c = xs[at], xs[at + 1]
-                    parts: list[Tensor] = []
-                    for j in range(n):
-                        out_j, c = self.ple_core(h[j:j + 1], rows_all[j * heads:(j + 1) * heads], c, weights, layer, cfg)
-                        parts.append(out_j)
-                        extra.append(c)
-                    h = torch.cat(parts, dim=0)
-                    continue
-                if kind == "qsa":
-                    plan, (ffn, _key, _done) = info
-                    p = f"layers.{layer}."
-                    mixed_a, inj_a = self.hc_mix(h, weights, cfg, p + "attn_hc.")
-                    q, gate, q32 = plan.pre(mixed_a, weights)
-                    order = plan.score(q32)
-                    attn = self.linear(plan.post(q, gate, order), weights, p + "self_attn.o_proj.weight")
-                    h, logits, mass = ffn(self.hc_combine(h, attn, inj_a, cfg))
-                else:
-                    (gbody, _ins, _key, _finish), at = info
-                    got = gbody(h, xs[at], xs[at + 1])
-                    h, logits, mass = got[0], got[1], got[2]
-                    extra.extend(got[3:])
-                outs_layers.extend((logits, mass))
-                if layer in tap_set:
-                    tap_out.append(self.hc_mean(h, cfg))
-            final, _ = self.hc_mix(h, weights, cfg, "final_hc.", final=True)
-            if last_only:
-                final = final[n - 1:n]
-            logits_out = self.linear(final, weights, "lm_head.weight")
+            # E-H33: verify_whole 内の約 1,200 回の中間 check を出入口＋kernel 内 check_flags（hc_triton・router・handshake）
+            # へ集約し、CUDA graph 内の微小 kernel を削減する（数値・有限検査の保証は同じ）。
+            guard = self._guard
+            with guard.defer_checks() if guard is not None else nullcontext():
+                for kind, layer, info in steps:
+                    if kind == "ple":
+                        at, heads, _hists, _hk, _ck = info
+                        rows_all, c = xs[at], xs[at + 1]
+                        parts: list[Tensor] = []
+                        for j in range(n):
+                            out_j, c = self.ple_core(h[j:j + 1], rows_all[j * heads:(j + 1) * heads], c, weights, layer, cfg)
+                            parts.append(out_j)
+                            extra.append(c)
+                        h = torch.cat(parts, dim=0)
+                        continue
+                    if kind == "qsa":
+                        plan, (ffn, _key, _done) = info
+                        p = f"layers.{layer}."
+                        mixed_a, inj_a = self.hc_mix(h, weights, cfg, p + "attn_hc.")
+                        q, gate, q32 = plan.pre(mixed_a, weights)
+                        order = plan.score(q32)
+                        attn = self.linear(plan.post(q, gate, order), weights, p + "self_attn.o_proj.weight")
+                        h, logits, mass = ffn(self.hc_combine(h, attn, inj_a, cfg))
+                    else:
+                        (gbody, _ins, _key, _finish), at = info
+                        got = gbody(h, xs[at], xs[at + 1])
+                        h, logits, mass = got[0], got[1], got[2]
+                        extra.extend(got[3:])
+                    outs_layers.extend((logits, mass))
+                    if layer in tap_set:
+                        tap_out.append(self.hc_mean(h, cfg))
+                final, _ = self.hc_mix(h, weights, cfg, "final_hc.", final=True)
+                if last_only:
+                    final = final[n - 1:n]
+                logits_out = self.linear(final, weights, "lm_head.weight")
+            self._finite(h, "verify_whole h")
+            self._finite(logits_out, "verify_whole logits")
             return (logits_out, *tap_out, *outs_layers, *extra)
 
         key = ("verify_whole", n, last_only, tap_set, tuple(keys), tuple(storages))

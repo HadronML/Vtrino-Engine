@@ -27,7 +27,7 @@ from vtrino_engine.errors import BlockError
 from vtrino_engine.model.pool import Phase, TwoPhasePool
 from vtrino_engine.p2t import LAYERS
 from vtrino_engine.routed.dynamic import Key
-from vtrino_engine.speculative import decide_round
+from vtrino_engine.speculative import decide_round, decide_round_greedy_ids
 
 SPEC_TAP_LAYERS: tuple[int, ...] = (5, 15, 25, 35, 45)
 
@@ -70,6 +70,28 @@ class _RoundCheckpoint:
     observed: int
     pool: Any
     light: bool = False
+
+
+def _greedy_argmax_rows(logits: TensorHandle) -> tuple[int, list[int]] | None:
+    """E-H33: penalty なし greedy 用の device 上 argmax（[B, V] の host 転送を B 個の整数に縮める）。非対応型は None。"""
+    if type(logits).__module__.startswith("mlx."):
+        return None
+    argmax = getattr(logits, "argmax", None)
+    detach = getattr(logits, "detach", None)
+    shape = getattr(logits, "shape", None)
+    if not (callable(argmax) and callable(detach) and isinstance(shape, tuple)):
+        return None
+    t: Any = logits
+    if len(shape) == 3:
+        t = t[0]
+        shape = tuple(t.shape)
+    if len(shape) != 2:
+        raise BlockError("BLOCK verify logits must be [positions, vocab]")
+    vocab = int(shape[1])
+    if vocab < 1:
+        raise BlockError("BLOCK distribution needs a 1-D logits row")
+    ids = [int(v) for v in t.argmax(dim=-1).detach().cpu().tolist()]
+    return vocab, ids
 
 
 def _host_rows(logits: TensorHandle) -> Any:
@@ -491,9 +513,17 @@ class Executor:
         verify = self._verify_redoable(block, last_only=False, snap=snap)
         if on_verify_end is not None:
             on_verify_end()
-        rows = _host_rows(verify.logits)  # 採否の入力（FP64 の numpy、[B, V]）。CPU 参照（torch）の経路だけ（MLX は E-G 以降）
-        routes = self._verify_routes()
-        decision = decide_round(rows, drafts, policy=policy, histories=histories, rng=rng, draft_q=draft_q)
+        greedy_ids: tuple[int, list[int]] | None = None
+        if (policy.temperature == 0 and policy.repetition == 1.0 and policy.presence == 0.0
+                and policy.frequency == 0.0 and 0 < policy.top_p <= 1 and 0 <= policy.min_p <= 1
+                and type(policy.top_k) is int and policy.top_k >= 0):
+            greedy_ids = _greedy_argmax_rows(verify.logits)
+        if greedy_ids is not None:
+            vocab, top_ids = greedy_ids
+            decision = decide_round_greedy_ids(top_ids, vocab, drafts, policy=policy, histories=histories)
+        else:
+            rows = _host_rows(verify.logits)  # 採否の入力（FP64 の numpy、[B, V]）。CPU 参照（torch）と MLX の経路
+            decision = decide_round(rows, drafts, policy=policy, histories=histories, rng=rng, draft_q=draft_q)
         tokens = decision.tokens
         k = decision.accepted + 1  # anchor は必ず採用（草案の採用 accepted 個と合わせて accepted+1 個の入力）
         # 停止: 確定列を 1 つずつ見て、停止位置 s（その token を確定した後に止まる）までの入力だけを KV に入れる。
@@ -508,14 +538,24 @@ class Executor:
         if on_accept is not None:
             on_accept(k)
         # 不採用 token（位置 k 以降）の読込み: commit で LRU の先頭へ入る（学習側と同じ規則）。検査・観測に返す。
-        rejected = tuple(sorted({(layer, e) for layer, route in routes.items() for j in range(k, len(block)) for e in route.token_loads[j]}))
+        # E-H33: capture あり（再 forward 不要）または全採用（k==B）では 48 層の全 BlockRoute を host へ読まない。
+        capture = self._capture if self.spec_state_capture else None
+        routes: dict[int, Any] | None = None
+        if k == len(block):
+            rejected: tuple[Key, ...] = ()
+        elif capture is not None and callable(getattr(self.dynamic, "rejected_loads", None)):
+            rejected = self.dynamic.rejected_loads(k)
+        else:
+            routes = self._verify_routes()
+            rejected = tuple(sorted({(layer, e) for layer, route in routes.items() for j in range(k, len(block)) for e in route.token_loads[j]}))
         replayed = 0
         taps = self._verify_taps_of(verify, k)
         if k < len(block):
-            capture = self._capture if self.spec_state_capture else None
             if capture is not None:
                 self._accept_captured(snap, capture, k)  # E-H21: 再 forward せず、採用 k の位置の状態へ切り替える
             else:
+                if routes is None:
+                    routes = self._verify_routes()
                 self._restore_round(snap)
                 if k > 0:
                     taps = self._replay_fixed(block[:k], routes)

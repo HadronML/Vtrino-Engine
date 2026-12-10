@@ -413,7 +413,12 @@ __global__ void k_hs_copy_sys(
     int16_t* __restrict__ pairs_ptr, int H
 ) {
     int p = blockIdx.x;
-    if (*(const volatile int32_t*)(mask_ptr + p) == 0) return;
+    __shared__ int s_active;
+    if (threadIdx.x == 0) {
+        s_active = *(const volatile int32_t*)(mask_ptr + p);
+    }
+    __syncthreads();
+    if (s_active == 0) return;
     const int16_t* src = resp_ptr + (int64_t)p * H;
     int16_t* dst = pairs_ptr + (int64_t)p * H;
     if ((H & 7) == 0 && ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0)) {
@@ -568,15 +573,237 @@ __global__ void k_fp8_gemv_w32(
     }
 }
 
+/* ---- Dense FP8 (E4M3 block128) W8A16 GEMV 高速経路（E-H33: 16-lane/row, 8 rows/block, uint2 codes + uint4 x） ---- */
+
+template <int FIXED_M, bool OUT_F32>
+__global__ void k_fp8_gemv_w16_u2(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ codes,
+    const __nv_bfloat16* __restrict__ scale,
+    void* __restrict__ out,
+    int M, int N, int K, int scale_stride
+) {
+    __shared__ float s_e4m3[256];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        uint32_t sign = (i & 0x80u) << 24;
+        uint32_t exp = (i >> 3) & 0xFu;
+        uint32_t man = i & 0x7u;
+        s_e4m3[i] = (exp == 0u) ? ((float)man * 0.001953125f * (sign ? -1.0f : 1.0f))
+                                : __uint_as_float(sign | ((exp + 120u) << 23) | (man << 20));
+    }
+    __syncthreads();
+
+    int half_warp = threadIdx.x >> 4;
+    int lane = threadIdx.x & 15;
+    int o = blockIdx.x * 8 + half_warp;
+    if (o >= N) return;
+
+    float acc[FIXED_M];
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) acc[m] = 0.0f;
+
+    const uint8_t* w_row = codes + (int64_t)o * K;
+    const __nv_bfloat16* s_row = scale + (int64_t)(o >> 7) * scale_stride;
+    int num_k128 = (K + 127) >> 7;
+
+    for (int b128 = 0; b128 < num_k128; ++b128) {
+        int k_base = (b128 << 7) + (lane << 3);
+        if (k_base >= K) continue;
+        float sc = __bfloat162float(__ldg(s_row + b128));
+        uint2 c = __ldg(reinterpret_cast<const uint2*>(w_row + k_base));
+        uint32_t c0 = c.x;
+        uint32_t c1 = c.y;
+        float w0 = s_e4m3[c0 & 0xFFu] * sc;
+        float w1 = s_e4m3[(c0 >> 8) & 0xFFu] * sc;
+        float w2 = s_e4m3[(c0 >> 16) & 0xFFu] * sc;
+        float w3 = s_e4m3[(c0 >> 24) & 0xFFu] * sc;
+        float w4 = s_e4m3[c1 & 0xFFu] * sc;
+        float w5 = s_e4m3[(c1 >> 8) & 0xFFu] * sc;
+        float w6 = s_e4m3[(c1 >> 16) & 0xFFu] * sc;
+        float w7 = s_e4m3[(c1 >> 24) & 0xFFu] * sc;
+
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (int64_t)m * K + k_base));
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                acc[m] = fmaf(f0.x, w0, acc[m]);
+                acc[m] = fmaf(f0.y, w1, acc[m]);
+                acc[m] = fmaf(f1.x, w2, acc[m]);
+                acc[m] = fmaf(f1.y, w3, acc[m]);
+                acc[m] = fmaf(f2.x, w4, acc[m]);
+                acc[m] = fmaf(f2.y, w5, acc[m]);
+                acc[m] = fmaf(f3.x, w6, acc[m]);
+                acc[m] = fmaf(f3.y, w7, acc[m]);
+            }
+        }
+    }
+
+    unsigned hmask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) {
+        if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+            float v = acc[m];
+            v += __shfl_down_sync(hmask, v, 8, 16);
+            v += __shfl_down_sync(hmask, v, 4, 16);
+            v += __shfl_down_sync(hmask, v, 2, 16);
+            v += __shfl_down_sync(hmask, v, 1, 16);
+            if (lane == 0) {
+                if (OUT_F32) reinterpret_cast<float*>(out)[(int64_t)m * N + o] = v;
+                else reinterpret_cast<__nv_bfloat16*>(out)[(int64_t)m * N + o] = __float2bfloat16(v);
+            }
+        }
+    }
+}
+
+/* ---- Dense FP8 small-N large-K split-K kernel（E-H33: N <= 128, K >= 1024, K%128==0, 例: hc_mix.down [32, 8192]） ---- */
+/* 1 block = 1 output row, 256 threads = 16 half-warps splitting K; 各 half-warp が 16-lane uint2/uint4 で並列計算→SMEM 集約 */
+
+template <int FIXED_M, bool OUT_F32>
+__global__ void k_fp8_gemv_smalln_sk(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ codes,
+    const __nv_bfloat16* __restrict__ scale,
+    void* __restrict__ out,
+    int M, int N, int K, int scale_stride
+) {
+    __shared__ float s_e4m3[256];
+    __shared__ float s_part[16 * FIXED_M];
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        uint32_t sign = (i & 0x80u) << 24;
+        uint32_t exp = (i >> 3) & 0xFu;
+        uint32_t man = i & 0x7u;
+        s_e4m3[i] = (exp == 0u) ? ((float)man * 0.001953125f * (sign ? -1.0f : 1.0f))
+                                : __uint_as_float(sign | ((exp + 120u) << 23) | (man << 20));
+    }
+    __syncthreads();
+
+    int o = blockIdx.x;
+    if (o >= N) return;
+    int hw = threadIdx.x >> 4;   // 0..15
+    int lane = threadIdx.x & 15; // 0..15
+
+    float acc[FIXED_M];
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) acc[m] = 0.0f;
+
+    const uint8_t* w_row = codes + (int64_t)o * K;
+    const __nv_bfloat16* s_row = scale + (int64_t)(o >> 7) * scale_stride;
+    int num_k128 = K >> 7;
+
+    for (int b128 = hw; b128 < num_k128; b128 += 16) {
+        int k_base = (b128 << 7) + (lane << 3);
+        float sc = __bfloat162float(__ldg(s_row + b128));
+        uint2 c = __ldg(reinterpret_cast<const uint2*>(w_row + k_base));
+        uint32_t c0 = c.x;
+        uint32_t c1 = c.y;
+        float w0 = s_e4m3[c0 & 0xFFu] * sc;
+        float w1 = s_e4m3[(c0 >> 8) & 0xFFu] * sc;
+        float w2 = s_e4m3[(c0 >> 16) & 0xFFu] * sc;
+        float w3 = s_e4m3[(c0 >> 24) & 0xFFu] * sc;
+        float w4 = s_e4m3[c1 & 0xFFu] * sc;
+        float w5 = s_e4m3[(c1 >> 8) & 0xFFu] * sc;
+        float w6 = s_e4m3[(c1 >> 16) & 0xFFu] * sc;
+        float w7 = s_e4m3[(c1 >> 24) & 0xFFu] * sc;
+
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (int64_t)m * K + k_base));
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                acc[m] = fmaf(f0.x, w0, acc[m]);
+                acc[m] = fmaf(f0.y, w1, acc[m]);
+                acc[m] = fmaf(f1.x, w2, acc[m]);
+                acc[m] = fmaf(f1.y, w3, acc[m]);
+                acc[m] = fmaf(f2.x, w4, acc[m]);
+                acc[m] = fmaf(f2.y, w5, acc[m]);
+                acc[m] = fmaf(f3.x, w6, acc[m]);
+                acc[m] = fmaf(f3.y, w7, acc[m]);
+            }
+        }
+    }
+
+    unsigned hmask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) {
+        if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+            float v = acc[m];
+            v += __shfl_down_sync(hmask, v, 8, 16);
+            v += __shfl_down_sync(hmask, v, 4, 16);
+            v += __shfl_down_sync(hmask, v, 2, 16);
+            v += __shfl_down_sync(hmask, v, 1, 16);
+            if (lane == 0) s_part[m * 16 + hw] = v;
+        }
+    }
+    __syncthreads();
+    if (hw == 0) {
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                float v = s_part[m * 16 + lane];
+                v += __shfl_down_sync(0x0000FFFFu, v, 8, 16);
+                v += __shfl_down_sync(0x0000FFFFu, v, 4, 16);
+                v += __shfl_down_sync(0x0000FFFFu, v, 2, 16);
+                v += __shfl_down_sync(0x0000FFFFu, v, 1, 16);
+                if (lane == 0) {
+                    if (OUT_F32) reinterpret_cast<float*>(out)[(int64_t)m * N + o] = v;
+                    else reinterpret_cast<__nv_bfloat16*>(out)[(int64_t)m * N + o] = __float2bfloat16(v);
+                }
+            }
+        }
+    }
+}
+
 extern "C" int vt_fp8_linear_run(
     const void* x_bf16, const uint8_t* codes, const void* scale_bf16, void* out,
     int M, int N, int K, int scale_stride, int out_f32, void* stream_ptr
 ) {
     if (M < 1 || M > 8 || (K & 3) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    int gn = (N + 3) >> 2;
     const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
     const __nv_bfloat16* sc = reinterpret_cast<const __nv_bfloat16*>(scale_bf16);
+    bool aligned_u2_k8 = (K & 7) == 0 && (((uintptr_t)x_bf16 & 15) == 0) && (((uintptr_t)codes & 7) == 0);
+    bool aligned_u2_k128 = (K & 127) == 0 && aligned_u2_k8;
+    if (aligned_u2_k128 && N < 512 && K >= 1024) {
+        if (M == 1) {
+            if (out_f32) k_fp8_gemv_smalln_sk<1, true><<<N, 256, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+            else         k_fp8_gemv_smalln_sk<1, false><<<N, 256, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        } else if (M == 4) {
+            if (out_f32) k_fp8_gemv_smalln_sk<4, true><<<N, 256, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+            else         k_fp8_gemv_smalln_sk<4, false><<<N, 256, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        } else if (M < 4) {
+            if (out_f32) k_fp8_gemv_smalln_sk<3, true><<<N, 256, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+            else         k_fp8_gemv_smalln_sk<3, false><<<N, 256, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        } else {
+            if (out_f32) k_fp8_gemv_smalln_sk<8, true><<<N, 256, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+            else         k_fp8_gemv_smalln_sk<8, false><<<N, 256, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        }
+        return (int)cudaGetLastError();
+    }
+    if (aligned_u2_k8 && N >= 128) {
+        int gn8 = (N + 7) >> 3;
+        if (M == 1) {
+            if (out_f32) k_fp8_gemv_w16_u2<1, true><<<gn8, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+            else         k_fp8_gemv_w16_u2<1, false><<<gn8, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        } else if (M == 4) {
+            if (out_f32) k_fp8_gemv_w16_u2<4, true><<<gn8, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+            else         k_fp8_gemv_w16_u2<4, false><<<gn8, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        } else if (M < 4) {
+            if (out_f32) k_fp8_gemv_w16_u2<3, true><<<gn8, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+            else         k_fp8_gemv_w16_u2<3, false><<<gn8, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        } else {
+            if (out_f32) k_fp8_gemv_w16_u2<8, true><<<gn8, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+            else         k_fp8_gemv_w16_u2<8, false><<<gn8, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
+        }
+        return (int)cudaGetLastError();
+    }
+    int gn = (N + 3) >> 2;
     if (M <= 4) {
         if (out_f32) k_fp8_gemv_w32<4, true><<<gn, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
         else         k_fp8_gemv_w32<4, false><<<gn, 128, 0, stream>>>(x, codes, sc, out, M, N, K, scale_stride);
