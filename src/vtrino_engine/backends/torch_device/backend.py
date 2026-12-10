@@ -949,13 +949,32 @@ class TorchDeviceBackend(ReferenceBackend):
             return self._qsa.state_bytes(check_state(state))
         return super().state_bytes(state)
 
+    def _shared_expert_eager(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> Tensor:
+        """shared expert の本体。CUDA は `silu_mul`・`mul_sigmoid` を融合 CUDA C カーネルで実行（式は参照と同じ）。"""
+        if self.device.type != "cuda":
+            return super().shared_expert(x, weights, prefix)
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import mul_sigmoid_bf16_cuda, silu_mul_bf16_cuda
+
+        a = self._finite(x, "shared input")
+        gate = self.linear(a, weights, prefix + "shared_expert.gate_proj.weight")
+        up = self.linear(a, weights, prefix + "shared_expert.up_proj.weight")
+        mixed = silu_mul_bf16_cuda(gate, up)
+        if mixed is None:
+            mixed = bf(bf(torch.nn.functional.silu(gate.float())).float() * up.float())
+        down = self.linear(mixed, weights, prefix + "shared_expert.down_proj.weight")
+        scalar_gate = self.linear(a, weights, prefix + "shared_expert_gate.weight").float()
+        out = mul_sigmoid_bf16_cuda(down, scalar_gate)
+        if out is None:
+            return bf(down.float() * torch.sigmoid(scalar_gate))
+        return out
+
     def shared_expert(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> Tensor:
         """shared expert（参照と同じ式）。cuda_graphs（E-H9）は呼出し点（prefix）ごとの graph で再生する。"""
         if self._graphs is not None and isinstance(x, Tensor):
-            out: Tensor = self._graphs.run(("shared", prefix), lambda a: super(TorchDeviceBackend, self).shared_expert(a, weights, prefix),
+            out: Tensor = self._graphs.run(("shared", prefix), lambda a: self._shared_expert_eager(a, weights, prefix),
                                            (x,))
             return out
-        return super().shared_expert(x, weights, prefix)
+        return self._shared_expert_eager(x, weights, prefix)
 
     def add(self, x: TensorHandle, y: TensorHandle) -> Tensor:
         """同 shape BF16 の和（参照と同じ式）。cuda_graphs（E-H9）は token 数ごとの graph（出力は次の add の再生で上書きされる。

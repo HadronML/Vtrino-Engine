@@ -45,13 +45,18 @@ _DP4A_FP8_FN: Any = None
 _DP4A_FP8_DEQ_FN: Any = None
 _DP4A_GDN_CAP_FN: Any = None
 _DP4A_UVA_STAGE_FN: Any = None
+_DP4A_DEV_PLAN_FN: Any = None
+_DP4A_SILU_MUL_FN: Any = None
+_DP4A_MUL_SIG_FN: Any = None
+_DP4A_RMS_W1_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 
 
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
-    global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN, _DP4A_HS_FNS
+    global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
+    global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_HS_FNS
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -119,8 +124,119 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         uva_st.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int, ctypes.c_int64, ctypes.c_void_p]
         uva_st.restype = ctypes.c_int
         _DP4A_UVA_STAGE_FN = uva_st
+    dplan = getattr(lib, "vt_device_plan_run", None)
+    if dplan is not None:
+        dplan.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_int, ctypes.c_void_p]
+        dplan.restype = ctypes.c_int
+        _DP4A_DEV_PLAN_FN = dplan
+    smul = getattr(lib, "vt_silu_mul_bf16_run", None)
+    if smul is not None:
+        smul.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64, ctypes.c_void_p]
+        smul.restype = ctypes.c_int
+        _DP4A_SILU_MUL_FN = smul
+    msig = getattr(lib, "vt_mul_sigmoid_bf16_run", None)
+    if msig is not None:
+        msig.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        msig.restype = ctypes.c_int
+        _DP4A_MUL_SIG_FN = msig
+    rmsw = getattr(lib, "vt_rms_norm_w1_bf16_run", None)
+    if rmsw is not None:
+        rmsw.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_void_p]
+        rmsw.restype = ctypes.c_int
+        _DP4A_RMS_W1_FN = rmsw
     _DP4A_LIB = fn
     return fn
+
+
+def device_plan_cuda(ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tensor, ...] | None:
+    """E-H27b: `device_plan` を単一 CUDA C カーネルで実行（約 50 カーネル/層 → 1 カーネル/層、bit 完全一致）。"""
+    if ids.device.type != "cuda" or not (1 <= int(ids.shape[0]) <= 16):
+        return None
+    _load_dp4a_lib(ids.device)
+    if _DP4A_DEV_PLAN_FN is None:
+        return None
+    n = int(ids.shape[0])
+    pairs = n * TOP_K
+    dev = ids.device
+    ids_c = ids.contiguous()
+    w_c = weights.contiguous()
+    sl_c = slots.contiguous()
+    blk_row = torch.empty((pairs,), dtype=torch.int64, device=dev)
+    blk_tok = torch.empty((pairs, BM), dtype=torch.int32, device=dev)
+    blk_pair = torch.empty((pairs * BM,), dtype=torch.int64, device=dev)
+    slot_index = torch.empty((n, TOP_K), dtype=torch.int32, device=dev)
+    pair_tok = torch.empty((pairs,), dtype=torch.int32, device=dev)
+    pair_row = torch.empty((pairs,), dtype=torch.int64, device=dev)
+    folded = torch.empty((n, TOP_K), dtype=torch.float32, device=dev)
+    n_blocks = torch.empty((), dtype=torch.int64, device=dev)
+    experts = torch.empty((pairs,), dtype=torch.int64, device=dev)
+    stream = int(torch.cuda.current_stream(dev).cuda_stream)
+    rc = _DP4A_DEV_PLAN_FN(
+        int(ids_c.data_ptr()), int(w_c.data_ptr()), int(sl_c.data_ptr()),
+        int(blk_row.data_ptr()), int(blk_tok.data_ptr()), int(blk_pair.data_ptr()),
+        int(slot_index.data_ptr()), int(pair_tok.data_ptr()), int(pair_row.data_ptr()),
+        int(folded.data_ptr()), int(n_blocks.data_ptr()), int(experts.data_ptr()),
+        n, stream,
+    )
+    if rc != 0:
+        raise BlockError(f"BLOCK device_plan_cuda failed (cudaError={rc})")
+    return (blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, n_blocks, experts)
+
+
+def silu_mul_bf16_cuda(gate: Tensor, up: Tensor) -> Tensor | None:
+    """E-H27b: `bf(bf(silu(gate.float())).float() * up.float())` の融合 CUDA C カーネル。"""
+    if gate.device.type != "cuda" or gate.dtype != BF or up.dtype != BF:
+        return None
+    _load_dp4a_lib(gate.device)
+    if _DP4A_SILU_MUL_FN is None:
+        return None
+    g_c, u_c = gate.contiguous(), up.contiguous()
+    out = torch.empty_like(g_c)
+    stream = int(torch.cuda.current_stream(gate.device).cuda_stream)
+    rc = _DP4A_SILU_MUL_FN(int(g_c.data_ptr()), int(u_c.data_ptr()), int(out.data_ptr()), int(g_c.numel()), stream)
+    if rc != 0:
+        raise BlockError(f"BLOCK silu_mul_bf16_cuda failed (cudaError={rc})")
+    return out
+
+
+def mul_sigmoid_bf16_cuda(down: Tensor, scalar_gate: Tensor) -> Tensor | None:
+    """E-H27b: `bf(down.float() * sigmoid(scalar_gate))` の融合 CUDA C カーネル。"""
+    if down.device.type != "cuda" or down.dtype != BF or scalar_gate.dtype != torch.float32 or down.ndim != 2:
+        return None
+    _load_dp4a_lib(down.device)
+    if _DP4A_MUL_SIG_FN is None:
+        return None
+    d_c, sg_c = down.contiguous(), scalar_gate.reshape(-1).contiguous()
+    rows, cols = int(d_c.shape[0]), int(d_c.shape[1])
+    if int(sg_c.numel()) != rows:
+        return None
+    out = torch.empty_like(d_c)
+    stream = int(torch.cuda.current_stream(down.device).cuda_stream)
+    rc = _DP4A_MUL_SIG_FN(int(d_c.data_ptr()), int(sg_c.data_ptr()), int(out.data_ptr()), rows, cols, stream)
+    if rc != 0:
+        raise BlockError(f"BLOCK mul_sigmoid_bf16_cuda failed (cudaError={rc})")
+    return out
+
+
+def rms_norm_w1_bf16_cuda(x: Tensor, w1: Tensor, eps: float) -> Tensor | None:
+    """E-H27b: `_norm_w1`（BF16 入力 × FP32 (1+w)）の融合 CUDA C カーネル。"""
+    if x.device.type != "cuda" or x.dtype != BF or w1.dtype != torch.float32 or w1.ndim != 1:
+        return None
+    _load_dp4a_lib(x.device)
+    if _DP4A_RMS_W1_FN is None:
+        return None
+    cols = int(x.shape[-1])
+    if int(w1.shape[0]) != cols:
+        return None
+    x_c = x.contiguous()
+    w_c = w1.contiguous()
+    rows = int(x_c.numel() // cols)
+    out = torch.empty_like(x_c)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    rc = _DP4A_RMS_W1_FN(int(x_c.data_ptr()), int(w_c.data_ptr()), int(out.data_ptr()), rows, cols, float(eps), stream)
+    if rc != 0:
+        raise BlockError(f"BLOCK rms_norm_w1_bf16_cuda failed (cudaError={rc})")
+    return out
 
 
 def uva_stage_copy_cuda(uva_base: Tensor, off_dev: Tensor, glob_dev: Tensor, blk_row: Tensor, blk_tok: Tensor,

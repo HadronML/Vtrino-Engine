@@ -53,6 +53,17 @@ def device_plan(ids: Tensor, weights: Tensor, slots: Tensor) -> DevicePlan:
         raise BlockError("BLOCK device plan needs the layer slot table as int64[512]")
     dev = ids.device
     pairs = n * TOP_K
+    if dev.type == "cuda":
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import device_plan_cuda
+
+        fast = device_plan_cuda(ids, weights, slots)
+        if fast is not None:
+            blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, n_blocks, experts = fast
+            return DevicePlan(
+                index=DeviceIndex(blk_row=blk_row, blk_tok=blk_tok, blk_pair=blk_pair,
+                                  slot_index=slot_index, pair_tok=pair_tok, pair_row=pair_row),
+                weights=folded, n_blocks=n_blocks, experts=experts, blocks=pairs,
+            )
     lane = torch.arange(TOP_K, device=dev)
     same = ids[:, :, None] == ids[:, None, :]  # [N, s, t]
     live = ~(same & (lane[None, :] < lane[:, None])).any(-1)  # lane s は先に同じ expert の lane が無ければ計算に入る

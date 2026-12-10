@@ -94,7 +94,13 @@ def _e2m1_encode(x: Tensor) -> Tensor:
 
 
 def _norm_w1(x: Tensor, w1: Tensor, eps: float) -> Tensor:
-    """`ops.gemma_norm` と同じ式（(1 + w) の FP32 は前計算したもの）。"""
+    """`ops.gemma_norm` と同じ式（(1 + w) の FP32 は前計算したもの）。CUDA は融合カーネルを使用。"""
+    if x.device.type == "cuda" and x.dtype == BF and w1.dtype == torch.float32:
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import rms_norm_w1_bf16_cuda
+
+        got = rms_norm_w1_bf16_cuda(x, w1, eps)
+        if got is not None:
+            return got
     xf = x.float()
     return bf(xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + eps) * w1)
 

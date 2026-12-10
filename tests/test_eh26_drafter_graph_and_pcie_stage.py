@@ -140,3 +140,66 @@ def test_cuda_drafter_cached_graph_captures_and_matches_eager() -> None:
         assert t_graph == t_eager
     assert graphs.stats["captures"] == 1
     assert graphs.stats["replays"] >= 3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_eh27b_fused_kernels_match_reference() -> None:
+    """E-H27b: `device_plan_cuda`（bit 完全一致）・`silu_mul`・`mul_sigmoid`・`rms_norm_w1` が参照式と一致する。"""
+    from vtrino_engine.backends.reference.ops import BF, bf
+    from vtrino_engine.backends.torch_device.device_plan import device_plan
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import (
+        device_plan_cuda,
+        mul_sigmoid_bf16_cuda,
+        rms_norm_w1_bf16_cuda,
+        silu_mul_bf16_cuda,
+    )
+
+    dev = torch.device("cuda")
+    g = torch.Generator().manual_seed(2027)
+    # 1. device_plan_cuda vs CPU reference device_plan (重複 expert 含む)
+    ids_cpu = torch.tensor([
+        [5, 2, 5, 10, 0, 511, 2, 7, 10, 3],
+        [7, 511, 1, 5, 5, 0, 9, 8, 7, 4],
+        [3, 3, 3, 2, 1, 0, 511, 510, 509, 508],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    ], dtype=torch.int64)
+    w_cpu = torch.rand((4, 10), generator=g, dtype=torch.float32)
+    slots_cpu = torch.randint(-1, 500, (512,), generator=g, dtype=torch.int64)
+    ref_plan = device_plan(ids_cpu, w_cpu, slots_cpu)
+    got = device_plan_cuda(ids_cpu.to(dev), w_cpu.to(dev), slots_cpu.to(dev))
+    assert got is not None
+    blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, n_blocks, experts = got
+    assert torch.equal(blk_row.cpu(), ref_plan.index.blk_row)
+    assert torch.equal(blk_tok.cpu(), ref_plan.index.blk_tok)
+    assert torch.equal(blk_pair.cpu(), ref_plan.index.blk_pair)
+    assert torch.equal(slot_index.cpu(), ref_plan.index.slot_index)
+    assert torch.equal(pair_tok.cpu(), ref_plan.index.pair_tok)
+    assert torch.equal(pair_row.cpu(), ref_plan.index.pair_row)
+    assert torch.equal(folded.cpu(), ref_plan.weights)
+    assert torch.equal(n_blocks.cpu(), ref_plan.n_blocks)
+    assert torch.equal(experts.cpu(), ref_plan.experts)
+
+    # 2. silu_mul_bf16_cuda
+    gate = torch.randn((4, 2560), generator=g).to(device=dev, dtype=BF)
+    up = torch.randn((4, 2560), generator=g).to(device=dev, dtype=BF)
+    ref_sm = bf(bf(torch.nn.functional.silu(gate.float())).float() * up.float())
+    got_sm = silu_mul_bf16_cuda(gate, up)
+    assert got_sm is not None
+    assert (got_sm.float() - ref_sm.float()).abs().max().item() <= 1e-2
+
+    # 3. mul_sigmoid_bf16_cuda
+    down = torch.randn((4, 2560), generator=g).to(device=dev, dtype=BF)
+    sg = torch.randn((4, 1), generator=g).to(device=dev, dtype=torch.float32)
+    ref_ms = bf(down.float() * torch.sigmoid(sg))
+    got_ms = mul_sigmoid_bf16_cuda(down, sg)
+    assert got_ms is not None
+    assert (got_ms.float() - ref_ms.float()).abs().max().item() <= 1e-2
+
+    # 4. rms_norm_w1_bf16_cuda
+    x = torch.randn((4, 16, 128), generator=g).to(device=dev, dtype=BF)
+    w1 = (1.0 + 0.1 * torch.randn((128,), generator=g)).to(device=dev, dtype=torch.float32)
+    xf = x.float()
+    ref_rn = bf(xf * torch.rsqrt(xf.square().mean(dim=-1, keepdim=True) + 1e-6) * w1)
+    got_rn = rms_norm_w1_bf16_cuda(x, w1, 1e-6)
+    assert got_rn is not None
+    assert (got_rn.float() - ref_rn.float()).abs().max().item() <= 2e-2
