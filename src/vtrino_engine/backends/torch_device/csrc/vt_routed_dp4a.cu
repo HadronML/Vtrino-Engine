@@ -1115,3 +1115,8 @@ extern "C" int vt_nvfp4_dequant_expert_bf16_run(
     );
     return (int)cudaGetLastError();
 }
+
+extern "C" int vt_h2d_copy_async(void* dst, const void* src, int64_t nbytes, void* stream_ptr) {
+    if (nbytes <= 0) return 0;
+    return (int)cudaMemcpyAsync(dst, src, (size_t)nbytes, cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(stream_ptr));
+}

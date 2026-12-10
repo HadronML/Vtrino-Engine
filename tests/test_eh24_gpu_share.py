@@ -287,7 +287,8 @@ def test_dma_pcie_pairs_stages_active_experts_into_vram_and_runs_vram_kernel(mon
     monkeypatch.setattr(b, "_device_stage", lambda: stage)
     calls: list[tuple[int, int, tuple[float, ...]]] = []
 
-    def fake_pairs_fn(x: Any, plan: Any, lay: Any, rows: torch.Tensor, globs: torch.Tensor, **kwargs: Any) -> None:
+    def fake_pairs_fn(x: Any, plan: Any, lay: Any, rows: torch.Tensor, globs: torch.Tensor, index: Any = None, **kwargs: Any) -> None:
+        assert index is not None
         assert kwargs.get("addr") is None  # UVA ではなく VRAM staging 経路
         calls.append((int(rows.shape[0]), int(plan.blocks), tuple(float(v) for v in globs.reshape(-1).tolist())))
 

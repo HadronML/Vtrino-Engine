@@ -160,13 +160,13 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
     demand = torch.zeros(EXPERTS, dtype=torch.float64, device=dev)
     demand.index_add_(0, before.reshape(-1), original.reshape(-1).double())
     res_mask = torch.zeros(EXPERTS, dtype=torch.bool, device=dev)
+    res_set = set(resident)
     if resident:
         res_mask[list(resident)] = True
-    outside = (~res_mask).nonzero().flatten()
-    # E-H19: demand を 1 回で host へ移してから並べる（要素ごとに device の値を読むと 512 回まで同期していた）。
+    # E-H19/E-H30: demand を 1 回で host へ移してから並べる（outside は host の resident 集合から直接作り余分な GPU 同期を省く）。
     # 比較の値（FP64）・鍵（−demand、ID）は同じなので選択は同じ。
     host_demand = demand.to("cpu").tolist()
-    ranked = sorted((e for e in outside.tolist() if host_demand[e] > 0), key=lambda e: (-host_demand[e], e))
+    ranked = sorted((e for e in range(EXPERTS) if e not in res_set and host_demand[e] > 0), key=lambda e: (-host_demand[e], e))
     loads_set = set(ranked[: policy.prefill_cap])
     pool = res_mask.clone()
     if loads_set:
@@ -182,29 +182,52 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
             pool[top1] = True
             in_pool[row, 0] = True
     keep = in_pool
+    kept_mask = torch.zeros(EXPERTS, dtype=torch.bool, device=dev)
     if policy.selection == "drop":
         selected = original * keep
         weights = selected / selected.sum(1, keepdim=True).clamp_min(torch.finfo(selected.dtype).tiny)
         first_kept = keep.to(torch.int32).argmax(1, keepdim=True)
         ids = torch.where(keep, before, before.gather(1, first_kept).expand_as(before))
-        kept = tuple(sorted({int(e) for e in ids[keep].tolist()}))
-        refilled = tuple(0 for _ in range(n))
+        kept_mask[ids[keep]] = True
+        refilled_t: torch.Tensor | None = None
     else:
         ids, weights, usable = refill_select(x, pool.expand(n, EXPERTS).clone())
-        kept = tuple(sorted({int(e) for e in ids[usable].tolist()}))
-        refilled = tuple(int(v) for v in refilled_counts(ids, usable, before).tolist())
+        kept_mask[ids[usable]] = True
+        refilled_t = refilled_counts(ids, usable, before).to(torch.int64)
     dropped = (original * ~keep).sum(1)
     hits = (res_mask[before] & keep).sum(1).to(torch.int64)
     misses = (~res_mask[before]).sum(1).to(torch.int64)
     zeros = tuple(0 for _ in range(n))
+    # E-H30: 統計 tensor と kept_mask を一括で host へ移し、層あたり 5〜6 回の CUDA 同期を 1 回へ集約（値は bit 一致）
+    if dev.type == "cuda":
+        int_rows = [hits, misses, forced.to(torch.int64)]
+        if refilled_t is not None:
+            int_rows.append(refilled_t)
+        packed_cpu = torch.stack(int_rows, dim=0).to("cpu", non_blocking=True)
+        dropped_cpu = dropped.to("cpu", non_blocking=True)
+        kept_cpu = kept_mask.to("cpu")  # ここで 1 回だけ同期
+        packed_list = packed_cpu.tolist()
+        hits_t = tuple(int(v) for v in packed_list[0])
+        misses_t = tuple(int(v) for v in packed_list[1])
+        forced_t = tuple(bool(v) for v in packed_list[2])
+        refilled = tuple(int(v) for v in packed_list[3]) if refilled_t is not None else zeros
+        dropped_t = tuple(float(v) for v in dropped_cpu.tolist())
+        kept = tuple(i for i, flag in enumerate(kept_cpu.tolist()) if flag)
+    else:
+        hits_t = tuple(int(v) for v in hits.tolist())
+        misses_t = tuple(int(v) for v in misses.tolist())
+        forced_t = tuple(bool(v) for v in forced.tolist())
+        refilled = tuple(int(v) for v in refilled_t.tolist()) if refilled_t is not None else zeros
+        dropped_t = tuple(float(v) for v in dropped.tolist())
+        kept = tuple(i for i, flag in enumerate(kept_mask.tolist()) if flag)
     return DynamicRoute(
         ids=ids.to(torch.int64),
         weights=weights.to(torch.float32),
         added=zeros,
-        dropped=tuple(float(v) for v in dropped.tolist()),
-        forced=tuple(bool(v) for v in forced.tolist()),
-        hits=tuple(int(v) for v in hits.tolist()),
-        misses=tuple(int(v) for v in misses.tolist()),
+        dropped=dropped_t,
+        forced=forced_t,
+        hits=hits_t,
+        misses=misses_t,
         loads=tuple(sorted(loads_set)),
         kept=kept,
         used_out=zeros,

@@ -500,6 +500,10 @@ class TorchDeviceBackend(ReferenceBackend):
         self._handshake: Any = None
         self._hs_block: Any = None  # E-H21: address の表を書いた block（block ごとに 1 回）
         self.handshake_calls = 0
+        # E-H30: prefill の RAM 段 expert を cudaHostRegister でピン留めし、CPU memcpy なしの直接 H2D DMA で staging へ送る
+        self._stage_uva: Any = None
+        self._stage_uva_disabled = False
+        self.direct_h2d_copies = 0
         self._tier_score: Tensor | None = None  # E-H20: (層 × expert) の使用回数（device、tier_adaptive の時だけ）
         # E-H22c（実験・既定 "lfu"＝従来）: 入替えの選び方。"lru" は直前の検証 block で使った GPU 段の外の key を、最も昔に使った
         # 中の key と入れ替える（routing の記録の再生で、3060 の 1,290 slot の GPU 段の pair の割合が lfu 32 個の 0.566 に対し
@@ -1832,7 +1836,8 @@ class TorchDeviceBackend(ReferenceBackend):
         assert isinstance(self._resident, SourceDynamicResident)
         layers = int(self._handshake.layers)
         keys = layers * 512
-        registry = UvaRegistry()
+        registry = self._stage_uva if self._stage_uva is not None else UvaRegistry()
+        self._stage_uva = registry
         base = torch.zeros((1, int(self._resident.expert_bytes)), dtype=torch.uint8, pin_memory=True)
         self_test(self.device, registry, base)
         dev = self.device
@@ -1978,7 +1983,8 @@ class TorchDeviceBackend(ReferenceBackend):
                 globs_list.append(g)
             globs_dev = torch.tensor(globs_list, dtype=torch.float32, device=self.device)
             sub_plan = subset_plan(full_plan, tile)
-            fn(x, sub_plan, layout, stage.buffer[:len(tile)], globs_dev, tiling=tiling, out=pairs)
+            fn(x, sub_plan, layout, stage.buffer[:len(tile)], globs_dev, make_device_index(sub_plan, self.device),
+               tiling=tiling, out=pairs)
         uva.dma_calls += 1
         uva.dma_experts += len(active)
 
@@ -2518,6 +2524,7 @@ class TorchDeviceBackend(ReferenceBackend):
             return
         cur_off = 0
         cur_copies = [self._submit_expert(stage, layer, e, slot=cur_off + i) for i, e in enumerate(tiles[0])]
+        last_copy: Any = cur_copies[-1] if cur_copies else None
         for idx, tile in enumerate(tiles):
             for event in cur_copies:
                 stage.lane.wait_for_copy(event)
@@ -2527,12 +2534,17 @@ class TorchDeviceBackend(ReferenceBackend):
                 if idx + 1 < len(tiles)
                 else []
             )
+            if next_copies:
+                last_copy = next_copies[-1]
             rows = stage.buffer[cur_off:cur_off + len(tile)]
             self._pairs_into(pairs, x, subset_plan(plan, tile), layout, rows)
             mark = stage.lane.mark_compute()
             for i in range(len(tile)):
                 self._guards[cur_off + i] = mark  # slot (cur_off + i) はこの計算が読み終えてから次に上書きする
             cur_off, cur_copies = next_off, next_copies
+        # E-H30: 直接 H2D DMA は stage.ring._row_event を経由しないため、次層の追い出しで raw buffer が上書きされる前に DMA 完了を保証する
+        if last_copy is not None:
+            stage.lane.wait(last_copy)
         stage.ring.drain()
 
     def _fused_layout(self) -> Layout:
@@ -2592,10 +2604,34 @@ class TorchDeviceBackend(ReferenceBackend):
             self._guards = [None] * DEVICE_TILE_EXPERTS
         return self._stage
 
+    def _ensure_stage_pinned(self, raw: np.ndarray) -> bool:
+        """E-H30: RAM 段 expert の ndarray を cudaHostRegister でピン留めする（未登録分のみ、失敗時は staging ring へ安全にフォールバック）。"""
+        if self._stage_uva_disabled or self.device.type != "cuda":
+            return False
+        if not (raw.dtype == np.uint8 and raw.ndim == 1 and raw.flags.c_contiguous):
+            return False
+        reg = self._uva.registry if self._uva is not None else self._stage_uva
+        if reg is None:
+            try:
+                from vtrino_engine.backends.torch_device.uva_host import UvaRegistry
+
+                reg = UvaRegistry()
+                self._stage_uva = reg
+            except BlockError:
+                self._stage_uva_disabled = True
+                return False
+        try:
+            reg.ensure((raw,))
+            return True
+        except BlockError:
+            self._stage_uva_disabled = True
+            return False
+
     def _submit_expert(self, stage: Stage, layer: int, expert: int, *, slot: int) -> Any:
         """expert の packed bytes（常駐 pool の行）を staging へ詰め、device の slot へ copy を発行する。
 
         動的 cache では、検証 block 中の予備 slot の bytes も読む（`get`）。
+        E-H30: CUDA の CudaLane かつ raw が pinned 登録済みの ndarray なら CPU memcpy なしの直接非同期 H2D DMA を使う。
         """
         assert self._resident is not None
         if isinstance(self._resident, SourceDynamicResident):
@@ -2605,6 +2641,12 @@ class TorchDeviceBackend(ReferenceBackend):
             if raw is None:
                 raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert}). The device path also does not read from a file")
         self.read_counts["host_staged_reads"] += 1
+        direct_fn = getattr(stage.lane, "enqueue_direct_h2d", None)
+        if direct_fn is not None and isinstance(raw, np.ndarray) and self._ensure_stage_pinned(raw):
+            ev = direct_fn(src_ptr=int(raw.ctypes.data), nbytes=int(raw.nbytes), dst_slot=slot, after=self._guards[slot])
+            if ev is not None:
+                self.direct_h2d_copies += 1
+                return ev
         return stage.ring.submit(slot, raw, after=self._guards[slot])
 
     def _device_pieces(self, layer: int, expert: int, row: Tensor) -> dict[str, Tensor]:

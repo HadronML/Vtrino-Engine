@@ -613,7 +613,7 @@ class SourceDynamicResident(DynamicResident):
         self.recycled = 0
         self._injected: dict[Key, np.ndarray] = {}  # E-H21 段 2: worker が読んだ bytes（次の読みで file の代わりに使う）
 
-    SPARE_MAX = 64  # 使い回しに取っておく buffer の上限（約 177MB）
+    SPARE_MAX = 256  # E-H30: pool 切替時の追い出し→即読込で cudaHostRegister 済み buffer を手放さず使い回す上限
 
     def _drop_slot(self, slot: int, key: Key) -> None:
         """物理 slot を空きに戻す（基底と同じ）。手放した値が他から参照されていない uint8 の buffer なら使い回しに取っておく。

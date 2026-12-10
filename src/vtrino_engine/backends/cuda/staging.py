@@ -167,6 +167,17 @@ class CudaLane:
             self.buffer[dst_slot].copy_(self._host[src_row], non_blocking=True)
         return self.mark()
 
+    def enqueue_direct_h2d(self, *, src_ptr: int, nbytes: int, dst_slot: int, after: Any) -> Any | None:
+        """E-H30: cudaHostRegister 済みの host アドレスから device slot へ直接非同期 H2D DMA を発行する（CPU memcpy なし）。"""
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import h2d_copy_async_cuda
+
+        if after is not None:
+            self._stream.wait_event(after)
+        dst_ptr = int(self.buffer[dst_slot].data_ptr())
+        if not h2d_copy_async_cuda(dst_ptr, src_ptr, nbytes, int(self._stream.cuda_stream), self._device):
+            return None
+        return self.mark()
+
     @property
     def stream(self) -> Any:
         """専用 stream（E-H24: GPU 段の入替えの copy kernel もここに積む）。"""

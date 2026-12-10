@@ -50,6 +50,7 @@ _DP4A_SILU_MUL_FN: Any = None
 _DP4A_MUL_SIG_FN: Any = None
 _DP4A_RMS_W1_FN: Any = None
 _DP4A_DEQ_EXP_FN: Any = None
+_DP4A_H2D_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
@@ -58,7 +59,7 @@ _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
-    global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_HS_FNS
+    global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_HS_FNS
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -151,8 +152,25 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         deqe.argtypes = [ctypes.c_void_p] + [ctypes.c_int] * 9 + [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         deqe.restype = ctypes.c_int
         _DP4A_DEQ_EXP_FN = deqe
+    h2d = getattr(lib, "vt_h2d_copy_async", None)
+    if h2d is not None:
+        h2d.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
+        h2d.restype = ctypes.c_int
+        _DP4A_H2D_FN = h2d
     _DP4A_LIB = fn
     return fn
+
+
+def h2d_copy_async_cuda(dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int, device: torch.device) -> bool:
+    """E-H30: cudaHostRegister 済みの host バッファから device へ CPU memcpy なしで非同期 H2D DMA する。"""
+    _load_dp4a_lib(device)
+    fn = _DP4A_H2D_FN
+    if fn is None:
+        return False
+    rc = int(fn(ctypes.c_void_p(dst_ptr), ctypes.c_void_p(src_ptr), int(nbytes), ctypes.c_void_p(stream_ptr)))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_h2d_copy_async failed (cudaError={rc})")
+    return True
 
 
 def prefill_routed_cublas_cuda(x: Tensor, sub: Plan, layout: Layout, rows: Tensor, out_pairs: Tensor) -> bool:
