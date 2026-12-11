@@ -279,6 +279,20 @@ def _hc_mix_post_c(mix_pre_3d: mx.array, normed_3d: mx.array) -> mx.array:
 
 
 @mx.compile
+def _hc_down_silu_c(z_f32: mx.array, streams: mx.array) -> mx.array:
+    """HC の down 出力 / streams → BF16 → SiLU → BF16 の融合版（bit 一致）。"""
+    z = (z_f32 / streams).astype(BF).astype(F32)
+    return (z / (1.0 + mx.exp(-z))).astype(BF)
+
+
+@mx.compile
+def _hc_inject_c(normed: mx.array, inject_bf: mx.array, streams: mx.array) -> mx.array:
+    """HC の injection 計算（matmul / streams → BF16 → 2*sigmoid → BF16）の融合版（bit 一致）。"""
+    logits = (mx.matmul(normed.astype(F32), inject_bf.astype(F32).T) / streams).astype(BF).astype(F32)
+    return (2.0 * mx.sigmoid(logits)).astype(BF)
+
+
+@mx.compile
 def _shared_swiglu_c(gate: mx.array, up: mx.array) -> mx.array:
     """shared expert の SwiGLU 融合版（bit 一致）。"""
     gf = gate.astype(F32)
@@ -586,16 +600,14 @@ class MLXBackend:
             raise ValueError("hc_mix input must be BF16[N,C*H]")
         n = s.shape[0]
         normed = _group_rms(s, as_mx(weights[prefix + "norm"]), cfg.hidden, cfg.eps)
+        streams_f = mx.array(float(cfg.streams), dtype=F32)
         # 既定 on の fp8_kernel（E-H18 B）では、検査済みの FP8 を直接読む kernel で FP32 の和を作る（式・丸めは従来と同じ）
-        z = _bf(self._matmul_f32(normed, weights, prefix + "down", route="fp8_kernel_hc") / cfg.streams)
-        s1 = _bf(_silu(_f(z)))
+        s1 = _hc_down_silu_c(self._matmul_f32(normed, weights, prefix + "down", route="fp8_kernel_hc"), streams_f)
         mix_pre = _bf(self._matmul_f32(s1, weights, prefix + "up", route="fp8_kernel_hc"))
         mixed = _hc_mix_post_c(mix_pre.reshape(n, cfg.streams, cfg.hidden), normed.reshape(n, cfg.streams, cfg.hidden))
         if final:
             return mixed, None
-        inject = self._dense_f32(weights, prefix + "inject")
-        logits = _bf(mx.matmul(_f(normed), inject.T) / cfg.streams)
-        injection = _bf(2.0 * mx.sigmoid(_f(logits)))
+        injection = _hc_inject_c(normed, self._dense_bf16(weights, prefix + "inject"), streams_f)
         return mixed, injection
 
     def hc_combine(self, stream: TensorHandle, sub: TensorHandle, injection: TensorHandle | None,

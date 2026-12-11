@@ -1,10 +1,10 @@
-"""MLX の NVFP4 routed MoE（block=1・1〜8 token）向け融合 Metal カーネル。
+"""MLX の NVFP4 routed MoE（block=1・1〜8 token）および Drafter 線形向け融合 Metal カーネル。
 
-1 expert の `gate`＋`up`＋`SiLU` を 1 カーネル（`nvfp4_gate_up_silu`）に融合し、`down`＋route 重み乗算を
-1 カーネル（`nvfp4_down_weighted`）で行う。E2M1 の 4bit nibble と E4M3 block16 scale をレジスタ上で直接復元するため、
-`gather_qmm` 3 回起動＋中間 `gate`/`up` 書き出し＋`mx.take` のオーバーヘッドを省き、M2 実寸で約 2.1 倍高速化する。
-
-FP32 の加算順が `mx.gather_qmm` と異なるため、出力は BF16 の数 ulp 程度（相対 L2 ≈ 4e-4）変わり得る。
+1. `expert_ffn_weighted`: 1 expert の `gate`＋`up`＋`SiLU`（`vt_nvfp4_gate_up_silu`）と
+   `down`＋route 重み乗算（`vt_nvfp4_down_weighted`）を 8 lane/row（16 行/threadgroup、`uint2` 一括読込、
+   定数キャッシュ `E2M1_LUT[16]` / `E4M3_LUT[256]`、`gate`/`up` 間で `x` ロード共有）で実行する。
+2. `nvfp4_linear_f32`: Drafter（`MLXPackedWeights`）の NVFP4 常駐線形重みを BF16 全展開せずに直接掛ける
+   4 lane/row カーネル（`nvfp4_decode` と同じ BF16 重み丸めをレジスタ上で行い、`logits` 誤差 0 を維持）。
 """
 
 from __future__ import annotations
@@ -13,28 +13,26 @@ from typing import Any
 
 import mlx.core as mx
 
-MAX_TOKENS = 8
-ROWS_PER_GROUP = 8
+from vtrino_engine.backends.mlx.fp8_kernel import _HEADER as _E4M3_LUT_HEADER
 
-_HEADER = r"""
+MAX_TOKENS = 8
+MOE_ROWS_PER_GROUP = 16  # 128 thread ÷ 8 lane/row = 16 行/threadgroup
+LIN_ROWS_PER_GROUP = 32  # 128 thread ÷ 4 lane/row = 32 行/threadgroup
+
+_HEADER = (
+    r"""
 constant float E2M1_LUT[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
-inline float dec_e4m3_scale(uint b) {
-    uint s = (b & 0x80u) << 24;
-    uint e = (b >> 3) & 0xFu;
-    uint m = b & 0x7u;
-    float norm = as_type<float>(s | ((e + 120u) << 23) | (m << 20));
-    float sub = as_type<float>(s | (118u << 23)) * float(m);
-    return e == 0u ? sub : norm;
-}
 """
+    + _E4M3_LUT_HEADER
+)
 
 _SRC_GATE_UP_SILU = r"""
-    uint lane = thread_position_in_threadgroup.x & 31;
-    uint sg = thread_position_in_threadgroup.x >> 5;
-    uint row = threadgroup_position_in_grid.y * ROWS + sg;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & 7u;
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid >> 3u);
     if (row >= OUT_I) return;
 
     uint tidx[NT];
@@ -49,79 +47,143 @@ _SRC_GATE_UP_SILU = r"""
     auto us = s_up   + (ulong)row * (K >> 4);
 
     uint ng = K >> 4;
-    for (uint g = lane; g < ng; g += 32) {
+    for (uint g = sub_lane; g < ng; g += 8u) {
         uint k = g << 4;
         uint2 gp = gw[g];
-        float sg_v = dec_e4m3_scale(uint(gs[g]));
+        float sg_v = E4M3_LUT[uint(gs[g])];
         float4 w0(E2M1_LUT[gp.x & 15u], E2M1_LUT[(gp.x >> 4) & 15u], E2M1_LUT[(gp.x >> 8) & 15u], E2M1_LUT[(gp.x >> 12) & 15u]);
         float4 w1(E2M1_LUT[(gp.x >> 16) & 15u], E2M1_LUT[(gp.x >> 20) & 15u], E2M1_LUT[(gp.x >> 24) & 15u], E2M1_LUT[(gp.x >> 28) & 15u]);
         float4 w2(E2M1_LUT[gp.y & 15u], E2M1_LUT[(gp.y >> 4) & 15u], E2M1_LUT[(gp.y >> 8) & 15u], E2M1_LUT[(gp.y >> 12) & 15u]);
         float4 w3(E2M1_LUT[(gp.y >> 16) & 15u], E2M1_LUT[(gp.y >> 20) & 15u], E2M1_LUT[(gp.y >> 24) & 15u], E2M1_LUT[(gp.y >> 28) & 15u]);
-        #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            auto xr = (const device bfloat4*)(x + (ulong)tidx[t] * K + k);
-            acc_g[t] = fma(sg_v, dot(float4(xr[0]), w0) + dot(float4(xr[1]), w1)
-                               + dot(float4(xr[2]), w2) + dot(float4(xr[3]), w3), acc_g[t]);
-        }
 
         uint2 up = uw[g];
-        float su_v = dec_e4m3_scale(uint(us[g]));
-        w0 = float4(E2M1_LUT[up.x & 15u], E2M1_LUT[(up.x >> 4) & 15u], E2M1_LUT[(up.x >> 8) & 15u], E2M1_LUT[(up.x >> 12) & 15u]);
-        w1 = float4(E2M1_LUT[(up.x >> 16) & 15u], E2M1_LUT[(up.x >> 20) & 15u], E2M1_LUT[(up.x >> 24) & 15u], E2M1_LUT[(up.x >> 28) & 15u]);
-        w2 = float4(E2M1_LUT[up.y & 15u], E2M1_LUT[(up.y >> 4) & 15u], E2M1_LUT[(up.y >> 8) & 15u], E2M1_LUT[(up.y >> 12) & 15u]);
-        w3 = float4(E2M1_LUT[(up.y >> 16) & 15u], E2M1_LUT[(up.y >> 20) & 15u], E2M1_LUT[(up.y >> 24) & 15u], E2M1_LUT[(up.y >> 28) & 15u]);
+        float su_v = E4M3_LUT[uint(us[g])];
+        float4 u0(E2M1_LUT[up.x & 15u], E2M1_LUT[(up.x >> 4) & 15u], E2M1_LUT[(up.x >> 8) & 15u], E2M1_LUT[(up.x >> 12) & 15u]);
+        float4 u1(E2M1_LUT[(up.x >> 16) & 15u], E2M1_LUT[(up.x >> 20) & 15u], E2M1_LUT[(up.x >> 24) & 15u], E2M1_LUT[(up.x >> 28) & 15u]);
+        float4 u2(E2M1_LUT[up.y & 15u], E2M1_LUT[(up.y >> 4) & 15u], E2M1_LUT[(up.y >> 8) & 15u], E2M1_LUT[(up.y >> 12) & 15u]);
+        float4 u3(E2M1_LUT[(up.y >> 16) & 15u], E2M1_LUT[(up.y >> 20) & 15u], E2M1_LUT[(up.y >> 24) & 15u], E2M1_LUT[(up.y >> 28) & 15u]);
+
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
             auto xr = (const device bfloat4*)(x + (ulong)tidx[t] * K + k);
-            acc_u[t] = fma(su_v, dot(float4(xr[0]), w0) + dot(float4(xr[1]), w1)
-                               + dot(float4(xr[2]), w2) + dot(float4(xr[3]), w3), acc_u[t]);
+            float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+            acc_g[t] = fma(sg_v, dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3), acc_g[t]);
+            acc_u[t] = fma(su_v, dot(x0, u0) + dot(x1, u1) + dot(x2, u2) + dot(x3, u3), acc_u[t]);
         }
     }
     float gg = g_gate[0] * (1.0f / 2688.0f);
     float gu = g_up[0] * (1.0f / 2688.0f);
     for (int t = 0; t < NT; ++t) {
-        float gv = float(bfloat16_t(simd_sum(acc_g[t]) * gg));
-        float uv = float(bfloat16_t(simd_sum(acc_u[t]) * gu));
-        if (lane == 0) {
-            float sv = float(bfloat16_t(gv / (1.0f + metal::exp(-gv))));
-            out[(ulong)t * OUT_I + row] = bfloat16_t(sv * uv);
+        float gv = acc_g[t], uv = acc_u[t];
+        gv += simd_shuffle_xor(gv, 1);
+        gv += simd_shuffle_xor(gv, 2);
+        gv += simd_shuffle_xor(gv, 4);
+        uv += simd_shuffle_xor(uv, 1);
+        uv += simd_shuffle_xor(uv, 2);
+        uv += simd_shuffle_xor(uv, 4);
+        if (sub_lane == 0u) {
+            float gbf = float(bfloat16_t(gv * gg));
+            float ubf = float(bfloat16_t(uv * gu));
+            float sv = float(bfloat16_t(gbf / (1.0f + metal::exp(-gbf))));
+            out[(ulong)t * OUT_I + row] = bfloat16_t(sv * ubf);
         }
     }
 """
 
 _SRC_DOWN_WEIGHTED = r"""
-    uint lane = thread_position_in_threadgroup.x & 31;
-    uint sg = thread_position_in_threadgroup.x >> 5;
-    uint row = threadgroup_position_in_grid.y * ROWS + sg;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & 7u;
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid >> 3u);
     if (row >= OUT_H) return;
 
     float acc[NT];
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
 
-    auto dw = w_down + (ulong)row * (K >> 3);
+    auto dw = (const device uint2*)(w_down + (ulong)row * (K >> 3));
     auto ds = s_down + (ulong)row * (K >> 4);
-    uint n8 = K >> 3;
-    for (uint w_i = lane; w_i < n8; w_i += 32) {
-        uint k = w_i << 3;
-        uint pk = dw[w_i];
-        float sd_v = dec_e4m3_scale(uint(ds[w_i >> 1]));
-        float4 d0(E2M1_LUT[pk & 15u], E2M1_LUT[(pk >> 4) & 15u], E2M1_LUT[(pk >> 8) & 15u], E2M1_LUT[(pk >> 12) & 15u]);
-        float4 d1(E2M1_LUT[(pk >> 16) & 15u], E2M1_LUT[(pk >> 20) & 15u], E2M1_LUT[(pk >> 24) & 15u], E2M1_LUT[(pk >> 28) & 15u]);
+    uint ng = K >> 4;
+    for (uint g = sub_lane; g < ng; g += 8u) {
+        uint k = g << 4;
+        uint2 p = dw[g];
+        float sd_v = E4M3_LUT[uint(ds[g])];
+        float4 d0(E2M1_LUT[p.x & 15u], E2M1_LUT[(p.x >> 4) & 15u], E2M1_LUT[(p.x >> 8) & 15u], E2M1_LUT[(p.x >> 12) & 15u]);
+        float4 d1(E2M1_LUT[(p.x >> 16) & 15u], E2M1_LUT[(p.x >> 20) & 15u], E2M1_LUT[(p.x >> 24) & 15u], E2M1_LUT[(p.x >> 28) & 15u]);
+        float4 d2(E2M1_LUT[p.y & 15u], E2M1_LUT[(p.y >> 4) & 15u], E2M1_LUT[(p.y >> 8) & 15u], E2M1_LUT[(p.y >> 12) & 15u]);
+        float4 d3(E2M1_LUT[(p.y >> 16) & 15u], E2M1_LUT[(p.y >> 20) & 15u], E2M1_LUT[(p.y >> 24) & 15u], E2M1_LUT[(p.y >> 28) & 15u]);
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
             auto xr = (const device bfloat4*)(x + (ulong)t * K + k);
-            acc[t] = fma(sd_v, dot(float4(xr[0]), d0) + dot(float4(xr[1]), d1), acc[t]);
+            acc[t] = fma(sd_v, dot(float4(xr[0]), d0) + dot(float4(xr[1]), d1)
+                          + dot(float4(xr[2]), d2) + dot(float4(xr[3]), d3), acc[t]);
         }
     }
     float gd = g_down[0] * (1.0f / 2688.0f);
     for (int t = 0; t < NT; ++t) {
-        float v = float(bfloat16_t(simd_sum(acc[t]) * gd)) * rw[t];
-        if (lane == 0) out[(ulong)t * OUT_H + row] = v;
+        float v = acc[t];
+        v += simd_shuffle_xor(v, 1);
+        v += simd_shuffle_xor(v, 2);
+        v += simd_shuffle_xor(v, 4);
+        if (sub_lane == 0u) out[(ulong)t * OUT_H + row] = float(bfloat16_t(v * gd)) * rw[t];
+    }
+"""
+
+_SRC_LINEAR_F32 = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & 3u;
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid >> 2u);
+    uint t0 = threadgroup_position_in_grid.z * BT;
+    if (row >= O || t0 >= N) return;
+
+    float acc[BT];
+    #pragma unroll
+    for (uint ti = 0; ti < BT; ++ti) acc[ti] = 0.0f;
+
+    float gl = g_scale[0];
+    auto rw = (const device uint2*)(w + (ulong)row * (K >> 3));
+    auto rs = s + (ulong)row * (K >> 4);
+    uint ng = K >> 4;
+    for (uint g = sub_lane; g < ng; g += 4u) {
+        uint k = g << 4;
+        uint2 p = rw[g];
+        float mult = E4M3_LUT[uint(rs[g])] * gl;
+        float4 w0(float(bfloat16_t(E2M1_LUT[p.x & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.x >> 4) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.x >> 8) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.x >> 12) & 15u] * mult)));
+        float4 w1(float(bfloat16_t(E2M1_LUT[(p.x >> 16) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.x >> 20) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.x >> 24) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.x >> 28) & 15u] * mult)));
+        float4 w2(float(bfloat16_t(E2M1_LUT[p.y & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.y >> 4) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.y >> 8) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.y >> 12) & 15u] * mult)));
+        float4 w3(float(bfloat16_t(E2M1_LUT[(p.y >> 16) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.y >> 20) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.y >> 24) & 15u] * mult)),
+                  float(bfloat16_t(E2M1_LUT[(p.y >> 28) & 15u] * mult)));
+        #pragma unroll
+        for (uint ti = 0; ti < BT; ++ti) {
+            uint t = t0 + ti;
+            if (t < N) {
+                auto xr = (const device float4*)(x + (ulong)t * K + k);
+                acc[ti] += dot(xr[0], w0) + dot(xr[1], w1) + dot(xr[2], w2) + dot(xr[3], w3);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint ti = 0; ti < BT; ++ti) {
+        uint t = t0 + ti;
+        float v = acc[ti];
+        v += simd_shuffle_xor(v, 1);
+        v += simd_shuffle_xor(v, 2);
+        if (sub_lane == 0u && t < N) out[(ulong)t * O + row] = v;
     }
 """
 
 _k_gu: Any = None
 _k_dn: Any = None
+_k_lin: Any = None
 
 
 def supported(n: int, hidden: int, inter: int) -> bool:
@@ -139,14 +201,14 @@ def expert_ffn_weighted(
     global _k_gu, _k_dn
     if _k_gu is None:
         _k_gu = mx.fast.metal_kernel(
-            name="vt_nvfp4_gate_up_silu",
+            name="vt_nvfp4_gate_up_silu_s8",
             input_names=["x", "tok_idx", "w_gate", "s_gate", "g_gate", "w_up", "s_up", "g_up"],
             output_names=["out"],
             source=_SRC_GATE_UP_SILU,
             header=_HEADER,
         )
         _k_dn = mx.fast.metal_kernel(
-            name="vt_nvfp4_down_weighted",
+            name="vt_nvfp4_down_weighted_s8",
             input_names=["x", "w_down", "s_down", "g_down", "rw"],
             output_names=["out"],
             source=_SRC_DOWN_WEIGHTED,
@@ -170,9 +232,9 @@ def expert_ffn_weighted(
             blk.s["up"],
             blk.g["up"],
         ],
-        template=[("NT", m), ("OUT_I", inter), ("K", hidden), ("ROWS", ROWS_PER_GROUP)],
-        grid=(32 * ROWS_PER_GROUP, -(-inter // ROWS_PER_GROUP), 1),
-        threadgroup=(32 * ROWS_PER_GROUP, 1, 1),
+        template=[("NT", m), ("OUT_I", inter), ("K", hidden), ("ROWS", MOE_ROWS_PER_GROUP)],
+        grid=(128, -(-inter // MOE_ROWS_PER_GROUP), 1),
+        threadgroup=(128, 1, 1),
         output_shapes=[(m, inter)],
         output_dtypes=[mx.bfloat16],
     )[0]
@@ -184,13 +246,40 @@ def expert_ffn_weighted(
             blk.g["down"],
             weights_f32,
         ],
-        template=[("NT", m), ("OUT_H", hidden), ("K", inter), ("ROWS", ROWS_PER_GROUP)],
-        grid=(32 * ROWS_PER_GROUP, -(-hidden // ROWS_PER_GROUP), 1),
-        threadgroup=(32 * ROWS_PER_GROUP, 1, 1),
+        template=[("NT", m), ("OUT_H", hidden), ("K", inter), ("ROWS", MOE_ROWS_PER_GROUP)],
+        grid=(128, -(-hidden // MOE_ROWS_PER_GROUP), 1),
+        threadgroup=(128, 1, 1),
         output_shapes=[(m, hidden)],
         output_dtypes=[mx.float32],
     )[0]
     return out
 
 
-__all__ = ["MAX_TOKENS", "expert_ffn_weighted", "supported"]
+def nvfp4_linear_f32(x: mx.array, w_u32: mx.array, scale: mx.array, g_scale: mx.array) -> mx.array:
+    """FP32[N, K] × NVFP4[O, K]ᵀ（`nvfp4_decode` と同じ BF16 重み丸め）→ FP32[N, O]（BF16 全展開なし）。"""
+    global _k_lin
+    if _k_lin is None:
+        _k_lin = mx.fast.metal_kernel(
+            name="vt_nvfp4_linear_f32_s4",
+            input_names=["x", "w", "s", "g_scale"],
+            output_names=["out"],
+            source=_SRC_LINEAR_F32,
+            header=_HEADER,
+        )
+    n, k = int(x.shape[0]), int(x.shape[1])
+    o = int(w_u32.shape[0])
+    if n < 1 or k < 16 or k % 16 != 0:
+        raise ValueError("nvfp4_linear_f32: unsupported shape")
+    bt = min(8, n)
+    out: mx.array = _k_lin(
+        inputs=[mx.contiguous(x.astype(mx.float32)), w_u32, scale, mx.contiguous(g_scale.astype(mx.float32)).reshape(1)],
+        template=[("N", n), ("O", o), ("K", k), ("BT", bt), ("ROWS", LIN_ROWS_PER_GROUP)],
+        grid=(128, -(-o // LIN_ROWS_PER_GROUP), -(-n // bt)),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n, o)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out
+
+
+__all__ = ["MAX_TOKENS", "expert_ffn_weighted", "nvfp4_linear_f32", "supported"]

@@ -109,8 +109,15 @@ class MLXPackedWeights(Mapping[str, mx.array]):
         dense: dict[str, mx.array],
     ) -> None:
         self._nvfp4 = nvfp4
+        self._nvfp4_u32: dict[str, tuple[mx.array, mx.array, mx.array]] = {
+            k: (mx.contiguous(d).view(mx.uint32), s, g) for k, (d, s, g) in nvfp4.items()
+        }
         self._bf16_raw = bf16_raw
         self._dense = dense
+
+    def nvfp4_packed(self, name: str) -> tuple[mx.array, mx.array, mx.array] | None:
+        """NVFP4 線形重みを `(uint32[O, K//8], scale uint8[O, K//16], global FP32[1])` で返す（非対象なら None）。"""
+        return self._nvfp4_u32.get(name)
 
     def __getitem__(self, name: str) -> mx.array:
         if name in self._nvfp4:
@@ -296,6 +303,22 @@ def _grouped_conv(hidden: mx.array, delta: mx.array, base: mx.array, block: int,
     return out.reshape(n, h)
 
 
+def _linear(x: mx.array, weights: MLXWeights, name: str) -> mx.array:
+    """drafter 用の線形射影 `x.astype(F32) @ W.T`。NVFP4 常駐重みは BF16 全展開せず Metal カーネルで直接計算する。"""
+    xf = x.astype(F32)
+    if isinstance(weights, MLXPackedWeights) and mx.default_device().type == mx.DeviceType.gpu:
+        packed = weights.nvfp4_packed(name)
+        if packed is not None:
+            w_u32, scale, global_ = packed
+            n = int(xf.shape[0])
+            if n <= 16:
+                from vtrino_engine.backends.mlx.nvfp4_moe_kernel import nvfp4_linear_f32
+
+                return nvfp4_linear_f32(xf, w_u32, scale, global_)
+            return mx.quantized_matmul(xf, w_u32, scale, transpose=True, group_size=16, bits=4, mode="nvfp4") * global_
+    return xf @ weights[name].T
+
+
 def mlx_project_context(weights: MLXWeights, shape: MLXDrafterShape, taps: Mapping[int, mx.array], *,
                         anchor_pos: int) -> mx.array:
     """target の tap（層ごとの HC 平均 [N, H]・BF16）を文脈 [anchor_pos+1, H] にする（anchor 自身を含む）。"""
@@ -311,7 +334,7 @@ def mlx_project_context(weights: MLXWeights, shape: MLXDrafterShape, taps: Mappi
     stacked = mx.concatenate([r[: anchor_pos + 1].astype(F32) for r in rows], axis=1)
     if stacked.shape[1] != shape.context_features:
         raise BlockError("BLOCK drafter context feature dim")
-    fc = stacked @ weights["fc.weight"].T
+    fc = _linear(stacked, weights, "fc.weight")
     return _rms(fc, weights["hidden_norm.weight"], shape.eps)
 
 
@@ -320,14 +343,14 @@ def _attention(shape: MLXDrafterShape, weights: MLXWeights, layer: int, x: mx.ar
     """self_attn（block の query・文脈＋block の key/value）。reference の _attention と同じ順。"""
     p = f"layers.{layer}.self_attn."
     n = x.shape[0]
-    q = (x.astype(F32) @ weights[p + "q_proj.weight"].T).astype(x.dtype).reshape(n, shape.heads, shape.head_dim)
+    q = _linear(x, weights, p + "q_proj.weight").astype(x.dtype).reshape(n, shape.heads, shape.head_dim)
     q = _rms(q, weights[p + "q_norm.weight"], shape.eps)
     cos, sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta)
     q = _apply_rope(q, cos, sin)
-    k_blk = (x.astype(F32) @ weights[p + "k_proj.weight"].T).astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
+    k_blk = _linear(x, weights, p + "k_proj.weight").astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
     k_blk = _rms(k_blk, weights[p + "k_norm.weight"], shape.eps)
     k_blk = _apply_rope(k_blk, cos, sin)
-    v_blk = (x.astype(F32) @ weights[p + "v_proj.weight"].T).astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
+    v_blk = _linear(x, weights, p + "v_proj.weight").astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
     k = mx.concatenate([ctx_kv[0], k_blk], axis=0)
     v = mx.concatenate([ctx_kv[1], v_blk], axis=0)
     rep = shape.heads // shape.kv_heads
@@ -339,16 +362,16 @@ def _attention(shape: MLXDrafterShape, weights: MLXWeights, layer: int, x: mx.ar
     probs = mx.softmax(scores, axis=-1)
     out = mx.einsum("hqk,khd->qhd", probs, v)
     flat = out.reshape(n, shape.heads * shape.head_dim).astype(x.dtype)
-    return (flat.astype(F32) @ weights[p + "o_proj.weight"].T).astype(x.dtype)
+    return _linear(flat, weights, p + "o_proj.weight").astype(x.dtype)
 
 
 def _context_kv(shape: MLXDrafterShape, weights: MLXWeights, layer: int, context: mx.array,
                 positions: np.ndarray) -> tuple[mx.array, mx.array]:
     """文脈の K/V（層ごと）。reference の _context_kv と同じ: k_proj → k_norm → RoPE、v_proj。"""
     p = f"layers.{layer}.self_attn."
-    k = (context.astype(F32) @ weights[p + "k_proj.weight"].T).astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
+    k = _linear(context, weights, p + "k_proj.weight").astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
     k = _rms(k, weights[p + "k_norm.weight"], shape.eps)
-    v = (context.astype(F32) @ weights[p + "v_proj.weight"].T).astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
+    v = _linear(context, weights, p + "v_proj.weight").astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
     cos, sin = _rope_cos_sin(positions, shape.head_dim, shape.rope_theta)
     return _apply_rope(k, cos, sin), v
 
@@ -356,11 +379,10 @@ def _context_kv(shape: MLXDrafterShape, weights: MLXWeights, layer: int, context
 def _mlp(weights: MLXWeights, layer: int, x: mx.array) -> mx.array:
     """SwiGLU（gate/up/down、bias なし）。"""
     p = f"layers.{layer}.mlp."
-    xf = x.astype(F32)
-    gate = xf @ weights[p + "gate_proj.weight"].T
-    up = xf @ weights[p + "up_proj.weight"].T
+    gate = _linear(x, weights, p + "gate_proj.weight")
+    up = _linear(x, weights, p + "up_proj.weight")
     mixed = (gate * mx.sigmoid(gate)) * up
-    return (mixed @ weights[p + "down_proj.weight"].T).astype(x.dtype)
+    return _linear(mixed, weights, p + "down_proj.weight").astype(x.dtype)
 
 
 def _conv(shape: MLXDrafterShape, weights: MLXWeights, layer: int, name: str, x: mx.array,
