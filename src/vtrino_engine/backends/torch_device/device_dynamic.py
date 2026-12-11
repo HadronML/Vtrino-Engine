@@ -99,14 +99,6 @@ class _HostRow:
     added: tuple[int, ...]
 
 
-@dataclass(frozen=True)
-class _CommitRoute:
-    """host の commit（core の `commit_block`）が読む 1 層の値（token ごとの使用と読込み）。"""
-
-    used: tuple[tuple[int, ...], ...]
-    token_loads: tuple[tuple[int, ...], ...]
-
-
 def _pack_record(route: DeviceBlockRoute) -> Tensor:
     """観測の記録に要る 1 層の値を 1 本の int64 に詰める（loads[512]・forced・hits・misses・refilled・added・dropped の bit）。"""
     return torch.cat([route.loads.to(torch.int64), route.forced.to(torch.int64), route.hits, route.misses,
@@ -154,6 +146,7 @@ class _DeviceBlock:
     stacks: _Stacks
     host_loads: bool = False  # check の方式で読込みのあった層があったか（host が予備を置いた）
     resolved: bool = False  # optimistic の方式で forward 末の印を読んだか
+    commit_host: tuple[Any, Any] | None = None  # E-H41c: rejected_loads と commit_block で D2H を 1 回に共有
 
 
 class DeviceDynamicRouting(_core.DynamicRouting):
@@ -644,6 +637,31 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         for layer in range(layers):
             self._records.append(("add", layer, _PackedRow(packed, layer, db.size), 0))
 
+    def _fetch_commit_host(self, block: Any, db: _DeviceBlock) -> tuple[Any, Any]:
+        """E-H41c: `used_ids` と `token_loads` を 1 回の pinned D2H で読み、`rejected_loads` と `commit_block` で共有する。"""
+        if db.commit_host is not None:
+            return db.commit_host
+        fields = db.stacks.fields
+        n = block.size
+        lmax = int(fields["token_loads"].shape[2])
+        stacked_dev = torch.cat([fields["used_ids"].reshape(-1), fields["token_loads"].reshape(-1)])
+        if stacked_dev.device.type == "cuda":
+            pin = getattr(self, "_commit_pin", None)
+            need_n = int(stacked_dev.numel())
+            if pin is None or int(pin.numel()) < need_n:
+                pin = torch.empty((max(need_n, 8192),), dtype=stacked_dev.dtype, pin_memory=True)
+                self._commit_pin = pin
+            pin_v = pin[:need_n]
+            pin_v.copy_(stacked_dev)
+            stacked_np = pin_v.numpy()
+        else:
+            stacked_np = stacked_dev.to("cpu").numpy()
+        split_at = LAYERS * n * TOP
+        used_np = stacked_np[:split_at].reshape(LAYERS, n, TOP)
+        loads_np = stacked_np[split_at:].reshape(LAYERS, n, lmax)
+        db.commit_host = (used_np, loads_np)
+        return used_np, loads_np
+
     def commit_block(self, accepted: int, *, touch_order: str = "lane", load_order: str = "lane") -> int:
         """block 末の反映。読込みの無い block は device の touch、読込みのある block は host の正本（core）で反映する。"""
         block, db = self._open()
@@ -659,23 +677,36 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self.stats.tokens += block.size
         fields = db.stacks.fields
         if db.host_loads:
-            stacked = torch.cat([fields["used_ids"].reshape(-1), fields["token_loads"].reshape(-1)]).to("cpu")
-            self._read("commit_routes")
-            lmax = int(fields["token_loads"].shape[2])
-            n = block.size
-            used_part = stacked[: LAYERS * n * TOP].reshape(LAYERS, n, TOP).tolist()
-            loads_part = stacked[LAYERS * n * TOP:].reshape(LAYERS, n, lmax).tolist()
-            block.routes = [
-                _CommitRoute(used=tuple(tuple(e for e in row if e >= 0) for row in used_part[layer]),
-                             token_loads=tuple(tuple(e for e in row if e >= 0) for row in loads_part[layer]))
-                for layer in range(LAYERS)
-            ]
-            if self.defer_loads is not None:
-                self._adopt_worker_loads()
-            installed = super().commit_block(accepted)
-            self.lru.push(self.resident)
-            self._synced = self.resident.mutations
-            self.host_commits += 1
+            # E-H41a: worker 読込みが 0 件の block は D2H・host commit・lru.push を一切行わず GPU 完結の device_commits へ
+            has_fn = getattr(self.defer_loads, "has_loaded", None) if self.defer_loads is not None else None
+            if self.defer_loads is not None and callable(has_fn) and not has_fn():
+                self.defer_loads.take_loaded(spare=getattr(self.resident, "_spare", None))
+                if accepted > 0:
+                    self.lru.touch_commit(fields["used_ids"].permute(1, 0, 2), accepted)
+                    self.resident._order_sync = self._pull
+                self.resident.end_reserve()
+                self._block = None
+                installed = 0
+                self.device_commits += 1
+            else:
+                fresh = db.commit_host is None
+                used_np, loads_np = self._fetch_commit_host(block, db)
+                if fresh:
+                    self._read("commit_routes")
+                used_list = used_np.tolist()
+                loads_list = loads_np.tolist()
+                has_load = (loads_np >= 0).any(axis=2).tolist()
+                if self.defer_loads is not None:
+                    self._adopt_worker_loads(update_lru=False)
+                if self.transfers is not None:
+                    self.transfers.await_all(host=True)
+                self._pending = []
+                installed = self.resident.commit_host_block(used_list, loads_list, has_load, block.size, accepted)
+                self.resident.end_reserve()
+                self._block = None
+                self.lru.push(self.resident)
+                self._synced = self.resident.mutations
+                self.host_commits += 1
         else:
             if accepted > 0:
                 self.lru.touch_commit(fields["used_ids"].permute(1, 0, 2), accepted)
@@ -689,11 +720,10 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._pending = []
         return installed
 
-    def _adopt_worker_loads(self) -> None:
-        """E-H21 段 2: worker がこの block で読んだ expert を、常駐の予備へ入れる（file を読み直さない。値は同じ bytes）。
+    def _adopt_worker_loads(self, *, update_lru: bool = True) -> None:
+        """E-H21 段 2 / E-H41a: worker がこの block で読んだ expert を、常駐の予備へ入れる（file を読み直さない。値は同じ bytes）。
 
-        予備へは今の check の経路と同じ `reserve_keys`（読みは注入した bytes）と、device の slot の表の更新（set_slots）を行う。
-        その後の commit（core）は今と同じ。
+        commit_block 直前は直後に `self.lru.push(self.resident)` で全 slot 表を上書きするため、`update_lru=False` で余分な `set_slots` を省く。
         """
         loaded = self.defer_loads.take_loaded(spare=getattr(self.resident, "_spare", None))
         if not loaded:
@@ -704,7 +734,8 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             raise BlockError("BLOCK worker loads need the file-backed dynamic cache (SourceDynamicResident)")
         inject(dict(loaded))
         self.resident.reserve_keys(keys)
-        self.lru.set_slots([(k, self.resident.slot_of(k)) for k in keys])
+        if update_lru:
+            self.lru.set_slots([(k, self.resident.slot_of(k)) for k in keys])
         self._pending = list(keys)
         if self.transfers is not None:
             self.transfers.await_all(host=True)  # GPU 段へ置く予備の copy を commit の前に終える
@@ -727,13 +758,19 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._pending = []
 
     def rejected_loads(self, k: int) -> tuple[Key, ...]:
-        """E-H33: 不採用 token（位置 k 以降）の読込み key だけを読む。読込みが無い block や k>=B では host 転送ゼロ。"""
+        """E-H33 / E-H41a / E-H41c: 不採用 token（位置 k 以降）の読込み key を返す。`commit_block` と 1 回の D2H を共有する。"""
         block, db = self._open()
         if k >= block.size or not db.host_loads:
             return ()
-        self._read("block_layers")
-        loads = db.stacks.fields["token_loads"][:block.layers_done, k:].to("cpu").tolist()
-        return tuple(sorted({(layer, int(e)) for layer, layer_rows in enumerate(loads) for row in layer_rows for e in row if e >= 0}))
+        has_fn = getattr(self.defer_loads, "has_loaded", None) if self.defer_loads is not None else None
+        if self.defer_loads is not None and callable(has_fn) and not has_fn():
+            return ()
+        self._read("commit_routes")
+        _used_np, loads_np = self._fetch_commit_host(block, db)
+        sub = loads_np[:block.layers_done, k:]
+        if not (sub >= 0).any():
+            return ()
+        return tuple(sorted({(layer, int(e)) for layer, layer_rows in enumerate(sub.tolist()) for row in layer_rows for e in row if e >= 0}))
 
     def block_layers(self) -> list[tuple[int, Any]]:
         """開いている block の層ごとの routing（host の `BlockRoute`）。投機の再 forward・観測に使う。

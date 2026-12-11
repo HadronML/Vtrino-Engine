@@ -50,6 +50,7 @@ _DP4A_DEV_PLAN_FN: Any = None
 _DP4A_DEV_PLAN_V2_FN: Any = None
 _DP4A_DRAFTER_ATTN_FN: Any = None
 _DP4A_OBS_MASS_FN: Any = None
+_DP4A_TOP10_E512_FN: Any = None
 _DP4A_SILU_MUL_FN: Any = None
 _DP4A_MUL_SIG_FN: Any = None
 _DP4A_RMS_W1_FN: Any = None
@@ -69,12 +70,14 @@ _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
 _PREFILL_ACT_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor, Tensor]] = {}
+_PREFILL_PIN_RING: dict[str, tuple[list[Tensor], list[Any], int]] = {}
 
 
 def release_prefill_scratch() -> None:
     """E-H38b: Prefill 用の作業領域（w_gu/w_down・活性バッファ）を解放し Decode 向け VRAM 余裕を戻す。"""
     _PREFILL_EXP_SCRATCH.clear()
     _PREFILL_ACT_SCRATCH.clear()
+    _PREFILL_PIN_RING.clear()
 
 
 def has_prefill_tile_cuda(device: torch.device) -> bool:
@@ -96,7 +99,7 @@ def has_drafter_gqa_attn_cuda(device: torch.device) -> bool:
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
-    global _DP4A_DEV_PLAN_FN, _DP4A_DEV_PLAN_V2_FN, _DP4A_DRAFTER_ATTN_FN, _DP4A_OBS_MASS_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
+    global _DP4A_DEV_PLAN_FN, _DP4A_DEV_PLAN_V2_FN, _DP4A_DRAFTER_ATTN_FN, _DP4A_OBS_MASS_FN, _DP4A_TOP10_E512_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
     global _DP4A_GDN_CONV_FN, _DP4A_GDN_GB_FN, _DP4A_GDN_NG_FN, _DP4A_FP8_GUS_FN, _DP4A_BF16_GEMV_FN, _DP4A_HS_HINT_SEL_FN
     global _DP4A_QSA_POST_FN, _DP4A_QSA_SCORE_FN, _DP4A_PREFILL_TILE_FN
     if _DP4A_LIB is not False:
@@ -186,6 +189,11 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         omass.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
         omass.restype = ctypes.c_int
         _DP4A_OBS_MASS_FN = omass
+    top10 = getattr(lib, "vt_top10_e512_run", None)
+    if top10 is not None:
+        top10.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        top10.restype = ctypes.c_int
+        _DP4A_TOP10_E512_FN = top10
     smul = getattr(lib, "vt_silu_mul_bf16_run", None)
     if smul is not None:
         smul.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64, ctypes.c_void_p]
@@ -397,7 +405,23 @@ def prefill_routed_tile_cuda(
     gu_buf, mid_buf, out_buf = act
     out_sorted = out_buf[:total_m]
     p_arr = np.ascontiguousarray(all_pairs, dtype=np.int64)
-    all_p = torch.from_numpy(p_arr).pin_memory().to(dev, non_blocking=True)
+    pkey = str(dev)
+    ring = _PREFILL_PIN_RING.get(pkey)
+    if ring is None or int(ring[0][0].shape[0]) < total_m:
+        cap_p = max(total_m, 32768)
+        ring = ([torch.empty((cap_p,), dtype=torch.int64, pin_memory=True) for _ in range(4)], [None, None, None, None], 0)
+        _PREFILL_PIN_RING[pkey] = ring
+    bufs, evs, idx_r = ring
+    ev_prev = evs[idx_r]
+    if ev_prev is not None:
+        ev_prev.synchronize()
+    pin_view = bufs[idx_r][:total_m]
+    pin_view.numpy()[:] = p_arr
+    all_p = pin_view.to(dev, non_blocking=True)
+    ev_cur = torch.cuda.Event()  # type: ignore[no-untyped-call]
+    ev_cur.record()
+    evs[idx_r] = ev_cur
+    _PREFILL_PIN_RING[pkey] = (bufs, evs, (idx_r + 1) & 3)
     all_t = all_p // TOP_K
     x_sorted = x.index_select(0, all_t)
     r_arr = np.ascontiguousarray(row_indices, dtype=np.int32)
@@ -623,6 +647,54 @@ def observe_mass_e512_cuda(logits: Tensor) -> Tensor | None:
     if rc != 0:
         raise BlockError(f"BLOCK vt_observe_mass_e512_run failed (cudaError={rc})")
     return out
+
+
+def top10_e512_cuda(logits: Tensor) -> Tensor | None:
+    """E-H40d: E=512 FP32 の安定降順 top-10（同点は ID 昇順）を 1-warp/row CUDA カーネルで取得する。"""
+    if logits.device.type != "cuda" or logits.ndim != 2 or int(logits.shape[1]) != 512 or int(logits.shape[0]) < 1:
+        return None
+    _load_dp4a_lib(logits.device)
+    fn = _DP4A_TOP10_E512_FN
+    if fn is None:
+        return None
+    n = int(logits.shape[0])
+    lc = logits.float().contiguous()
+    out_ids = torch.empty((n, TOP_K), dtype=torch.int64, device=logits.device)
+    stream = int(torch.cuda.current_stream(logits.device).cuda_stream)
+    rc = int(fn(int(lc.data_ptr()), 0, int(out_ids.data_ptr()), 0, 0, n, 0, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_top10_e512_run failed (cudaError={rc})")
+    return out_ids
+
+
+def refill_select_e512_cuda(logits: Tensor, pool_mask: Tensor) -> tuple[Tensor, Tensor, Tensor] | None:
+    """E-H40d: E=512 の refill_select（1D `[512]` または 2D `[N, 512]` の bool マスク）を単一 CUDA カーネルで実行する。"""
+    if logits.device.type != "cuda" or logits.ndim != 2 or int(logits.shape[1]) != 512 or int(logits.shape[0]) < 1:
+        return None
+    if pool_mask.dtype != torch.bool or pool_mask.device != logits.device:
+        return None
+    n = int(logits.shape[0])
+    if pool_mask.ndim == 1 and int(pool_mask.shape[0]) == 512:
+        mask_2d = 0
+    elif pool_mask.ndim == 2 and tuple(pool_mask.shape) == (n, 512):
+        mask_2d = 1
+    else:
+        return None
+    _load_dp4a_lib(logits.device)
+    fn = _DP4A_TOP10_E512_FN
+    if fn is None:
+        return None
+    lc = logits.float().contiguous()
+    mc = pool_mask.contiguous()
+    out_ids = torch.empty((n, TOP_K), dtype=torch.int64, device=logits.device)
+    out_w = torch.empty((n, TOP_K), dtype=torch.float32, device=logits.device)
+    out_u = torch.empty((n, TOP_K), dtype=torch.bool, device=logits.device)
+    stream = int(torch.cuda.current_stream(logits.device).cuda_stream)
+    rc = int(fn(int(lc.data_ptr()), int(mc.data_ptr()), int(out_ids.data_ptr()), int(out_w.data_ptr()), int(out_u.data_ptr()),
+                n, mask_2d, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_top10_e512_run (refill) failed (cudaError={rc})")
+    return out_ids, out_w.to(logits.dtype), out_u
 
 
 def silu_mul_bf16_cuda(gate: Tensor, up: Tensor) -> Tensor | None:

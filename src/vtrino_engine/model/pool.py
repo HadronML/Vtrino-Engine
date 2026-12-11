@@ -130,10 +130,10 @@ class TwoPhasePool:
         self.revision += 1
         self.mass[self.phase][layer] += arr.sum(axis=0)
 
-    def observe_all(self, mass_lne: np.ndarray) -> None:
+    def observe_all(self, mass_lne: np.ndarray, *, checked_finite: bool = False) -> None:
         """E-H36b: 全層 `[L, N, E]` (FP64) の mass を 1 回のベクトル加算で現在 phase へ反映する。"""
         arr = np.asarray(mass_lne, np.float64)
-        if arr.ndim != 3 or arr.shape[0] != self.layers or arr.shape[2] != self.experts or not np.isfinite(arr).all():
+        if arr.ndim != 3 or arr.shape[0] != self.layers or arr.shape[2] != self.experts or (not checked_finite and not np.isfinite(arr).all()):
             raise ValueError("invalid observed mass batch shape or finiteness")
         self.revision += self.layers
         self.mass[self.phase] += arr.sum(axis=1)

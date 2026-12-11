@@ -174,10 +174,10 @@ def silu_lowrank(acc: Tensor, *, streams: int) -> Tensor:
 
 
 def mix_out(up_acc: Tensor, normed: Tensor, *, hidden: int, streams: int) -> Tensor:
-    """up の FP32 積和 [N, C·H] と normed から mixed = BF16(Σ_c BF16(sigmoid(BF16(up))) · normed / streams)。"""
+    """up の積和 [N, C·H]（FP32 または BF16）と normed から mixed = BF16(Σ_c BF16(sigmoid(BF16(up))) · normed / streams)。"""
     k = _kernels()
-    if up_acc.dtype != F32:
-        raise BlockError("BLOCK the up accumulator must be FP32")
+    if up_acc.dtype not in (F32, BF):
+        raise BlockError("BLOCK the up accumulator must be FP32 or BF16")
     n = int(up_acc.shape[0])
     out = torch.empty((n, hidden), dtype=BF, device=up_acc.device)
     k["mix_out"][(n, k["cdiv"](hidden, BLOCK_ELEM))](up_acc.contiguous(), _contiguous_bf16(normed, "normed"), out, H=hidden, C=streams,

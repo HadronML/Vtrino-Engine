@@ -282,7 +282,7 @@ class Executor:
                 and layers == list(range(self.cfg.layers))):
             mass_arr = stack_arr([mass for _, mass, _ in pending])
             if batch_obs(mass_arr):
-                self.pool.observe_all(mass_arr)
+                self.pool.observe_all(mass_arr, checked_finite=True)
                 return
             for layer, rows in enumerate(mass_arr):
                 self.pool.observe(layer, rows)
@@ -636,9 +636,17 @@ class Executor:
 
     def _verify_taps_of(self, verify: StepResult, k: int) -> tuple[dict[int, Any], ...]:
         """検証 forward の tap から、採用の先頭 k 位置の行を取る（入力順の dict の列）。全採用ならこれをそのまま使う。"""
+        taps = verify.taps
+        if not taps or k <= 0:
+            return tuple({} for _ in range(k))
+        # E-H41c: GPU/CPU Tensor はすでに独立 clone かつ有限検査済みなので直接 slice して 12 回の rows() カーネル起動を省く
+        first_t = next(iter(taps.values()))
+        if type(first_t).__module__ == "torch" and getattr(first_t, "ndim", 0) >= 2:
+            taps_any: dict[int, Any] = taps
+            return tuple({layer: t[j:j + 1] for layer, t in taps_any.items()} for j in range(k))
         rows: list[dict[int, Any]] = []
         for j in range(k):
-            rows.append({layer: self.backend.rows(t, (j,)) for layer, t in verify.taps.items()})
+            rows.append({layer: self.backend.rows(t, (j,)) for layer, t in taps.items()})
         return tuple(rows)
 
 

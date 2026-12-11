@@ -105,6 +105,8 @@ class DynamicResident:
         self._flat_res: np.ndarray = np.zeros(total_keys, dtype=np.bool_)
         self._flat_slot: np.ndarray = np.full(total_keys + 1, -1, dtype=np.int64)
         self._flat_stamp: np.ndarray = np.zeros(total_keys + 1, dtype=np.int64)
+        self._flat_stamp_mv: memoryview = memoryview(self._flat_stamp)
+        self._key_table: tuple[Key, ...] = tuple((lay, e) for lay in range(layers) for e in range(experts))
         self._stamp_lo: int = 0
         self._stamp_hi: int = 0
         # E-H18 B: 層 → 常駐の expert 番号（resident_ids を全件走査しないための索引。_lru の追加・削除の全箇所で更新する）
@@ -250,10 +252,14 @@ class DynamicResident:
         if need <= 0:
             return []
         guard = set(protected)
-        candidates = [k for k in self._lru if k not in guard]
-        if need > len(candidates):
+        evicted: list[Key] = []
+        for k in self._lru:
+            if k not in guard:
+                evicted.append(k)
+                if len(evicted) == need:
+                    break
+        if len(evicted) < need:
             raise BlockError("BLOCK cannot admit: not enough eviction candidates outside the protected set")
-        evicted = candidates[:need]
         for key in evicted:
             self._release(key)
         return evicted
@@ -525,6 +531,89 @@ class DynamicResident:
         self.mutations += 1
         return True
 
+    def use_cached_many(self, layer: int, experts_iter: Iterable[int]) -> int:
+        """E-H41a / E-H41c: 同一層の複数 expert を一括で LRU 末尾へ移す（tuple 確保と NumPy スカラー書込を排除）。"""
+        self._fresh()
+        lru = self._lru
+        move = lru.move_to_end
+        stamps_mv = self._flat_stamp_mv
+        key_tbl = self._key_table
+        hi = self._stamp_hi
+        base = layer * self.experts
+        experts = self.experts
+        hits = 0
+        for e in experts_iter:
+            ei = int(e)
+            if not 0 <= ei < experts:
+                continue
+            idx = base + ei
+            key = key_tbl[idx]
+            if key in lru:
+                move(key)
+                hi += 1
+                stamps_mv[idx] = hi
+                hits += 1
+        if hits:
+            self._stamp_hi = hi
+            self.hits += hits
+            self.mutations += hits
+        return hits
+
+    def commit_host_block(
+        self,
+        used_list: list[list[list[int]]],
+        loads_list: list[list[list[int]]],
+        has_load: list[list[bool]],
+        size: int,
+        accepted: int,
+    ) -> int:
+        """E-H41c: 検証 block 末の LRU 反映（`DynamicRouting.commit_block` と完全同一順序・bit 一致、中間 tuple 生成を排除）。"""
+        self._fresh()
+        lru = self._lru
+        move = lru.move_to_end
+        stamps_mv = self._flat_stamp_mv
+        key_tbl = self._key_table
+        experts = self.experts
+        layers = self.layers
+        hi = self._stamp_hi
+        hits = 0
+        installed = 0
+        for j in range(size):
+            acc = j < accepted
+            for layer in range(layers):
+                base = layer * experts
+                if acc:
+                    for e in used_list[layer][j]:
+                        if e < 0:
+                            continue
+                        idx = base + e
+                        key = key_tbl[idx]
+                        if key in lru:
+                            move(key)
+                            hi += 1
+                            stamps_mv[idx] = hi
+                            hits += 1
+                if has_load[layer][j]:
+                    if hits:
+                        self._stamp_hi = hi
+                        self.hits += hits
+                        self.mutations += hits
+                        hits = 0
+                    for e in loads_list[layer][j]:
+                        if e < 0:
+                            continue
+                        key = key_tbl[base + e]
+                        if key in lru:
+                            continue
+                        self.install_reserved(key, at_head=not acc)
+                        hi = self._stamp_hi
+                        installed += 1
+        if hits:
+            self._stamp_hi = hi
+            self.hits += hits
+            self.mutations += hits
+        return installed
+
     def set_order(self, utility: np.ndarray) -> None:
         """初期化の効用（層×expert、有限）を与える。次の pool_loader で常駐の並びを効用の低い順にする。"""
         u = np.asarray(utility, dtype=np.float64)
@@ -684,12 +773,16 @@ class SourceDynamicResident(DynamicResident):
             self._injected[key] = data
 
     def _read_values(self, keys: list[Key]) -> list[Any]:
-        """E-H31: 複数 expert の読込を (file, offset) 昇順に並べて並列 pread し、NVMe のランダムリードをシーケンシャル化する。
+        """E-H31 / E-H41a: 複数 expert の読込を (file, offset) 昇順に並べて並列 pread し、NVMe ランダムリードをシーケンシャル化する。
 
+        E-H41a: 全件が `_injected`（worker 読込み済み）にある場合はスレッドプール投入・ソートを一切行わず即時返却する。
         戻り値は必ず元の `keys` の順で返すため、スロット配置・数値ともに bit 完全一致。
         """
+        injected = self._injected
+        if injected and all(k in injected for k in keys):
+            return [injected.pop(k) for k in keys]
         pool = self._read_pool
-        if pool is None or len(keys) < 4:
+        if pool is None or len(keys) < 2:
             return super()._read_values(keys)
         src = self.source
         order = sorted(range(len(keys)), key=lambda i: ((r := src.record(keys[i][0], keys[i][1])).file, r.offset))

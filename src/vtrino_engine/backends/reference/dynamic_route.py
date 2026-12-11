@@ -36,6 +36,12 @@ EXPERTS = 512
 
 def _top10(raw: torch.Tensor) -> torch.Tensor:
     """mask 前 logit の上位 10 expert（降順、同点は ID 昇順）。"""
+    if raw.device.type == "cuda" and raw.ndim == 2 and int(raw.shape[1]) == EXPERTS and int(raw.shape[0]) >= 1:
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import top10_e512_cuda
+
+        fast = top10_e512_cuda(raw)
+        if fast is not None:
+            return fast
     return torch.argsort(raw, dim=-1, descending=True, stable=True)[:, :TOP_K]
 
 
@@ -163,19 +169,23 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
     demand[:EXPERTS].index_add_(0, before.reshape(-1), original.reshape(-1).double())
     if defer_fin:
         demand[EXPERTS] = torch.isfinite(raw).all().to(torch.float64)
-    res_mask = torch.zeros(EXPERTS, dtype=torch.bool, device=dev)
     res_set = set(resident)
-    if resident:
-        res_mask[list(resident)] = True
     # E-H19/E-H30/E-H38c: 有限フラグと demand を 1 回の D2H へ束ね、層先頭の余分な GPU 同期を省く（検査・値は bit 一致）。
     host_demand = demand.to("cpu").tolist()
     if defer_fin and host_demand[EXPERTS] == 0.0:
         raise ValueError("BLOCK dynamic routing logits must be a finite [N, 512] tensor")
     ranked = sorted((e for e in range(EXPERTS) if e not in res_set and host_demand[e] > 0), key=lambda e: (-host_demand[e], e))
     loads_set = set(ranked[: policy.prefill_cap])
-    pool = res_mask.clone()
+    # E-H40e: res_mask と pool を CPU で連続配列として一括構築し 1 回の H2D で転送する（fancy indexing の暗黙同期を排除）
+    masks_host = torch.zeros((2, EXPERTS), dtype=torch.bool)
+    if resident:
+        masks_host[0, list(resident)] = True
+        masks_host[1, list(resident)] = True
     if loads_set:
-        pool[torch.tensor(sorted(loads_set), dtype=torch.int64, device=dev)] = True
+        masks_host[1, sorted(loads_set)] = True
+    masks_dev = masks_host.to(dev, non_blocking=(dev.type == "cuda"))
+    res_mask = masks_dev[0]
+    pool = masks_dev[1]
     in_pool = pool[before]
     any_left = in_pool.any(1)
     forced = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -187,23 +197,35 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
             pool[top1] = True
             in_pool[row, 0] = True
     keep = in_pool
-    kept_mask = torch.zeros(EXPERTS, dtype=torch.bool, device=dev)
     if policy.selection == "drop":
         selected = original * keep
         weights = selected / selected.sum(1, keepdim=True).clamp_min(torch.finfo(selected.dtype).tiny)
         first_kept = keep.to(torch.int32).argmax(1, keepdim=True)
         ids = torch.where(keep, before, before.gather(1, first_kept).expand_as(before))
-        kept_mask[ids[keep]] = True
+        kept_mask = torch.zeros(EXPERTS, dtype=torch.int32, device=dev).scatter_add_(
+            0, ids.reshape(-1), keep.reshape(-1).to(torch.int32)
+        ) > 0
         refilled_t: torch.Tensor | None = None
     else:
-        ids, weights, usable = refill_select(x, pool.expand(n, EXPERTS).clone())
-        kept_mask[ids[usable]] = True
+        fast_refill = None
+        if dev.type == "cuda" and x.shape[1] == EXPERTS and (res_set or loads_set):
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import refill_select_e512_cuda
+
+            fast_refill = refill_select_e512_cuda(x, pool)
+        if fast_refill is not None:
+            ids, weights, usable = fast_refill
+        else:
+            ids, weights, usable = refill_select(x, pool.expand(n, EXPERTS).clone())
+        # E-H40e: `ids[usable]` は暗黙の nonzero D2H 同期を起こすため scatter_add_ で GPU 完結させる
+        kept_mask = torch.zeros(EXPERTS, dtype=torch.int32, device=dev).scatter_add_(
+            0, ids.reshape(-1), usable.reshape(-1).to(torch.int32)
+        ) > 0
         refilled_t = refilled_counts(ids, usable, before).to(torch.int64)
     dropped = (original * ~keep).sum(1)
     hits = (res_mask[before] & keep).sum(1).to(torch.int64)
     misses = (~res_mask[before]).sum(1).to(torch.int64)
-    zeros = tuple(0 for _ in range(n))
-    # E-H30: 統計 tensor と kept_mask を一括で host へ移し、層あたり 5〜6 回の CUDA 同期を 1 回へ集約（値は bit 一致）
+    zeros = (0,) * n
+    # E-H30 / E-H40: 統計 tensor と kept_mask を一括で host へ移し、不要な Python int()/float() ループを排除（bit 一致）
     if dev.type == "cuda":
         int_rows = [hits, misses, forced.to(torch.int64)]
         if refilled_t is not None:
@@ -212,11 +234,11 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
         dropped_cpu = dropped.to("cpu", non_blocking=True)
         kept_cpu = kept_mask.to("cpu")  # ここで 1 回だけ同期
         packed_list = packed_cpu.tolist()
-        hits_t = tuple(int(v) for v in packed_list[0])
-        misses_t = tuple(int(v) for v in packed_list[1])
+        hits_t = tuple(packed_list[0])
+        misses_t = tuple(packed_list[1])
         forced_t = tuple(bool(v) for v in packed_list[2])
-        refilled = tuple(int(v) for v in packed_list[3]) if refilled_t is not None else zeros
-        dropped_t = tuple(float(v) for v in dropped_cpu.tolist())
+        refilled = tuple(packed_list[3]) if refilled_t is not None else zeros
+        dropped_t = tuple(dropped_cpu.tolist())
         kept = tuple(i for i, flag in enumerate(kept_cpu.tolist()) if flag)
     else:
         hits_t = tuple(int(v) for v in hits.tolist())

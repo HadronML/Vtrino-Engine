@@ -373,19 +373,26 @@ class DynamicRouting:
             self.transfers.await_all(host=True)  # 反映の前に、予備の発行（copy）を全て完了させる（反映は host の bytes の対応表だけ）
         self._pending = []
         installed = 0
+        res = self.resident
+        use_many = getattr(res, "use_cached_many", None)
         for j in range(block.size):
             for layer, route in enumerate(block.routes):
                 if j < accepted:
-                    for expert in route.used[j]:
-                        self.resident.use_cached((layer, int(expert)))
+                    used_j = route.used[j]
+                    if used_j:
+                        if use_many is not None:
+                            use_many(layer, used_j)
+                        else:
+                            for expert in used_j:
+                                res.use_cached((layer, int(expert)))
                 for expert in route.token_loads[j]:
                     key = (layer, expert)
-                    if self.resident.contains(key):
+                    if res.contains(key):
                         continue
                     if j < accepted:
-                        self.resident.install_reserved(key, at_head=False)
+                        res.install_reserved(key, at_head=False)
                     else:
-                        self.resident.install_reserved(key, at_head=True)
+                        res.install_reserved(key, at_head=True)
                     installed += 1
         self.resident.end_reserve()
         self._block = None

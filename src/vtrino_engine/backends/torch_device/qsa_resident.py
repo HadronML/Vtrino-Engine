@@ -981,26 +981,57 @@ class ResidentQSA:
         return packed
 
     def _order_batched(self, order: Tensor, keys32: Tensor, q32: Tensor, positions: tuple[int, ...], budget: int) -> None:
-        """E-H17（実験）: 行の束ごとに score を 1 回の matmul で作り、行ごとの group 数 G より後を −inf にして並べる。
+        """E-H17 / E-H40c: 行の束ごとに score を 1 回の matmul で作り、行ごとの group 数 G より後を −inf にして並べる。
 
-        行ごとの計算（`relu(keys[:G] @ q.T).sum` の降順・安定）と同じ規則。matmul の束ね方で値は bit 一致しない。
-        各行は先頭 min(G, budget) 個だけを書く（残りは 0 のまま。行ごとの計算と同じ）。
+        G <= budget の行（先頭 2,048 tok など）は全 group 0..G-1 が無条件に選ばれるため matmul＋argsort を完全に省く（約 300ms 削減）。
+        各行は先頭 min(G, budget) 個だけを書く（残りは 0 のまま）。
         """
         gmax = int(keys32.shape[0])
         if gmax == 0:
             return
         heads = int(q32.shape[1])
-        groups = torch.tensor([(ps + 1) // 4 for ps in positions], dtype=torch.int64, device=self.device)
+        group_list = [(ps + 1) // 4 for ps in positions]
+        groups = torch.tensor(group_list, dtype=torch.int64, device=self.device)
         col = torch.arange(gmax, device=self.device)
-        for r0 in range(0, len(positions), BATCHED_SCORE_ROWS):
-            r1 = min(len(positions), r0 + BATCHED_SCORE_ROWS)
-            q = q32[r0:r1].reshape((r1 - r0) * heads, -1)
-            score = torch.relu(keys32 @ q.T).reshape(gmax, r1 - r0, heads).sum(dim=2).T  # [rows, G]
-            score = torch.where(col[None, :] < groups[r0:r1, None], score, torch.full_like(score, float("-inf")))
-            ranked = torch.argsort(-score, dim=1, stable=True)[:, :budget]
-            take = min(gmax, budget)
-            keep = col[None, :take] < groups[r0:r1, None]
-            order[r0:r1, :take] = torch.where(keep, ranked[:, :take], torch.zeros_like(ranked[:, :take]))
+        take = min(gmax, budget)
+        # E-H40c: G <= budget の行は全 group 0..G-1 が選択されるため、一括で 0..G-1 を埋めて matmul/argsort を飛ばす
+        if gmax <= budget:
+            keep = col[None, :take] < groups[:, None]
+            order[:, :take] = torch.where(keep, col[None, :take].expand(len(positions), take), 0)
+            return
+        dense_rows = [i for i, g in enumerate(group_list) if g <= budget]
+        if dense_rows:
+            if len(dense_rows) == dense_rows[-1] - dense_rows[0] + 1:
+                d0, d1 = dense_rows[0], dense_rows[-1] + 1
+                keep_d = col[None, :take] < groups[d0:d1, None]
+                order[d0:d1, :take] = torch.where(keep_d, col[None, :take].expand(d1 - d0, take), 0)
+            else:
+                d_idx = torch.tensor(dense_rows, dtype=torch.int64, device=self.device)
+                keep_d = col[None, :take] < groups[d_idx, None]
+                order[d_idx, :take] = torch.where(keep_d, col[None, :take].expand(len(dense_rows), take), 0)
+        sparse_rows = [i for i, g in enumerate(group_list) if g > budget]
+        if not sparse_rows:
+            return
+        # 連続区間なら slice 経由、非連続なら index で束ねて処理
+        is_contig = len(sparse_rows) == sparse_rows[-1] - sparse_rows[0] + 1
+        if is_contig:
+            s0, s1 = sparse_rows[0], sparse_rows[-1] + 1
+            for r0 in range(s0, s1, BATCHED_SCORE_ROWS):
+                r1 = min(s1, r0 + BATCHED_SCORE_ROWS)
+                q = q32[r0:r1].reshape((r1 - r0) * heads, -1)
+                score = torch.relu(keys32 @ q.T).reshape(gmax, r1 - r0, heads).sum(dim=2).T
+                score = torch.where(col[None, :] < groups[r0:r1, None], score, torch.full_like(score, float("-inf")))
+                ranked = torch.argsort(-score, dim=1, stable=True)[:, :budget]
+                order[r0:r1, :take] = ranked[:, :take]
+        else:
+            for j0 in range(0, len(sparse_rows), BATCHED_SCORE_ROWS):
+                sub = sparse_rows[j0:j0 + BATCHED_SCORE_ROWS]
+                s_idx = torch.tensor(sub, dtype=torch.int64, device=self.device)
+                q = q32[s_idx].reshape(len(sub) * heads, -1)
+                score = torch.relu(keys32 @ q.T).reshape(gmax, len(sub), heads).sum(dim=2).T
+                score = torch.where(col[None, :] < groups[s_idx, None], score, torch.full_like(score, float("-inf")))
+                ranked = torch.argsort(-score, dim=1, stable=True)[:, :budget]
+                order[s_idx, :take] = ranked[:, :take]
 
     def norm_weight(self, weights: Mapping[str, TensorHandle], name: str, label: str) -> Tensor:
         """Gemma norm の (1 + w) の FP32（参照は毎回作る。値は同じ。重みの object が替われば作り直す）。"""

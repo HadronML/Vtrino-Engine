@@ -50,10 +50,14 @@ def test_dynamic_resident_flat_arrays_and_device_lru_push() -> None:
         res.admit_many([(i % layers, i % experts)])
     check_invariants()
 
-    # 2. touch による順序更新
+    # 2. touch / use_cached_many による順序更新
     first_key = next(iter(res._lru))
     res.touch([first_key])
     check_invariants()
+    same_layer = [ex for (ly, ex) in list(res._lru.keys()) if ly == first_key[0]]
+    if same_layer:
+        res.use_cached_many(first_key[0], list(reversed(same_layer)) + [999])
+        check_invariants()
 
     # 3. 予備枠（reserve）の確保と昇格（install_reserved）
     res.begin_reserve(4)
@@ -245,3 +249,54 @@ def test_observe_mass_e512_and_fp8_r2_k320_cuda() -> None:
     assert got_f32 is not None
     rel = (got_f32 - ref_f32).norm() / ref_f32.norm().clamp_min(1e-6)
     assert rel.item() < 1e-4
+
+
+def test_commit_host_block_exact() -> None:
+    """E-H41c: `DynamicResident.commit_host_block` が逐次 `use_cached`＋`install_reserved` と bit 一致することを検証する。"""
+    from vtrino_engine.routed.dynamic import DynamicResident
+
+    layers, experts = 4, 16
+    res_ref = DynamicResident(capacity=12, layers=layers, experts=experts, reserve_slots=8)
+    res_fast = DynamicResident(capacity=12, layers=layers, experts=experts, reserve_slots=8)
+    init = [(lay, e) for lay in range(layers) for e in range(3)]
+    res_ref.fill(init)
+    res_fast.fill(init)
+    res_ref.begin_reserve(8)
+    res_fast.begin_reserve(8)
+    loads_keys = [(0, 5), (1, 7), (2, 9), (3, 11)]
+    res_ref.reserve_keys(loads_keys)
+    res_fast.reserve_keys(loads_keys)
+
+    size, accepted = 4, 2
+    used_list = [[[0, 1, -1] for _ in range(size)] for _ in range(layers)]
+    used_list[1][0] = [2, 0, -1]
+    used_list[2][1] = [1, 2, 0]
+    loads_list = [[[-1, -1] for _ in range(size)] for _ in range(layers)]
+    loads_list[0][0] = [5, -1]
+    loads_list[1][1] = [7, -1]
+    loads_list[2][2] = [9, -1]
+    loads_list[3][3] = [11, -1]
+    has_load = [[any(e >= 0 for e in loads_list[lay][j]) for j in range(size)] for lay in range(layers)]
+
+    inst_ref = 0
+    for j in range(size):
+        for lay in range(layers):
+            if j < accepted:
+                for e in used_list[lay][j]:
+                    if e >= 0:
+                        res_ref.use_cached((lay, e))
+            for e in loads_list[lay][j]:
+                if e >= 0 and not res_ref.contains((lay, e)):
+                    res_ref.install_reserved((lay, e), at_head=(j >= accepted))
+                    inst_ref += 1
+    res_ref.end_reserve()
+
+    inst_fast = res_fast.commit_host_block(used_list, loads_list, has_load, size, accepted)
+    res_fast.end_reserve()
+
+    assert inst_fast == inst_ref == 4
+    assert res_fast.order() == res_ref.order()
+    assert res_fast.hits == res_ref.hits
+    assert np.array_equal(res_fast._flat_res, res_ref._flat_res)
+    assert np.array_equal(res_fast._flat_slot, res_ref._flat_slot)
+    assert np.array_equal(res_fast._flat_stamp, res_ref._flat_stamp)

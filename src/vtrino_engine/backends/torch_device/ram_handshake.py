@@ -228,6 +228,14 @@ class RamHandshake:
         """検証 block の始まり（worker が止まっている時だけ呼ぶ）。前の block の読込みの記録を消す。"""
         self.loaded_n[0] = 0
 
+    def has_loaded(self) -> bool:
+        """E-H41a: この block で実際に計算へ使われた worker 読込みが 1 件以上あるか（GPU 同期不要）。"""
+        n = int(self.loaded_n[0])
+        for i in range(n):
+            if self.loaded[3 * i + 2]:
+                return True
+        return False
+
     def take_loaded(self, spare: list[np.ndarray] | None = None) -> list[tuple[tuple[int, int], np.ndarray]]:
         """この block で worker が読んだ (層, expert) と bytes を受け取る（buffer の所有を移し、pool は新しい buffer に替える）。
 

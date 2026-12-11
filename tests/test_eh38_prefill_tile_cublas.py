@@ -125,3 +125,32 @@ def test_qsa_sparse_bf16_attention_matches_reference() -> None:
     got = qsa_sparse_bf16_attention(q, ids, counts, k_bf16, v_bf16, kv_heads=hk)
     rel = (got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-6)
     assert rel.item() < 0.01
+
+
+@needs_cuda
+def test_top10_and_refill_select_e512_cuda_exact() -> None:
+    """E-H40d: top10_e512_cuda と refill_select_e512_cuda（|pool|<10・0 含む・同点タイブレーク）が PyTorch 参照と完全一致する。"""
+    from vtrino_engine.backends.reference.dynamic_route import refill_select_core
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import refill_select_e512_cuda, top10_e512_cuda
+
+    torch.manual_seed(4001)
+    dev = torch.device("cuda:0")
+    x = torch.randn(37, 512, dtype=torch.float32, device=dev)
+    # 意図的に同点を作る（最小 index 優先を検証）
+    x[0, 5] = x[0, 120] = x[0, 400] = 9.0
+    got_top = top10_e512_cuda(x)
+    assert got_top is not None
+    ref_top = torch.argsort(x, dim=-1, descending=True, stable=True)[:, :10]
+    assert torch.equal(got_top, ref_top)
+
+    # 通常 pool (|pool| = 80) と少数 pool (|pool| = 3, 0 を含む) の両方
+    for active in (list(range(0, 480, 6)), [0, 17, 500]):
+        pool = torch.zeros(512, dtype=torch.bool, device=dev)
+        pool[active] = True
+        got = refill_select_e512_cuda(x, pool)
+        assert got is not None
+        g_ids, g_w, g_u = got
+        r_ids, r_w, r_u = refill_select_core(x, pool.expand(x.shape[0], 512).clone())
+        assert torch.equal(g_ids, r_ids)
+        assert torch.equal(g_u, r_u)
+        assert (g_w - r_w).abs().max().item() < 1e-6

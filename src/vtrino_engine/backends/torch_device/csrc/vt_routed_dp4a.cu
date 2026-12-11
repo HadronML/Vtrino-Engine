@@ -3484,3 +3484,122 @@ extern "C" int vt_observe_mass_e512_run(
     );
     return (int)cudaGetLastError();
 }
+
+/* ---- E-H40d: Prefill routing 用 1-warp/row 安定 top-10（＋任意の pool_mask による refill_select 融合） ---- */
+
+__global__ void k_top10_e512(
+    const float* __restrict__ logits,       /* [N, 512] FP32 */
+    const uint8_t* __restrict__ pool_mask,  /* nullptr or [512] (mask_2d==0) or [N, 512] (mask_2d==1) */
+    int64_t* __restrict__ out_ids,          /* [N, 10] */
+    float* __restrict__ out_weights,        /* nullptr (top10 only) or [N, 10] (refill softmax) */
+    uint8_t* __restrict__ out_usable,       /* nullptr or [N, 10] */
+    int N, int mask_2d
+) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + wid;
+    if (row >= N) return;
+
+    const float* row_in = logits + (int64_t)row * 512;
+    const uint8_t* mask_row = (pool_mask == nullptr) ? nullptr
+                              : (mask_2d ? (pool_mask + (int64_t)row * 512) : pool_mask);
+
+    float rv[16];
+    uint8_t mv[16];
+    int my_first = 512;
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        int c = (r << 5) + lane;
+        uint8_t m = (mask_row == nullptr) ? 1 : (mask_row[c] ? 1 : 0);
+        mv[r] = m;
+        rv[r] = m ? row_in[c] : -INFINITY;
+        if (m && c < my_first) my_first = c;
+    }
+    /* filler = pool 内で最小の expert ID */
+    int filler = my_first;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        int o = __shfl_xor_sync(0xFFFFFFFFu, filler, off);
+        if (o < filler) filler = o;
+    }
+    if (filler >= 512) filler = 0;
+
+    int top_i[10];
+    float top_v[10];
+    uint8_t top_u[10];
+    for (int k = 0; k < 10; ++k) {
+        float bv = rv[0];
+        int bi = lane;
+        #pragma unroll
+        for (int r = 1; r < 16; ++r) {
+            float v = rv[r];
+            int idx = (r << 5) + lane;
+            if (v > bv) { bv = v; bi = idx; }
+        }
+        warp_argmax_f32(bv, bi);
+        float win_v = __shfl_sync(0xFFFFFFFFu, bv, 0);
+        int win_i = __shfl_sync(0xFFFFFFFFu, bi, 0);
+        uint8_t win_u = (mask_row == nullptr) ? 1 : (isfinite(win_v) ? 1 : 0);
+        if ((win_i & 31) == lane) {
+            int wr = win_i >> 5;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                if (r == wr) rv[r] = -INFINITY;
+            }
+        }
+        if (lane == 0) {
+            top_i[k] = win_u ? win_i : filler;
+            top_v[k] = win_v;
+            top_u[k] = win_u;
+        }
+    }
+
+    if (lane == 0) {
+        int64_t* dst_id = out_ids + (int64_t)row * 10;
+        #pragma unroll
+        for (int k = 0; k < 10; ++k) dst_id[k] = (int64_t)top_i[k];
+        if (out_usable != nullptr) {
+            uint8_t* dst_u = out_usable + (int64_t)row * 10;
+            #pragma unroll
+            for (int k = 0; k < 10; ++k) dst_u[k] = top_u[k];
+        }
+        if (out_weights != nullptr) {
+            float mx = -INFINITY;
+            #pragma unroll
+            for (int k = 0; k < 10; ++k) {
+                if (top_u[k] && top_v[k] > mx) mx = top_v[k];
+            }
+            float ex[10];
+            float sm = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < 10; ++k) {
+                float e = top_u[k] ? expf(top_v[k] - mx) : 0.0f;
+                ex[k] = e;
+                sm += e;
+            }
+            float inv = (sm > 0.0f) ? (1.0f / sm) : 0.0f;
+            float* dst_w = out_weights + (int64_t)row * 10;
+            #pragma unroll
+            for (int k = 0; k < 10; ++k) dst_w[k] = top_u[k] ? (ex[k] * inv) : 0.0f;
+        }
+    }
+}
+
+extern "C" int vt_top10_e512_run(
+    const void* logits_f32, const void* pool_mask_u8,
+    void* out_ids_i64, void* out_weights_f32, void* out_usable_u8,
+    int N, int mask_2d, void* stream_ptr
+) {
+    if (N < 1) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int grid = (N + 3) >> 2;
+    k_top10_e512<<<grid, 128, 0, stream>>>(
+        reinterpret_cast<const float*>(logits_f32),
+        reinterpret_cast<const uint8_t*>(pool_mask_u8),
+        reinterpret_cast<int64_t*>(out_ids_i64),
+        reinterpret_cast<float*>(out_weights_f32),
+        reinterpret_cast<uint8_t*>(out_usable_u8),
+        N, mask_2d
+    );
+    return (int)cudaGetLastError();
+}

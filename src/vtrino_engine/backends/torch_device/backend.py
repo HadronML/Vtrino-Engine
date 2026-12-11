@@ -613,27 +613,38 @@ class TorchDeviceBackend(ReferenceBackend):
                 fast = bf16_gemv_cuda(a, wf_t, out_f32=False)
                 if fast is not None:
                     return fast
+            if self.routed_prefill_bf16 and int(a.shape[0]) >= ROUTED_BF16_MIN_ROWS:
+                # E-H40e: Prefill 大行列の BF16 線形は FP32 変換＋SGEMM ではなく BF16 Tensor Core（FP32 累算）で直接計算する
+                return torch.nn.functional.linear(a, wf_t)
             return bf(torch.nn.functional.linear(a.float(), wf_t.float()))
         return super().linear(x, weights, name)
 
-    def _hc_dense_f32(self, x: Tensor, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
-        """HC の射影の FP32 積和（丸め前）。FP8 で準備済みなら W8A16 kernel、BF16 は CUDA なら直接 GEMV / cuBLAS GEMM。"""
+    def _hc_dense_f32(self, x: Tensor, weights: Mapping[str, TensorHandle], name: str, *, out_f32: bool = True) -> Tensor:
+        """HC の射影の積和（丸め前）。FP8 で準備済みなら W8A16 kernel、BF16 は CUDA なら直接 GEMV / cuBLAS GEMM。"""
+        prefill_tc = self.device.type == "cuda" and self.routed_prefill_bf16 and int(x.shape[0]) >= ROUTED_BF16_MIN_ROWS
         prepared = self._fp8.get(name)
         if prepared is not None:
-            return linear_cuda(x, prepared, prec=self.dense_prec, out_f32=True)
+            prec = 2 if prefill_tc else self.dense_prec
+            return linear_cuda(x, prepared, prec=prec, out_f32=out_f32)
         w = weights[name]
         if isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
             wt = self._finite(w, name)
             if self.device.type == "cuda" and x.dtype == BF and x.ndim == 2 and int(x.shape[0]) <= 8:
                 from vtrino_engine.backends.torch_device.fused_routed_int8 import bf16_gemv_cuda
 
-                fast = bf16_gemv_cuda(x, wt, out_f32=True)
+                fast = bf16_gemv_cuda(x, wt, out_f32=out_f32)
                 if fast is not None:
                     return fast
+            if prefill_tc and x.dtype == BF:
+                # E-H40e: Prefill の HC down/up は BF16 Tensor Core（FP32 累算）で計算し、up は BF16 のまま mix_out へ渡す
+                y = torch.nn.functional.linear(x, wt)
+                return y.float() if out_f32 else y
             wf = wt.float()
-            return torch.nn.functional.linear(x.float(), wf) if self.device.type == "cuda" else matmul_rows(x.float(), wf)
+            out_t = torch.nn.functional.linear(x.float(), wf) if self.device.type == "cuda" else matmul_rows(x.float(), wf)
+            return out_t if out_f32 else bf(out_t)
         dm = dense_matrix(weights, name, self.device)
-        return torch.nn.functional.linear(x.float(), dm) if self.device.type == "cuda" else matmul_rows(x.float(), dm)
+        out_t = torch.nn.functional.linear(x.float(), dm) if self.device.type == "cuda" else matmul_rows(x.float(), dm)
+        return out_t if out_f32 else bf(out_t)
 
     def hc_mix(self, x: TensorHandle, weights: Mapping[str, TensorHandle], cfg: Geometry, prefix: str,
                *, final: bool = False) -> tuple[Tensor, Tensor | None]:
@@ -703,7 +714,9 @@ class TorchDeviceBackend(ReferenceBackend):
         normed, injection, flags = hc_triton.norm_inject(s, norm_w, inj_bf16, hidden=cfg.hidden, streams=cfg.streams, eps=cfg.eps)
         self._guard.check_flags(flags, "hc_mix")
         s1 = hc_triton.silu_lowrank(self._hc_dense_f32(normed, weights, prefix + "down"), streams=cfg.streams)
-        mixed = hc_triton.mix_out(self._hc_dense_f32(s1, weights, prefix + "up"), normed, hidden=cfg.hidden, streams=cfg.streams)
+        up_out_f32 = not (self.routed_prefill_bf16 and int(s.shape[0]) >= ROUTED_BF16_MIN_ROWS)
+        mixed = hc_triton.mix_out(self._hc_dense_f32(s1, weights, prefix + "up", out_f32=up_out_f32), normed,
+                                  hidden=cfg.hidden, streams=cfg.streams)
         if final:
             return mixed, None
         if injection is None:
@@ -1285,6 +1298,29 @@ class TorchDeviceBackend(ReferenceBackend):
             # E-H21: 呼出しごとに caching host allocator の pinned を使う（copy の完了まで block を再利用しない）。以前は 1 つの常駐
             # buffer を使い回し、host の書込み（CPU で即時）が前の非同期の転送より先に走ると前の行を上書きした。層ごとの同期が
             # あった間は表に出ず、--ram-handshake-loads（同期なし）で生成が非決定的になった（3060、2026-12-07）
+            # E-H41c: 小さい lookup（embed / PLE 等 ≤512KB）は event 保護付き 4-slot pinned リングで cudaHostAlloc/Free を省く
+            nbytes = int(rows.numel()) * int(rows.element_size())
+            if self.device.type == "cuda" and 0 < nbytes <= 524_288:
+                hring: tuple[list[Tensor], list[Any], int] | None = getattr(self, "_host_rows_ring", None)
+                if hring is None:
+                    hring = (
+                        [torch.empty((524_288,), dtype=torch.uint8, pin_memory=True) for _ in range(4)],
+                        [None, None, None, None],
+                        0,
+                    )
+                    self._host_rows_ring = hring
+                bufs, evs, idx_r = hring
+                ev_prev = evs[idx_r]
+                if ev_prev is not None:
+                    ev_prev.synchronize()
+                pin_t = bufs[idx_r][:nbytes].view(rows.dtype).view(rows.shape)
+                pin_t.copy_(rows)
+                out_dev = pin_t.to(self.device, non_blocking=True)
+                ev_cur: Any = torch.cuda.Event()  # type: ignore[no-untyped-call]
+                ev_cur.record(torch.cuda.current_stream(self.device))
+                evs[idx_r] = ev_cur
+                self._host_rows_ring = (bufs, evs, (idx_r + 1) & 3)
+                return out_dev
             return rows.pin_memory().to(self.device, non_blocking=True)
         return super().host_rows(table, ids, name)
 
@@ -1828,15 +1864,29 @@ class TorchDeviceBackend(ReferenceBackend):
         # E-H20（実機の同期の監査）: ids・rw・（RAM 段の C kernel の）x を pinned へ非同期に読み、1 回だけ待つ（従来は 3 回の同期）。
         # RAM 段の有無は計画の後で分かるので、x は staged でない時に一緒に読んでおく（使わなければ捨てる。値は同じ）。
         if cuda:
-            ids_cpu = torch.empty(ids.shape, dtype=ids.dtype, pin_memory=True)
-            rw_cpu = torch.empty(rw.shape, dtype=rw.dtype, pin_memory=True)
+            k_cols = int(ids.shape[1])
+            pin_ids = getattr(self, "_pin_route_ids", None)
+            if pin_ids is None or int(pin_ids.shape[0]) < n or int(pin_ids.shape[1]) != k_cols or pin_ids.dtype != ids.dtype:
+                cap_r = max(n, 2560)
+                pin_ids = torch.empty((cap_r, k_cols), dtype=ids.dtype, pin_memory=True)
+                self._pin_route_ids = pin_ids
+            pin_rw = getattr(self, "_pin_route_rw", None)
+            if pin_rw is None or int(pin_rw.shape[0]) < n or int(pin_rw.shape[1]) != k_cols or pin_rw.dtype != rw.dtype:
+                cap_r = max(n, 2560)
+                pin_rw = torch.empty((cap_r, k_cols), dtype=rw.dtype, pin_memory=True)
+                self._pin_route_rw = pin_rw
+            ids_cpu = pin_ids[:n]
+            rw_cpu = pin_rw[:n]
             ids_cpu.copy_(ids, non_blocking=True)
             rw_cpu.copy_(rw, non_blocking=True)
             x_pre: Tensor | None = None
             if not staged:
                 x_pre = torch.empty(xd.shape, dtype=xd.dtype, pin_memory=True)
                 x_pre.copy_(xd, non_blocking=True)
-            done = torch.cuda.Event()  # type: ignore[no-untyped-call]
+            done = getattr(self, "_route_done_ev", None)
+            if done is None:
+                done = torch.cuda.Event()  # type: ignore[no-untyped-call]
+                self._route_done_ev = done
             done.record(torch.cuda.current_stream(self.device))
             done.synchronize()
         else:
@@ -1895,16 +1945,23 @@ class TorchDeviceBackend(ReferenceBackend):
         if (layout.hidden & 15) != 0 or (layout.inter & 15) != 0 or not has_prefill_tile_cuda(self.device):
             return None
         ids_np = np.asarray(ids_cpu.numpy(), dtype=np.int64)
-        rw_np = np.asarray(rw_cpu.numpy(), dtype=np.float64)
         n = int(ids_np.shape[0])
-        # 重複 lane の畳みと slot_index（combine_cuda 用）を NumPy 一括計算（_plan_routed_numpy と同一）
-        eq = ids_np[:, :, None] == ids_np[:, None, :]
-        live = ~np.tril(eq, k=-1).any(axis=2)
-        folded_np = np.where(live, (eq * rw_np[:, None, :]).sum(axis=2), 0.0).astype(np.float32)
         slot_index_np = np.argsort(ids_np, axis=1, kind="stable").astype(np.int32)
+        sorted_row_ids = np.take_along_axis(ids_np, slot_index_np, axis=1)
+        has_dup = bool((sorted_row_ids[:, 1:] == sorted_row_ids[:, :-1]).any()) if TOP_K > 1 else False
+        if not has_dup:
+            # E-H40e: 重複なし（全常駐層）は 2385×10×10 の FP64 展開を省いて直接フラット整列する（bit 一致）
+            folded_np = np.asarray(rw_cpu.numpy(), dtype=np.float32)
+            live_pairs = np.arange(n * TOP_K, dtype=np.int64)
+            live_experts = ids_np.reshape(-1)
+        else:
+            rw_np = np.asarray(rw_cpu.numpy(), dtype=np.float64)
+            eq = ids_np[:, :, None] == ids_np[:, None, :]
+            live = ~np.tril(eq, k=-1).any(axis=2)
+            folded_np = np.where(live, (eq * rw_np[:, None, :]).sum(axis=2), 0.0).astype(np.float32)
+            live_pairs = np.nonzero(live.reshape(-1))[0]
+            live_experts = ids_np.reshape(-1)[live_pairs]
         # 計算に使う pair を expert 昇順へ 1 回だけ整列
-        live_pairs = np.nonzero(live.reshape(-1))[0]
-        live_experts = ids_np.reshape(-1)[live_pairs]
         order = np.argsort(live_experts, kind="stable")
         sorted_exp = live_experts[order]
         sorted_pairs = live_pairs[order]
@@ -1950,9 +2007,14 @@ class TorchDeviceBackend(ReferenceBackend):
             if not prefill_routed_tile_cuda(xd, mirror.buffer, r_arr, p_arr, o_arr, m_arr, layout, pairs):
                 return None
         if stage is not None and tiles:
+            is_async_lane = bool(getattr(stage.lane, "is_async", False))
             for idx_t, tile in enumerate(tiles):
-                for event in cur_copies:
-                    stage.lane.wait_for_copy(event)
+                if cur_copies:
+                    if is_async_lane:
+                        stage.lane.wait_for_copy(cur_copies[-1])
+                    else:
+                        for event in cur_copies:
+                            stage.lane.wait_for_copy(event)
                 next_off = half - cur_off
                 next_copies = (
                     [self._submit_expert(stage, layer, e, slot=next_off + i) for i, e in enumerate(tiles[idx_t + 1])]
@@ -1968,11 +2030,35 @@ class TorchDeviceBackend(ReferenceBackend):
                 for i in range(len(tile)):
                     self._guards[cur_off + i] = mark
                 cur_off, cur_copies = next_off, next_copies
-            if last_copy is not None:
-                stage.lane.wait(last_copy)
-            stage.ring.drain()
-        slot_idx_dev = torch.from_numpy(slot_index_np).pin_memory().to(self.device, non_blocking=True)
-        folded_dev = torch.from_numpy(folded_np).pin_memory().to(self.device, non_blocking=True)
+            # E-H40: direct_h2d のみの層は stage.ring 未使用かつ GPU 側 wait_for_copy/guards で保護済みのため CPU ブロッキング wait を省く
+            if any(ev is not None for ev in stage.ring._row_event):
+                if last_copy is not None:
+                    stage.lane.wait(last_copy)
+                stage.ring.drain()
+        # E-H40: slot_index / folded も常駐 pinned buffer を使い回して層ごとの cudaHostAlloc を排除
+        comb_ev = getattr(self, "_prefill_comb_ev", None)
+        if comb_ev is not None:
+            comb_ev.synchronize()
+        pin_si = getattr(self, "_pin_slot_idx", None)
+        if pin_si is None or int(pin_si.shape[0]) < n or int(pin_si.shape[1]) != TOP_K:
+            cap_c = max(n, 2560)
+            pin_si = torch.empty((cap_c, TOP_K), dtype=torch.int32, pin_memory=True)
+            self._pin_slot_idx = pin_si
+        pin_fo = getattr(self, "_pin_folded", None)
+        if pin_fo is None or int(pin_fo.shape[0]) < n or int(pin_fo.shape[1]) != TOP_K:
+            cap_c = max(n, 2560)
+            pin_fo = torch.empty((cap_c, TOP_K), dtype=torch.float32, pin_memory=True)
+            self._pin_folded = pin_fo
+        si_v = pin_si[:n]
+        fo_v = pin_fo[:n]
+        si_v.numpy()[:] = slot_index_np
+        fo_v.numpy()[:] = folded_np
+        slot_idx_dev = si_v.to(self.device, non_blocking=True)
+        folded_dev = fo_v.to(self.device, non_blocking=True)
+        if comb_ev is None:
+            comb_ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
+            self._prefill_comb_ev = comb_ev
+        comb_ev.record(torch.cuda.current_stream(self.device))
         empty_i64 = torch.empty(0, dtype=torch.int64, device=self.device)
         empty_i32 = torch.empty(0, dtype=torch.int32, device=self.device)
         c_idx = DeviceIndex(blk_row=empty_i64, blk_tok=empty_i32, blk_pair=empty_i64, slot_index=slot_idx_dev,
@@ -2221,14 +2307,22 @@ class TorchDeviceBackend(ReferenceBackend):
             self._dma_pcie_pairs(x, ids, rw, layer, pairs)
             return
         from vtrino_engine.backends.torch_device.device_plan import device_plan, gpu_only
-        from vtrino_engine.backends.torch_device.fused_routed_int8 import uva_stage_copy_cuda
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import device_plan_cuda, uva_stage_copy_cuda
         from vtrino_engine.backends.torch_device.fused_routed_triton import DEFAULT_TILING, DeviceIndex
 
         uva = self._uva
         n = int(x.shape[0])
         keys = uva.key_dev[layer * 512:(layer + 1) * 512]
-        plan = device_plan(ids, rw.float(), keys)
-        idx = gpu_only(plan, keys)
+        fast_uva = device_plan_cuda(ids, rw.float(), keys, gpu_only=True) if self.device.type == "cuda" else None
+        if fast_uva is not None:
+            blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, _folded, _nb, _exps = fast_uva
+            idx = DeviceIndex(blk_row=blk_row, blk_tok=blk_tok, blk_pair=blk_pair,
+                              slot_index=slot_index, pair_tok=pair_tok, pair_row=pair_row)
+            plan_blocks = int(blk_row.shape[0])
+        else:
+            plan = device_plan(ids, rw.float(), keys)
+            idx = gpu_only(plan, keys)
+            plan_blocks = plan.blocks
         if self.pcie_share_dma and uva.stage_glob is not None and uva.stage_blk_row is not None:
             stage = self._device_stage()
             cap = int(stage.buffer.shape[0])
@@ -2237,8 +2331,8 @@ class TorchDeviceBackend(ReferenceBackend):
             fn = self._pairs_fn()
             bm = int(idx.blk_tok.shape[1])
             staged = True
-            for off in range(0, plan.blocks, cap):
-                cnt = min(cap, plan.blocks - off)
+            for off in range(0, plan_blocks, cap):
+                cnt = min(cap, plan_blocks - off)
                 if not uva_stage_copy_cuda(
                     uva.base, uva.off_dev, uva.glob_dev,
                     idx.blk_row[off:off + cnt], idx.blk_tok[off:off + cnt],
@@ -2258,7 +2352,7 @@ class TorchDeviceBackend(ReferenceBackend):
             if staged:
                 return
         self._pairs_fn()(x, None, self._fused_layout(), uva.base, uva.glob_dev, idx, DEFAULT_TILING, out=pairs,
-                         shape=(plan.blocks, n), addr=uva.off_dev)
+                         shape=(plan_blocks, n), addr=uva.off_dev)
 
     def _dma_pcie_pairs(self, x: Tensor, ids: Tensor, rw: Tensor, layer: int, pairs: Tensor) -> None:
         """E-H24 C (DMA staging): 層で実際に選ばれた PCIe share の expert だけを pinned host → staging（VRAM）へ非同期 DMA 転送し、

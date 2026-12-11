@@ -73,6 +73,15 @@ class DFlashDraftSource:
     _conversation_revision: int = field(default=0, init=False)
     _kv_cache: tuple[Tensor, Tensor] | None = field(default=None, init=False)
     _kv_owner: list[tuple[int, dict[int, Tensor]] | None] = field(default_factory=list, init=False)
+    _pin_meta: Tensor | None = field(default=None, init=False)
+    _dev_meta: Tensor | None = field(default=None, init=False)
+    _pin_pos: Tensor | None = field(default=None, init=False)
+    _dev_pos: Tensor | None = field(default=None, init=False)
+    _pin_embeds: Tensor | None = field(default=None, init=False)
+    _dev_embeds: Tensor | None = field(default=None, init=False)
+    _pin_ids: Tensor | None = field(default=None, init=False)
+    _dev_ids: Tensor | None = field(default=None, init=False)
+    _pin_cb_out: tuple[Tensor, Tensor, Tensor] | None = field(default=None, init=False)
     kv_cache_stats: dict[str, int] = field(default_factory=lambda: {"drafts": 0, "rows_projected": 0}, init=False)
 
     def __post_init__(self) -> None:
@@ -146,8 +155,12 @@ class DFlashDraftSource:
                           lm_head=self.lm_head, block=block, context_start=lo, head_fn=self.head_fn)
         return out.draft_tokens
 
-    def _update_kv_cache(self, rows: Sequence[dict[int, Tensor]], lo: int) -> tuple[Tensor, Tensor]:
-        """E-H23b / E-H39e: 文脈の K/V リングバッファ `[layers, window, kv_heads, head_dim]` を更新し `(keys, values)` を返す。"""
+    def _update_kv_cache(self, rows: Sequence[dict[int, Tensor]], lo: int, *, graphs: Any = None) -> tuple[Tensor, Tensor]:
+        """E-H23b / E-H39e / E-H41b: 文脈の K/V リングバッファ `[layers, window, kv_heads, head_dim]` を更新し `(keys, values)` を返す。
+
+        E-H41b: CUDA ＋ `graphs` 有効かつ新規行 `1 <= m <= 4`（定常 decode の 100%）は `OpGraphs` で 1 回の CUDA Graph 再生に統合し、
+        eager の `project_context`＋5 層 `context_kv`（約 2.6 ms/step）を約 0.3 ms/step へ短縮する。
+        """
         shape = self.shape
         window = shape.window
         device = rows[0][shape.layer_ids[0]].device
@@ -164,17 +177,42 @@ class DFlashDraftSource:
             if got is None or got[0] != lo + i or got[1] is not row:
                 missing.append(i)
         if missing:
-            stacked = {k: torch.stack([rows[i][k] for i in missing], dim=0) for k in shape.layer_ids}
-            ctx = project_context(self.weights, shape, stacked, anchor_pos=len(missing) - 1)
-            pos = torch.tensor([lo + i for i in missing], dtype=torch.long, device=device)
-            slots = pos % window
-            for layer in range(shape.layers):
-                k, v = context_kv(shape, self.weights, layer, ctx, pos)
-                keys[layer, slots] = k.float()
-                values[layer, slots] = v.float()
+            m = len(missing)
+            layer_ids = tuple(shape.layer_ids)
+            taps_list = [torch.stack([rows[i][k] for i in missing], dim=0) for k in layer_ids]
+            if graphs is not None and device.type == "cuda" and 1 <= m <= 4:
+                if self._pin_pos is None or self._dev_pos is None or self._dev_pos.device != device:
+                    self._pin_pos = torch.empty((4,), dtype=torch.long, pin_memory=True)
+                    self._dev_pos = torch.empty((4,), dtype=torch.long, device=device)
+                for idx_m, i in enumerate(missing):
+                    self._pin_pos[idx_m] = lo + i
+                pos = self._dev_pos[:m]
+                pos.copy_(self._pin_pos[:m], non_blocking=True)
+                weights = self.weights
+
+                def fn_upd(pos_in: Tensor, *taps: Tensor) -> Tensor:
+                    ctx = project_context(weights, shape, dict(zip(layer_ids, taps, strict=True)), anchor_pos=m - 1)
+                    slots = pos_in % window
+                    for layer in range(shape.layers):
+                        k, v = context_kv(shape, weights, layer, ctx, pos_in)
+                        keys[layer].index_copy_(0, slots, k.float())
+                        values[layer].index_copy_(0, slots, v.float())
+                    return slots
+
+                key_u = ("drafter_kv_update", m, keys.data_ptr(), values.data_ptr())
+                graphs.run(key_u, fn_upd, (pos, *taps_list))
+            else:
+                stacked = dict(zip(layer_ids, taps_list, strict=True))
+                ctx = project_context(self.weights, shape, stacked, anchor_pos=m - 1)
+                pos = torch.tensor([lo + i for i in missing], dtype=torch.long, device=device)
+                slots = pos % window
+                for layer in range(shape.layers):
+                    k, v = context_kv(shape, self.weights, layer, ctx, pos)
+                    keys[layer, slots] = k.float()
+                    values[layer, slots] = v.float()
             for i in missing:
                 owner[(lo + i) % window] = (lo + i, rows[i])
-            self.kv_cache_stats["rows_projected"] += len(missing)
+            self.kv_cache_stats["rows_projected"] += m
         self.kv_cache_stats["drafts"] += 1
         return keys, values
 
@@ -202,7 +240,7 @@ class DFlashDraftSource:
         device = self.lm_head.device
         graphs = self.graphs_of() if callable(self.graphs_of) else None
         if graphs is not None and device.type == "cuda":
-            self._update_kv_cache(rows, lo)
+            self._update_kv_cache(rows, lo, graphs=graphs)
             if self._kv_cache is not None and self._kv_cache[0].device == device:
                 return self._draft_cached_graph(graphs, anchor, block, lo, len(rows))
         ctx_kv = self._context_kv_cached(rows, lo)
@@ -219,10 +257,29 @@ class DFlashDraftSource:
         keys, values = self._kv_cache
         device = self.lm_head.device
         window = self.shape.window
-        ids = torch.tensor(block_input_ids(anchor, self.shape.mask_id, block), dtype=torch.long, device=device)
-        block_embeds = self.embed[ids.to(self.embed.device)].to(device=device, dtype=torch.float32)
-        lo_t = torch.tensor([lo], dtype=torch.long, device=device)
-        n_rows_t = torch.tensor([n_rows], dtype=torch.long, device=device)
+        ids_tuple = block_input_ids(anchor, self.shape.mask_id, block)
+        if self.embed.device.type == "cpu":
+            if (self._pin_embeds is None or self._dev_embeds is None
+                    or int(self._pin_embeds.shape[0]) != block or self._dev_embeds.device != device):
+                self._pin_embeds = torch.empty((block, self.shape.hidden), dtype=torch.float32, pin_memory=True)
+                self._dev_embeds = torch.empty((block, self.shape.hidden), dtype=torch.float32, device=device)
+                mask_vec = self.embed[self.shape.mask_id].float()
+                for row_i in range(1, block):
+                    self._pin_embeds[row_i].copy_(mask_vec)
+            self._pin_embeds[0].copy_(self.embed[anchor].float())
+            self._dev_embeds.copy_(self._pin_embeds, non_blocking=True)
+            block_embeds = self._dev_embeds
+        else:
+            ids_dev_emb = torch.tensor(ids_tuple, dtype=torch.long, device=self.embed.device)
+            block_embeds = self.embed[ids_dev_emb].to(device=device, dtype=torch.float32)
+        if self._pin_meta is None or self._dev_meta is None or self._dev_meta.device != device:
+            self._pin_meta = torch.empty((2,), dtype=torch.long, pin_memory=True)
+            self._dev_meta = torch.empty((2,), dtype=torch.long, device=device)
+        self._pin_meta[0] = lo
+        self._pin_meta[1] = n_rows
+        self._dev_meta.copy_(self._pin_meta, non_blocking=True)
+        lo_t = self._dev_meta[0:1]
+        n_rows_t = self._dev_meta[1:2]
         weights, shape, lm_head, head_fn = self.weights, self.shape, self.lm_head, self.head_fn
         ctx_kv = [(keys[layer], values[layer]) for layer in range(shape.layers)]
         use_ring_fused = False
@@ -253,10 +310,38 @@ class DFlashDraftSource:
 
             key_h = ("drafter_cached_host_cb", block, keys.data_ptr(), values.data_ptr(), use_ring_fused)
             cand, unary, rank_hidden = graphs.run(key_h, fn_host_cb, (block_embeds, lo_t, n_rows_t))
+            # E-H41c: 3 回の個別 `.to(cpu)` 同期を 1 回の pinned 非同期 D2H ＋ 1 回 stream 同期へ統合
+            if pred_table.device.type == "cpu":
+                cb_pin = self._pin_cb_out
+                if (cb_pin is None or cb_pin[0].shape != cand.shape or cb_pin[1].shape != unary.shape
+                        or cb_pin[2].shape != rank_hidden.shape):
+                    cb_pin = (
+                        torch.empty(cand.shape, dtype=cand.dtype, pin_memory=True),
+                        torch.empty(unary.shape, dtype=unary.dtype, pin_memory=True),
+                        torch.empty(rank_hidden.shape, dtype=rank_hidden.dtype, pin_memory=True),
+                    )
+                    self._pin_cb_out = cb_pin
+                cand_cpu, unary_cpu, rank_cpu = cb_pin
+                cand_cpu.copy_(cand, non_blocking=True)
+                unary_cpu.copy_(unary, non_blocking=True)
+                rank_cpu.copy_(rank_hidden, non_blocking=True)
+                torch.cuda.current_stream(device).synchronize()
+            else:
+                cand_cpu = cand.to(pred_table.device)
+                unary_cpu = unary.to(pred_table.device)
+                rank_cpu = rank_hidden.to(pred_table.device)
             anchor_cpu = torch.tensor([anchor], dtype=torch.long, device=pred_table.device)
-            cand_cpu = cand.to(pred_table.device)
-            idx = select_draft_path(anchor_cpu, cand_cpu, unary, rank_hidden, pred_table, succ_table)
+            idx = select_draft_path(anchor_cpu, cand_cpu, unary_cpu, rank_cpu, pred_table, succ_table)
             return tuple(int(t) for t in cand_cpu.gather(1, idx[:, None])[:, 0].tolist())
+
+        if self._pin_ids is None or self._dev_ids is None or int(self._pin_ids.shape[0]) != block or self._dev_ids.device != device:
+            self._pin_ids = torch.empty((block,), dtype=torch.long, pin_memory=True)
+            self._dev_ids = torch.empty((block,), dtype=torch.long, device=device)
+            for row_i in range(1, block):
+                self._pin_ids[row_i] = self.shape.mask_id
+        self._pin_ids[0] = anchor
+        self._dev_ids.copy_(self._pin_ids, non_blocking=True)
+        ids = self._dev_ids
 
         def fn(embeds: Tensor, ids_t: Tensor, lo_in: Tensor, n_in: Tensor) -> Tensor:
             blk_pos = torch.arange(block, dtype=torch.long, device=device) + (lo_in + n_in)
