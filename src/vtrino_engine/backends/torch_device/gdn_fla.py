@@ -273,36 +273,53 @@ def gdn_core(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapping[str,
 
     参照（ops.py の gdn）と同じ式・同じ丸めの位置。違いは、L2 と再帰を `kernels`（FLA）で行い、q・k を head 展開せずに渡すことだけ。
     """
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import (
+        gdn_conv1d_silu_capture_cuda,
+        gdn_gate_beta_cuda,
+        gdn_norm_gate_cuda,
+    )
+
     p = f"layers.{layer}.linear_attn."
     n, kh, kd, vh, vd = len(a), cfg.key_heads, cfg.key_dim, cfg.value_heads, cfg.value_dim
     channels = 2 * kh * kd + vh * vd
     proj = backend.linear(a, weights, p + "in_proj_qkv.weight")
-    hist = torch.cat((conv_ctx.float().T, proj.float()), dim=0)
-    conv_w = backend._finite(weights[p + "conv1d.weight"], "conv1d").float()
-    raw = torch.zeros(n, channels, dtype=F32, device=a.device)
-    for j in range(cfg.conv_width):
-        raw = raw + hist[j:j + n] * conv_w[:, j]
-    conv = bf(torch.nn.functional.silu(raw))
-    new_ctx = bf(hist[-(cfg.conv_width - 1):].T)
+    conv_w_t = backend._finite(weights[p + "conv1d.weight"], "conv1d")
+    fused_conv = gdn_conv1d_silu_capture_cuda(conv_ctx, proj, conv_w_t, capture_all=False)
+    if fused_conv is not None:
+        conv, new_ctx = fused_conv
+    else:
+        hist = torch.cat((conv_ctx.float().T, proj.float()), dim=0)
+        conv_w = conv_w_t.float()
+        raw = torch.zeros(n, channels, dtype=F32, device=a.device)
+        for j in range(cfg.conv_width):
+            raw = raw + hist[j:j + n] * conv_w[:, j]
+        conv = bf(torch.nn.functional.silu(raw))
+        new_ctx = bf(hist[-(cfg.conv_width - 1):].T)
     split = kh * kd
     q = kernels.l2norm(conv[:, :split].reshape(1, n, kh, kd))
     k = kernels.l2norm(conv[:, split:2 * split].reshape(1, n, kh, kd))
     v = conv[:, 2 * split:].reshape(1, n, vh, vd)
-    a_proj = backend.linear(a, weights, p + "in_proj_a.weight").float()
-    b_proj = backend.linear(a, weights, p + "in_proj_b.weight").float()
-    z = backend.linear(a, weights, p + "in_proj_z.weight").float().reshape(n, vh, vd)
-    a_log = backend._finite(weights[p + "A_log"], "A_log").float()
-    dt_bias = backend._finite(weights[p + "dt_bias"], "dt_bias").float()
-    g = (-torch.exp(a_log) * torch.nn.functional.softplus(a_proj + dt_bias)).reshape(1, n, vh)
-    beta = torch.sigmoid(b_proj).reshape(1, n, vh)
+    a_proj_bf = backend.linear(a, weights, p + "in_proj_a.weight")
+    b_proj_bf = backend.linear(a, weights, p + "in_proj_b.weight")
+    z_bf = backend.linear(a, weights, p + "in_proj_z.weight").reshape(n, vh, vd)
+    a_log_t = backend._finite(weights[p + "A_log"], "A_log")
+    dt_bias_t = backend._finite(weights[p + "dt_bias"], "dt_bias")
+    fused_gb = gdn_gate_beta_cuda(a_proj_bf, b_proj_bf, a_log_t, dt_bias_t)
+    if fused_gb is not None:
+        g, beta = fused_gb
+    else:
+        g = (-torch.exp(a_log_t.float()) * torch.nn.functional.softplus(a_proj_bf.float() + dt_bias_t.float())).reshape(1, n, vh)
+        beta = torch.sigmoid(b_proj_bf.float()).reshape(1, n, vh)
     scan = kernels.recurrent if n <= RECURRENT_MAX_TOKENS else kernels.chunk
     u, final = scan(q, k, v, g, beta, kd ** -0.5, recur.reshape(1, vh, kd, vd))
     if u.dtype != BF or tuple(u.shape) != (1, n, vh, vd) or final.dtype != F32 or tuple(final.shape) != (1, vh, kd, vd):
         raise BlockError("BLOCK GDN kernel returned an unexpected output/state shape or dtype")
-    uf = u[0].float()
-    norm_w = backend._finite(weights[p + "norm.weight"], "gdn norm").float()
-    y = bf(uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + cfg.eps) * norm_w * torch.sigmoid(z))
-    out = backend.linear(y.reshape(n, vh * vd), weights, p + "out_proj.weight")
+    norm_w_t = backend._finite(weights[p + "norm.weight"], "gdn norm")
+    y_flat = gdn_norm_gate_cuda(u[0], z_bf, norm_w_t, cfg.eps)
+    if y_flat is None:
+        uf = u[0].float()
+        y_flat = bf(uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + cfg.eps) * norm_w_t.float() * torch.sigmoid(z_bf.float())).reshape(n, vh * vd)
+    out = backend.linear(y_flat, weights, p + "out_proj.weight")
     return out, new_ctx, final[0]
 
 
@@ -314,35 +331,55 @@ def gdn_core_capture(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapp
     `kernels.recurrent`（T=1、行ごとの経路と同じ呼出し）で回し、各 token の後の (conv context, 再帰状態) を返す。
     行ごとの経路との違いは、行列の積を複数行で 1 回にすることだけ（CUDA の linear が行ごとに独立なら bit 一致。実機で検査する）。
     """
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import (
+        gdn_conv1d_silu_capture_cuda,
+        gdn_gate_beta_cuda,
+        gdn_norm_gate_cuda,
+        gdn_recur_capture_cuda,
+    )
+
     p = f"layers.{layer}.linear_attn."
     n, kh, kd, vh, vd = len(a), cfg.key_heads, cfg.key_dim, cfg.value_heads, cfg.value_dim
     channels = 2 * kh * kd + vh * vd
     w = cfg.conv_width
     proj = backend.linear(a, weights, p + "in_proj_qkv.weight")
-    hist = torch.cat((conv_ctx.float().T, proj.float()), dim=0)
-    conv_w = backend._finite(weights[p + "conv1d.weight"], "conv1d").float()
-    raw = torch.zeros(n, channels, dtype=F32, device=a.device)
-    for j in range(w):
-        raw = raw + hist[j:j + n] * conv_w[:, j]
-    conv = bf(torch.nn.functional.silu(raw))
+    conv_w_t = backend._finite(weights[p + "conv1d.weight"], "conv1d")
+    fused_conv = gdn_conv1d_silu_capture_cuda(conv_ctx, proj, conv_w_t, capture_all=True)
+    ctx_all: Tensor | None = None
+    hist: Tensor | None = None
+    if fused_conv is not None:
+        conv, ctx_all = fused_conv
+    else:
+        hist = torch.cat((conv_ctx.float().T, proj.float()), dim=0)
+        conv_w = conv_w_t.float()
+        raw = torch.zeros(n, channels, dtype=F32, device=a.device)
+        for j in range(w):
+            raw = raw + hist[j:j + n] * conv_w[:, j]
+        conv = bf(torch.nn.functional.silu(raw))
     split = kh * kd
     q = kernels.l2norm(conv[:, :split].reshape(1, n, kh, kd))
     k = kernels.l2norm(conv[:, split:2 * split].reshape(1, n, kh, kd))
     v = conv[:, 2 * split:].reshape(1, n, vh, vd)
-    a_proj = backend.linear(a, weights, p + "in_proj_a.weight").float()
-    b_proj = backend.linear(a, weights, p + "in_proj_b.weight").float()
-    z = backend.linear(a, weights, p + "in_proj_z.weight").float().reshape(n, vh, vd)
-    a_log = backend._finite(weights[p + "A_log"], "A_log").float()
-    dt_bias = backend._finite(weights[p + "dt_bias"], "dt_bias").float()
-    g = (-torch.exp(a_log) * torch.nn.functional.softplus(a_proj + dt_bias)).reshape(1, n, vh)
-    beta = torch.sigmoid(b_proj).reshape(1, n, vh)
-    from vtrino_engine.backends.torch_device.fused_routed_int8 import gdn_recur_capture_cuda
+    a_proj_bf = backend.linear(a, weights, p + "in_proj_a.weight")
+    b_proj_bf = backend.linear(a, weights, p + "in_proj_b.weight")
+    z_bf = backend.linear(a, weights, p + "in_proj_z.weight").reshape(n, vh, vd)
+    a_log_t = backend._finite(weights[p + "A_log"], "A_log")
+    dt_bias_t = backend._finite(weights[p + "dt_bias"], "dt_bias")
+    fused_gb = gdn_gate_beta_cuda(a_proj_bf, b_proj_bf, a_log_t, dt_bias_t)
+    if fused_gb is not None:
+        g, beta = fused_gb
+    else:
+        g = (-torch.exp(a_log_t.float()) * torch.nn.functional.softplus(a_proj_bf.float() + dt_bias_t.float())).reshape(1, n, vh)
+        beta = torch.sigmoid(b_proj_bf.float()).reshape(1, n, vh)
 
     fused = gdn_recur_capture_cuda(q, k, v, g, beta, recur, kd ** -0.5)
     if fused is not None:
-        u_all, s_all = fused
-        states = [(bf(hist[j + 1:j + w].T), s_all[j]) for j in range(n)]
-        uf = u_all.float()
+        u_bf, s_all = fused
+        if ctx_all is not None:
+            states = [(ctx_all[j], s_all[j]) for j in range(n)]
+        else:
+            assert hist is not None
+            states = [(bf(hist[j + 1:j + w].T), s_all[j]) for j in range(n)]
     else:
         state = recur.reshape(1, vh, kd, vd)
         outs: list[Tensor] = []
@@ -354,11 +391,18 @@ def gdn_core_capture(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapp
             if u_j.dtype != BF or tuple(u_j.shape) != (1, 1, vh, vd) or state.dtype != F32 or tuple(state.shape) != (1, vh, kd, vd):
                 raise BlockError("BLOCK GDN kernel returned an unexpected output/state shape or dtype")
             outs.append(u_j)
-            states.append((bf(hist[j + 1:j + w].T), state[0]))
-        uf = torch.cat(outs, dim=1)[0].float()
-    norm_w = backend._finite(weights[p + "norm.weight"], "gdn norm").float()
-    y = bf(uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + cfg.eps) * norm_w * torch.sigmoid(z))
-    out = backend.linear(y.reshape(n, vh * vd), weights, p + "out_proj.weight")
+            if ctx_all is not None:
+                states.append((ctx_all[j], state[0]))
+            else:
+                assert hist is not None
+                states.append((bf(hist[j + 1:j + w].T), state[0]))
+        u_bf = torch.cat(outs, dim=1)[0]
+    norm_w_t = backend._finite(weights[p + "norm.weight"], "gdn norm")
+    y_flat = gdn_norm_gate_cuda(u_bf, z_bf, norm_w_t, cfg.eps)
+    if y_flat is None:
+        uf = u_bf.float()
+        y_flat = bf(uf * torch.rsqrt(uf.square().mean(dim=-1, keepdim=True) + cfg.eps) * norm_w_t.float() * torch.sigmoid(z_bf.float())).reshape(n, vh * vd)
+    out = backend.linear(y_flat, weights, p + "out_proj.weight")
     return out, states
 
 

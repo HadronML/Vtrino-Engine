@@ -957,17 +957,29 @@ class TorchDeviceBackend(ReferenceBackend):
         return super().state_bytes(state)
 
     def _shared_expert_eager(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> Tensor:
-        """shared expert の本体。CUDA は `silu_mul`・`mul_sigmoid` を融合 CUDA C カーネルで実行（式は参照と同じ）。"""
+        """shared expert の本体。CUDA は E-H35c の融合 FP8 `gate_up+SiLU`・`silu_mul`・`mul_sigmoid` を使う（式は参照と同じ）。"""
         if self.device.type != "cuda":
             return super().shared_expert(x, weights, prefix)
-        from vtrino_engine.backends.torch_device.fused_routed_int8 import mul_sigmoid_bf16_cuda, silu_mul_bf16_cuda
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import (
+            fp8_gate_up_silu_cuda,
+            mul_sigmoid_bf16_cuda,
+            silu_mul_bf16_cuda,
+        )
 
         a = self._finite(x, "shared input")
-        gate = self.linear(a, weights, prefix + "shared_expert.gate_proj.weight")
-        up = self.linear(a, weights, prefix + "shared_expert.up_proj.weight")
-        mixed = silu_mul_bf16_cuda(gate, up)
+        g_name = prefix + "shared_expert.gate_proj.weight"
+        u_name = prefix + "shared_expert.up_proj.weight"
+        mixed: Tensor | None = None
+        if self.hooks.resolve("linear_fp8_marlin") != "registered":
+            gp, up_p = self._fp8.get(g_name), self._fp8.get(u_name)
+            if gp is not None and up_p is not None and a.dtype == BF and a.ndim == 2 and a.shape[1] == gp.codes.shape[1]:
+                mixed = fp8_gate_up_silu_cuda(a, gp.codes, gp.scale, up_p.codes, up_p.scale)
         if mixed is None:
-            mixed = bf(bf(torch.nn.functional.silu(gate.float())).float() * up.float())
+            gate = self.linear(a, weights, g_name)
+            up = self.linear(a, weights, u_name)
+            mixed = silu_mul_bf16_cuda(gate, up)
+            if mixed is None:
+                mixed = bf(bf(torch.nn.functional.silu(gate.float())).float() * up.float())
         down = self.linear(mixed, weights, prefix + "shared_expert.down_proj.weight")
         scalar_gate = self.linear(a, weights, prefix + "shared_expert_gate.weight").float()
         out = mul_sigmoid_bf16_cuda(down, scalar_gate)
@@ -2047,6 +2059,9 @@ class TorchDeviceBackend(ReferenceBackend):
         pf_policy = self._dev_routing.policy
         pf_thr_raw = pf_policy.threshold_for(layer + 1) if layer + 1 < cfg.layers else pf_policy.threshold
         pf_threshold, pf_cap = float(np.float32(pf_thr_raw)), int(pf_policy.layer_cap)
+        # E-H35a: prefetch_rule 有効時は L+1 に加えて L+2 の先読みも 1 回の hint へ相乗りさせ、NVMe 読込み遅れ（late）を圧縮する
+        hint2 = hint and bool(self.prefetch_rule) and (layer + 2 < cfg.layers)
+        pf_threshold2 = float(np.float32(pf_policy.threshold_for(layer + 2))) if hint2 else 0.0
         tier = self.tier_adaptive is not None and self._segment is not None
         if tier:
             self._tier_buffers()  # graph の外で確保（E-H24: 使用回数を graph の中で数える）
@@ -2065,12 +2080,13 @@ class TorchDeviceBackend(ReferenceBackend):
             if guard is not None:
                 guard.check(mixed_m, "routed input")
                 guard.check(rw, "route weights")
-            # worker への要求を先に出し、その計算の間に GPU 段の融合 pair・次の層の先読みの予測・shared expert を進める
-            # （どれも routed の結果に依らない。今の経路と同じ関数・同じ入力なので値は同じ。順だけが違う）
+            # worker への要求を先に出し、その計算の間に GPU 段の融合 pair・次の層（＋2 層先）の先読みの予測・shared expert を進める
             begun = self._handshake_begin(mixed_m, ids, rw, plan[:8], layer=layer)
             if hint:
+                extra_h = ([(layer + 2, self.linear(mixed_m, weights, f"layers.{layer + 2}.mlp.gate.weight"),
+                             lru_resident[layer + 2], pf_threshold2)] if hint2 else None)
                 hs.hint_next(layer + 1, self.linear(mixed_m, weights, f"layers.{layer + 1}.mlp.gate.weight"),
-                             resident=lru_resident[layer + 1], threshold=pf_threshold, cap=pf_cap)
+                             resident=lru_resident[layer + 1], threshold=pf_threshold, cap=pf_cap, extra=extra_h)
             shared = self.shared_expert(mixed_m, weights, p + "mlp.")
             moe = self.add(self._handshake_end(*begun), shared)
             return self.hc_combine(a, moe, inj_m, cfg), logits, mass

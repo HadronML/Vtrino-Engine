@@ -1205,6 +1205,51 @@ static int hs_compute(int rows, int na, const int *ex_of, const int *tok_of, con
     return 0;
 }
 
+static int HS_LAST_HINT;
+static int64_t HS_NS_PREFETCH, HS_N_PREFETCH;
+
+/* 層 layer の予測（hint）の expert を先に読む。読む expert は addr が 0 で GPU 段でもなく、まだ割り当てていないもの。
+ * E-H35a: hint[3+i] が 512 以上なら (target_layer << 9) | expert_id として複数層（L+1, L+2 等）を 1 回の hint で同時に受ける。
+ * 読みは読込みの thread に任せ、worker は待たない（次の要求をすぐ受ける。失敗した先読みは、要る時に読み直す）。 */
+static void hs_prefetch(void) {
+    if (!HS.hint || !HS.gpu_of) return;
+    int base_layer = HS.hint[1], n = HS.hint[2];
+    if (base_layer < 0 || base_layer >= HS.layers || n < 0 || n > 128) return;
+    hs_io_reset_if_new_block();
+    int from = *HS.loaded_n;
+    for (int i = 0; i < n; i++) {
+        if (*HS.loaded_n >= HS.npool - HS_PREFETCH_MARGIN) break;
+        int raw_e = HS.hint[3 + i];
+        if (raw_e < 0) continue;
+        int tl = (raw_e >= HS_EXPERTS) ? (raw_e >> 9) : base_layer;
+        int e = (raw_e >= HS_EXPERTS) ? (raw_e & (HS_EXPERTS - 1)) : raw_e;
+        if (tl < 0 || tl >= HS.layers || e < 0 || e >= HS_EXPERTS) continue;
+        long key = (long)tl * HS_EXPERTS + e;
+        if (HS.addr[key] || HS.gpu_of[key] || hs_find(tl, e) >= 0) continue;
+        if (hs_assign(tl, e, 0) < 0) break;
+    }
+    int added = *HS.loaded_n - from;
+    if (added <= 0) return;
+    hs_io_submit();
+    HS_N_PREFETCH += added;
+}
+
+/* E-H35a: 新しい hint が届いていれば即座に IO thread へ提出する（hs_process 内の hs_compute 前からも呼ぶことで、
+ * CPU 計算中の 1〜2ms の間も NVMe IO thread を遊ばせずに L+1 / L+2 を並行先読みする）。 */
+static int hs_drain_hint(int cur_layer) {
+    if (!HS.hint || !HS.gpu_of) return 0;
+    int hseq = HS.hint[0];
+    if (hseq == HS_LAST_HINT || hseq == 0) return 0;
+    atomic_thread_fence(memory_order_seq_cst);
+    int hl = HS.hint[1];
+    if (hl > cur_layer && hl <= cur_layer + 2) {
+        HS_LAST_HINT = hseq;
+        hs_prefetch();
+        return 1;
+    }
+    return 0;
+}
+
 /* 1 回の要求を処理する。戻り値 0 が成功（done は呼出側が書く）。 */
 static int hs_process(int layer, int rows) {
     if (layer < 0 || layer >= HS.layers || rows < 1 || rows > HS.maxr) return -11;
@@ -1238,6 +1283,8 @@ static int hs_process(int layer, int rows) {
         hs_io_submit();  /* この要求で新しく要る expert の読みを、読込みの thread へ（計算と重ねる） */
         HS_N_READ += fresh;
     }
+    /* E-H35a: GPU が直後に出した L+1 / L+2 の hint が届いていれば、hs_compute 前に IO thread へ提出して並行読込みさせる */
+    hs_drain_hint(layer);
     if (na == 0) return 0;
     /* expert ID 昇順、同じ expert の中は pair 番号の昇順（挿入整列、na ≤ 640） */
     for (int i = 1; i < na; i++) {
@@ -1264,6 +1311,8 @@ static int hs_process(int layer, int rows) {
     }
     int rc = hs_compute(rows, na, ex_of, tok_of, pair_of, base_of, later, 0);
     if (rc != 0) return rc;
+    /* E-H35a: 常駐分の計算中に届いた hint も待ちの前に吸い上げて IO thread へ渡す */
+    hs_drain_hint(layer);
     if (waiting) {
         int64_t t0 = hs_now_ns();
         for (int a = 0; a < na; a++)
@@ -1272,30 +1321,6 @@ static int hs_process(int layer, int rows) {
         rc = hs_compute(rows, na, ex_of, tok_of, pair_of, base_of, later, 1);
     }
     return rc;
-}
-
-static int64_t HS_NS_PREFETCH, HS_N_PREFETCH;
-
-/* 層 layer の予測（hint）の expert を先に読む。読む expert は addr が 0 で GPU 段でもなく、まだ割り当てていないもの。
- * 読みは読込みの thread に任せ、worker は待たない（次の要求をすぐ受ける。失敗した先読みは、要る時に読み直す）。 */
-static void hs_prefetch(void) {
-    if (!HS.hint || !HS.gpu_of) return;
-    int layer = HS.hint[1], n = HS.hint[2];
-    if (layer < 0 || layer >= HS.layers || n < 0 || n > 128) return;
-    hs_io_reset_if_new_block();
-    int from = *HS.loaded_n;
-    for (int i = 0; i < n; i++) {
-        if (*HS.loaded_n >= HS.npool - HS_PREFETCH_MARGIN) break;
-        int e = HS.hint[3 + i];
-        if (e < 0 || e >= HS_EXPERTS) continue;
-        long key = (long)layer * HS_EXPERTS + e;
-        if (HS.addr[key] || HS.gpu_of[key] || hs_find(layer, e) >= 0) continue;
-        if (hs_assign(layer, e, 0) < 0) break;
-    }
-    int added = *HS.loaded_n - from;
-    if (added <= 0) return;
-    hs_io_submit();
-    HS_N_PREFETCH += added;
 }
 
 static void hs_answer(int seq, int rc) {
@@ -1308,22 +1333,13 @@ static void hs_answer(int seq, int rc) {
 static void *hs_loop(void *arg) {
     (void)arg;
     int last = *HS.req;
-    int last_hint = HS.hint ? HS.hint[0] : 0;
+    HS_LAST_HINT = HS.hint ? HS.hint[0] : 0;
     int last_layer = -1;
     long idle = 0;
     while (atomic_load(&HS_RUN)) {
         int seq = *HS.req;
         if (HS.hint && (seq == last || seq == 0)) {
-            int hseq = HS.hint[0];
-            /* 予測は、答えた層の次の層のものだけを読む（要求より先に来た予測で、今の要求を遅らせない） */
-            if (hseq != last_hint && hseq != 0) {
-                atomic_thread_fence(memory_order_seq_cst);
-                if (HS.hint[1] == last_layer + 1) {
-                    last_hint = hseq;
-                    hs_prefetch();
-                    continue;
-                }
-            }
+            if (hs_drain_hint(last_layer)) continue;
         }
         if (seq == last || seq == 0) {
             if (++idle > 200000) {

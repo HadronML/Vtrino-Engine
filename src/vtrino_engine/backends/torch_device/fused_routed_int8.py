@@ -52,6 +52,10 @@ _DP4A_RMS_W1_FN: Any = None
 _DP4A_DEQ_EXP_FN: Any = None
 _DP4A_H2D_FN: Any = None
 _DP4A_BLK_ROUTE_FN: Any = None
+_DP4A_GDN_CONV_FN: Any = None
+_DP4A_GDN_GB_FN: Any = None
+_DP4A_GDN_NG_FN: Any = None
+_DP4A_FP8_GUS_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
@@ -61,6 +65,7 @@ def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
     global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
+    global _DP4A_GDN_CONV_FN, _DP4A_GDN_GB_FN, _DP4A_GDN_NG_FN, _DP4A_FP8_GUS_FN
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -163,6 +168,26 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         broute.argtypes = [ctypes.c_void_p] * 26 + [ctypes.c_int, ctypes.c_int, ctypes.c_float] + [ctypes.c_int] * 5 + [ctypes.c_void_p]
         broute.restype = ctypes.c_int
         _DP4A_BLK_ROUTE_FN = broute
+    gconv = getattr(lib, "vt_gdn_conv1d_silu_capture_run", None)
+    if gconv is not None:
+        gconv.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+        gconv.restype = ctypes.c_int
+        _DP4A_GDN_CONV_FN = gconv
+    ggb = getattr(lib, "vt_gdn_gate_beta_run", None)
+    if ggb is not None:
+        ggb.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+        ggb.restype = ctypes.c_int
+        _DP4A_GDN_GB_FN = ggb
+    gng = getattr(lib, "vt_gdn_norm_gate_run", None)
+    if gng is not None:
+        gng.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_void_p]
+        gng.restype = ctypes.c_int
+        _DP4A_GDN_NG_FN = gng
+    fp8gus = getattr(lib, "vt_fp8_gate_up_silu_run", None)
+    if fp8gus is not None:
+        fp8gus.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+        fp8gus.restype = ctypes.c_int
+        _DP4A_FP8_GUS_FN = fp8gus
     _DP4A_LIB = fn
     return fn
 
@@ -487,6 +512,109 @@ def fp8_linear_dp4a_cuda(x: Tensor, codes: Tensor, scale: Tensor, *, out_f32: bo
     rc = int(fn(xc.data_ptr(), cc.data_ptr(), sc.data_ptr(), out.data_ptr(), m, n, k, int(sc.shape[1]), int(out_f32), stream))
     if rc != 0:
         raise BlockError(f"BLOCK vt_fp8_linear_run failed (cudaError={rc})")
+    return out
+
+
+def fp8_gate_up_silu_cuda(x: Tensor, g_codes: Tensor, g_scale: Tensor, u_codes: Tensor, u_scale: Tensor) -> Tensor | None:
+    """E-H35c: shared_expert の gate_proj + up_proj + SiLU*mul を 1 カーネルで融合実行（1<=M<=8, K%8==0）。"""
+    if x.device.type != "cuda" or x.dtype != BF or x.ndim != 2:
+        return None
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(g_codes.shape[0])
+    if not (1 <= m <= 8) or (k & 7) != 0 or n < 128 or tuple(g_codes.shape) != tuple(u_codes.shape):
+        return None
+    if int(g_scale.shape[1]) != int(u_scale.shape[1]):
+        return None
+    _load_dp4a_lib(x.device)
+    fn = _DP4A_FP8_GUS_FN
+    if fn is None:
+        return None
+    xc = x.contiguous()
+    gc, gs = g_codes.contiguous(), g_scale.contiguous()
+    uc, us = u_codes.contiguous(), u_scale.contiguous()
+    if (xc.data_ptr() & 15) != 0 or (gc.data_ptr() & 7) != 0 or (uc.data_ptr() & 7) != 0:
+        return None
+    out = torch.empty((m, n), dtype=BF, device=x.device)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    rc = int(fn(xc.data_ptr(), gc.data_ptr(), gs.data_ptr(), uc.data_ptr(), us.data_ptr(), out.data_ptr(),
+                m, n, k, int(gs.shape[1]), stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_fp8_gate_up_silu_run failed (cudaError={rc})")
+    return out
+
+
+def gdn_conv1d_silu_capture_cuda(
+    conv_ctx: Tensor, proj: Tensor, conv_w: Tensor, *, capture_all: bool
+) -> tuple[Tensor, Tensor] | None:
+    """E-H35b: GDN conv1d + SiLU + capture conv_ctx 書出しを 1 カーネルで実行。"""
+    if proj.device.type != "cuda" or proj.dtype != BF or conv_ctx.dtype != BF:
+        return None
+    if conv_w.dtype not in (BF, torch.float32) or conv_w.ndim != 2:
+        return None
+    n, c = int(proj.shape[0]), int(proj.shape[1])
+    w = int(conv_w.shape[1])
+    if not (1 <= n <= 16) or not (2 <= w <= 8) or tuple(conv_ctx.shape) != (c, w - 1) or int(conv_w.shape[0]) != c:
+        return None
+    _load_dp4a_lib(proj.device)
+    fn = _DP4A_GDN_CONV_FN
+    if fn is None:
+        return None
+    ctx_c, proj_c, cw_c = conv_ctx.contiguous(), proj.contiguous(), conv_w.contiguous()
+    conv_out = torch.empty((n, c), dtype=BF, device=proj.device)
+    ctx_out = torch.empty((n, c, w - 1) if capture_all else (c, w - 1), dtype=BF, device=proj.device)
+    stream = int(torch.cuda.current_stream(proj.device).cuda_stream)
+    rc = int(fn(ctx_c.data_ptr(), proj_c.data_ptr(), cw_c.data_ptr(), conv_out.data_ptr(), ctx_out.data_ptr(),
+                n, c, w, 1 if cw_c.dtype == BF else 0, 1 if capture_all else 0, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_gdn_conv1d_silu_capture_run failed (cudaError={rc})")
+    return conv_out, ctx_out
+
+
+def gdn_gate_beta_cuda(a_proj: Tensor, b_proj: Tensor, a_log: Tensor, dt_bias: Tensor) -> tuple[Tensor, Tensor] | None:
+    """E-H35b: GDN の g = -exp(a_log)*softplus(a_proj+dt_bias) と beta = sigmoid(b_proj) を 1 カーネルで実行。"""
+    if a_proj.device.type != "cuda" or a_proj.dtype != BF or b_proj.dtype != BF:
+        return None
+    if a_log.dtype not in (BF, torch.float32) or dt_bias.dtype not in (BF, torch.float32):
+        return None
+    n, vh = int(a_proj.shape[0]), int(a_proj.shape[1])
+    if tuple(b_proj.shape) != (n, vh) or int(a_log.numel()) != vh or int(dt_bias.numel()) != vh:
+        return None
+    _load_dp4a_lib(a_proj.device)
+    fn = _DP4A_GDN_GB_FN
+    if fn is None:
+        return None
+    ap_c, bp_c, al_c, dt_c = a_proj.contiguous(), b_proj.contiguous(), a_log.contiguous(), dt_bias.contiguous()
+    g_out = torch.empty((1, n, vh), dtype=torch.float32, device=a_proj.device)
+    beta_out = torch.empty((1, n, vh), dtype=torch.float32, device=a_proj.device)
+    stream = int(torch.cuda.current_stream(a_proj.device).cuda_stream)
+    rc = int(fn(ap_c.data_ptr(), bp_c.data_ptr(), al_c.data_ptr(), dt_c.data_ptr(),
+                g_out.data_ptr(), beta_out.data_ptr(), n, vh,
+                1 if al_c.dtype == BF else 0, 1 if dt_c.dtype == BF else 0, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_gdn_gate_beta_run failed (cudaError={rc})")
+    return g_out, beta_out
+
+
+def gdn_norm_gate_cuda(u: Tensor, z: Tensor, norm_w: Tensor, eps: float) -> Tensor | None:
+    """E-H35b: GDN 出力の bf(rmsnorm(u) * norm_w * sigmoid(z)) を 1 カーネルで実行。"""
+    if u.device.type != "cuda" or u.dtype != BF or z.dtype != BF or norm_w.dtype not in (BF, torch.float32):
+        return None
+    if u.ndim != 3 or tuple(z.shape) != tuple(u.shape):
+        return None
+    n, vh, vd = int(u.shape[0]), int(u.shape[1]), int(u.shape[2])
+    if int(norm_w.numel()) != vd:
+        return None
+    _load_dp4a_lib(u.device)
+    fn = _DP4A_GDN_NG_FN
+    if fn is None:
+        return None
+    uc, zc, nwc = u.contiguous(), z.contiguous(), norm_w.contiguous()
+    out = torch.empty((n, vh * vd), dtype=BF, device=u.device)
+    stream = int(torch.cuda.current_stream(u.device).cuda_stream)
+    rc = int(fn(uc.data_ptr(), zc.data_ptr(), nwc.data_ptr(), out.data_ptr(),
+                n * vh, vd, float(eps), 1 if nwc.dtype == BF else 0, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_gdn_norm_gate_run failed (cudaError={rc})")
     return out
 
 

@@ -244,6 +244,17 @@ class DeviceLRU:
         self.tail = torch.zeros((), dtype=torch.int64, device=device)  # 最後に使った stamp（次の touch は tail+1 から）
         self.touches = torch.zeros((), dtype=torch.int64, device=device)  # host へ戻していない touch の数（DynamicResident.hits）
         self._events: dict[tuple[int, int], Tensor] = {}  # (accepted, layers) → 事象番号の表（形ごとに 1 回作る）
+        # E-H35d: CUDA の push() で pageable H2D 同期（3 回/step）を消すための pinned staging buffer
+        if self.device.type == "cuda":
+            self._pin_res: Tensor | None = torch.zeros((layers, experts), dtype=torch.bool, pin_memory=True)
+            self._pin_stamp: Tensor | None = torch.zeros((keys + 1,), dtype=torch.int64, pin_memory=True)
+            self._pin_slot: Tensor | None = torch.full((keys + 1,), -1, dtype=torch.int64, pin_memory=True)
+            self._pin_ev: torch.cuda.Event | None = torch.cuda.Event()  # type: ignore[no-untyped-call]
+            self._pin_inflight = False
+        else:
+            self._pin_res = self._pin_stamp = self._pin_slot = None
+            self._pin_ev = None
+            self._pin_inflight = False
 
     def push(self, resident: DynamicResident) -> None:
         """host の常駐の並び（先頭が古い）・常駐の印・slot の対応表（常駐と予備）を device へ写す（host → device）。"""
@@ -262,9 +273,23 @@ class DeviceLRU:
         slot[flat] = slots
         for (layer, expert), s in resident.reserved_items():
             slot[layer * self.experts + expert] = s
-        self.resident.copy_(torch.from_numpy(res.reshape(self.layers, self.experts)))
-        self.stamp.copy_(torch.from_numpy(stamp))
-        self.slot.copy_(torch.from_numpy(slot))
+        if self._pin_res is not None and self._pin_stamp is not None and self._pin_slot is not None:
+            if self._pin_inflight and self._pin_ev is not None:
+                self._pin_ev.synchronize()
+                self._pin_inflight = False
+            self._pin_res.numpy()[:] = res.reshape(self.layers, self.experts)
+            self._pin_stamp.numpy()[:] = stamp
+            self._pin_slot.numpy()[:] = slot
+            self.resident.copy_(self._pin_res, non_blocking=True)
+            self.stamp.copy_(self._pin_stamp, non_blocking=True)
+            self.slot.copy_(self._pin_slot, non_blocking=True)
+            if self._pin_ev is not None:
+                self._pin_ev.record()
+                self._pin_inflight = True
+        else:
+            self.resident.copy_(torch.from_numpy(res.reshape(self.layers, self.experts)))
+            self.stamp.copy_(torch.from_numpy(stamp))
+            self.slot.copy_(torch.from_numpy(slot))
         self.tail.fill_(int(flat.size) - 1)
         self.touches.zero_()
 

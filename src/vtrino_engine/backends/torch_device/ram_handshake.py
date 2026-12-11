@@ -327,15 +327,27 @@ class RamHandshake:
                 "pairs_cpu": float(out[7]), "pairs_gpu": float(out[8]), "experts_cpu": float(out[9]),
                 "prefetch_used": float(out[10]), "late_experts": float(out[11])}
 
-    def hint_next(self, layer: int, logits: Tensor, per_row: int | None = None, *, resident: Tensor | None = None,
-                  threshold: float = 0.0, cap: int = 0) -> None:
-        """E-H21 段 3: 次の層 layer の router の予測 logits（[rows, 512]、device）の行ごとの上位 per_row 個を、worker の先読みへ渡す。
+    def _select_hint_ids(self, layer: int, logits: Tensor, per_row: int | None, *, resident: Tensor | None,
+                         threshold: float, cap: int, encode_layer: bool) -> Tensor:
+        """1 層分の先読み候補 ID（1D int64、非候補は -1）を選ぶ。`encode_layer=True` は `(layer << 9) | e` 形式。"""
+        logits_in = logits[: self.prefetch_max_rows] if self.prefetch_max_rows > 0 else logits
+        if self.prefetch_rule and resident is not None and cap > 0:
+            x = logits_in.float()
+            lanes = torch.topk(x, k=self.prefetch_top_k, dim=-1).indices
+            probs = torch.softmax(x, dim=-1).gather(1, lanes)
+            cand = (~resident[lanes]) & (probs >= threshold * self.prefetch_scale)
+            take = cand & (torch.cumsum(cand.to(torch.int64), dim=1) <= cap)
+            vals = lanes + (layer << 9) if encode_layer else lanes
+            return torch.where(take, vals, torch.full_like(vals, -1)).reshape(-1)
+        k = self.prefetch_per_row if per_row is None else per_row
+        lanes = torch.topk(logits_in.float(), k=k, dim=-1).indices.reshape(-1)
+        return (lanes + (layer << 9)) if encode_layer else lanes
 
-        予測は先読みにだけ使う（routing・計算・観測は変えない）。CUDA は kernel で書き、host と同期しない。CPU は host で書く。
-        E-H22（`prefetch_rule`、既定 off）: resident（次の層の常駐の印、device の bool [512]）・threshold・cap を受けた時は、読込みの
-        規則と同じ形で選ぶ（上位 10 のうち常駐でなく、全体の softmax の確率が threshold × `prefetch_scale` 以上のものを、確率の高い順に
-        行ごとに cap 個まで）。上位 4 個をそのまま渡す形は、規則が読まない expert まで読む（3060 で先読み 136 個/forward のうち
-        使ったのは 40 個）。
+    def hint_next(self, layer: int, logits: Tensor, per_row: int | None = None, *, resident: Tensor | None = None,
+                  threshold: float = 0.0, cap: int = 0,
+                  extra: list[tuple[int, Tensor, Tensor | None, float]] | None = None) -> None:
+        """E-H21 段 3 / E-H35a: 次の層 layer（および任意の extra=(layer2, logits2, resident2, thr2)）の先読み候補を 1 回の
+        原子的な hint 書込みで worker へ渡す。CUDA は kernel で書き host と同期しない。
         """
         if not self.loads_enabled or not 0 <= layer < self.layers:
             return
@@ -345,17 +357,12 @@ class RamHandshake:
             raise BlockError(f"BLOCK prefetch_max_rows must be >= 0 (got {self.prefetch_max_rows})")
         if self.prefetch_scale <= 0.0:
             raise BlockError(f"BLOCK prefetch_scale must be > 0 (got {self.prefetch_scale})")
-        logits_in = logits[: self.prefetch_max_rows] if self.prefetch_max_rows > 0 else logits
-        if self.prefetch_rule and resident is not None and cap > 0:
-            x = logits_in.float()
-            lanes = torch.topk(x, k=self.prefetch_top_k, dim=-1).indices
-            probs = torch.softmax(x, dim=-1).gather(1, lanes)
-            cand = (~resident[lanes]) & (probs >= threshold * self.prefetch_scale)
-            take = cand & (torch.cumsum(cand.to(torch.int64), dim=1) <= cap)
-            top = torch.where(take, lanes, torch.full_like(lanes, -1)).reshape(-1)[:128]  # −1 は worker が読み飛ばす
-        else:
-            k = self.prefetch_per_row if per_row is None else per_row
-            top = torch.topk(logits_in.float(), k=k, dim=-1).indices.reshape(-1)[:128]
+        parts = [self._select_hint_ids(layer, logits, per_row, resident=resident, threshold=threshold, cap=cap, encode_layer=False)]
+        if extra:
+            for l2, lg2, res2, thr2 in extra:
+                if 0 <= l2 < self.layers:
+                    parts.append(self._select_hint_ids(l2, lg2, per_row, resident=res2, threshold=thr2, cap=cap, encode_layer=True))
+        top = (parts[0] if len(parts) == 1 else torch.cat(parts))[:128]  # −1 は worker が読み飛ばす
         self.hints += 1
         if self.device.type == "cuda":
             assert self.hint_seq_dev is not None
