@@ -40,6 +40,21 @@ def _peak_bytes() -> dict[str, int]:
     }
 
 
+def _log_mem(stage: str, elapsed_s: float) -> None:
+    """段階ごとの RSS・MLX Metal 使用量を stderr へ出す（32GB 実機でのスパイク追跡用）。"""
+    m = _peak_bytes()
+    gib = 2**30
+    print(
+        f"[bench_mlx_decode] {stage} ({elapsed_s:.2f}s): "
+        f"rss_max={m['max_rss_bytes'] / gib:.2f}GiB "
+        f"mlx_active={m['mlx_active_bytes'] / gib:.2f}GiB "
+        f"mlx_peak={m['mlx_peak_bytes'] / gib:.2f}GiB "
+        f"mlx_cache={m['mlx_cache_bytes'] / gib:.2f}GiB",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def _auto_expert_cache_bytes(root: Path, *, budget: int, speculative_off: bool) -> int | None:
     """実機の空き RAM（`detect_hardware(backend="mlx")`）から、スワップを起こさない安全な常駐 expert 枠（bytes）を算出する。"""
     from vtrino_engine.config import load_settings
@@ -77,7 +92,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         mx.set_cache_limit(int(args.cache_limit_mb) * 2**20)
     t0 = time.perf_counter()
     backend = MLXBackend(fp8_kernel=args.fp8_kernel == "on", gdn_kernel=args.gdn_kernel == "on")
-    config_kwargs: dict[str, Any] = {"speculative": None if args.speculative == "off" else SPECULATIVE_AUTO}
+    config_kwargs: dict[str, Any] = {
+        "speculative": None if args.speculative == "off" else SPECULATIVE_AUTO,
+        "allow_legacy_policy": bool(args.allow_legacy_policy),
+    }
+    if args.allow_legacy_policy:
+        from vtrino_engine.routed.dynamic_types import DynamicPolicy
+
+        config_kwargs["dynamic_policy"] = DynamicPolicy(layer_thresholds=None)
     if args.budget is not None:
         config_kwargs["p2t_budget_slots"] = args.budget
     budget = args.budget if args.budget is not None else 5500
@@ -94,11 +116,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                                    backend=backend, expert_cache_bytes=expert_cache_bytes, procedural_routed=args.procedural)
     mx.clear_cache()
     load_s = time.perf_counter() - t0
+    _log_mem("after_load", load_s)
     messages = [{"role": "user", "content": args.prompt}]
     t1 = time.perf_counter()
     eng.generate(messages, sampling=GREEDY, max_tokens=4, stop=(), request_id="warm")
     mx.clear_cache()
     warm_s = time.perf_counter() - t1
+    _log_mem("after_warm", warm_s)
     # on_delta は文字列の区切りでまとめて呼ばれることがあるので使わない。1 token と N token の 2 回の差で decode を出す。
     t2 = time.perf_counter()
     eng.generate(messages, sampling=GREEDY, max_tokens=1, stop=(), request_id="bench-1")
@@ -134,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--resident-slots", type=int, default=None, help="RAM 常駐の expert slot 数（省略時は空き RAM から自動算出）")
     p.add_argument("--no-auto-resident", action="store_true", help="空き RAM からの自動常駐枠調整を無効化し全 budget 枠を常駐する")
     p.add_argument("--cache-limit-mb", type=int, default=256, help="MLX Metal allocator cache 上限 MiB（既定 256、負数で無制限）")
+    p.add_argument("--allow-legacy-policy", action="store_true", help="旧 5 項目 policy（一律 0.015）の配布で実行する場合に指定")
     p.add_argument("--prompt", default="Write a short Python function that reverses a string, and explain it.")
     p.add_argument("--json", default=None)
     args = p.parse_args(argv)

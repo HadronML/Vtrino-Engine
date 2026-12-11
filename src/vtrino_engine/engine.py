@@ -450,7 +450,7 @@ class Engine:
                                    dynamic_factory=dyn_factory if dynamic and callable(dyn_factory) else None,
                                    reserve_slots=config.reserve_slots,
                                    procedural_routed=procedural_routed, allow_legacy_policy=config.allow_legacy_policy,
-                                   verified=verified)
+                                   verified=verified, load_drafter=not is_mlx_backend(chosen))
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T requires {LAYERS} layers ×{EXPERTS} experts fixed (distribution uses {loaded.cfg.layers}×{loaded.cfg.experts})")
         attach = getattr(chosen, "attach_residency", None)
@@ -462,7 +462,11 @@ class Engine:
         place = getattr(chosen, "place_weights", None)
         if callable(place):
             # device 実行の backend: loader が CPU に読んだ non-routed を device へ（host 常駐の表は除く）。
-            weights, _kept = place(loaded.weights)
+            # MLX 統一メモリでは変換済み CPU 重みを順次解放し起動時の二重保持スパイク（+5.2 GiB）を防ぐ。
+            if is_mlx_backend(chosen):
+                weights, _kept = place(loaded.weights, release_source=True)
+            else:
+                weights, _kept = place(loaded.weights)
         if is_mlx_backend(chosen) and config.speculative is not None:
             speculative, draft_source = _resolve_mlx_speculation(config, root, manifest_sha256, loaded, weights, chosen)
         else:

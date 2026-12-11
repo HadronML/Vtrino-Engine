@@ -75,6 +75,8 @@ class DynamicResident:
         vacate: Hook | None = None,
         reserve_slots: int = 0,
         gpu_slots: int | None = None,
+        bulk_batch_size: int | None = None,
+        on_bulk_batch: Callable[[], None] | None = None,
     ) -> None:
         """寸法と読込みの hook を検査して受ける。容量・層・expert は正の整数（bool 除く）。reserve_slots は予備の物理 slot 数（0 以上）。
 
@@ -98,6 +100,8 @@ class DynamicResident:
         self.gpu_slots = gpu_slots
         self.expert_bytes = expert_bytes
         self._loader, self._place, self._vacate = loader, place, vacate
+        self._bulk_batch_size = bulk_batch_size
+        self._on_bulk_batch = on_bulk_batch
         self._settle: Callable[[], None] | None = None  # 入替えの終わりに呼ぶ（device slot の copy の完了待ち）
         self._lru: OrderedDict[Key, int] = OrderedDict()  # 常駐: key → 物理 slot（先頭ほど古い＝追い出し候補）
         # E-H39c: DeviceLRU.push / _handshake_prepare の 22,000 件 Python 走査を廃する O(1) フラット索引
@@ -369,6 +373,31 @@ class DynamicResident:
 
     # --- 更新 ---------------------------------------------------------------------------------
 
+    def _bulk_load(self, items: list[Key]) -> None:
+        """大量読込（fill / pool_loader / restore）をバッチ単位で読み・配置する。
+
+        `bulk_batch_size` / `on_bulk_batch` 設定時（MLX 統一メモリ）は小バッチごとにブロック反映＋一時配列解放を行い、
+        全件同時保持による +7〜8.5 GiB のピークスパイクを防ぐ。slot 割当順・LRU 順・数値は完全同一。
+        """
+        step = self._bulk_batch_size
+        on_batch = self._on_bulk_batch
+        if step is not None and step > 0 and len(items) > step:
+            for start in range(0, len(items), step):
+                chunk = items[start:start + step]
+                values = self._read_values(chunk)
+                for key, value in zip(chunk, values, strict=True):
+                    self._load(key, self._take_required(), value)
+                del values
+                if on_batch is not None:
+                    on_batch()
+            return
+        values = self._read_values(items)
+        for key, value in zip(items, values, strict=True):
+            self._load(key, self._take_required(), value)
+        del values
+        if on_batch is not None:
+            on_batch()
+
     def fill(self, keys: Iterable[Key]) -> None:
         """空の cache に初期内容を入れる（与えた順に読み、先頭ほど追い出されやすい）。"""
         self._no_block_open("fill")
@@ -380,8 +409,7 @@ class DynamicResident:
             raise BlockError("BLOCK fill exceeds the capacity or contains duplicates")
         for key in items:
             self._check_key(key)
-        for key, value in zip(items, self._read_values(items), strict=True):
-            self._load(key, self._take_required(), value)
+        self._bulk_load(items)
         self._settled()
 
     def admit(self, key: Key) -> Key | None:
@@ -709,9 +737,9 @@ class DynamicResident:
         if utility is not None:
             to_load.sort(key=lambda k: (utility[k[0], k[1]], k))
         self._make_room(len(to_load), protected=wanted)  # 先に追い出す（読み終えた値と追い出す値を同時に持たない: RAM の峰を増やさない）
-        values = self._read_values(to_load)
-        for key, value in zip(to_load, values, strict=True):
-            self._load(key, self._take_required(), value)
+        if self._on_bulk_batch is not None:
+            self._on_bulk_batch()  # 追い出しで空になったブロックを新読込前に解放する（MLX 統一メモリのスパイク防止）
+        self._bulk_load(to_load)
         if utility is not None:
             ordered = sorted(self._lru.keys(), key=lambda k: (utility[k[0], k[1]], k))
             self._reorder(ordered)
@@ -762,8 +790,9 @@ class DynamicResident:
             self._release(key)
             self.evictions -= 1  # restore の解放は追い出し統計に数えない
         missing = [key for key in target if key not in self._lru]
-        for key, value in zip(missing, self._read_values(missing), strict=True):
-            self._load(key, self._take_required(), value)
+        if self._on_bulk_batch is not None:
+            self._on_bulk_batch()
+        self._bulk_load(missing)
         self._reorder(target)
         self._settled()
 

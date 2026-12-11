@@ -84,10 +84,14 @@ class MLXDynamicStore:
         self.n_blocks = -(-self.physical_slots // block)
         self._blocks: list[_Block | None] = [None] * self.n_blocks
         self._dirty: dict[int, set[int]] = {}  # block → 未反映の slot（置いたが block をまだ作り直していない）
+        self._vacated_blocks: set[int] = set()  # 追い出しがあった block（全 slot が空なら None 化して Metal メモリを解放）
         self.block_rebuilds = 0
         self._shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None = None
+        # M6 32GB 統一メモリ対策: pool_loader / fill 時に全件を一括読込せず max(block, 32) 件ごとに block 反映＋clear_cache する
+        # （旧 block 15.2 GiB + 未反映 2,500〜3,000 件 7〜8.5 GiB の二重保持スパイクを +0.1 GiB 程度へ圧縮）
         self.resident = DynamicResident(capacity, layers, experts, loader=self._read, place=self._place,
-                                        vacate=self._vacate, reserve_slots=reserve_slots, expert_bytes=expert_bytes)
+                                        vacate=self._vacate, reserve_slots=reserve_slots, expert_bytes=expert_bytes,
+                                        bulk_batch_size=max(block, 32), on_bulk_batch=self._flush_bulk_batch)
 
     def layer(self, layer: int) -> MLXDynamicLayer:
         """層の expert の view（Executor の `experts[layer]` に渡す）。計算は `routed_moe` が置き場から行う（ResidentLayer と同じ口）。"""
@@ -116,20 +120,37 @@ class MLXDynamicStore:
             self.flush()
         return self._blocks
 
+    def _flush_bulk_batch(self) -> None:
+        """大量読込（fill / pool_loader）のバッチ境界で未反映 block を反映し、解放済み Metal バッファを OS へ返す。"""
+        self.flush()
+        mx.clear_cache()
+
     def flush(self) -> int:
-        """未反映の slot を含む block を 1 回ずつ作り直す。作り直した block の数を返す。"""
+        """未反映の slot を含む block を 1 回ずつ作り直す。全 slot が空になった block は None 化して解放する。作り直した block 数を返す。"""
         dirty, self._dirty = self._dirty, {}
+        vacated, self._vacated_blocks = self._vacated_blocks, set()
+        for b in vacated:
+            if b not in dirty and self._blocks[b] is not None:
+                base = b * self.block
+                if not any(self.resident.has_value(slot) for slot in range(base, base + self.block_len(b))):
+                    self._blocks[b] = None
         if not dirty:
             return 0
+        rebuilt = 0
         for b in sorted(dirty):
             base = b * self.block
             live = {slot for slot in range(base, base + self.block_len(b)) if self.resident.has_value(slot)}
+            if not live:
+                self._blocks[b] = None
+                continue
             fresh = {slot: self.resident.slot_value(slot) for slot in sorted(dirty[b]) if slot in live}
-            self._blocks[b] = self._rebuild(b, self._block_rows(b, fresh, live))
+            new_block = self._rebuild(b, self._block_rows(b, fresh, live))
+            self._blocks[b] = new_block
             self.block_rebuilds += 1
+            rebuilt += 1
             for slot in fresh:
                 self.resident.settle_value(slot)  # E-H19: block へ移した値を手放す（unified memory で二重に持たない）
-        return len(dirty)
+        return rebuilt
 
     def block_len(self, b: int) -> int:
         """block b の行数（最後の block は capacity までの端数）。"""
@@ -152,8 +173,9 @@ class MLXDynamicStore:
         self._dirty.setdefault(slot // self.block, set()).add(slot)
 
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
-        """追い出した slot の値は次の書込みで上書きされる（参照されない）。何もしない。"""
-        del slot, layer, expert
+        """追い出した slot の所属 block を記録する（全 slot が空になった block は flush 時に None 化して Metal メモリを解放）。"""
+        del layer, expert
+        self._vacated_blocks.add(slot // self.block)
 
     def _block_rows(self, b: int, fresh: dict[int, Arrays], live: set[int]) -> dict[int, Arrays]:
         """block b の行。今使われている slot のうち、未反映でないものは旧 block から切り出して引き継ぎ（同じ bit）、

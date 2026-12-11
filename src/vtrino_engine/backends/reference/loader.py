@@ -302,7 +302,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
                       resident_factory: ResidentFactory | None = None, dynamic: bool = False,
                       dynamic_factory: DynamicFactory | None = None, reserve_slots: int = 0,
                       procedural_routed: bool = False, allow_legacy_policy: bool = False,
-                      verified: Any = None) -> LoadedModel:
+                      verified: Any = None, load_drafter: bool = True) -> LoadedModel:
     """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
 
     resident_slots を与えると pool を常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
@@ -416,7 +416,7 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
             raise BlockError(f"BLOCK distribution has no PromptRouter-{family} (prouter/{family}); no fallback router is used")
     params = P2TParams(p1s=load_hf_p1s(safe_path(root, "prouter/P1s"), expected_layers=cfg.layers, expected_experts=cfg.experts),
                        d1=load_hf_d1(safe_path(root, "prouter/D1"), expected_layers=cfg.layers, expected_experts=cfg.experts))
-    drafter = _load_drafter(root, manifest, files, cfg)
+    drafter = _load_drafter(root, manifest, files, cfg) if load_drafter else None
     return LoadedModel(cfg, weights, experts, kv_scale, params, manifest_sha256, resident, drafter)
 
 

@@ -300,19 +300,29 @@ class MLXBackend:
         return Capabilities("mlx-metal", ("bf16", "fp8-block128", "nvfp4-group16", "kv-k-fp8-v-nvfp4"),
                             "A16-fp32-accumulate-rne-bf16", 262144)
 
-    def place_weights(self, weights: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    def place_weights(self, weights: Mapping[str, Any], *, release_source: bool = False) -> tuple[dict[str, Any], list[str]]:
         """non-routed を MLX 配列へ写す。host 常駐の表（HOST_RESIDENT_SUFFIXES）は元の表のまま残し、行だけ引く。
 
+        release_source=True（起動経路）では、変換済みテンソルを元の dict から順次取り除き評価することで、
+        torch CPU 重み（~5.2 GiB）と MLX 重み（~5.2 GiB）の同時二重保持による起動時スパイクを防ぐ。
         戻り値は（置いた後の重み, host に残した名前）。
         """
         placed: dict[str, Any] = {}
         kept: list[str] = []
-        for name, value in weights.items():
+        mutable = weights if release_source and isinstance(weights, dict) else None
+        for name in list(weights.keys()):
+            value = mutable.pop(name) if mutable is not None else weights[name]
             if name.endswith(HOST_RESIDENT_SUFFIXES):
                 placed[name] = value
                 kept.append(name)
             else:
-                placed[name] = as_mx(value)
+                arr = as_mx(value)
+                if release_source:
+                    mx.eval(arr)
+                placed[name] = arr
+            del value
+        if release_source:
+            mx.clear_cache()
         return placed, kept
 
     def make_resident_pool(self, store: SharedStore, get_expert: Callable[[int, int], Mapping[str, Any]]) -> MLXResidentPool:

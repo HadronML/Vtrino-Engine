@@ -222,3 +222,47 @@ def test_dynamic_store_releases_slot_values_once_they_are_in_a_block() -> None:
     r.admit((1, 3))  # 新しい値は block を作り直す時に使われ、その後また手放す
     store.flush()
     assert r._values[3] is DynamicResident.SETTLED
+
+
+def test_dynamic_store_pool_loader_streams_in_batches_and_frees_empty_blocks() -> None:
+    """M6 32GB 対策: pool_loader は大量読込をバッチ単位で block 反映＋手放し、全件同時保持スパイクを起こさず、空 block を解放する。"""
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.routed.dynamic import DynamicResident
+
+    fake = _FakeExpert(2, 64)
+    store = MLXDynamicStore(capacity=48, layers=2, experts=64, get_expert=fake, block=4)
+    # テスト用にバッチサイズを小さくして複数バッチ経由を強制確認する
+    store.resident._bulk_batch_size = 8
+    max_unsettled = 0
+    orig_read = store._read
+
+    def spy_read(layer: int, expert: int) -> Any:
+        nonlocal max_unsettled
+        unsettled = sum(
+            1 for s in range(store.physical_slots)
+            if store.resident.has_value(s) and store.resident._values[s] is not DynamicResident.SETTLED
+        )
+        max_unsettled = max(max_unsettled, unsettled)
+        return orig_read(layer, expert)
+
+    store.resident._loader = spy_read
+    # 初期 fill（40 件）
+    store.resident.fill([(0, e) for e in range(20)] + [(1, e) for e in range(20)])
+    assert max_unsettled == 0  # バッチ境界で毎回 settle 済み
+    assert all(store.resident._values[s] is DynamicResident.SETTLED for s in range(40))
+
+    # 全入れ替え（40 件 -> 別の 40 件）: 追い出し後にバッチ単位で読み込み、ピーク未確定数は常に 0（バッチ境界で都度 settle）
+    max_unsettled = 0
+    loaded = store.resident.pool_loader(None, (tuple(range(20, 40)), tuple(range(20, 40))))
+    assert loaded == 40
+    assert max_unsettled == 0
+    assert all(store.resident._values[s] is DynamicResident.SETTLED for s in range(40))
+    for layer in (0, 1):
+        for e in range(20, 40):
+            got = store.slot_arrays(store.resident.slot_of((layer, e)))
+            assert got["gate"][0].shape == (4, 2)
+
+    # 縮小（restore で 40 件 -> 4 件）: 追い出しで空になった block は None になって Metal メモリを解放する
+    store.resident.restore(((0, 20), (0, 21), (1, 20), (1, 21)))
+    non_empty_blocks = sum(1 for blk in store._blocks if blk is not None)
+    assert non_empty_blocks <= 2
