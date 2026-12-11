@@ -357,6 +357,8 @@ class MLXBackend:
         self._exact_fp8: dict[str, tuple[mx.array, mx.array]] = {}
         # spec_state_capture 用: 直近の qsa_index が処理した未圧縮 key 射影（qsa_truncate での tail 復元用、st.data には置かない）
         self._idx_recent: dict[tuple[int, int], tuple[mx.array, tuple[int, ...]]] = {}
+        # qsa_index が返した selection の控え（同じ層・位置の qsa_attention で GPU→CPU 同期を省く）
+        self._qsa_issued: dict[int, tuple[mx.array, tuple[int, ...], np.ndarray]] = {}
 
     # --- 能力・配置 ---------------------------------------------------------------------
 
@@ -650,7 +652,7 @@ class MLXBackend:
         if self.gdn_kernel and gk.supported(n, kd, vd) and conv_ctx.shape[1] == 3 and cfg.conv_width == 4:
             # 実験（既定 off、E-H18 B 段 4）: conv〜再帰〜RMSNorm×sigmoid(z) を 1 kernel で（加算の順が違い値は bit 一致しない）
             self.route_counts["gdn_kernel"] = self.route_counts.get("gdn_kernel", 0) + 1
-            new_ctx = _bf(mx.concatenate([_f(conv_ctx).T, _f(proj)], axis=0)[-(cfg.conv_width - 1):].T)
+            new_ctx = mx.contiguous(mx.concatenate([conv_ctx, proj.T], axis=1)[:, -(cfg.conv_width - 1):])
             y, state_s = gk.gdn_fused(
                 proj, conv_ctx, as_mx(weights[p + "conv1d.weight"]), self.linear(a, weights, p + "in_proj_a.weight"),
                 self.linear(a, weights, p + "in_proj_b.weight"), self.linear(a, weights, p + "in_proj_z.weight"),
@@ -709,19 +711,18 @@ class MLXBackend:
         dt_bias = _f(as_mx(weights[p + "dt_bias"]))
         norm_w = _f(as_mx(weights[p + "norm.weight"]))
         states: list[dict[str, object]] = []
-        if self.gdn_kernel and gk.supported(1, kd, vd) and conv_ctx.shape[1] == 3 and cfg.conv_width == 4:
+        if self.gdn_kernel and gk.supported(n, kd, vd) and conv_ctx.shape[1] == 3 and cfg.conv_width == 4:
             conv_w_mx = as_mx(weights[p + "conv1d.weight"])
-            y_rows: list[mx.array] = []
+            y_flat, s_snaps = gk.gdn_fused_capture(
+                proj, conv_ctx, conv_w_mx, a_proj_raw, b_proj_raw, z_raw,
+                a_log, dt_bias, norm_w, recur, key_heads=kh, eps=cfg.eps)
+            hist_bf = mx.concatenate([conv_ctx, proj.T], axis=1)
             for t in range(n):
-                pt = proj[t:t + 1]
-                y_t, recur = gk.gdn_fused(
-                    pt, conv_ctx, conv_w_mx, a_proj_raw[t:t + 1], b_proj_raw[t:t + 1], z_raw[t:t + 1],
-                    a_log, dt_bias, norm_w, recur, key_heads=kh, eps=cfg.eps)
-                conv_ctx = _bf(mx.concatenate([_f(conv_ctx).T, _f(pt)], axis=0)[-(cfg.conv_width - 1):].T)
-                y_rows.append(y_t)
-                states.append({f"gdn.{layer}.ctx": conv_ctx, f"gdn.{layer}.S": recur})
+                ctx_t = mx.contiguous(hist_bf[:, t + 1:t + cfg.conv_width])
+                states.append({f"gdn.{layer}.ctx": ctx_t, f"gdn.{layer}.S": s_snaps[t]})
+            conv_ctx = mx.contiguous(hist_bf[:, n:n + cfg.conv_width - 1])
+            recur = s_snaps[-1]
             self.route_counts["gdn_kernel"] = self.route_counts.get("gdn_kernel", 0) + n
-            y_flat = mx.concatenate(y_rows, axis=0)
         else:
             hist = mx.concatenate([_f(conv_ctx).T, _f(proj)], axis=0)
             conv_w = _f(as_mx(weights[p + "conv1d.weight"]))
@@ -822,31 +823,34 @@ class MLXBackend:
         g_total = g_prior + new_groups
         # 行 i が見てよい圧縮 key 数（その行で完成した group を含む）。参照の len(groups) と同じ。
         avail = g_prior + (tail_len0 + np.arange(1, n + 1)) // 4
-        sel_mx = self._qsa_topk(q, groups_all, avail, g_total, budget, idim)
-        sel = np.array(sel_mx.astype(I64))
         cnt = np.minimum(budget, avail).astype(np.int64)
         pos_np = np.array(positions, dtype=np.int64)
         tail_n = np.maximum(0, pos_np + 1 - 4 * avail)
         width_tok = width - 1
-        tok = (sel[:, :, None] * 4 + np.arange(4, dtype=np.int64)).reshape(n, budget * 4)
-        tok = np.concatenate([tok, np.zeros((n, width_tok - budget * 4), dtype=np.int64)], axis=1)
-        k = np.arange(width_tok, dtype=np.int64)[None, :]
-        c4 = 4 * cnt[:, None]
-        val = np.where(k < c4, tok, 4 * avail[:, None] + (k - c4))
         total_cnt = 4 * cnt + tail_n
         if int(total_cnt.max()) > width_tok:
             raise ValueError("selected token count exceeds packed width")
-        packed = np.full((n, width), -1, dtype=np.int32)
-        packed[:, :width_tok] = np.where(k < total_cnt[:, None], val, -1)
-        packed[:, -1] = total_cnt
+        sel_mx = self._qsa_topk(q, groups_all, avail, g_total, budget, idim)
+        # packed int32[N, width] は全工程を GPU 上で組み立て、host 同期を避ける（参照と bit 一致）
+        tok = (sel_mx.astype(I32)[:, :, None] * 4 + mx.arange(4, dtype=I32)).reshape(n, budget * 4)
+        if width_tok > budget * 4:
+            tok = mx.concatenate([tok, mx.zeros((n, width_tok - budget * 4), dtype=I32)], axis=1)
+        k_col = mx.arange(width_tok, dtype=I32)[None, :]
+        c4 = mx.array((4 * cnt).astype(np.int32))[:, None]
+        avail4 = mx.array((4 * avail).astype(np.int32))[:, None]
+        total_mx = mx.array(total_cnt.astype(np.int32))[:, None]
+        val = mx.where(k_col < c4, tok, avail4 + (k_col - c4))
+        body = mx.where(k_col < total_mx, val, mx.array(-1, dtype=I32))
+        packed = mx.concatenate([body, total_mx], axis=1)
         st.data[key] = {
             "groups": groups_all,
             "tail": comb_proj[4 * new_groups:],
             "tail_pos": tuple(comb_pos[4 * new_groups:]),
         }
         self._idx_recent[(id(st.owner), layer)] = (comb_proj, tuple(comb_pos))
+        self._qsa_issued[layer] = (packed, tuple(positions), total_cnt)
         st.conversation_writes += 1
-        return mx.array(packed)
+        return packed
 
     def qsa_truncate(self, state: StateHandle, layer: int, length: int) -> None:
         """spec_state_capture 用: QSA の KV と indexer 状態を指定長 length へ縮める。"""
@@ -904,7 +908,7 @@ class MLXBackend:
             t1 = min(n, t0 + QSA_QUERY_TILE)
             qT = mx.transpose(qf[t0:t1], (0, 2, 1))
             tile_avail = mx.array(avail[t0:t1].astype(np.int64))
-            best = mx.array(np.full((t1 - t0, budget), np.iinfo(np.uint64).max, dtype=np.uint64))
+            best: mx.array | None = None
             for g0 in range(0, g_total, QSA_GROUP_BLOCK):
                 g1 = min(g_total, g0 + QSA_GROUP_BLOCK)
                 score = mx.sum(mx.maximum(mx.matmul(keys[None, g0:g1], qT), 0.0), axis=-1)
@@ -913,7 +917,17 @@ class MLXBackend:
                 asc = mx.where(valid, _asc_u32(score), mx.array(0, dtype=U32))
                 desc_hi = mx.array(0xFFFFFFFF, dtype=U64) - asc.astype(U64)
                 block_keys = (desc_hi << 32) | gidx.astype(U64)[None, :]
-                best = mx.sort(mx.concatenate([best, block_keys], axis=1), axis=1)[:, :budget]
+                if best is None:
+                    sorted_keys = mx.sort(block_keys, axis=1)
+                    if g1 - g0 >= budget:
+                        best = sorted_keys[:, :budget]
+                    else:
+                        pad = mx.broadcast_to(mx.array(np.array(0xFFFFFFFFFFFFFFFF, dtype=np.uint64), dtype=U64),
+                                              (t1 - t0, budget - (g1 - g0)))
+                        best = mx.concatenate([sorted_keys, pad], axis=1)
+                else:
+                    best = mx.sort(mx.concatenate([best, block_keys], axis=1), axis=1)[:, :budget]
+            assert best is not None
             tiles.append(best & mx.array(0xFFFFFFFF, dtype=U64))
         return mx.concatenate(tiles, axis=0)
 
@@ -925,25 +939,11 @@ class MLXBackend:
         head の展開はせず KV head 単位の行列積にする。
         """
         st = check_state(state)
-        qt, gt, sel = as_mx(q), as_mx(gate), as_np(selection)
+        qt, gt = as_mx(q), as_mx(gate)
         n = qt.shape[0]
         if len(positions) != n:
             raise ValueError("positions must match the number of queries")
         width = cfg.block_budget * 4 + 4
-        if sel.dtype != np.int32 or sel.shape != (n, width):
-            raise ValueError("selection must be int32[N, width]")
-        counts = sel[:, -1].astype(np.int64)
-        if bool((counts < 1).any()) or bool((counts > width - 1).any()):
-            raise ValueError("invalid selection: empty, duplicate, or future reference")
-        body = sel[:, : width - 1].astype(np.int64)
-        col = np.arange(width - 1, dtype=np.int64)[None, :]
-        valid = col < counts[:, None]
-        pos_np = np.array(positions, dtype=np.int64)
-        future = valid & (body > pos_np[:, None])
-        srt = np.sort(np.where(valid, body, -(col + 1)), axis=1)
-        dup = (srt[:, 1:] == srt[:, :-1]) & (srt[:, 1:] >= 0)
-        if bool(future.any()) or bool(dup.any()) or bool((valid & (body < 0)).any()):
-            raise ValueError("invalid selection: empty, duplicate, or future reference")
         group = cfg.query_heads // cfg.kv_heads
         d = cfg.head_dim
         kv_key = f"kv.{layer}"
@@ -959,21 +959,59 @@ class MLXBackend:
         inv_sqrt_d = mx.array(d ** -0.5, dtype=F32)
         outs: list[mx.array] = []
         multi_tile = n > QSA_ATTN_TILE
-        for t0 in range(0, n, QSA_ATTN_TILE):
-            t1 = min(n, t0 + QSA_ATTN_TILE)
-            w = int(counts[t0:t1].max())
-            ids = np.where(valid[t0:t1, :w], body[t0:t1, :w], 0)
-            if int(ids.min()) < 0 or int(ids.max()) >= kv_len:
+        issued = self._qsa_issued.get(layer)
+        if issued is not None and issued[0] is selection and issued[1] == tuple(positions):
+            # qsa_index 直後の通常経路: GPU 上の packed selection をそのまま使い host 同期を完全に省く
+            counts = issued[2]
+            if int(counts.min()) < 1 or int(counts.max()) > width - 1:
+                raise ValueError("invalid selection: empty, duplicate, or future reference")
+            if min(positions) < 0 or max(positions) >= kv_len:
                 raise ValueError("KV gather ID out of range")
-            qtile = qt[t0:t1].reshape(t1 - t0, cfg.kv_heads, group, d)
-            tile_out = _qsa_tile_attn_c(
-                qtile, k_buf, v_buf, vs_buf, vg_buf,
-                mx.array(ids.astype(np.int64)), mx.array(valid[t0:t1, :w]), scale_arr, inv_sqrt_d,
-            )
-            if multi_tile:
-                # prefill の複数 tile 時だけ中間解放のため評価する（decode/verify の単一 tile では不要な同期を避ける）
-                mx.eval(tile_out)
-            outs.append(tile_out)
+            sel_mx = issued[0]
+            for t0 in range(0, n, QSA_ATTN_TILE):
+                t1 = min(n, t0 + QSA_ATTN_TILE)
+                w = int(counts[t0:t1].max())
+                valid_mx = mx.array(np.arange(w, dtype=np.int64)[None, :] < counts[t0:t1, None])
+                ids_mx = mx.where(valid_mx, sel_mx[t0:t1, :w], mx.array(0, dtype=I32))
+                qtile = qt[t0:t1].reshape(t1 - t0, cfg.kv_heads, group, d)
+                tile_out = _qsa_tile_attn_c(
+                    qtile, k_buf, v_buf, vs_buf, vg_buf,
+                    ids_mx, valid_mx, scale_arr, inv_sqrt_d,
+                )
+                if multi_tile:
+                    mx.eval(tile_out)
+                outs.append(tile_out)
+        else:
+            sel = as_np(selection)
+            if sel.dtype != np.int32 or sel.shape != (n, width):
+                raise ValueError("selection must be int32[N, width]")
+            counts = sel[:, -1].astype(np.int64)
+            if bool((counts < 1).any()) or bool((counts > width - 1).any()):
+                raise ValueError("invalid selection: empty, duplicate, or future reference")
+            body = sel[:, : width - 1].astype(np.int64)
+            col = np.arange(width - 1, dtype=np.int64)[None, :]
+            valid = col < counts[:, None]
+            pos_np = np.array(positions, dtype=np.int64)
+            future = valid & (body > pos_np[:, None])
+            srt = np.sort(np.where(valid, body, -(col + 1)), axis=1)
+            dup = (srt[:, 1:] == srt[:, :-1]) & (srt[:, 1:] >= 0)
+            if bool(future.any()) or bool(dup.any()) or bool((valid & (body < 0)).any()):
+                raise ValueError("invalid selection: empty, duplicate, or future reference")
+            for t0 in range(0, n, QSA_ATTN_TILE):
+                t1 = min(n, t0 + QSA_ATTN_TILE)
+                w = int(counts[t0:t1].max())
+                ids = np.where(valid[t0:t1, :w], body[t0:t1, :w], 0)
+                if int(ids.min()) < 0 or int(ids.max()) >= kv_len:
+                    raise ValueError("KV gather ID out of range")
+                qtile = qt[t0:t1].reshape(t1 - t0, cfg.kv_heads, group, d)
+                tile_out = _qsa_tile_attn_c(
+                    qtile, k_buf, v_buf, vs_buf, vg_buf,
+                    mx.array(ids.astype(np.int64)), mx.array(valid[t0:t1, :w]), scale_arr, inv_sqrt_d,
+                )
+                if multi_tile:
+                    # prefill の複数 tile 時だけ中間解放のため評価する（decode/verify の単一 tile では不要な同期を避ける）
+                    mx.eval(tile_out)
+                outs.append(tile_out)
         out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
         gated = _bf(out * mx.sigmoid(_f(gt)))
         return gated.reshape(n, cfg.query_heads * d)

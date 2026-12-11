@@ -409,3 +409,59 @@ def test_mlx_nvfp4_routed_kernel_matches_gather_qmm_at_real_size() -> None:
         rel_l2 = float(np.linalg.norm(a - b_arr) / max(float(np.linalg.norm(a)), 1e-6))
         assert rel_l2 < 5e-3, (n, rel_l2)
     assert fast_b.route_counts["nvfp4_routed_kernel"] > 0
+
+
+@metal_only
+def test_mlx_qsa_index_attention_zero_sync_matches_fallback() -> None:
+    """qsa_index の GPU 組立と qsa_attention の同期なし経路が外部 selection 経路と bit 一致し、不正入力は ValueError。"""
+    from dataclasses import replace
+
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+
+    cfg = replace(
+        Geometry(), layers=4, hidden=64, experts=16,
+        query_heads=4, kv_heads=2, head_dim=32, rotary_dim=16, key_heads=2, key_dim=32, value_heads=4, value_dim=32,
+        index_heads=2, index_dim=32, block_budget=4, vocab=128, eos=127,
+    )
+    rng = np.random.default_rng(23)
+    b = MLXBackend()
+    st = b.new_state(cfg, "qsa-sync")
+    p = "layers.3.self_attn."
+    pi = p + "indexer."
+
+    def bf(*shape: int) -> Any:
+        return mx.array((rng.standard_normal(shape) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+
+    w = {
+        p + "q_proj.weight": bf(cfg.query_heads * 2 * cfg.head_dim, cfg.hidden),
+        p + "k_proj.weight": bf(cfg.kv_heads * cfg.head_dim, cfg.hidden),
+        p + "v_proj.weight": bf(cfg.kv_heads * cfg.head_dim, cfg.hidden),
+        p + "q_norm.weight": bf(cfg.head_dim),
+        p + "k_norm.weight": bf(cfg.head_dim),
+        pi + "index_qk_proj.weight": bf((cfg.index_heads + 1) * cfg.index_dim, cfg.hidden),
+        pi + "q_layernorm.weight": bf(cfg.index_dim),
+        pi + "k_layernorm.weight": bf(cfg.index_dim),
+    }
+    x_pre = bf(24, cfg.hidden)
+    q_p, k_p, v_p, g_p = b.qsa_project(x_pre, w, 3, tuple(range(24)), cfg)
+    b.kv_append(st, 3, k_p, v_p, k_scale=0.5)
+    sel_p = b.qsa_index(x_pre, w, st, 3, tuple(range(24)), cfg)
+    out_p_fast = b.qsa_attention(q_p, g_p, sel_p, st, 3, tuple(range(24)), cfg)
+    out_p_slow = b.qsa_attention(q_p, g_p, np.array(sel_p), st, 3, tuple(range(24)), cfg)
+    assert np.array_equal(np.array(out_p_fast.astype(mx.float32)), np.array(out_p_slow.astype(mx.float32)))
+
+    x_blk = bf(4, cfg.hidden)
+    pos = tuple(range(24, 28))
+    q_b, k_b, v_b, g_b = b.qsa_project(x_blk, w, 3, pos, cfg)
+    b.kv_append(st, 3, k_b, v_b, k_scale=0.5)
+    sel_b = b.qsa_index(x_blk, w, st, 3, pos, cfg)
+    out_fast = b.qsa_attention(q_b, g_b, sel_b, st, 3, pos, cfg)
+    out_slow = b.qsa_attention(q_b, g_b, np.array(sel_b), st, 3, pos, cfg)
+    assert np.array_equal(np.array(out_fast.astype(mx.float32)), np.array(out_slow.astype(mx.float32)))
+
+    # 改ざんコピー（未来トークン参照）は従来どおり ValueError
+    bad = np.array(sel_b, copy=True)
+    bad[0, 0] = 999
+    with pytest.raises(ValueError, match="invalid selection"):
+        b.qsa_attention(q_b, g_b, bad, st, 3, pos, cfg)

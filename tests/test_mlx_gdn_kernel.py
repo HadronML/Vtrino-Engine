@@ -72,6 +72,30 @@ def test_on_keeps_prefill_rows_on_the_chunk_path() -> None:
     assert "gdn_kernel" not in on.route_counts
 
 
+def test_gdn_rows_capture_1pass_matches_reference_at_real_size() -> None:
+    """実寸 (VH=48, KH=16, D=128) で gdn_rows_capture の 1-pass kernel 出力と各位置状態が chunk 版と丸め差以内で一致する。"""
+    cfg = replace(Geometry(), layers=4, experts=16, vocab=4096, eos=4000)
+    rng = np.random.default_rng(7)
+    w = _weights(cfg, rng)
+    off, on = MLXBackend(gdn_kernel=False), MLXBackend(gdn_kernel=True)
+    st_off, st_on = off.new_state(cfg, "cap"), on.new_state(cfg, "cap")
+    # 事前に 3 token 進めて conv_ctx と S を非ゼロにする
+    x_pre = mx.array(rng.standard_normal((3, cfg.hidden)).astype(np.float32)).astype(mx.bfloat16)
+    off.gdn(x_pre, w, st_off, 0, cfg)
+    on.gdn(x_pre, w, st_on, 0, cfg)
+    x4 = mx.array(rng.standard_normal((4, cfg.hidden)).astype(np.float32)).astype(mx.bfloat16)
+    y_off, st_list_off = off.gdn_rows_capture(x4, w, st_off, 0, cfg)
+    y_on, st_list_on = on.gdn_rows_capture(x4, w, st_on, 0, cfg)
+    y_off_np, y_on_np = _np(y_off), _np(y_on)
+    assert np.abs(y_on_np - y_off_np).max() <= 0.02 * np.abs(y_off_np).max()
+    assert len(st_list_on) == 4
+    for t in range(4):
+        assert np.array_equal(_np(st_list_off[t]["gdn.0.ctx"]), _np(st_list_on[t]["gdn.0.ctx"]))
+        s_off_t = np.array(st_list_off[t]["gdn.0.S"])
+        s_on_t = np.array(st_list_on[t]["gdn.0.S"])
+        assert np.abs(s_on_t - s_off_t).max() <= 1e-3 * max(np.abs(s_off_t).max(), 1e-30)
+
+
 def test_cli_rejects_the_flag_without_mlx(capsys: pytest.CaptureFixture[str]) -> None:
     from vtrino_engine.cli import main
 
