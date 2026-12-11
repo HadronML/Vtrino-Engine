@@ -56,6 +56,8 @@ _DP4A_GDN_CONV_FN: Any = None
 _DP4A_GDN_GB_FN: Any = None
 _DP4A_GDN_NG_FN: Any = None
 _DP4A_FP8_GUS_FN: Any = None
+_DP4A_BF16_GEMV_FN: Any = None
+_DP4A_HS_HINT_SEL_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
@@ -65,7 +67,7 @@ def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
     global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
-    global _DP4A_GDN_CONV_FN, _DP4A_GDN_GB_FN, _DP4A_GDN_NG_FN, _DP4A_FP8_GUS_FN
+    global _DP4A_GDN_CONV_FN, _DP4A_GDN_GB_FN, _DP4A_GDN_NG_FN, _DP4A_FP8_GUS_FN, _DP4A_BF16_GEMV_FN, _DP4A_HS_HINT_SEL_FN
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -188,6 +190,21 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         fp8gus.argtypes = [ctypes.c_void_p] * 6 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
         fp8gus.restype = ctypes.c_int
         _DP4A_FP8_GUS_FN = fp8gus
+    bf16g = getattr(lib, "vt_bf16_gemv_run", None)
+    if bf16g is not None:
+        bf16g.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+        bf16g.restype = ctypes.c_int
+        _DP4A_BF16_GEMV_FN = bf16g
+    hsel = getattr(lib, "vt_hs_hint_select_sys_run", None)
+    if hsel is not None:
+        hsel.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+        ]
+        hsel.restype = ctypes.c_int
+        _DP4A_HS_HINT_SEL_FN = hsel
     _DP4A_LIB = fn
     return fn
 
@@ -515,6 +532,29 @@ def fp8_linear_dp4a_cuda(x: Tensor, codes: Tensor, scale: Tensor, *, out_f32: bo
     return out
 
 
+def bf16_gemv_cuda(x: Tensor, w: Tensor, *, out_f32: bool = False) -> Tensor | None:
+    """E-H35e: BF16 重みの直接 BF16→FP32 積和 GEMV（`w.float()` の一時確保と cuBLAS SGEMM を排除、M<=8）。"""
+    if x.device.type != "cuda" or x.dtype != BF or w.dtype != BF or x.ndim != 2 or w.ndim != 2:
+        return None
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(w.shape[0])
+    if not (1 <= m <= 8) or (k & 7) != 0 or n < 1 or int(w.shape[1]) != k:
+        return None
+    _load_dp4a_lib(x.device)
+    fn = _DP4A_BF16_GEMV_FN
+    if fn is None:
+        return None
+    xc, wc = x.contiguous(), w.contiguous()
+    if (xc.data_ptr() & 15) != 0 or (wc.data_ptr() & 15) != 0:
+        return None
+    out = torch.empty((m, n), dtype=torch.float32 if out_f32 else BF, device=x.device)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    rc = int(fn(xc.data_ptr(), wc.data_ptr(), out.data_ptr(), m, n, k, 1 if out_f32 else 0, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_bf16_gemv_run failed (cudaError={rc})")
+    return out
+
+
 def fp8_gate_up_silu_cuda(x: Tensor, g_codes: Tensor, g_scale: Tensor, u_codes: Tensor, u_scale: Tensor) -> Tensor | None:
     """E-H35c: shared_expert の gate_proj + up_proj + SiLU*mul を 1 カーネルで融合実行（1<=M<=8, K%8==0）。"""
     if x.device.type != "cuda" or x.dtype != BF or x.ndim != 2:
@@ -616,6 +656,49 @@ def gdn_norm_gate_cuda(u: Tensor, z: Tensor, norm_w: Tensor, eps: float) -> Tens
     if rc != 0:
         raise BlockError(f"BLOCK vt_gdn_norm_gate_run failed (cudaError={rc})")
     return out
+
+
+def hs_hint_select_cuda(
+    logits1: Tensor, res1: Tensor, hint_buf: Tensor, seq_dev: Tensor,
+    *, layer1: int, thr1: float, top_k: int, cap: int,
+    logits2: Tensor | None = None, res2: Tensor | None = None, layer2: int = 0, thr2: float = 0.0,
+) -> bool:
+    """E-H35g: L+1 / L+2 先読み候補抽出（softmax + topK + resident/threshold/cap）と hint 書込みを 1 カーネルで実行。"""
+    if logits1.device.type != "cuda" or logits1.dtype != BF or res1.dtype != torch.bool:
+        return False
+    if logits1.ndim != 2 or int(logits1.shape[1]) != 512 or int(res1.numel()) != 512:
+        return False
+    rows = int(logits1.shape[0])
+    if not (1 <= rows <= 8) or not (1 <= top_k <= 10) or cap < 1:
+        return False
+    has_l2 = 0
+    l2_ptr, r2_ptr = 0, 0
+    l2_c: Tensor | None = None
+    r2_c: Tensor | None = None
+    if logits2 is not None and res2 is not None:
+        if (logits2.device.type != "cuda" or logits2.dtype != BF or res2.dtype != torch.bool
+                or tuple(logits2.shape) != (rows, 512) or int(res2.numel()) != 512):
+            return False
+        has_l2 = 1
+        l2_c, r2_c = logits2.contiguous(), res2.contiguous()
+        l2_ptr, r2_ptr = l2_c.data_ptr(), r2_c.data_ptr()
+    if (2 if has_l2 else 1) * rows * top_k > 128:
+        return False
+    _load_dp4a_lib(logits1.device)
+    fn = _DP4A_HS_HINT_SEL_FN
+    if fn is None:
+        return False
+    l1_c, r1_c = logits1.contiguous(), res1.contiguous()
+    stream = int(torch.cuda.current_stream(logits1.device).cuda_stream)
+    rc = int(fn(
+        l1_c.data_ptr(), r1_c.data_ptr(), l2_ptr, r2_ptr,
+        hint_buf.data_ptr(), seq_dev.data_ptr(),
+        int(layer1), float(thr1), int(layer2), float(thr2),
+        rows, int(top_k), int(cap), has_l2, stream,
+    ))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_hs_hint_select_sys_run failed (cudaError={rc})")
+    return True
 
 
 def hs_cuda_ops(device: torch.device) -> tuple[Any, Any, Any, Any] | None:

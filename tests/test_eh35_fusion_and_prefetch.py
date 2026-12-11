@@ -98,11 +98,13 @@ def test_cuda_eh35_gdn_and_fp8_gate_up_silu_and_layer_thr() -> None:
     from vtrino_engine.backends.torch_device.device_routing import device_block_route
     from vtrino_engine.backends.torch_device.fp8_linear import linear_cuda, prepare_fp8_weights
     from vtrino_engine.backends.torch_device.fused_routed_int8 import (
+        bf16_gemv_cuda,
         device_block_route_fused_cuda,
         fp8_gate_up_silu_cuda,
         gdn_conv1d_silu_capture_cuda,
         gdn_gate_beta_cuda,
         gdn_norm_gate_cuda,
+        hs_hint_select_cuda,
         silu_mul_bf16_cuda,
     )
 
@@ -221,3 +223,39 @@ def test_cuda_eh35_gdn_and_fp8_gate_up_silu_and_layer_thr() -> None:
             assert int(fields["n_loads"][layer].item()) == 0
         else:
             assert int(fields["n_loads"][layer].item()) == 1
+
+    # 6. E-H35e BF16 GEMV (small-N split-K & w16_u4, BF16 & F32 output)
+    for n_out, k_in in ((1, 2560), (48, 2560), (320, 2560), (512, 2560)):
+        w = torch.randn((n_out, k_in), generator=gen, device=dev, dtype=BF) * 0.2
+        for m in (1, 3, 4, 8):
+            x = torch.randn((m, k_in), generator=gen, device=dev, dtype=BF)
+            ref_f32 = torch.nn.functional.linear(x.float(), w.float())
+            got_f32 = bf16_gemv_cuda(x, w, out_f32=True)
+            assert got_f32 is not None and got_f32.dtype == torch.float32
+            assert float((got_f32 - ref_f32).abs().max().item()) < 2e-4
+            got_bf = bf16_gemv_cuda(x, w, out_f32=False)
+            assert got_bf is not None and got_bf.dtype == BF
+            assert float((got_bf.float() - bf(ref_f32).float()).abs().max().item()) <= 1e-2
+
+    # 7. E-H35g 融合 hint 候補抽出 (L+1 / L+2) が `_select_hint_ids` と完全一致すること
+    hs = object.__new__(RamHandshake)
+    hs.layers, hs.loads_enabled, hs.prefetch_rule = 48, True, True
+    hs.prefetch_top_k, hs.prefetch_max_rows, hs.prefetch_scale, hs.prefetch_per_row = 2, 0, 1.0, 2
+    for rows in (1, 4, 8):
+        lg1 = torch.randn((rows, 512), generator=gen, device=dev, dtype=BF) * 3.0
+        lg2 = torch.randn((rows, 512), generator=gen, device=dev, dtype=BF) * 3.0
+        r1 = torch.rand((512,), generator=gen, device=dev) < 0.2
+        r2 = torch.rand((512,), generator=gen, device=dev) < 0.2
+        hint_buf = torch.zeros((131,), dtype=torch.int32, device=dev)
+        seq_dev = torch.zeros((1,), dtype=torch.int32, device=dev)
+        ref1 = hs._select_hint_ids(5, lg1, None, resident=r1, threshold=0.015, cap=2, encode_layer=False)
+        ref2 = hs._select_hint_ids(6, lg2, None, resident=r2, threshold=0.012, cap=2, encode_layer=True)
+        ref_cat = torch.cat((ref1, ref2)).to(torch.int32)
+        ok = hs_hint_select_cuda(
+            lg1, r1, hint_buf, seq_dev, layer1=5, thr1=0.015, top_k=2, cap=2,
+            logits2=lg2, res2=r2, layer2=6, thr2=0.012,
+        )
+        assert ok
+        torch.cuda.synchronize()
+        assert int(hint_buf[0].item()) == 1 and int(hint_buf[1].item()) == 5 and int(hint_buf[2].item()) == int(ref_cat.numel())
+        assert torch.equal(hint_buf[3:3 + int(ref_cat.numel())], ref_cat)

@@ -1417,8 +1417,6 @@ __global__ void k_device_block_route(
     const int64_t* slots = slots_all + layer * E;
 
     __shared__ float s_x[8][E];
-    __shared__ float s_work[E];
-    __shared__ float s_wval[8];
     __shared__ int s_widx[8];
     __shared__ uint8_t s_res[E];
     __shared__ uint8_t s_gpu[E];
@@ -1458,9 +1456,11 @@ __global__ void k_device_block_route(
             if (sl >= 0 && row_table[sl] >= 0) g = 1;
         }
         s_gpu[e] = g;
-        for (int j = 0; j < N; ++j) {
-            s_mine[j][e] = 0;
-            s_visible[j][e] = 0;
+        if (!semantics_union) {
+            for (int j = 0; j < N; ++j) {
+                s_mine[j][e] = 0;
+                s_visible[j][e] = 0;
+            }
         }
     }
     __syncthreads();
@@ -1476,56 +1476,55 @@ __global__ void k_device_block_route(
             for (int w = 0; w < 8; ++w) tot += s_widx[w];
             s_gpu_cnt = tot;
         }
-        __syncthreads();
     }
 
-    /* 1. raw 読込 + full-512 softmax + top-10 lanes + original softmax（warp shuffle 集約） */
-    for (int j = 0; j < N; ++j) {
-        float v0 = __bfloat162float(raw[j * E + tid]);
-        float v1 = __bfloat162float(raw[j * E + tid + 256]);
-        s_x[j][tid] = v0;
-        s_x[j][tid + 256] = v1;
-        if (!isfinite(v0) || !isfinite(v1)) atomicOr(&s_nonfinite, 1);
-        s_work[tid] = v0;
-        s_work[tid + 256] = v1;
-        float mx = warp_max_f32(fmaxf(v0, v1));
-        if (lane == 0) s_wval[wid] = mx;
-        __syncthreads();
-        float row_max = s_wval[0];
+    /* 1. E-H35f: 1 warp / token で N<=8 token をレジスタ内並列処理（block 同期 0 回） */
+    if (wid < N) {
+        int j = wid;
+        float rv[16];
+        float mx = -INFINITY;
+        int nf = 0;
         #pragma unroll
-        for (int w = 1; w < 8; ++w) row_max = fmaxf(row_max, s_wval[w]);
-        float sm = warp_sum_f32(expf(v0 - row_max) + expf(v1 - row_max));
-        if (lane == 0) s_wval[wid] = sm;
-        __syncthreads();
-        float sum_exp = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) sum_exp += s_wval[w];
-        float inv_sum = 1.0f / sum_exp;
-        /* top-10 抽出（warp shuffle で 2 sync/pass） */
-        for (int k = 0; k < TOP; ++k) {
-            float a = s_work[tid], b = s_work[tid + 256];
-            float bv = (a >= b) ? a : b;
-            int bi = (a >= b) ? tid : (tid + 256);
-            warp_argmax_f32(bv, bi);
-            if (lane == 0) { s_wval[wid] = bv; s_widx[wid] = bi; }
-            __syncthreads();
-            if (tid == 0) {
-                float best_v = s_wval[0];
-                int best_i = s_widx[0];
-                #pragma unroll
-                for (int w = 1; w < 8; ++w) {
-                    if (s_wval[w] > best_v || (s_wval[w] == best_v && s_widx[w] < best_i)) {
-                        best_v = s_wval[w];
-                        best_i = s_widx[w];
-                    }
-                }
-                s_lanes[j][k] = best_i;
-                s_lprobs[j][k] = expf(s_x[j][best_i] - row_max) * inv_sum;
-                s_work[best_i] = -INFINITY;
-            }
-            __syncthreads();
+        for (int r = 0; r < 16; ++r) {
+            int e = (r << 5) + lane;
+            float v = __bfloat162float(raw[j * E + e]);
+            rv[r] = v;
+            s_x[j][e] = v;
+            if (!isfinite(v)) nf = 1;
+            mx = fmaxf(mx, v);
         }
-        if (tid == 0) {
+        if (__any_sync(0xffffffffu, nf) && lane == 0) atomicOr(&s_nonfinite, 1);
+        float row_max = __shfl_sync(0xffffffffu, warp_max_f32(mx), 0);
+        float sm = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) sm += expf(rv[r] - row_max);
+        float sum_exp = __shfl_sync(0xffffffffu, warp_sum_f32(sm), 0);
+        float inv_sum = 1.0f / sum_exp;
+
+        for (int k = 0; k < TOP; ++k) {
+            float bv = rv[0];
+            int bi = lane;
+            #pragma unroll
+            for (int r = 1; r < 16; ++r) {
+                float v = rv[r];
+                int idx = (r << 5) + lane;
+                if (v > bv) { bv = v; bi = idx; }
+            }
+            warp_argmax_f32(bv, bi);
+            int win_i = __shfl_sync(0xffffffffu, bi, 0);
+            if (lane == 0) {
+                s_lanes[j][k] = win_i;
+                s_lprobs[j][k] = expf(s_x[j][win_i] - row_max) * inv_sum;
+            }
+            if ((win_i & 31) == lane) {
+                int wr = win_i >> 5;
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    if (r == wr) rv[r] = -INFINITY;
+                }
+            }
+        }
+        if (lane == 0) {
             float m10 = s_x[j][s_lanes[j][0]];
             for (int k = 1; k < TOP; ++k) m10 = fmaxf(m10, s_x[j][s_lanes[j][k]]);
             float s10 = 0.0f;
@@ -1561,8 +1560,8 @@ __global__ void k_device_block_route(
                 s_order[j][b + 1] = key;
             }
         }
-        __syncthreads();
     }
+    __syncthreads();
 
     /* 2. token 逐次: 読込み決定 → 救済 → visible / stats（thread 0） */
     if (tid == 0) {
@@ -1636,56 +1635,63 @@ __global__ void k_device_block_route(
     }
     __syncthreads();
 
-    /* 3. refill_select_core（＋任意 GPU stand-in）を warp shuffle で並列 top-10 抽出して stacks へ直接書込み */
+    /* 3. E-H35f: refill_select_core（＋任意 GPU stand-in）を 1 warp / token でレジスタ内並列 top-10 抽出 */
     int use_st = (standin_rank > 0 && row_table != nullptr && s_gpu_cnt >= TOP) ? 1 : 0;
     int64_t* ids_dst = out_ids + layer * N * TOP;
     float* w_dst = out_weights + layer * N * TOP;
     int64_t* uids_dst = out_used_ids + layer * N * TOP;
     int64_t* ref_dst = out_refilled + layer * N;
 
-    for (int j = 0; j < N; ++j) {
+    if (wid < N) {
+        int j = wid;
         const uint8_t* vis_j = semantics_union ? s_loaded : s_visible[j];
-        for (int e = tid; e < E; e += blockDim.x) {
+        int st_lanes[TOP];
+        if (use_st) {
+            #pragma unroll
+            for (int k = 0; k < TOP; ++k) st_lanes[k] = (k < standin_rank) ? s_lanes[j][k] : -1;
+        }
+        float rv[16];
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            int e = (r << 5) + lane;
             uint8_t av = s_res[e] | vis_j[e];
             if (use_st) {
                 uint8_t in_tk = 0;
                 for (int k = 0; k < standin_rank; ++k) {
-                    if (s_lanes[j][k] == e) { in_tk = 1; break; }
+                    if (st_lanes[k] == e) { in_tk = 1; break; }
                 }
                 av = (av & in_tk) | s_gpu[e];
             }
-            s_work[e] = av ? s_x[j][e] : -INFINITY;
+            rv[r] = av ? s_x[j][e] : -INFINITY;
         }
-        __syncthreads();
         int picked[TOP];
         for (int k = 0; k < TOP; ++k) {
-            float a = s_work[tid], b = s_work[tid + 256];
-            float bv = (a >= b) ? a : b;
-            int bi = (a >= b) ? tid : (tid + 256);
+            float bv = rv[0];
+            int bi = lane;
+            #pragma unroll
+            for (int r = 1; r < 16; ++r) {
+                float v = rv[r];
+                int idx = (r << 5) + lane;
+                if (v > bv) { bv = v; bi = idx; }
+            }
             warp_argmax_f32(bv, bi);
-            if (lane == 0) { s_wval[wid] = bv; s_widx[wid] = bi; }
-            __syncthreads();
-            if (tid == 0) {
-                float best_v = s_wval[0];
-                int best_i = s_widx[0];
-                #pragma unroll
-                for (int w = 1; w < 8; ++w) {
-                    if (s_wval[w] > best_v || (s_wval[w] == best_v && s_widx[w] < best_i)) {
-                        best_v = s_wval[w];
-                        best_i = s_widx[w];
+            float win_v = __shfl_sync(0xffffffffu, bv, 0);
+            int win_i = __shfl_sync(0xffffffffu, bi, 0);
+            if (win_v == -INFINITY) {
+                if (k == 0 && lane == 0) atomicOr(&s_no_avail, 1);
+                picked[k] = -1;
+            } else {
+                picked[k] = win_i;
+                if ((win_i & 31) == lane) {
+                    int wr = win_i >> 5;
+                    #pragma unroll
+                    for (int r = 0; r < 16; ++r) {
+                        if (r == wr) rv[r] = -INFINITY;
                     }
                 }
-                if (best_v == -INFINITY) {
-                    if (k == 0) s_no_avail = 1;
-                    picked[k] = -1;
-                } else {
-                    picked[k] = best_i;
-                    s_work[best_i] = -INFINITY;
-                }
             }
-            __syncthreads();
         }
-        if (tid == 0) {
+        if (lane == 0) {
             int first_ok = (picked[0] >= 0) ? picked[0] : 0;
             float m10 = -INFINITY;
             for (int k = 0; k < TOP; ++k) {
@@ -1718,19 +1724,25 @@ __global__ void k_device_block_route(
             }
             ref_dst[j] = ref_cnt;
         }
-        __syncthreads();
     }
+    __syncthreads();
 
-    /* 4. 残りの stacks フィールドと record 行を一括書込み */
+    /* 4. 残りの stacks フィールドと record 行を一括書込み（s_loaded 合計は warp 並列） */
     int64_t* rec_dst = out_record + layer * (E + 6 * N);
     for (int e = tid; e < E; e += blockDim.x) {
         out_loads[layer * E + e] = s_loaded[e];
         rec_dst[e] = (int64_t)s_loaded[e];
     }
+    int nl_part = (int)s_loaded[tid] + (int)s_loaded[tid + 256];
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) nl_part += __shfl_down_sync(0xffffffffu, nl_part, off);
+    if (lane == 0) s_widx[wid] = nl_part;
+    __syncthreads();
     if (tid == 0) {
         if (s_no_avail) atomicOr((unsigned long long*)errors, 2ULL);
         int64_t nl = 0;
-        for (int e = 0; e < E; ++e) nl += (int64_t)s_loaded[e];
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) nl += (int64_t)s_widx[w];
         out_n_loads[layer] = nl;
         for (int j = 0; j < N; ++j) {
             used_io[j] = s_used_out[j];
@@ -2087,5 +2099,305 @@ extern "C" int vt_fp8_gate_up_silu_run(
     else if (M == 4) k_fp8_gate_up_silu_w16_u2<4><<<gn8, 128, 0, stream>>>(x, g_codes, gs, u_codes, us, out, M, N, K, scale_stride);
     else if (M < 4)  k_fp8_gate_up_silu_w16_u2<3><<<gn8, 128, 0, stream>>>(x, g_codes, gs, u_codes, us, out, M, N, K, scale_stride);
     else             k_fp8_gate_up_silu_w16_u2<8><<<gn8, 128, 0, stream>>>(x, g_codes, gs, u_codes, us, out, M, N, K, scale_stride);
+    return (int)cudaGetLastError();
+}
+
+/* ---- E-H35e: BF16 dense 線形（mlp.gate / in_proj_a/b / shared_expert_gate 等）の直接 BF16→FP32 積和 GEMV ---- */
+
+template <int FIXED_M, bool OUT_F32>
+__global__ void k_bf16_gemv_w16_u4(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    void* __restrict__ out,
+    int M, int N, int K
+) {
+    int half_warp = threadIdx.x >> 4;
+    int lane = threadIdx.x & 15;
+    int o = blockIdx.x * 8 + half_warp;
+    if (o >= N) return;
+
+    float acc[FIXED_M];
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) acc[m] = 0.0f;
+
+    const __nv_bfloat16* w_row = w + (int64_t)o * K;
+    for (int k = lane << 3; k < K; k += 128) {
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + k));
+        float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (int64_t)m * K + k));
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                acc[m] = fmaf(f0.x, w0.x, acc[m]); acc[m] = fmaf(f0.y, w0.y, acc[m]);
+                acc[m] = fmaf(f1.x, w1.x, acc[m]); acc[m] = fmaf(f1.y, w1.y, acc[m]);
+                acc[m] = fmaf(f2.x, w2.x, acc[m]); acc[m] = fmaf(f2.y, w2.y, acc[m]);
+                acc[m] = fmaf(f3.x, w3.x, acc[m]); acc[m] = fmaf(f3.y, w3.y, acc[m]);
+            }
+        }
+    }
+
+    unsigned hmask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) {
+        if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+            float v = acc[m];
+            v += __shfl_down_sync(hmask, v, 8, 16);
+            v += __shfl_down_sync(hmask, v, 4, 16);
+            v += __shfl_down_sync(hmask, v, 2, 16);
+            v += __shfl_down_sync(hmask, v, 1, 16);
+            if (lane == 0) {
+                if constexpr (OUT_F32) reinterpret_cast<float*>(out)[(int64_t)m * N + o] = v;
+                else reinterpret_cast<__nv_bfloat16*>(out)[(int64_t)m * N + o] = __float2bfloat16(v);
+            }
+        }
+    }
+}
+
+template <int FIXED_M, bool OUT_F32>
+__global__ void k_bf16_gemv_smalln_sk(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    void* __restrict__ out,
+    int M, int N, int K
+) {
+    int o = blockIdx.x;
+    if (o >= N) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    float acc[FIXED_M];
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) acc[m] = 0.0f;
+
+    const __nv_bfloat16* w_row = w + (int64_t)o * K;
+    for (int k = tid << 3; k < K; k += 2048) {
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + k));
+        float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + (int64_t)m * K + k));
+                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                acc[m] = fmaf(f0.x, w0.x, acc[m]); acc[m] = fmaf(f0.y, w0.y, acc[m]);
+                acc[m] = fmaf(f1.x, w1.x, acc[m]); acc[m] = fmaf(f1.y, w1.y, acc[m]);
+                acc[m] = fmaf(f2.x, w2.x, acc[m]); acc[m] = fmaf(f2.y, w2.y, acc[m]);
+                acc[m] = fmaf(f3.x, w3.x, acc[m]); acc[m] = fmaf(f3.y, w3.y, acc[m]);
+            }
+        }
+    }
+
+    __shared__ float s_part[8][FIXED_M];
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) {
+        if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+            float v = acc[m];
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+            if (lane == 0) s_part[wid][m] = v;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                float s = 0.0f;
+                #pragma unroll
+                for (int w_i = 0; w_i < 8; ++w_i) s += s_part[w_i][m];
+                if constexpr (OUT_F32) reinterpret_cast<float*>(out)[(int64_t)m * N + o] = s;
+                else reinterpret_cast<__nv_bfloat16*>(out)[(int64_t)m * N + o] = __float2bfloat16(s);
+            }
+        }
+    }
+}
+
+extern "C" int vt_bf16_gemv_run(
+    const void* x_bf16, const void* w_bf16, void* out_ptr,
+    int M, int N, int K, int out_f32, void* stream_ptr
+) {
+    if (M < 1 || M > 8 || (K & 7) != 0 || N < 1) return -1;
+    if ((((uintptr_t)x_bf16 & 15) != 0) || (((uintptr_t)w_bf16 & 15) != 0)) return -2;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
+    const __nv_bfloat16* w = reinterpret_cast<const __nv_bfloat16*>(w_bf16);
+    bool use_sk = (N < 128) && (K >= 256);
+    int gn8 = (N + 7) >> 3;
+    if (use_sk) {
+        if (out_f32) {
+            if (M == 1)      k_bf16_gemv_smalln_sk<1, true><<<N, 256, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else if (M == 4) k_bf16_gemv_smalln_sk<4, true><<<N, 256, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else if (M < 4)  k_bf16_gemv_smalln_sk<3, true><<<N, 256, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else             k_bf16_gemv_smalln_sk<8, true><<<N, 256, 0, stream>>>(x, w, out_ptr, M, N, K);
+        } else {
+            if (M == 1)      k_bf16_gemv_smalln_sk<1, false><<<N, 256, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else if (M == 4) k_bf16_gemv_smalln_sk<4, false><<<N, 256, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else if (M < 4)  k_bf16_gemv_smalln_sk<3, false><<<N, 256, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else             k_bf16_gemv_smalln_sk<8, false><<<N, 256, 0, stream>>>(x, w, out_ptr, M, N, K);
+        }
+    } else {
+        if (out_f32) {
+            if (M == 1)      k_bf16_gemv_w16_u4<1, true><<<gn8, 128, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else if (M == 4) k_bf16_gemv_w16_u4<4, true><<<gn8, 128, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else if (M < 4)  k_bf16_gemv_w16_u4<3, true><<<gn8, 128, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else             k_bf16_gemv_w16_u4<8, true><<<gn8, 128, 0, stream>>>(x, w, out_ptr, M, N, K);
+        } else {
+            if (M == 1)      k_bf16_gemv_w16_u4<1, false><<<gn8, 128, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else if (M == 4) k_bf16_gemv_w16_u4<4, false><<<gn8, 128, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else if (M < 4)  k_bf16_gemv_w16_u4<3, false><<<gn8, 128, 0, stream>>>(x, w, out_ptr, M, N, K);
+            else             k_bf16_gemv_w16_u4<8, false><<<gn8, 128, 0, stream>>>(x, w, out_ptr, M, N, K);
+        }
+    }
+    return (int)cudaGetLastError();
+}
+
+/* ---- E-H35g: L+1 / L+2 先読み候補抽出（softmax + topK + resident/threshold/cap）＋ hint 書込み融合 ---- */
+
+__device__ __forceinline__ void hs_hint_select_row(
+    const __nv_bfloat16* __restrict__ row_logits,
+    const uint8_t* __restrict__ resident,
+    int32_t* __restrict__ dst_out,
+    int layer, int top_k, int cap, float thr_scaled, int encode_layer, int lane
+) {
+    float rv[16];
+    float mx = -INFINITY;
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        float v = __bfloat162float(row_logits[(r << 5) + lane]);
+        rv[r] = v;
+        mx = fmaxf(mx, v);
+    }
+    float row_max = __shfl_sync(0xffffffffu, warp_max_f32(mx), 0);
+    float sm = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) sm += expf(rv[r] - row_max);
+    float inv_sum = 1.0f / __shfl_sync(0xffffffffu, warp_sum_f32(sm), 0);
+
+    int taken = 0;
+    for (int k = 0; k < top_k; ++k) {
+        float bv = rv[0];
+        int bi = lane;
+        #pragma unroll
+        for (int r = 1; r < 16; ++r) {
+            float v = rv[r];
+            int idx = (r << 5) + lane;
+            if (v > bv) { bv = v; bi = idx; }
+        }
+        warp_argmax_f32(bv, bi);
+        float win_v = __shfl_sync(0xffffffffu, bv, 0);
+        int win_i = __shfl_sync(0xffffffffu, bi, 0);
+        if ((win_i & 31) == lane) {
+            int wr = win_i >> 5;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r) {
+                if (r == wr) rv[r] = -INFINITY;
+            }
+        }
+        if (lane == 0) {
+            float prob = expf(win_v - row_max) * inv_sum;
+            int out_v = -1;
+            if (!resident[win_i] && prob >= thr_scaled && taken < cap) {
+                out_v = encode_layer ? ((layer << 9) | win_i) : win_i;
+                ++taken;
+            }
+            dst_out[k] = out_v;
+        }
+    }
+}
+
+__global__ void k_hs_hint_select_sys(
+    const __nv_bfloat16* __restrict__ logits1,
+    const uint8_t* __restrict__ res1,
+    const __nv_bfloat16* __restrict__ logits2,
+    const uint8_t* __restrict__ res2,
+    int32_t* __restrict__ hint_ptr,
+    int32_t* __restrict__ seq_ptr,
+    int layer1, float thr1, int layer2, float thr2,
+    int rows, int top_k, int cap, int has_l2
+) {
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int per_layer = rows * top_k;
+    int total_n = has_l2 ? (2 * per_layer) : per_layer;
+    if (total_n > 128) total_n = 128;
+
+    if (rows <= 4) {
+        if (wid < rows) {
+            int off = wid * top_k;
+            if (off + top_k <= 128) {
+                hs_hint_select_row(logits1 + wid * 512, res1, hint_ptr + 3 + off,
+                                   layer1, top_k, cap, thr1, 0, lane);
+            }
+        } else if (has_l2 && wid >= 4 && wid < 4 + rows) {
+            int j = wid - 4;
+            int off = per_layer + j * top_k;
+            if (off + top_k <= 128) {
+                hs_hint_select_row(logits2 + j * 512, res2, hint_ptr + 3 + off,
+                                   layer2, top_k, cap, thr2, 1, lane);
+            }
+        }
+    } else if (wid < rows) {
+        int off1 = wid * top_k;
+        if (off1 + top_k <= 128) {
+            hs_hint_select_row(logits1 + wid * 512, res1, hint_ptr + 3 + off1,
+                               layer1, top_k, cap, thr1, 0, lane);
+        }
+        if (has_l2) {
+            int off2 = per_layer + wid * top_k;
+            if (off2 + top_k <= 128) {
+                hs_hint_select_row(logits2 + wid * 512, res2, hint_ptr + 3 + off2,
+                                   layer2, top_k, cap, thr2, 1, lane);
+            }
+        }
+    }
+    if (tid == 0) {
+        hint_ptr[1] = layer1;
+        hint_ptr[2] = total_n;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int seq = *seq_ptr + 1;
+        *seq_ptr = seq;
+        __threadfence_system();
+        st_rel_sys_i32(hint_ptr, seq);
+    }
+}
+
+extern "C" int vt_hs_hint_select_sys_run(
+    const void* logits1, const void* res1,
+    const void* logits2, const void* res2,
+    void* hint_ptr, void* seq_ptr,
+    int layer1, float thr1, int layer2, float thr2,
+    int rows, int top_k, int cap, int has_l2, void* stream_ptr
+) {
+    if (rows < 1 || rows > 8 || top_k < 1 || top_k > 10 || cap < 1) return -1;
+    if ((has_l2 ? 2 : 1) * rows * top_k > 128) return -2;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    k_hs_hint_select_sys<<<1, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(logits1),
+        reinterpret_cast<const uint8_t*>(res1),
+        reinterpret_cast<const __nv_bfloat16*>(logits2),
+        reinterpret_cast<const uint8_t*>(res2),
+        reinterpret_cast<int32_t*>(hint_ptr),
+        reinterpret_cast<int32_t*>(seq_ptr),
+        layer1, thr1, layer2, thr2, rows, top_k, cap, has_l2
+    );
     return (int)cudaGetLastError();
 }

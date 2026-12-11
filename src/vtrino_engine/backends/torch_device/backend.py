@@ -581,22 +581,35 @@ class TorchDeviceBackend(ReferenceBackend):
             return linear_cuda(a, prepared, prec=prec)
         w = weights.get(name)
         if self.device.type == "cuda" and isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
-            # BF16 の重み（router の gate・in_proj_a/b・shared_expert_gate 等）: CUDA は cuBLAS GEMM 1 回で計算する
-            # （行ごとの torch.mv ループによる大量 kernel 発行を廃止。重みと入力の有限検査は forward 末の 1 回）。
+            # E-H35e: M<=8 は BF16→FP32 積和の直接 GEMV で `w.float()` 一時確保＋SGEMM を完全排除する。
             a = self._finite(x, "linear input")
             if a.dtype != BF or a.ndim != 2 or a.shape[1] != w.shape[1]:
                 raise ValueError("linear input must be BF16[N,I] matching the weight")
-            return bf(torch.nn.functional.linear(a.float(), self._finite(w, name).float()))
+            wf_t = self._finite(w, name)
+            if int(a.shape[0]) <= 8:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import bf16_gemv_cuda
+
+                fast = bf16_gemv_cuda(a, wf_t, out_f32=False)
+                if fast is not None:
+                    return fast
+            return bf(torch.nn.functional.linear(a.float(), wf_t.float()))
         return super().linear(x, weights, name)
 
     def _hc_dense_f32(self, x: Tensor, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
-        """HC の射影の FP32 積和（丸め前）。FP8 で準備済みなら W8A16 kernel、BF16 は CUDA なら cuBLAS GEMM。"""
+        """HC の射影の FP32 積和（丸め前）。FP8 で準備済みなら W8A16 kernel、BF16 は CUDA なら直接 GEMV / cuBLAS GEMM。"""
         prepared = self._fp8.get(name)
         if prepared is not None:
             return linear_cuda(x, prepared, prec=self.dense_prec, out_f32=True)
         w = weights[name]
         if isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
-            wf = self._finite(w, name).float()
+            wt = self._finite(w, name)
+            if self.device.type == "cuda" and x.dtype == BF and x.ndim == 2 and int(x.shape[0]) <= 8:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import bf16_gemv_cuda
+
+                fast = bf16_gemv_cuda(x, wt, out_f32=True)
+                if fast is not None:
+                    return fast
+            wf = wt.float()
             return torch.nn.functional.linear(x.float(), wf) if self.device.type == "cuda" else matmul_rows(x.float(), wf)
         dm = dense_matrix(weights, name, self.device)
         return torch.nn.functional.linear(x.float(), dm) if self.device.type == "cuda" else matmul_rows(x.float(), dm)

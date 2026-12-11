@@ -357,6 +357,30 @@ class RamHandshake:
             raise BlockError(f"BLOCK prefetch_max_rows must be >= 0 (got {self.prefetch_max_rows})")
         if self.prefetch_scale <= 0.0:
             raise BlockError(f"BLOCK prefetch_scale must be > 0 (got {self.prefetch_scale})")
+        # E-H35g: CUDA + prefetch_rule 有効時は L+1 / L+2 候補抽出＋hint 書込みを単一 warp 並列カーネルで完結
+        if (self.device.type == "cuda" and self.prefetch_rule and resident is not None and cap > 0
+                and self.hint_seq_dev is not None and (extra is None or len(extra) <= 1)):
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import hs_hint_select_cuda
+
+            lg1 = logits[: self.prefetch_max_rows] if self.prefetch_max_rows > 0 else logits
+            lg2, r2, l2, t2 = None, None, 0, 0.0
+            ok_extra = True
+            if extra:
+                l2_i, lg2_i, r2_i, t2_i = extra[0]
+                if 0 <= l2_i < self.layers:
+                    if r2_i is None:
+                        ok_extra = False
+                    else:
+                        lg2 = lg2_i[: self.prefetch_max_rows] if self.prefetch_max_rows > 0 else lg2_i
+                        r2, l2, t2 = r2_i, int(l2_i), float(t2_i) * self.prefetch_scale
+            if ok_extra and hs_hint_select_cuda(
+                lg1, resident, self.hint, self.hint_seq_dev,
+                layer1=int(layer), thr1=float(threshold) * self.prefetch_scale,
+                top_k=int(self.prefetch_top_k), cap=int(cap),
+                logits2=lg2, res2=r2, layer2=l2, thr2=t2,
+            ):
+                self.hints += 1
+                return
         parts = [self._select_hint_ids(layer, logits, per_row, resident=resident, threshold=threshold, cap=cap, encode_layer=False)]
         if extra:
             for l2, lg2, res2, thr2 in extra:
