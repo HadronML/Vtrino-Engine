@@ -1402,6 +1402,7 @@ __global__ void k_device_block_route(
     uint8_t* __restrict__ out_keep,
     int64_t* __restrict__ out_record,
     const float* __restrict__ layer_thr,
+    const int32_t* __restrict__ layer_standin,
     /* 実行パラメータ */
     int N, int lmax, float thr, int token_cap, int layer_cap,
     int semantics_union, int count_forced_in_used, int standin_rank
@@ -1413,6 +1414,7 @@ __global__ void k_device_block_route(
     int lane = tid & 31;
     int64_t layer = layer_t[0];
     float thr_eff = (layer_thr != nullptr) ? layer_thr[layer] : thr;
+    int st_rank = (layer_standin != nullptr) ? (int)layer_standin[layer] : standin_rank;
     const uint8_t* resident = resident_all + layer * E;
     const int64_t* slots = slots_all + layer * E;
 
@@ -1451,7 +1453,7 @@ __global__ void k_device_block_route(
         s_res[e] = resident[e];
         s_loaded[e] = 0;
         uint8_t g = 0;
-        if (standin_rank > 0 && row_table != nullptr) {
+        if (st_rank > 0 && row_table != nullptr) {
             int64_t sl = slots[e];
             if (sl >= 0 && row_table[sl] >= 0) g = 1;
         }
@@ -1464,7 +1466,7 @@ __global__ void k_device_block_route(
         }
     }
     __syncthreads();
-    if (standin_rank > 0 && row_table != nullptr) {
+    if (st_rank > 0 && row_table != nullptr) {
         int c = (int)s_gpu[tid] + (int)s_gpu[tid + 256];
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) c += __shfl_down_sync(0xffffffffu, c, off);
@@ -1538,7 +1540,7 @@ __global__ void k_device_block_route(
                 int e = s_lanes[j][k];
                 float p = s_lprobs[j][k];
                 uint8_t c = (!s_res[e]) && (p >= thr_eff) && (p > 0.0f);
-                if (standin_rank > 0 && row_table != nullptr && k >= standin_rank) c = 0;
+                if (st_rank > 0 && row_table != nullptr && k >= st_rank) c = 0;
                 s_cand[j][k] = c;
                 s_order[j][k] = k;
             }
@@ -1636,7 +1638,7 @@ __global__ void k_device_block_route(
     __syncthreads();
 
     /* 3. E-H35f: refill_select_core（＋任意 GPU stand-in）を 1 warp / token でレジスタ内並列 top-10 抽出 */
-    int use_st = (standin_rank > 0 && row_table != nullptr && s_gpu_cnt >= TOP) ? 1 : 0;
+    int use_st = (st_rank > 0 && row_table != nullptr && s_gpu_cnt >= TOP) ? 1 : 0;
     int64_t* ids_dst = out_ids + layer * N * TOP;
     float* w_dst = out_weights + layer * N * TOP;
     int64_t* uids_dst = out_used_ids + layer * N * TOP;
@@ -1648,7 +1650,7 @@ __global__ void k_device_block_route(
         int st_lanes[TOP];
         if (use_st) {
             #pragma unroll
-            for (int k = 0; k < TOP; ++k) st_lanes[k] = (k < standin_rank) ? s_lanes[j][k] : -1;
+            for (int k = 0; k < TOP; ++k) st_lanes[k] = (k < st_rank) ? s_lanes[j][k] : -1;
         }
         float rv[16];
         #pragma unroll
@@ -1657,7 +1659,7 @@ __global__ void k_device_block_route(
             uint8_t av = s_res[e] | vis_j[e];
             if (use_st) {
                 uint8_t in_tk = 0;
-                for (int k = 0; k < standin_rank; ++k) {
+                for (int k = 0; k < st_rank; ++k) {
                     if (st_lanes[k] == e) { in_tk = 1; break; }
                 }
                 av = (av & in_tk) | s_gpu[e];
@@ -1781,7 +1783,7 @@ extern "C" int vt_device_block_route_run(
     void* out_used_out, void* out_loads, void* out_n_loads, void* out_added,
     void* out_forced, void* out_hits, void* out_misses, void* out_refilled,
     void* out_dropped, void* out_retention, void* out_lanes, void* out_lane_probs,
-    void* out_keep, void* out_record, const void* layer_thr,
+    void* out_keep, void* out_record, const void* layer_thr, const void* layer_standin,
     int N, int lmax, float thr, int token_cap, int layer_cap,
     int semantics_union, int count_forced_in_used, int standin_rank, void* stream_ptr
 ) {
@@ -1814,6 +1816,7 @@ extern "C" int vt_device_block_route_run(
         reinterpret_cast<uint8_t*>(out_keep),
         reinterpret_cast<int64_t*>(out_record),
         reinterpret_cast<const float*>(layer_thr),
+        reinterpret_cast<const int32_t*>(layer_standin),
         N, lmax, thr, token_cap, layer_cap,
         semantics_union, count_forced_in_used, standin_rank
     );

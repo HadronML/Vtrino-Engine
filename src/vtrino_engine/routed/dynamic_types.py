@@ -37,6 +37,77 @@ LAYER_THRESHOLDS_14: tuple[float, ...] = (
 )
 LAYER_THRESHOLD_PRESETS: dict[str, tuple[float, ...]] = {"14": LAYER_THRESHOLDS_14}
 
+# E-H37: 48 層別 GPU stand-in プリセット（実モデル RTX 3060 48 層個別 KL 感度スキャン＋3 ドメイン汎化検証）。
+# - hiq (avg_K=3.00): 感度上位 8 層 K=6・次 8 層 K=4・残 32 層 K=2。3 ドメイン平均 KL=0.01035（均一 K=4 の 0.01285 より −19% 低 KL）。
+# - balanced (avg_K=2.67): 構造ベース（4k+2 層＋L00,33,35,37 を K=4・残 K=2）。3 ドメイン平均 KL=0.01459（均一 K=2 の半分以下）。
+# - fast (avg_K=2.33): 感度上位 8 層のみ K=4・残 40 層 K=2。3 ドメイン平均 KL=0.01520。
+LAYER_STANDIN_HIQ: tuple[int, ...] = (
+    4, 2, 2, 2, 2, 2, 2, 2,  # L00..L07
+    4, 2, 2, 2, 2, 2, 2, 2,  # L08..L15
+    2, 2, 6, 2, 2, 2, 6, 2,  # L16..L23
+    2, 2, 4, 2, 2, 4, 6, 2,  # L24..L31
+    4, 6, 6, 6, 4, 4, 6, 2,  # L32..L39
+    2, 4, 6, 2, 2, 2, 2, 2,  # L40..L47
+)
+LAYER_STANDIN_BALANCED: tuple[int, ...] = tuple(
+    4 if (i % 4 == 2 or i in (0, 33, 35, 37)) else 2 for i in range(LAYERS_COUNT)
+)
+LAYER_STANDIN_FAST: tuple[int, ...] = (
+    2, 2, 2, 2, 2, 2, 2, 2,  # L00..L07
+    2, 2, 2, 2, 2, 2, 2, 2,  # L08..L15
+    2, 2, 4, 2, 2, 2, 4, 2,  # L16..L23
+    2, 2, 2, 2, 2, 2, 4, 2,  # L24..L31
+    2, 4, 4, 4, 2, 2, 4, 2,  # L32..L39
+    2, 2, 4, 2, 2, 2, 2, 2,  # L40..L47
+)
+LAYER_STANDIN_PRESETS: dict[str, tuple[int, ...]] = {
+    "hiq": LAYER_STANDIN_HIQ,
+    "balanced": LAYER_STANDIN_BALANCED,
+    "fast": LAYER_STANDIN_FAST,
+}
+
+
+def parse_gpu_standin(value: Any) -> tuple[int, tuple[int, ...] | None]:
+    """`--gpu-standin` の指定（0..9 / プリセット名 'hiq'・'balanced'・'fast' / 48 要素カンマ区切り・列）を `(rank, layers)` へ正規化する。"""
+    if value is None or value == 0:
+        return 0, None
+    if isinstance(value, bool):
+        raise BlockError("BLOCK --gpu-standin must be an integer 0..9, preset name, or 48 integers")
+    if isinstance(value, int):
+        if not 0 <= value <= 9:
+            raise BlockError(f"BLOCK --gpu-standin must be within [0, 9] (got {value})")
+        return value, None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("", "0", "off", "none"):
+            return 0, None
+        if text in LAYER_STANDIN_PRESETS:
+            return 0, LAYER_STANDIN_PRESETS[text]
+        if "," not in text:
+            try:
+                rank = int(text)
+            except ValueError as exc:
+                raise BlockError(f"BLOCK --gpu-standin must be 0..9, preset {tuple(LAYER_STANDIN_PRESETS)}, or 48 ints (got {value!r})") from exc
+            if not 0 <= rank <= 9:
+                raise BlockError(f"BLOCK --gpu-standin must be within [0, 9] (got {rank})")
+            return rank, None
+        parts = [p.strip() for p in text.split(",")]
+        if len(parts) != LAYERS_COUNT:
+            raise BlockError(f"BLOCK --gpu-standin layer list must have {LAYERS_COUNT} entries (got {len(parts)})")
+        try:
+            vals = tuple(int(p) for p in parts)
+        except ValueError as exc:
+            raise BlockError("BLOCK --gpu-standin layer list contains a non-integer value") from exc
+    elif isinstance(value, (list, tuple)):
+        if len(value) != LAYERS_COUNT or any(type(v) is not int for v in value):
+            raise BlockError(f"BLOCK --gpu-standin layer sequence must have {LAYERS_COUNT} ints")
+        vals = tuple(value)
+    else:
+        raise BlockError("BLOCK --gpu-standin must be 0..9, preset name, or 48 ints")
+    if any(not 0 <= v <= 9 for v in vals):
+        raise BlockError("BLOCK --gpu-standin per-layer values must be within [0, 9]")
+    return 0, vals
+
 
 def parse_layer_thresholds(value: Any) -> tuple[float, ...] | None:
     """層別閾値の指定（None / 'off' / プリセット名 '14' / 48 要素のカンマ区切り・列）を検証して tuple[float, ...] へ正規化する。"""

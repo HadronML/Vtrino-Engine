@@ -170,7 +170,7 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         _DP4A_H2D_FN = h2d
     broute = getattr(lib, "vt_device_block_route_run", None)
     if broute is not None:
-        broute.argtypes = [ctypes.c_void_p] * 26 + [ctypes.c_int, ctypes.c_int, ctypes.c_float] + [ctypes.c_int] * 5 + [ctypes.c_void_p]
+        broute.argtypes = [ctypes.c_void_p] * 27 + [ctypes.c_int, ctypes.c_int, ctypes.c_float] + [ctypes.c_int] * 5 + [ctypes.c_void_p]
         broute.restype = ctypes.c_int
         _DP4A_BLK_ROUTE_FN = broute
     gconv = getattr(lib, "vt_gdn_conv1d_silu_capture_run", None)
@@ -228,6 +228,7 @@ def device_block_route_fused_cuda(
     lmax: int, thr: float, token_cap: int, layer_cap: int,
     semantics_union: bool, count_forced_in_used: bool, standin_rank: int,
     layer_thr: Tensor | None = None,
+    layer_standin: Tensor | None = None,
 ) -> bool:
     """E-H32: device_block_route ＋ stacks 書込みを単一 CUDA C カーネルで実行（約 8,880 → 48 カーネル起動）。"""
     if raw.device.type != "cuda" or raw.dtype != BF or not (1 <= int(raw.shape[0]) <= 8) or not (1 <= lmax <= 12):
@@ -265,6 +266,7 @@ def device_block_route_fused_cuda(
         ctypes.c_void_p(int(fields["keep"].data_ptr())),
         ctypes.c_void_p(int(record.data_ptr())),
         ctypes.c_void_p(int(layer_thr.data_ptr()) if layer_thr is not None else 0),
+        ctypes.c_void_p(int(layer_standin.data_ptr()) if layer_standin is not None else 0),
         int(raw_c.shape[0]),
         int(lmax),
         float(thr),
