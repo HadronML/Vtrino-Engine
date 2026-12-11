@@ -145,6 +145,7 @@ class DynamicRouting:
         self.overlap_window_layers = 0
         self.async_copies = 0
         self._pending: list[Key] = []  # 発行済みで未完了の読込み（await_loads が完了させる）
+        self._deferred_admit: tuple[int, frozenset[int], Any, Any] | None = None  # E-H42b: (layer, loads, finish_fn, cancel_fn)
         self.stats = DynamicStats()
         self._used: tuple[int, ...] = ()
         self._forward = DynamicStats()
@@ -259,7 +260,7 @@ class DynamicRouting:
         """
         if self._block is not None:
             raise BlockError("BLOCK a verify block is open (use route_block_layer; the immediate route is not allowed)")
-        if self._pending:
+        if self._pending or self._deferred_admit is not None:
             raise BlockError("BLOCK previous layer loads are not awaited (the next layer must not start before the wait)")
         resident = tuple(self.resident.resident_ids(layer))
         if phase == "decode":
@@ -271,13 +272,45 @@ class DynamicRouting:
         self.resident.touch(kept_resident)
         keys: list[Key] = [(layer, e) for e in out.loads]
         if keys:
-            self.resident.admit_many(keys, protect=kept_resident)  # 発行は置き場の hook（device slot があれば copy を積む）
+            begin_async = getattr(self.resident, "begin_admit_async", None)
+            if (phase == "prefill" and self.overlap_mode == "overlap" and callable(begin_async)
+                    and getattr(self.resident, "_read_pool", None) is not None):
+                # E-H42b: Prefill の NVMe 読込を背景 thread で先行開始し、shared_expert＋常駐 routed_moe 計算と重ねる
+                finish_fn, cancel_fn = begin_async(keys, protect=kept_resident)
+                self._deferred_admit = (layer, frozenset(out.loads), finish_fn, cancel_fn)
+            else:
+                self.resident.admit_many(keys, protect=kept_resident)  # 発行は置き場の hook（device slot があれば copy を積む）
         self._pending = keys
         if self.overlap_mode == "sync":
             self.await_loads()
         self.stats.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
         self._forward.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
         return Route(ids=out.ids, weights=out.weights)
+
+    def pending_prefill_loads(self, layer: int) -> frozenset[int]:
+        """E-H42b: 層 layer で背景 NVMe 読込中の expert ID 集合を返す（無ければ空集合）。"""
+        da = self._deferred_admit
+        if da is not None and da[0] == layer:
+            return da[1]
+        return frozenset()
+
+    def finish_deferred_admit(self) -> None:
+        """E-H42b: 背景 NVMe 読込を完了してキャッシュへ登録し、必要な GPU 転送待ちまで終わらせる。"""
+        da = self._deferred_admit
+        if da is None:
+            return
+        self._deferred_admit = None
+        _layer, _loads, finish_fn, _cancel_fn = da
+        finish_fn()
+        self.await_loads()
+
+    def cancel_deferred_admit(self) -> None:
+        """E-H42b: 例外発生時に背景 NVMe 読込を安全にキャンセルし、未完了状態を片付ける。"""
+        da = self._deferred_admit
+        if da is not None:
+            self._deferred_admit = None
+            da[3]()
+            self._pending = []
 
     # --- 検証 block（多 token の検証 forward）-----------------------------------------------------
 
@@ -433,6 +466,10 @@ class DynamicRouting:
         sync は route_layer の直後に host が待つ（host=True）。overlap は routed 計算の直前に計算 stream だけが待つ
         （host=False）。host を省略すると overlap_mode から決める。待った後は未完了が残らない。
         """
+        if self._deferred_admit is not None:
+            da = self._deferred_admit
+            self._deferred_admit = None
+            da[2]()
         wait_host = (self.overlap_mode == "sync") if host is None else host
         if self._pending and self.overlap_mode == "overlap":
             self.overlap_window_layers += 1

@@ -427,9 +427,20 @@ class Executor:
             route: Route = self.dynamic.route_layer(layer, self._dynamic_logits(logits), self._phase)
             self._prefetch_next(layer, mixed_m)
             if self.dynamic.overlap_mode == "overlap":
-                shared = b.shared_expert(mixed_m, w, p + "mlp.")
-                self.dynamic.await_loads()
-                routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
+                defer_check = getattr(b, "supports_deferred_prefill_admit", None)
+                can_defer = (self._phase == "prefill" and callable(defer_check) and bool(defer_check(mixed_m)))
+                try:
+                    shared = b.shared_expert(mixed_m, w, p + "mlp.")
+                    if not can_defer:
+                        self.dynamic.await_loads()
+                    routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
+                    if can_defer:
+                        self.dynamic.await_loads()
+                except BaseException:
+                    cancel = getattr(self.dynamic, "cancel_deferred_admit", None)
+                    if callable(cancel):
+                        cancel()
+                    raise
                 moe = b.add(routed, shared)
                 return b.hc_combine(h, moe, inj_m, cfg)
         else:

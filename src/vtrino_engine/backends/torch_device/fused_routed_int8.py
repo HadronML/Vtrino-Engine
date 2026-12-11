@@ -365,10 +365,13 @@ def prefill_routed_tile_cuda(
     ms: np.ndarray,
     layout: Layout,
     out_pairs: Tensor,
+    *,
+    all_pairs_dev: Tensor | None = None,
 ) -> bool:
-    """E-H38b: Prefill Routed MoE のタイル単位 C++/cuBLAS 一括実行（1 回の gather・融合 dequant・ゼロコピー silu_mul・1 回の scatter）。
+    """E-H38b / E-H42a: Prefill Routed MoE のタイル単位 C++/cuBLAS 一括実行（1 回の gather・融合 dequant・ゼロコピー silu_mul・1 回の scatter）。
 
-    Python の expert ループ・`aten::copy_`（`.contiguous()`）・一時 tensor 確保を完全排除し、GPU 段の `torch.stack` も不要にする。
+    `all_pairs_dev`（事前 H2D 済み GPU テンソル）を渡すとタイルループ内で計算ストリーム上の H2D を行わず、
+    RTX 3060 の単一 H2D Copy Engine で次タイルの重み転送と完全並列化できる。
     """
     if x.device.type != "cuda" or x.dtype != BF or (layout.hidden & 15) != 0 or (layout.inter & 15) != 0:
         return False
@@ -377,7 +380,7 @@ def prefill_routed_tile_cuda(
     if fn is None:
         return False
     n_exp = int(row_indices.size)
-    total_m = int(all_pairs.size)
+    total_m = int(all_pairs_dev.numel()) if all_pairs_dev is not None else int(all_pairs.size)
     if n_exp == 0 or total_m == 0:
         return True
     dev = x.device
@@ -404,24 +407,27 @@ def prefill_routed_tile_cuda(
         _PREFILL_ACT_SCRATCH[skey] = act
     gu_buf, mid_buf, out_buf = act
     out_sorted = out_buf[:total_m]
-    p_arr = np.ascontiguousarray(all_pairs, dtype=np.int64)
-    pkey = str(dev)
-    ring = _PREFILL_PIN_RING.get(pkey)
-    if ring is None or int(ring[0][0].shape[0]) < total_m:
-        cap_p = max(total_m, 32768)
-        ring = ([torch.empty((cap_p,), dtype=torch.int64, pin_memory=True) for _ in range(4)], [None, None, None, None], 0)
-        _PREFILL_PIN_RING[pkey] = ring
-    bufs, evs, idx_r = ring
-    ev_prev = evs[idx_r]
-    if ev_prev is not None:
-        ev_prev.synchronize()
-    pin_view = bufs[idx_r][:total_m]
-    pin_view.numpy()[:] = p_arr
-    all_p = pin_view.to(dev, non_blocking=True)
-    ev_cur = torch.cuda.Event()  # type: ignore[no-untyped-call]
-    ev_cur.record()
-    evs[idx_r] = ev_cur
-    _PREFILL_PIN_RING[pkey] = (bufs, evs, (idx_r + 1) & 3)
+    if all_pairs_dev is not None:
+        all_p = all_pairs_dev
+    else:
+        p_arr = np.ascontiguousarray(all_pairs, dtype=np.int64)
+        pkey = str(dev)
+        ring = _PREFILL_PIN_RING.get(pkey)
+        if ring is None or int(ring[0][0].shape[0]) < total_m:
+            cap_p = max(total_m, 32768)
+            ring = ([torch.empty((cap_p,), dtype=torch.int64, pin_memory=True) for _ in range(4)], [None, None, None, None], 0)
+            _PREFILL_PIN_RING[pkey] = ring
+        bufs, evs, idx_r = ring
+        ev_prev = evs[idx_r]
+        if ev_prev is not None:
+            ev_prev.synchronize()
+        pin_view = bufs[idx_r][:total_m]
+        pin_view.numpy()[:] = p_arr
+        all_p = pin_view.to(dev, non_blocking=True)
+        ev_cur = torch.cuda.Event()  # type: ignore[no-untyped-call]
+        ev_cur.record()
+        evs[idx_r] = ev_cur
+        _PREFILL_PIN_RING[pkey] = (bufs, evs, (idx_r + 1) & 3)
     all_t = all_p // TOP_K
     x_sorted = x.index_select(0, all_t)
     r_arr = np.ascontiguousarray(row_indices, dtype=np.int32)

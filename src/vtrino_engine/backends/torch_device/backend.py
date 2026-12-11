@@ -1899,6 +1899,8 @@ class TorchDeviceBackend(ReferenceBackend):
             fast = self._two_tier_prefill_bf16(xd, ids_cpu, rw_cpu, layer=layer)
             if fast is not None:
                 return fast
+        if self._dev_routing is not None:
+            self._dev_routing.finish_deferred_admit()
         plan = plan_routed(ids_cpu.tolist(), rw_cpu.tolist())
         layout = self._fused_layout()
         slots = {e: resident.slot_of((layer, e)) for e in plan.experts}
@@ -1927,6 +1929,18 @@ class TorchDeviceBackend(ReferenceBackend):
         self.tier_counts["gpu"] += len(gpu)
         self.tier_counts["ram"] += len(ram)
         return out
+
+    def supports_deferred_prefill_admit(self, x: TensorHandle) -> bool:
+        """E-H42b: Prefill の背景 NVMe 読込を常駐 routed_moe 計算の裏側へ遅延完了できるか判定する。"""
+        return (
+            self.device.type == "cuda"
+            and self.routed_prefill_bf16
+            and self._transfers is not None
+            and self._dev_routing is not None
+            and isinstance(self._resident, SourceDynamicResident)
+            and isinstance(x, Tensor)
+            and int(x.shape[0]) >= ROUTED_BF16_MIN_ROWS
+        )
 
     def _two_tier_prefill_bf16(self, xd: Tensor, ids_cpu: Tensor, rw_cpu: Tensor, *, layer: int) -> Tensor | None:
         """E-H38b: Prefill 向け 2 段 cache 高速経路。
@@ -1970,21 +1984,23 @@ class TorchDeviceBackend(ReferenceBackend):
         exp_span: dict[int, tuple[int, int]] = {
             e: (int(f), int(c)) for e, f, c in zip(uniq_list, first.tolist(), counts.tolist(), strict=True)
         }
-        slots = {e: resident.slot_of((layer, e)) for e in uniq_list}
-        gpu = [e for e in uniq_list if mirror.is_gpu(slots[e])]
-        ram = [e for e in uniq_list if not mirror.is_gpu(slots[e])]
-        pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
-        # RAM 段タイル 0 の H2D DMA を GPU 段計算より先に投入し、PCIe と GPU 計算を重ねる
-        half = max(1, DEVICE_TILE_EXPERTS // 2)
-        tiles = expert_tiles(ram, tile=half) if ram else []
-        stage = self._device_stage() if tiles else None
-        cur_off = 0
-        cur_copies: list[Any] = []
-        last_copy: Any = None
-        if stage is not None and tiles:
-            cur_copies = [self._submit_expert(stage, layer, e, slot=cur_off + i) for i, e in enumerate(tiles[0])]
-            if cur_copies:
-                last_copy = cur_copies[-1]
+        pending_exps = self._dev_routing.pending_prefill_loads(layer) if self._dev_routing is not None else frozenset()
+        ready_exps = [e for e in uniq_list if e not in pending_exps] if pending_exps else uniq_list
+        late_exps = [e for e in uniq_list if e in pending_exps] if pending_exps else []
+        slots = {e: resident.slot_of((layer, e)) for e in ready_exps}
+        gpu = [e for e in ready_exps if mirror.is_gpu(slots[e])]
+        ram = [e for e in ready_exps if not mirror.is_gpu(slots[e])]
+        # E-H42a: 重複なし層は全 pair 行を上書きするため torch.empty でゼロ埋め 5.85GB/chunk を省く
+        pairs = (
+            torch.empty((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
+            if not has_dup
+            else torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
+        )
+        # E-H42a: 48-slot stage を 4 バンク×12 expert のリングで運用し、開始・終了バブルを半減（VRAM 増ゼロ）
+        n_banks = 4 if DEVICE_TILE_EXPERTS >= 4 else 2
+        bank_sz = max(1, DEVICE_TILE_EXPERTS // n_banks)
+        tiles = expert_tiles(ram, tile=bank_sz) if ram else []
+        stage = self._device_stage() if (tiles or late_exps) else None
 
         def _pack_tile(exps: list[int], row_ids: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             total = sum(exp_span[e][1] for e in exps)
@@ -2000,45 +2016,43 @@ class TorchDeviceBackend(ReferenceBackend):
                 pos += cnt
             return np.asarray(row_ids, dtype=np.int32), p_out, offs_arr, ms_arr
 
+        # E-H42a: 全タイルの pair 添字＋slot_index＋folded を、RAM 重み H2D 投入「前」に一括で GPU へ転送する。
+        # これによりタイルループ中の計算ストリーム上 H2D を 0 回にし、単一 H2D Copy Engine の直列化を完全に解消する。
+        gpu_pack: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         if gpu:
             gpu_rows = [mirror.read_row_index(slots[e]) for e in gpu]
             self.read_counts["device_slot_reads"] += len(gpu)
-            r_arr, p_arr, o_arr, m_arr = _pack_tile(gpu, gpu_rows)
-            if not prefill_routed_tile_cuda(xd, mirror.buffer, r_arr, p_arr, o_arr, m_arr, layout, pairs):
-                return None
-        if stage is not None and tiles:
-            is_async_lane = bool(getattr(stage.lane, "is_async", False))
-            for idx_t, tile in enumerate(tiles):
-                if cur_copies:
-                    if is_async_lane:
-                        stage.lane.wait_for_copy(cur_copies[-1])
-                    else:
-                        for event in cur_copies:
-                            stage.lane.wait_for_copy(event)
-                next_off = half - cur_off
-                next_copies = (
-                    [self._submit_expert(stage, layer, e, slot=next_off + i) for i, e in enumerate(tiles[idx_t + 1])]
-                    if idx_t + 1 < len(tiles)
-                    else []
-                )
-                if next_copies:
-                    last_copy = next_copies[-1]
-                r_arr, p_arr, o_arr, m_arr = _pack_tile(tile, [cur_off + i for i in range(len(tile))])
-                if not prefill_routed_tile_cuda(xd, stage.buffer, r_arr, p_arr, o_arr, m_arr, layout, pairs):
-                    return None
-                mark = stage.lane.mark_compute()
-                for i in range(len(tile)):
-                    self._guards[cur_off + i] = mark
-                cur_off, cur_copies = next_off, next_copies
-            # E-H40: direct_h2d のみの層は stage.ring 未使用かつ GPU 側 wait_for_copy/guards で保護済みのため CPU ブロッキング wait を省く
-            if any(ev is not None for ev in stage.ring._row_event):
-                if last_copy is not None:
-                    stage.lane.wait(last_copy)
-                stage.ring.drain()
-        # E-H40: slot_index / folded も常駐 pinned buffer を使い回して層ごとの cudaHostAlloc を排除
+            gpu_pack = _pack_tile(gpu, gpu_rows)
+        tile_packs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = [
+            _pack_tile(tile, [(idx_t % n_banks) * bank_sz + i for i in range(len(tile))])
+            for idx_t, tile in enumerate(tiles)
+        ]
+        total_pairs_n = (int(gpu_pack[1].size) if gpu_pack is not None else 0) + sum(int(tp[1].size) for tp in tile_packs)
         comb_ev = getattr(self, "_prefill_comb_ev", None)
         if comb_ev is not None:
             comb_ev.synchronize()
+        pin_all_p = getattr(self, "_pin_all_p", None)
+        if pin_all_p is None or int(pin_all_p.shape[0]) < max(1, total_pairs_n):
+            cap_p = max(total_pairs_n, 32768)
+            pin_all_p = torch.empty((cap_p,), dtype=torch.int64, pin_memory=True)
+            self._pin_all_p = pin_all_p
+        pin_all_np = pin_all_p.numpy()
+        p_cursor = 0
+        gpu_span: tuple[int, int] = (0, 0)
+        if gpu_pack is not None:
+            g_cnt = int(gpu_pack[1].size)
+            pin_all_np[p_cursor:p_cursor + g_cnt] = gpu_pack[1]
+            gpu_span = (p_cursor, p_cursor + g_cnt)
+            p_cursor += g_cnt
+        tile_spans: list[tuple[int, int]] = []
+        for tp in tile_packs:
+            t_cnt = int(tp[1].size)
+            pin_all_np[p_cursor:p_cursor + t_cnt] = tp[1]
+            tile_spans.append((p_cursor, p_cursor + t_cnt))
+            p_cursor += t_cnt
+        all_p_dev = pin_all_p[:total_pairs_n].to(self.device, non_blocking=True) if total_pairs_n > 0 else torch.empty(
+            0, dtype=torch.int64, device=self.device
+        )
         pin_si = getattr(self, "_pin_slot_idx", None)
         if pin_si is None or int(pin_si.shape[0]) < n or int(pin_si.shape[1]) != TOP_K:
             cap_c = max(n, 2560)
@@ -2059,16 +2073,131 @@ class TorchDeviceBackend(ReferenceBackend):
             comb_ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
             self._prefill_comb_ev = comb_ev
         comb_ev.record(torch.cuda.current_stream(self.device))
-        empty_i64 = torch.empty(0, dtype=torch.int64, device=self.device)
-        empty_i32 = torch.empty(0, dtype=torch.int32, device=self.device)
-        c_idx = DeviceIndex(blk_row=empty_i64, blk_tok=empty_i32, blk_pair=empty_i64, slot_index=slot_idx_dev,
-                            pair_tok=empty_i32, pair_row=empty_i64)
-        out = combine_cuda(pairs, None, c_idx, folded_dev)
+
+        prefetch_ahead = min(2, n_banks - 1) if n_banks >= 3 else 1
+        last_copy: Any = None
+
+        def _run_ram_ring(
+            ram_tiles: list[list[int]],
+            ram_packs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+            ram_spans: list[tuple[int, int]],
+            p_dev: Tensor,
+            *,
+            bank_start: int,
+            gpu_tile_pack: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+            gpu_tile_span: tuple[int, int],
+        ) -> bool:
+            nonlocal last_copy
+            pending_copies: dict[int, list[Any]] = {}
+            if stage is not None and ram_tiles:
+                for pre_i in range(min(prefetch_ahead, len(ram_tiles))):
+                    b_off = ((bank_start + pre_i) % n_banks) * bank_sz
+                    evs_t = [self._submit_expert(stage, layer, e, slot=b_off + i) for i, e in enumerate(ram_tiles[pre_i])]
+                    pending_copies[pre_i] = evs_t
+                    if evs_t:
+                        last_copy = evs_t[-1]
+            if gpu_tile_pack is not None:
+                r_a, p_a, o_a, m_a = gpu_tile_pack
+                g0, g1 = gpu_tile_span
+                if not prefill_routed_tile_cuda(xd, mirror.buffer, r_a, p_a, o_a, m_a, layout, pairs,
+                                                all_pairs_dev=p_dev[g0:g1]):
+                    return False
+            if stage is not None and ram_tiles:
+                is_async_lane = bool(getattr(stage.lane, "is_async", False))
+                for idx_t, tile in enumerate(ram_tiles):
+                    cur_copies = pending_copies.pop(idx_t, [])
+                    if cur_copies:
+                        if is_async_lane:
+                            stage.lane.wait_for_copy(cur_copies[-1])
+                        else:
+                            for event in cur_copies:
+                                stage.lane.wait_for_copy(event)
+                    nxt = idx_t + prefetch_ahead
+                    if nxt < len(ram_tiles):
+                        n_off = ((bank_start + nxt) % n_banks) * bank_sz
+                        n_evs = [self._submit_expert(stage, layer, e, slot=n_off + i) for i, e in enumerate(ram_tiles[nxt])]
+                        pending_copies[nxt] = n_evs
+                        if n_evs:
+                            last_copy = n_evs[-1]
+                    r_a, p_a, o_a, m_a = ram_packs[idx_t]
+                    t0_i, t1_i = ram_spans[idx_t]
+                    if not prefill_routed_tile_cuda(xd, stage.buffer, r_a, p_a, o_a, m_a, layout, pairs,
+                                                    all_pairs_dev=p_dev[t0_i:t1_i]):
+                        return False
+                    mark = stage.lane.mark_compute()
+                    cur_off = ((bank_start + idx_t) % n_banks) * bank_sz
+                    for i in range(len(tile)):
+                        self._guards[cur_off + i] = mark
+            return True
+
+        if not _run_ram_ring(tiles, tile_packs, tile_spans, all_p_dev, bank_start=0,
+                             gpu_tile_pack=gpu_pack, gpu_tile_span=gpu_span):
+            return None
         for e in gpu:
             mirror.mark_guard(slots[e])
         self.tier_counts["gpu"] += len(gpu)
         self.tier_counts["ram"] += len(ram)
-        return out
+
+        # E-H42b: 常駐分の GPU/RAM 計算の裏側で完了した背景 NVMe 読込を回収し、残り（新規読込分）を最終タイルで計算する
+        if self._dev_routing is not None and pending_exps:
+            self._dev_routing.finish_deferred_admit()
+            if late_exps:
+                late_slots = {e: resident.slot_of((layer, e)) for e in late_exps}
+                late_gpu = [e for e in late_exps if mirror.is_gpu(late_slots[e])]
+                late_ram = [e for e in late_exps if not mirror.is_gpu(late_slots[e])]
+                late_gpu_pack: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+                if late_gpu:
+                    lg_rows = [mirror.read_row_index(late_slots[e]) for e in late_gpu]
+                    self.read_counts["device_slot_reads"] += len(late_gpu)
+                    late_gpu_pack = _pack_tile(late_gpu, lg_rows)
+                bank_start = len(tiles)
+                late_tiles = expert_tiles(late_ram, tile=bank_sz) if late_ram else []
+                late_packs = [
+                    _pack_tile(tile, [((bank_start + idx_t) % n_banks) * bank_sz + i for i in range(len(tile))])
+                    for idx_t, tile in enumerate(late_tiles)
+                ]
+                late_tot = (int(late_gpu_pack[1].size) if late_gpu_pack is not None else 0) + sum(
+                    int(tp[1].size) for tp in late_packs
+                )
+                comb_ev.synchronize()
+                if int(pin_all_p.shape[0]) < max(1, late_tot):
+                    pin_all_p = torch.empty((max(late_tot, 32768),), dtype=torch.int64, pin_memory=True)
+                    self._pin_all_p = pin_all_p
+                    pin_all_np = pin_all_p.numpy()
+                lc = 0
+                lg_span: tuple[int, int] = (0, 0)
+                if late_gpu_pack is not None:
+                    lg_n = int(late_gpu_pack[1].size)
+                    pin_all_np[lc:lc + lg_n] = late_gpu_pack[1]
+                    lg_span = (lc, lc + lg_n)
+                    lc += lg_n
+                lt_spans: list[tuple[int, int]] = []
+                for tp in late_packs:
+                    lt_n = int(tp[1].size)
+                    pin_all_np[lc:lc + lt_n] = tp[1]
+                    lt_spans.append((lc, lc + lt_n))
+                    lc += lt_n
+                late_p_dev = pin_all_p[:late_tot].to(self.device, non_blocking=True) if late_tot > 0 else torch.empty(
+                    0, dtype=torch.int64, device=self.device
+                )
+                comb_ev.record(torch.cuda.current_stream(self.device))
+                if not _run_ram_ring(late_tiles, late_packs, lt_spans, late_p_dev, bank_start=bank_start,
+                                     gpu_tile_pack=late_gpu_pack, gpu_tile_span=lg_span):
+                    return None
+                for e in late_gpu:
+                    mirror.mark_guard(late_slots[e])
+                self.tier_counts["gpu"] += len(late_gpu)
+                self.tier_counts["ram"] += len(late_ram)
+
+        if stage is not None and any(ev is not None for ev in stage.ring._row_event):
+            if last_copy is not None:
+                stage.lane.wait(last_copy)
+            stage.ring.drain()
+        empty_i64 = torch.empty(0, dtype=torch.int64, device=self.device)
+        empty_i32 = torch.empty(0, dtype=torch.int32, device=self.device)
+        c_idx = DeviceIndex(blk_row=empty_i64, blk_tok=empty_i32, blk_pair=empty_i64, slot_index=slot_idx_dev,
+                            pair_tok=empty_i32, pair_row=empty_i64)
+        return combine_cuda(pairs, None, c_idx, folded_dev)
 
     def _two_tier_handshake(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
         """E-H21 段 1: 2 段 cache の routed を host と同期せずに計算する（検証 block、CUDA）。
@@ -3004,7 +3133,9 @@ class TorchDeviceBackend(ReferenceBackend):
             cur_off, cur_copies = next_off, next_copies
         # E-H30: 直接 H2D DMA は stage.ring._row_event を経由しないため、次層の追い出しで raw buffer が上書きされる前に DMA 完了を保証する
         if last_copy is not None:
-            stage.lane.wait(last_copy)
+            wait_fn = getattr(stage.lane, "wait", None)
+            if callable(wait_fn):
+                wait_fn(last_copy)
         stage.ring.drain()
 
     def _fused_layout(self) -> Layout:

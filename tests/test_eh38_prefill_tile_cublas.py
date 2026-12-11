@@ -154,3 +154,32 @@ def test_top10_and_refill_select_e512_cuda_exact() -> None:
         assert torch.equal(g_ids, r_ids)
         assert torch.equal(g_u, r_u)
         assert (g_w - r_w).abs().max().item() < 1e-6
+
+
+def test_begin_admit_async_matches_admit_many() -> None:
+    """E-H42b: `DynamicResident.begin_admit_async` が `admit_many` と LRU 順・追い出し・スロット配置で完全一致する。"""
+    from vtrino_engine.routed.dynamic import DynamicResident
+
+    def loader(layer: int, expert: int) -> bytes:
+        return f"L{layer}E{expert}".encode()
+
+    r_sync = DynamicResident(capacity=8, layers=4, experts=16, loader=loader, expert_bytes=16)
+    r_async = DynamicResident(capacity=8, layers=4, experts=16, loader=loader, expert_bytes=16)
+    r_sync.set_parallel_reads(4)
+    r_async.set_parallel_reads(4)
+    init = [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1), (3, 0), (3, 1)]
+    r_sync.fill(init)
+    r_async.fill(init)
+
+    keys = [(0, 5), (0, 2), (0, 9), (0, 3)]
+    protect = [(0, 0), (1, 0)]
+    ev_sync = r_sync.admit_many(keys, protect=protect)
+    finish, _cancel = r_async.begin_admit_async(keys, protect=protect)
+    ev_async = finish()
+    assert ev_async == ev_sync
+    assert r_async.order() == r_sync.order()
+    for k in r_sync.order():
+        assert r_async.slot_of(k) == r_sync.slot_of(k)
+        assert r_async.get(*k) == r_sync.get(*k)
+    r_sync.set_parallel_reads(1)
+    r_async.set_parallel_reads(1)

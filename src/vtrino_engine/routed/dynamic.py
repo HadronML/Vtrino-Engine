@@ -398,6 +398,70 @@ class DynamicResident:
         self._load(key, self._take_required())
         return evicted
 
+    def _begin_read_values_async(self, keys: list[Key]) -> tuple[Callable[[], list[Any]], Callable[[], None]]:
+        """E-H42b: 複数 expert のファイル読込を背景 thread へ非同期投入し、(完了待ち, キャンセル) を返す。"""
+        loader = self._loader
+        if loader is None:
+            return (lambda: [None] * len(keys)), (lambda: None)
+        pool = self._read_pool
+        if pool is None or len(keys) < 2:
+            return (lambda: [loader(layer, expert) for layer, expert in keys]), (lambda: None)
+        futures = [pool.submit(loader, layer, expert) for layer, expert in keys]
+
+        def _cancel() -> None:
+            for f in futures:
+                f.cancel()
+            for f in futures:
+                if not f.cancelled():
+                    f.exception()
+
+        def _wait() -> list[Any]:
+            try:
+                return [f.result() for f in futures]
+            except BaseException:
+                _cancel()
+                raise
+
+        return _wait, _cancel
+
+    def begin_admit_async(self, keys: Iterable[Key], *, protect: Iterable[Key] = ()) -> tuple[Callable[[], tuple[Key, ...]], Callable[[], None]]:
+        """E-H42b: `admit_many` の検証と背景 NVMe 読込を先行開始し、GPU 計算と重ねる（完了時は `admit_many` と bit 完全一致）。"""
+        self._no_block_open("admit")
+        self._fresh()
+        items = list(keys)
+        if len(set(items)) != len(items):
+            raise BlockError("BLOCK duplicate keys in one admission")
+        for key in items:
+            self._check_key(key)
+            if key in self._lru:
+                raise BlockError(f"BLOCK expert is already resident: {key}")
+        if len(items) > self.capacity:
+            raise BlockError("BLOCK admission exceeds the cache capacity")
+        prot = list(protect)
+        wait_vals, cancel_vals = self._begin_read_values_async(items)
+        done = False
+
+        def _finish() -> tuple[Key, ...]:
+            nonlocal done
+            if done:
+                return ()
+            done = True
+            values = wait_vals()
+            self._no_block_open("admit")
+            self._fresh()
+            evicted = tuple(self._make_room(len(items), protected=[*items, *prot]))
+            for key, value in zip(items, values, strict=True):
+                self._load(key, self._take_required(), value)
+            return evicted
+
+        def _cancel() -> None:
+            nonlocal done
+            if not done:
+                done = True
+                cancel_vals()
+
+        return _finish, _cancel
+
     def admit_many(self, keys: Iterable[Key], *, protect: Iterable[Key] = ()) -> tuple[Key, ...]:
         """複数 expert を読む。同じ呼出しで読むものと protect（この層で使う常駐）は追い出さない。
 
@@ -771,6 +835,40 @@ class SourceDynamicResident(DynamicResident):
             if not isinstance(data, np.ndarray) or data.dtype != np.uint8 or data.shape != (self.expert_bytes,):
                 raise BlockError(f"BLOCK injected expert bytes must be uint8[{self.expert_bytes}]: {key}")
             self._injected[key] = data
+
+    def _begin_read_values_async(self, keys: list[Key]) -> tuple[Callable[[], list[Any]], Callable[[], None]]:
+        """E-H42b: `(file, offset)` 昇順に並べて背景 thread へ並列 pread を非同期投入する（戻り値は元の `keys` 順）。"""
+        injected = self._injected
+        if injected and all(k in injected for k in keys):
+            vals = [injected.pop(k) for k in keys]
+            return (lambda: vals), (lambda: None)
+        pool = self._read_pool
+        if pool is None or len(keys) < 2:
+            return super()._begin_read_values_async(keys)
+        src = self.source
+        order = sorted(range(len(keys)), key=lambda i: ((r := src.record(keys[i][0], keys[i][1])).file, r.offset))
+        loader = self._loader
+        assert loader is not None
+        futures = [(idx, pool.submit(loader, keys[idx][0], keys[idx][1])) for idx in order]
+
+        def _cancel() -> None:
+            for _, f in futures:
+                f.cancel()
+            for _, f in futures:
+                if not f.cancelled():
+                    f.exception()
+
+        def _wait() -> list[Any]:
+            out: list[Any] = [None] * len(keys)
+            try:
+                for idx, f in futures:
+                    out[idx] = f.result()
+                return out
+            except BaseException:
+                _cancel()
+                raise
+
+        return _wait, _cancel
 
     def _read_values(self, keys: list[Key]) -> list[Any]:
         """E-H31 / E-H41a: 複数 expert の読込を (file, offset) 昇順に並べて並列 pread し、NVMe ランダムリードをシーケンシャル化する。
