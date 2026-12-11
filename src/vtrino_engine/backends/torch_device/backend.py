@@ -2539,6 +2539,23 @@ class TorchDeviceBackend(ReferenceBackend):
             return out.scatter(1, top, torch.softmax(top_vals.double(), dim=-1))
         return super().observe_mass(logits)
 
+    def observe_stack_host_array(self, masses: list[Tensor]) -> np.ndarray:
+        """E-H36b: 全層分の observe_mass `[L, N, E]` (FP64) を pinned staging 経由で 1 回の連続 numpy 配列として取り出す。"""
+        if not masses:
+            return np.empty((0, 0, 0), dtype=np.float64)
+        stacked = torch.stack(masses).detach()
+        if self.device.type == "cuda":
+            shape = tuple(int(x) for x in stacked.shape)
+            pin = getattr(self, "_obs_pin", None)
+            if pin is None or tuple(int(x) for x in pin.shape) != shape:
+                pin = torch.empty(shape, dtype=torch.float64, pin_memory=True)
+                self._obs_pin = pin
+            pin.copy_(stacked)
+            arr: np.ndarray = pin.numpy()
+            return arr
+        out_arr: np.ndarray = stacked.to("cpu").numpy()
+        return out_arr
+
     def observe_mass_sum(self, logits: TensorHandle) -> Tensor:
         """B8: P2T の観測を device 上で [1, E] の FP64 へ集計する（prefill の 330MB D2H と 512 列 FP64 argsort をなくす）。
 

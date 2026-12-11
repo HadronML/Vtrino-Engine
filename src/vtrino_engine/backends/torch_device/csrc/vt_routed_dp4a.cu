@@ -2401,3 +2401,470 @@ extern "C" int vt_hs_hint_select_sys_run(
     );
     return (int)cudaGetLastError();
 }
+
+/* ---- E-H36a: QSA post_static（UVA 直接 FlashDecoding 融合）＋ score_static（有効長早期終了・exact 3-pass radix topK） ---- */
+
+__global__ void k_qsa_post_split_d256(
+    const __nv_bfloat16* __restrict__ q,          /* [n, qh, 256] */
+    const int64_t* __restrict__ order_in,         /* [n, budget] */
+    const int64_t* __restrict__ meta,             /* [3, n]: m4, base, cnt */
+    const int64_t* __restrict__ pos_long,         /* [n] */
+    const int64_t* __restrict__ kv_max_ptr,       /* [1] */
+    const uint8_t* __restrict__ buf_k,            /* [C, kvh, 256] (GPU or UVA) */
+    const uint8_t* __restrict__ buf_v,            /* [C, kvh, 128] */
+    const uint8_t* __restrict__ buf_vs,           /* [C, kvh, 16] */
+    const float* __restrict__ buf_vg,             /* [C, kvh, 1] */
+    float* __restrict__ m_part,                   /* [n, kvh, S, group] */
+    float* __restrict__ l_part,                   /* [n, kvh, S, group] */
+    float* __restrict__ o_part,                   /* [n, kvh, S, group, 256] */
+    int32_t* __restrict__ bad_flag,               /* [1] */
+    int n, int kvh, int group, int budget, int S, float k_scale
+) {
+    int bidx = blockIdx.x;
+    int sp = blockIdx.y;
+    int row = bidx / kvh;
+    int kh = bidx - row * kvh;
+    int d = threadIdx.x;
+    int wid = d >> 5;
+    int lane = d & 31;
+
+    int64_t m4 = meta[0 * n + row];
+    int64_t base = meta[1 * n + row];
+    int64_t cnt = meta[2 * n + row];
+    int64_t pos_r = pos_long[row];
+    int64_t kv_m = kv_max_ptr[0];
+
+    int chunk = (int)((cnt + S - 1) / S);
+    int t0 = sp * chunk;
+    int t1 = t0 + chunk;
+    if (t1 > (int)cnt) t1 = (int)cnt;
+
+    int64_t ml_base = (((int64_t)row * kvh + kh) * S + sp) * group;
+    int64_t o_base = ml_base * 256;
+
+    if (t0 >= t1) {
+        if (d < group) {
+            m_part[ml_base + d] = -INFINITY;
+            l_part[ml_base + d] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ float s_e4m3[256];
+    __shared__ float s_e2m1[16];
+    __shared__ float s_q[16][256];
+    __shared__ float s_wdot[8][64]; /* 4 tokens * 16 heads */
+    __shared__ float s_alpha[4][16];
+    __shared__ float s_beta[4][16];
+    __shared__ float s_mx[16];
+    __shared__ float s_lsum[16];
+    __shared__ int64_t s_kvrow[4];
+    __shared__ uint8_t s_k[4][256];
+    __shared__ uint8_t s_v[4][128];
+    __shared__ uint8_t s_vs[4][16];
+    __shared__ float s_vg[4];
+
+    {
+        uint32_t sign = (d & 0x80u) << 24;
+        uint32_t exp = (d >> 3) & 0xFu;
+        uint32_t man = d & 0x7u;
+        s_e4m3[d] = (exp == 0u) ? ((float)man * 0.001953125f * (sign ? -1.0f : 1.0f))
+                                : __uint_as_float(sign | ((exp + 120u) << 23) | (man << 20));
+    }
+    if (d < 16) {
+        static const float kE2M1[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        s_e2m1[d] = kE2M1[d];
+        s_mx[d] = -INFINITY;
+        s_lsum[d] = 0.0f;
+    }
+    int qh = kvh * group;
+    const float q_scale = 0.0625f; /* 1 / sqrt(256) */
+    for (int h = 0; h < group; ++h) {
+        int q_idx = ((row * qh + kh * group + h) * 256) + d;
+        s_q[h][d] = __bfloat162float(q[q_idx]) * q_scale;
+    }
+    __syncthreads();
+
+    float acc[16];
+    #pragma unroll
+    for (int h = 0; h < 16; ++h) acc[h] = 0.0f;
+
+    const int64_t* ord_row = order_in + (int64_t)row * budget;
+    for (int t = t0; t < t1; t += 4) {
+        int tb = t1 - t;
+        if (tb > 4) tb = 4;
+        if (d < tb) {
+            int tt = t + d;
+            int64_t tok_id = (tt < (int)m4) ? (4 * ord_row[tt >> 2] + (tt & 3)) : (base + (tt - m4));
+            if (tok_id < 0 || tok_id > pos_r || tok_id > kv_m) {
+                atomicOr(bad_flag, 1);
+                tok_id = (tok_id < 0) ? 0 : (kv_m >= 0 ? kv_m : 0);
+            }
+            s_kvrow[d] = tok_id * kvh + kh;
+        }
+        __syncthreads();
+        /* 4 token 分の UVA を uint4 (16B) 最小トランザクション数で一括読込み（1024回 → 26回/token） */
+        if (d < 64) {
+            int b = d >> 4;
+            int off = (d & 15) << 4;
+            if (b < tb) {
+                *reinterpret_cast<uint4*>(s_k[b] + off) = *reinterpret_cast<const uint4*>(buf_k + s_kvrow[b] * 256 + off);
+            }
+        } else if (d < 96) {
+            int j = d - 64;
+            int b = j >> 3;
+            int off = (j & 7) << 4;
+            if (b < tb) {
+                *reinterpret_cast<uint4*>(s_v[b] + off) = *reinterpret_cast<const uint4*>(buf_v + s_kvrow[b] * 128 + off);
+            }
+        } else if (d < 100) {
+            int b = d - 96;
+            if (b < tb) {
+                *reinterpret_cast<uint4*>(s_vs[b]) = *reinterpret_cast<const uint4*>(buf_vs + s_kvrow[b] * 16);
+            }
+        } else if (d < 104) {
+            int b = d - 100;
+            if (b < tb) {
+                s_vg[b] = buf_vg[s_kvrow[b]];
+            }
+        }
+        __syncthreads();
+
+        float kv[4], vv[4];
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            if (b < tb) {
+                kv[b] = __bfloat162float(__float2bfloat16(s_e4m3[s_k[b][d]] * k_scale));
+                uint8_t vb = s_v[b][d >> 1];
+                uint8_t nib = (d & 1) ? (vb >> 4) : (vb & 0xFu);
+                vv[b] = __bfloat162float(__float2bfloat16(s_e2m1[nib] * (s_e4m3[s_vs[b][d >> 4]] * s_vg[b])));
+            } else {
+                kv[b] = 0.0f; vv[b] = 0.0f;
+            }
+        }
+        for (int b = 0; b < tb; ++b) {
+            for (int h = 0; h < group; ++h) {
+                float p = s_q[h][d] * kv[b];
+                p += __shfl_down_sync(0xFFFFFFFFu, p, 16);
+                p += __shfl_down_sync(0xFFFFFFFFu, p, 8);
+                p += __shfl_down_sync(0xFFFFFFFFu, p, 4);
+                p += __shfl_down_sync(0xFFFFFFFFu, p, 2);
+                p += __shfl_down_sync(0xFFFFFFFFu, p, 1);
+                if (lane == 0) s_wdot[wid][b * group + h] = p;
+            }
+        }
+        __syncthreads();
+        /* expf は head 数 (12) スレッドだけが計算（256 スレッドの冗長 SFU 演算を 21× 削減） */
+        if (d < group) {
+            float m_cur = s_mx[d];
+            float l_cur = s_lsum[d];
+            float scs[4];
+            float m_new = m_cur;
+            for (int b = 0; b < tb; ++b) {
+                float s = 0.0f;
+                int bh = b * group + d;
+                #pragma unroll
+                for (int w = 0; w < 8; ++w) s += s_wdot[w][bh];
+                scs[b] = s;
+                if (s > m_new) m_new = s;
+            }
+            float a_all = (m_cur == -INFINITY) ? 0.0f : expf(m_cur - m_new);
+            l_cur *= a_all;
+            s_alpha[0][d] = a_all;
+            for (int b = 0; b < tb; ++b) {
+                float bt = expf(scs[b] - m_new);
+                s_beta[b][d] = bt;
+                l_cur += bt;
+            }
+            s_mx[d] = m_new;
+            s_lsum[d] = l_cur;
+        }
+        __syncthreads();
+        /* 256 スレッドは pure FMA のみ（expf ゼロ） */
+        for (int h = 0; h < group; ++h) {
+            float a = acc[h] * s_alpha[0][h];
+            for (int b = 0; b < tb; ++b) a = fmaf(s_beta[b][h], vv[b], a);
+            acc[h] = a;
+        }
+    }
+
+    for (int h = 0; h < group; ++h) {
+        if (d == 0) {
+            m_part[ml_base + h] = s_mx[h];
+            l_part[ml_base + h] = s_lsum[h];
+        }
+        o_part[o_base + (int64_t)h * 256 + d] = acc[h];
+    }
+}
+
+__global__ void k_qsa_post_merge_d256(
+    const float* __restrict__ m_part,
+    const float* __restrict__ l_part,
+    const float* __restrict__ o_part,
+    const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16* __restrict__ out,
+    int n, int kvh, int group, int S
+) {
+    int idx = blockIdx.x;
+    int qh = kvh * group;
+    int row = idx / qh;
+    int qhead = idx - row * qh;
+    int kh = qhead / group;
+    int h = qhead - kh * group;
+    int d = threadIdx.x;
+
+    float gm = -INFINITY;
+    for (int sp = 0; sp < S; ++sp) {
+        int64_t ml_idx = (((int64_t)row * kvh + kh) * S + sp) * group + h;
+        float m = m_part[ml_idx];
+        if (m > gm) gm = m;
+    }
+    float gl = 0.0f;
+    float go = 0.0f;
+    for (int sp = 0; sp < S; ++sp) {
+        int64_t ml_idx = (((int64_t)row * kvh + kh) * S + sp) * group + h;
+        float l = l_part[ml_idx];
+        if (l > 0.0f) {
+            float m = m_part[ml_idx];
+            float w = expf(m - gm);
+            gl += l * w;
+            go += o_part[ml_idx * 256 + d] * w;
+        }
+    }
+    float ov = (gl > 0.0f) ? (go / gl) : 0.0f;
+    float ov_bf = __bfloat162float(__float2bfloat16(ov));
+    float gv = __bfloat162float(gate[(int64_t)idx * 256 + d]);
+    float sig = 1.0f / (1.0f + expf(-gv));
+    out[(int64_t)idx * 256 + d] = __float2bfloat16(ov_bf * sig);
+}
+
+extern "C" int vt_qsa_post_static_run(
+    const void* q_ptr, const void* gate_ptr, const void* order_ptr,
+    const void* meta_ptr, const void* pos_long_ptr, const void* kv_max_ptr,
+    const void* buf_k_ptr, const void* buf_v_ptr, const void* buf_vs_ptr, const void* buf_vg_ptr,
+    void* m_part_ptr, void* l_part_ptr, void* o_part_ptr,
+    void* bad_flag_ptr, void* out_ptr,
+    int n, int kvh, int group, int budget, int S, float k_scale, void* stream_ptr
+) {
+    if (n < 1 || n > 8 || kvh < 1 || group < 1 || group > 16 || S < 1 || S > 64) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    dim3 grid1(n * kvh, S);
+    k_qsa_post_split_d256<<<grid1, 256, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(q_ptr),
+        reinterpret_cast<const int64_t*>(order_ptr),
+        reinterpret_cast<const int64_t*>(meta_ptr),
+        reinterpret_cast<const int64_t*>(pos_long_ptr),
+        reinterpret_cast<const int64_t*>(kv_max_ptr),
+        reinterpret_cast<const uint8_t*>(buf_k_ptr),
+        reinterpret_cast<const uint8_t*>(buf_v_ptr),
+        reinterpret_cast<const uint8_t*>(buf_vs_ptr),
+        reinterpret_cast<const float*>(buf_vg_ptr),
+        reinterpret_cast<float*>(m_part_ptr),
+        reinterpret_cast<float*>(l_part_ptr),
+        reinterpret_cast<float*>(o_part_ptr),
+        reinterpret_cast<int32_t*>(bad_flag_ptr),
+        n, kvh, group, budget, S, k_scale
+    );
+    k_qsa_post_merge_d256<<<n * kvh * group, 256, 0, stream>>>(
+        reinterpret_cast<const float*>(m_part_ptr),
+        reinterpret_cast<const float*>(l_part_ptr),
+        reinterpret_cast<const float*>(o_part_ptr),
+        reinterpret_cast<const __nv_bfloat16*>(gate_ptr),
+        reinterpret_cast<__nv_bfloat16*>(out_ptr),
+        n, kvh, group, S
+    );
+    return (int)cudaGetLastError();
+}
+
+__global__ void k_qsa_score_active_d128(
+    const __nv_bfloat16* __restrict__ groups,  /* [cap+1, 128] */
+    const float* __restrict__ q32,             /* [n, ih=4, 128] */
+    const int64_t* __restrict__ g_row,         /* [n] */
+    float* __restrict__ sc_out,                /* [n, cap] */
+    int n, int cap, int budget
+) {
+    int g_max = (int)g_row[n - 1];
+    int g_base = blockIdx.x * 4;
+    if (g_max <= budget || g_base >= g_max) return;
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int g = g_base + wid;
+    if (g >= g_max || g >= cap) return;
+
+    uint2 kv = __ldg(reinterpret_cast<const uint2*>(groups + (int64_t)g * 128 + (lane << 2)));
+    float2 k0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.x));
+    float2 k1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&kv.y));
+
+    for (int r = 0; r < n; ++r) {
+        if (g >= (int)g_row[r]) {
+            if (lane == 0) sc_out[(int64_t)r * cap + g] = -1.0f;
+            continue;
+        }
+        float sum_h = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float* qr = q32 + ((int64_t)r * 4 + h) * 128 + (lane << 2);
+            float dot = k0.x * qr[0] + k0.y * qr[1] + k1.x * qr[2] + k1.y * qr[3];
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, 16);
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, 8);
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, 4);
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, 2);
+            dot += __shfl_down_sync(0xFFFFFFFFu, dot, 1);
+            if (lane == 0 && dot > 0.0f) sum_h += dot;
+        }
+        if (lane == 0) sc_out[(int64_t)r * cap + g] = sum_h;
+    }
+}
+
+__global__ void k_qsa_select_top_budget(
+    const float* __restrict__ sc,      /* [n, cap] (non-negative for valid g < g_row[r]) */
+    const int64_t* __restrict__ g_row, /* [n] */
+    int64_t* __restrict__ order_out,   /* [n, budget] */
+    int cap, int budget
+) {
+    int r = blockIdx.x;
+    int tid = threadIdx.x;
+    int g_r = (int)g_row[r];
+    int64_t* dst = order_out + (int64_t)r * budget;
+
+    if (g_r <= budget) {
+        for (int i = tid; i < budget; i += blockDim.x) dst[i] = (int64_t)i;
+        return;
+    }
+
+    const float* srow = sc + (int64_t)r * cap;
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_p1, s_p2, s_p3;
+    __shared__ int s_rem;
+    __shared__ int s_pos;
+
+    /* Pass 1: top 11 bits [30..20] */
+    for (int i = tid; i < 2048; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    for (int g = tid; g < g_r; g += blockDim.x) {
+        float v = srow[g];
+        uint32_t b = (v > 0.0f && isfinite(v)) ? __float_as_uint(v) : 0u;
+        atomicAdd(&s_hist[b >> 20], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0;
+        uint32_t chosen = 0;
+        for (int bin = 2047; bin >= 0; --bin) {
+            int c = (int)s_hist[bin];
+            if (acc + c >= budget) {
+                chosen = (uint32_t)bin;
+                s_rem = budget - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_p1 = chosen;
+    }
+    __syncthreads();
+
+    /* Pass 2: middle 10 bits [19..10] within s_p1 */
+    for (int i = tid; i < 1024; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    uint32_t p1 = s_p1;
+    for (int g = tid; g < g_r; g += blockDim.x) {
+        float v = srow[g];
+        uint32_t b = (v > 0.0f && isfinite(v)) ? __float_as_uint(v) : 0u;
+        if ((b >> 20) == p1) atomicAdd(&s_hist[(b >> 10) & 0x3FFu], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int rem = s_rem, acc = 0;
+        uint32_t chosen = 0;
+        for (int bin = 1023; bin >= 0; --bin) {
+            int c = (int)s_hist[bin];
+            if (acc + c >= rem) {
+                chosen = (uint32_t)bin;
+                s_rem = rem - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_p2 = chosen;
+    }
+    __syncthreads();
+
+    /* Pass 3: low 10 bits [9..0] within (s_p1, s_p2) */
+    for (int i = tid; i < 1024; i += blockDim.x) s_hist[i] = 0;
+    __syncthreads();
+    uint32_t p12 = (p1 << 10) | s_p2;
+    for (int g = tid; g < g_r; g += blockDim.x) {
+        float v = srow[g];
+        uint32_t b = (v > 0.0f && isfinite(v)) ? __float_as_uint(v) : 0u;
+        if ((b >> 10) == p12) atomicAdd(&s_hist[b & 0x3FFu], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int rem = s_rem, acc = 0;
+        uint32_t chosen = 0;
+        for (int bin = 1023; bin >= 0; --bin) {
+            int c = (int)s_hist[bin];
+            if (acc + c >= rem) {
+                chosen = (uint32_t)bin;
+                s_rem = rem - acc;
+                break;
+            }
+            acc += c;
+        }
+        s_p3 = chosen;
+        s_pos = 0;
+    }
+    __syncthreads();
+
+    uint32_t thr = (p12 << 10) | s_p3;
+    /* Emit strictly greater than thr */
+    for (int g = tid; g < g_r; g += blockDim.x) {
+        float v = srow[g];
+        uint32_t b = (v > 0.0f && isfinite(v)) ? __float_as_uint(v) : 0u;
+        if (b > thr) {
+            int pos = atomicAdd(&s_pos, 1);
+            if (pos < budget) dst[pos] = (int64_t)g;
+        }
+    }
+    __syncthreads();
+    /* Emit earliest s_rem ties equal to thr (ascending g -> stable=True) */
+    if (tid == 0) {
+        int pos = s_pos;
+        int need = budget - pos;
+        for (int g = 0; g < g_r && need > 0; ++g) {
+            float v = srow[g];
+            uint32_t b = (v > 0.0f && isfinite(v)) ? __float_as_uint(v) : 0u;
+            if (b == thr) {
+                dst[pos++] = (int64_t)g;
+                --need;
+            }
+        }
+    }
+}
+
+extern "C" int vt_qsa_score_static_run(
+    const void* groups_ptr, const void* q32_ptr, const void* g_row_ptr,
+    void* sc_buf_ptr, void* order_out_ptr,
+    int n, int cap, int budget, void* stream_ptr
+) {
+    if (n < 1 || n > 8 || cap < budget || budget < 1) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int gblocks = (cap + 3) >> 2;
+    k_qsa_score_active_d128<<<gblocks, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(groups_ptr),
+        reinterpret_cast<const float*>(q32_ptr),
+        reinterpret_cast<const int64_t*>(g_row_ptr),
+        reinterpret_cast<float*>(sc_buf_ptr),
+        n, cap, budget
+    );
+    k_qsa_select_top_budget<<<n, 256, 0, stream>>>(
+        reinterpret_cast<const float*>(sc_buf_ptr),
+        reinterpret_cast<const int64_t*>(g_row_ptr),
+        reinterpret_cast<int64_t*>(order_out_ptr),
+        cap, budget
+    );
+    return (int)cudaGetLastError();
+}

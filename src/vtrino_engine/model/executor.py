@@ -272,6 +272,26 @@ class Executor:
         layers = [layer for layer, _, _ in pending]
         if layers != sorted(layers) or len(set(layers)) != len(layers):
             raise BlockError("BLOCK deferred observations must be unique and in layer order")
+        # E-H36b: 検証 forward で全 48 層の mass が揃っている場合は、GPU 計算済み mass の一括 D2H だけで
+        # pool と RequestFlow の両方を更新し、logits 重複 D2H ＋ 48 層 CPU argsort（~5.0 ms/step）を丸ごと省く。
+        obs_owner = getattr(self.observer, "__self__", None)
+        batch_obs = getattr(obs_owner, "observe_verify_mass_all", None) if obs_owner is not None else None
+        stack_arr = getattr(self.backend, "observe_stack_host_array", None)
+        if (callable(batch_obs) and callable(stack_arr) and len(pending) == self.cfg.layers
+                and layers == list(range(self.cfg.layers))):
+            mass_arr = stack_arr([mass for _, mass, _ in pending])
+            if batch_obs(mass_arr):
+                self.pool.observe_all(mass_arr)
+                return
+            for layer, rows in enumerate(mass_arr):
+                self.pool.observe(layer, rows)
+            to_host = getattr(self.backend, "logits_stack_host", None)
+            logits_host = (to_host([lg for _, _, lg in pending]) if self.observer is not None and callable(to_host)
+                           else [lg for _, _, lg in pending])
+            if self.observer is not None:
+                for (layer, _, _), logits in zip(pending, logits_host, strict=True):
+                    self.observer(layer, logits)
+            return
         stack = getattr(self.backend, "observe_stack_host")  # noqa: B009  # deferred を作った backend（observe_mass を持つ）だけが通る
         host = stack([mass for _, mass, _ in pending])  # forward の終わりの 1 回だけの取り出し
         # E-H20: observer（P2T の観測）へ渡す logits も 1 回で host へ移す（層ごとの .cpu() は層ごとに同期していた。値は同じ FP32）

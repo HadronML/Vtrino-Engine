@@ -58,6 +58,8 @@ _DP4A_GDN_NG_FN: Any = None
 _DP4A_FP8_GUS_FN: Any = None
 _DP4A_BF16_GEMV_FN: Any = None
 _DP4A_HS_HINT_SEL_FN: Any = None
+_DP4A_QSA_POST_FN: Any = None
+_DP4A_QSA_SCORE_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
@@ -68,6 +70,7 @@ def _load_dp4a_lib(device: torch.device) -> Any:
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
     global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
     global _DP4A_GDN_CONV_FN, _DP4A_GDN_GB_FN, _DP4A_GDN_NG_FN, _DP4A_FP8_GUS_FN, _DP4A_BF16_GEMV_FN, _DP4A_HS_HINT_SEL_FN
+    global _DP4A_QSA_POST_FN, _DP4A_QSA_SCORE_FN
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -205,6 +208,16 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         ]
         hsel.restype = ctypes.c_int
         _DP4A_HS_HINT_SEL_FN = hsel
+    qpost = getattr(lib, "vt_qsa_post_static_run", None)
+    if qpost is not None:
+        qpost.argtypes = [ctypes.c_void_p] * 15 + [ctypes.c_int] * 5 + [ctypes.c_float, ctypes.c_void_p]
+        qpost.restype = ctypes.c_int
+        _DP4A_QSA_POST_FN = qpost
+    qscore = getattr(lib, "vt_qsa_score_static_run", None)
+    if qscore is not None:
+        qscore.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        qscore.restype = ctypes.c_int
+        _DP4A_QSA_SCORE_FN = qscore
     _DP4A_LIB = fn
     return fn
 
@@ -698,6 +711,71 @@ def hs_hint_select_cuda(
     ))
     if rc != 0:
         raise BlockError(f"BLOCK vt_hs_hint_select_sys_run failed (cudaError={rc})")
+    return True
+
+
+def qsa_post_static_cuda(
+    q: Tensor, gate: Tensor, order_in: Tensor, meta: Tensor, pos_long: Tensor, kv_max: Tensor,
+    buf_k: Tensor, buf_v: Tensor, buf_vs: Tensor, buf_vg: Tensor,
+    m_part: Tensor, l_part: Tensor, o_part: Tensor, bad_flag: Tensor,
+    *, k_scale: float,
+) -> Tensor | None:
+    """E-H36a: QSA post_static を UVA 直接読込み＋Split-K FlashDecoding 融合カーネルで実行（33.6MB work 不要）。"""
+    if q.device.type != "cuda" or q.dtype != BF or gate.dtype != BF or q.ndim != 3:
+        return None
+    n, qh, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    kvh = int(buf_k.shape[1])
+    if d != 256 or not (1 <= n <= 8) or kvh < 1 or qh % kvh != 0:
+        return None
+    group = qh // kvh
+    if group > 16 or tuple(gate.shape) != (n, qh, d):
+        return None
+    if order_in.dtype != torch.int64 or meta.dtype != torch.int64 or pos_long.dtype != torch.int64:
+        return None
+    for t in (buf_k, buf_v, buf_vs, buf_vg):
+        if not t.is_contiguous() or not ((t.device.type == "cpu" and t.is_pinned()) or t.device == q.device):
+            return None
+    _load_dp4a_lib(q.device)
+    fn = _DP4A_QSA_POST_FN
+    if fn is None:
+        return None
+    qc, gc, oc = q.contiguous(), gate.contiguous(), order_in.contiguous()
+    mc, pc, kmc = meta.contiguous(), pos_long.contiguous(), kv_max.contiguous()
+    s_splits = int(m_part.shape[2])
+    budget = int(oc.shape[1])
+    out = torch.empty((n, qh * d), dtype=BF, device=q.device)
+    stream = int(torch.cuda.current_stream(q.device).cuda_stream)
+    rc = int(fn(
+        qc.data_ptr(), gc.data_ptr(), oc.data_ptr(), mc.data_ptr(), pc.data_ptr(), kmc.data_ptr(),
+        buf_k.data_ptr(), buf_v.data_ptr(), buf_vs.data_ptr(), buf_vg.data_ptr(),
+        m_part.data_ptr(), l_part.data_ptr(), o_part.data_ptr(), bad_flag.data_ptr(), out.data_ptr(),
+        n, kvh, group, budget, s_splits, float(k_scale), stream,
+    ))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_qsa_post_static_run failed (cudaError={rc})")
+    return out
+
+
+def qsa_score_static_cuda(
+    groups: Tensor, q32: Tensor, g_row: Tensor, sc_buf: Tensor, order_out: Tensor, *, cap: int, budget: int
+) -> bool:
+    """E-H36a: QSA score_static を有効長 g_row 早期終了＋exact 3-pass radix topK で実行。"""
+    if groups.device.type != "cuda" or groups.dtype != BF or q32.dtype != torch.float32 or g_row.dtype != torch.int64:
+        return False
+    if q32.ndim != 3 or int(q32.shape[1]) != 4 or int(q32.shape[2]) != 128 or int(groups.shape[1]) != 128:
+        return False
+    n = int(q32.shape[0])
+    if not (1 <= n <= 8) or cap < budget or budget < 1 or (groups.data_ptr() & 7) != 0:
+        return False
+    _load_dp4a_lib(groups.device)
+    fn = _DP4A_QSA_SCORE_FN
+    if fn is None:
+        return False
+    gc, qc, grc = groups.contiguous(), q32.contiguous(), g_row.contiguous()
+    stream = int(torch.cuda.current_stream(groups.device).cuda_stream)
+    rc = int(fn(gc.data_ptr(), qc.data_ptr(), grc.data_ptr(), sc_buf.data_ptr(), order_out.data_ptr(), n, cap, budget, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_qsa_score_static_run failed (cudaError={rc})")
     return True
 
 

@@ -323,6 +323,24 @@ class RequestFlow:
         accumulate_top10_rows(buf[:, layer], x)
         self._seen_layers.add(layer)
 
+    def observe_verify_mass_all(self, mass_lne: np.ndarray) -> None:
+        """E-H36b: GPU 側 `observe_mass` が計算済みの全 48 層 top-10 softmax mass `[L, N, E]` (FP64) を一括受領する。
+
+        `logits` の重複 D2H 転送と 48 層分の CPU `np.argsort` 再計算（約 5.0 ms/step）を丸ごと省く（値は同定義）。
+        """
+        if not self._in_forward or not self._forward_is_verify:
+            raise BlockError("BLOCK observed before begin_verify")
+        if self._seen_layers:
+            raise BlockError("BLOCK verify layers already partially observed")
+        arr = np.asarray(mass_lne)
+        if arr.shape != (LAYERS, self._forward_n, EXPERTS) or arr.dtype != np.float64 or not np.isfinite(arr).all():
+            raise BlockError(f"BLOCK verify mass shape/dtype mismatch: {arr.shape} {arr.dtype}")
+        buf = self._verify_mass
+        if buf is None:
+            raise BlockError("BLOCK internal: verify forward has no observation buffer")
+        buf += np.swapaxes(arr, 0, 1)
+        self._seen_layers.update(range(LAYERS))
+
     def end_verify(self) -> None:
         """検証 forward を閉じる。全 48 層の観測が揃っていなければ BLOCK。採用は accept_verify で決める。"""
         if not self._in_forward or not self._forward_is_verify:

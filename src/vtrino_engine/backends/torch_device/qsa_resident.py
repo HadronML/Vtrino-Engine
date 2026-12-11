@@ -303,6 +303,8 @@ class ResidentQSA:
         self.stats: dict[str, int] = {"grow": 0, "adopt": 0, "release": 0}
         # E-H22: 区間の graph（`region_plan`）が読む、forward ごとの値の置き場（行数 → static な buffer）と、位相ごとの定数
         self._rctx: dict[int, dict[str, Tensor]] = {}
+        self._qsa_sc_buf: dict[tuple[int, int], Tensor] = {}
+        self._qsa_post_ws: dict[tuple[int, int, int], tuple[Tensor, Tensor, Tensor]] = {}
         self._rctx_key: tuple[int, ...] | None = None
         self._rconst: dict[tuple[int, int, int], tuple[Tensor, Tensor, tuple[int, ...]]] = {}
         self._rorder: dict[int, Tensor] = {}  # 行数 → 選んだ group の番号の常駐 buffer（後半の graph の入力）
@@ -655,16 +657,33 @@ class ResidentQSA:
         if order is None:
             order = torch.zeros(n, budget, dtype=torch.int64, device=self.device)
             self._rorder[n] = order
+        ih, idim = cfg.index_heads, cfg.index_dim
+        qh, kvh, d = cfg.query_heads, cfg.kv_heads, cfg.head_dim
+        group = qh // kvh
+        use_fused_static = bool(static and self.device.type == "cuda" and d == 256 and 1 <= n <= 8 and group <= 16)
         work = self._rwork.get(n)
-        if work is None:
+        if work is None and not use_fused_static:
             # 選択した行の K・V の FP32 の作業領域（全層・全位相の graph が使い回す。graph ごとの private pool に置かない）
             # 大きさは n·(4·budget+3)·kvh·d·4 byte × 2（実寸法の n=4 で 33.6MB、n=8 で 67.2MB）
             shape = (n * (4 * budget + 3), cfg.kv_heads, cfg.head_dim)
             work = (torch.zeros(shape, dtype=F32, device=self.device), torch.zeros(shape, dtype=F32, device=self.device))
             self._rwork[n] = work
-        ih, idim = cfg.index_heads, cfg.index_dim
-        qh, kvh, d = cfg.query_heads, cfg.kv_heads, cfg.head_dim
-        group = qh // kvh
+        qsa_sc_buf: Tensor | None = None
+        qsa_post_ws: tuple[Tensor, Tensor, Tensor] | None = None
+        if static and self.device.type == "cuda" and ih == 4 and idim == 128 and 1 <= n <= 8:
+            qsa_sc_buf = self._qsa_sc_buf.get((n, cap))
+            if qsa_sc_buf is None:
+                qsa_sc_buf = torch.empty((n, cap), dtype=F32, device=self.device)
+                self._qsa_sc_buf[(n, cap)] = qsa_sc_buf
+        if use_fused_static:
+            qsa_post_ws = self._qsa_post_ws.get((n, kvh, group))
+            if qsa_post_ws is None:
+                qsa_post_ws = (
+                    torch.empty((n, kvh, 8, group), dtype=F32, device=self.device),
+                    torch.empty((n, kvh, 8, group), dtype=F32, device=self.device),
+                    torch.empty((n, kvh, 8, group, d), dtype=F32, device=self.device),
+                )
+                self._qsa_post_ws[(n, kvh, group)] = qsa_post_ws
         b = self.b
         p = f"layers.{layer}.self_attn."
         r0 = (3 - start) % 4
@@ -789,7 +808,13 @@ class ResidentQSA:
             return q, bf(gate), q32
 
         def score_static(q32: Tensor) -> Tensor:
-            # E-H23: 全容量の行との積 1 回（[cap, n·ih]）→ head の和 → 行ごとの group 数より後ろを −inf → 安定 sort の先頭 budget
+            # E-H36a: CUDA は有効長 g_row 早期終了＋exact 3-pass radix topK 融合カーネル（cap=65536 全行 cast/GEMM を排除）
+            if qsa_sc_buf is not None:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import qsa_score_static_cuda
+
+                if qsa_score_static_cuda(bufs.groups, q32, ctx["g_row"], qsa_sc_buf, order, cap=cap, budget=budget):
+                    return order
+            # フォールバック: 全容量の行との積 1 回（[cap, n·ih]）→ head の和 → 行ごとの group 数より後ろを −inf → topk
             keys32 = bufs.groups[:cap].float()
             sc = torch.relu(keys32 @ q32.reshape(n * ih, idim).T).view(cap, n, ih).sum(dim=2).T
             valid = self.columns(cap)[None, :] < ctx["g_row"][:, None]
@@ -799,7 +824,21 @@ class ResidentQSA:
             return torch.argsort(-sc, dim=1, stable=True)[:, :budget]
 
         def post_static(q: Tensor, gate: Tensor, order_in: Tensor) -> Tensor:
-            # E-H23: 選択 ID の組立ては post と同じ。attention は幅いっぱいの選択を mask つきで 1 回の積（位相・位置で形が変わらない）
+            # E-H36a: CUDA は UVA 直接読込み＋Split-K FlashDecoding 融合カーネル（33.6MB FP32 work・全 2051 枠計算を排除）
+            qt, gt = b._finite(q, "q"), b._finite(gate, "gate")
+            if qsa_post_ws is not None:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import qsa_post_static_cuda
+
+                bad_q = torch.zeros(1, dtype=torch.int32, device=self.device)
+                fused_out = qsa_post_static_cuda(
+                    qt, gt, order_in, ctx["meta"], ctx["pos_long"], ctx["kv_max"],
+                    bufs.k, bufs.v, bufs.vs, bufs.vg, qsa_post_ws[0], qsa_post_ws[1], qsa_post_ws[2], bad_q,
+                    k_scale=k_scale,
+                )
+                if fused_out is not None:
+                    self._selection_flags([bad_q[0] != 0], layer)
+                    return fused_out
+            # フォールバック: 選択 ID の組立て＋gather_fp32＋mask つき matmul
             meta = ctx["meta"]
             m4, base, cnt = meta[0][:, None], meta[1][:, None], meta[2][:, None]
             col = self.columns(width - 1)
@@ -808,7 +847,7 @@ class ResidentQSA:
             packed = torch.full((n, width), -1, dtype=torch.int32, device=self.device)
             packed[:, :-1].copy_(torch.where(col < m4, grp, torch.where(col < cnt, base + col - m4, torch.full_like(grp, -1))))
             packed[:, -1].copy_(meta[2])
-            qt, gt, sel = b._finite(q, "q"), b._finite(gate, "gate"), b._finite(packed, "selection")
+            sel = b._finite(packed, "selection")
             raw = sel[:, :-1].long()
             valid = col[None, :] < cnt
             flags = [(sel[:, -1].long() != meta[2]).any(), (valid & ((raw < 0) | (raw > ctx["pos_long"][:, None]))).any()]
