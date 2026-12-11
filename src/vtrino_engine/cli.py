@@ -42,6 +42,8 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--allow-legacy-policy", action="store_true", default=None,
                         help="explicit compatibility mode for an old distribution policy (no silent fallback)")
     parser.add_argument("--p2t-threshold", type=float, default=None)
+    parser.add_argument("--p2t-layer-thresholds", type=str, default=None,
+                        help="E-H34: per-layer P2T load thresholds ('14' for 14 loads/tok preset, 'off', or 48 comma-separated floats)")
     parser.add_argument("--p2t-token-cap", type=int, default=None)
     parser.add_argument("--p2t-layer-cap", type=int, default=None)
     parser.add_argument("--p2t-prefill-cap", type=int, default=None)
@@ -280,7 +282,8 @@ def _serve(arguments: list[str]) -> int:
                                        mlx_gdn_kernel=args.mlx_gdn_kernel == "on",
                                        policy_experiment=args.p2t_policy_experiment,
                                        settings_overrides={name: getattr(args, name) for name in
-                                                           ("p2t_threshold", "p2t_token_cap", "p2t_layer_cap", "p2t_prefill_cap",
+                                                           ("p2t_threshold", "p2t_layer_thresholds", "p2t_token_cap",
+                                                            "p2t_layer_cap", "p2t_prefill_cap",
                                                             "p2t_selection", "p2t_budget_slots", "max_total_tokens", "max_output_tokens",
                                                             "prefill_chunk_tokens", "allow_legacy_policy") if getattr(args, name) is not None})
     from vtrino_engine.serve import run_toy_server

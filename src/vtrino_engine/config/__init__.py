@@ -74,6 +74,7 @@ class VtrinoSettings(BaseModel):
     # 明示GPU枠だけを使い、残りはpinned RAM。既定は全KVをRAMに置く保守案。
     kv_gpu_budget_bytes: StrictInt = Field(default=0, ge=0)
     p2t_threshold: float = Field(default=0.015, ge=0, le=1, strict=True)  # 2026-12-02 決定、DynamicPolicy と同じ
+    p2t_layer_thresholds: tuple[float, ...] | None = None  # E-H34: 層別閾値（プリセット '14' または 48 要素）
     p2t_token_cap: StrictInt = Field(default=96, ge=0, le=480)
     p2t_layer_cap: StrictInt = Field(default=2, ge=0, le=10)
     p2t_prefill_cap: StrictInt = Field(default=8, ge=0, le=512)
@@ -81,13 +82,21 @@ class VtrinoSettings(BaseModel):
     allow_legacy_policy: StrictBool = False
     p2t_budget_slots: StrictInt = Field(default=DEFAULT_P2T_BUDGET_SLOTS, ge=MIN_P2T_BUDGET_SLOTS, le=MAX_P2T_BUDGET_SLOTS)
 
+    @field_validator("p2t_layer_thresholds", mode="before")
+    @classmethod
+    def _validate_layer_thresholds(cls, value: Any) -> tuple[float, ...] | None:
+        from vtrino_engine.routed.dynamic_types import parse_layer_thresholds
+
+        return parse_layer_thresholds(value)
+
     @property
     def dynamic_policy(self) -> Any:
         """設定とroutingが同じvalidatorを使う（循環importを避けて遅延する）。"""
         from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
         return DynamicPolicy(threshold=self.p2t_threshold, token_cap=self.p2t_token_cap,
-                             layer_cap=self.p2t_layer_cap, prefill_cap=self.p2t_prefill_cap, selection=self.p2t_selection)
+                             layer_cap=self.p2t_layer_cap, prefill_cap=self.p2t_prefill_cap,
+                             selection=self.p2t_selection, layer_thresholds=self.p2t_layer_thresholds)
     # 2 段 cache（E-H8）: 動的 cache の slot のうち GPU 側に置く数。残りは RAM 側。0 は従来どおり（全 slot を prompt_pool の置き場に置く）。
     p2t_gpu_slots: StrictInt = Field(default=0, ge=0)
     tensor_parallel: StrictInt = 1

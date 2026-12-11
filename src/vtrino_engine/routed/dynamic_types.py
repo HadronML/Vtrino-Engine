@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from vtrino_engine.errors import BlockError
 
@@ -16,10 +16,56 @@ if TYPE_CHECKING:
 
 Phase = Literal["decode", "prefill"]
 
+LAYERS_COUNT = 48
 MAX_TOKEN_CAP = 480  # 1 token の読込み上限は 48 層 × 10（learning の route_threshold と同じ上限）
 MAX_LAYER_CAP = 10
 MAX_PREFILL_CAP = 512
 SELECTIONS = ("refill", "drop")  # 計算する expert の選び方（E-H11、ユーザー決定 2026-11-20）。既定は refill
+
+# E-H34（2026-12-11 ユーザー決定: 平均読込み 14 個/tok の層別閾値）:
+# A27/A29 実機 18,040 decode token の層別保持率・読込み量から最適化。
+# 低保持率の QSA 層（L03, L15, L23, L31, L39, L43）と直後層を 0.005〜0.010 へ下げ、
+# 高保持率層を 0.020〜0.030 へ上げることで、総読込み 13.99 個/tok（一律 0.015 の 15.11 比 −7.4%）で
+# 48 層平均保持率 79.78%（一律 0.015: 79.50%）かつ最悪層保持率 75.13%（一律 0.015: 62.63% → +12.5 pt）を両立。
+LAYER_THRESHOLDS_14: tuple[float, ...] = (
+    0.03, 0.02, 0.015, 0.005, 0.01, 0.01, 0.02, 0.03,        # L00..L07
+    0.02, 0.015, 0.02, 0.015, 0.03, 0.02, 0.02, 0.0075,      # L08..L15
+    0.0075, 0.02, 0.03, 0.02, 0.015, 0.03, 0.03, 0.0075,     # L16..L23
+    0.02, 0.015, 0.02, 0.015, 0.02, 0.02, 0.015, 0.0075,     # L24..L31
+    0.0075, 0.015, 0.03, 0.015, 0.015, 0.02, 0.03, 0.0075,   # L32..L39
+    0.0075, 0.0075, 0.02, 0.0075, 0.0075, 0.015, 0.015, 0.02,  # L40..L47
+)
+LAYER_THRESHOLD_PRESETS: dict[str, tuple[float, ...]] = {"14": LAYER_THRESHOLDS_14}
+
+
+def parse_layer_thresholds(value: Any) -> tuple[float, ...] | None:
+    """層別閾値の指定（None / 'off' / プリセット名 '14' / 48 要素のカンマ区切り・列）を検証して tuple[float, ...] へ正規化する。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("", "off", "none", "uniform"):
+            return None
+        if text in LAYER_THRESHOLD_PRESETS:
+            return LAYER_THRESHOLD_PRESETS[text]
+        parts = [p.strip() for p in text.split(",")]
+        if len(parts) != LAYERS_COUNT:
+            raise BlockError(f"BLOCK routed layer_thresholds must be a preset {tuple(LAYER_THRESHOLD_PRESETS)} or {LAYERS_COUNT} comma-separated floats")
+        try:
+            vals = tuple(float(p) for p in parts)
+        except ValueError as exc:
+            raise BlockError("BLOCK routed layer_thresholds contains a non-numeric value") from exc
+    elif isinstance(value, (list, tuple)):
+        if len(value) != LAYERS_COUNT:
+            raise BlockError(f"BLOCK routed layer_thresholds must have {LAYERS_COUNT} entries (got {len(value)})")
+        if any(type(v) not in (int, float) for v in value):
+            raise BlockError("BLOCK routed layer_thresholds entries must be numbers")
+        vals = tuple(float(v) for v in value)
+    else:
+        raise BlockError("BLOCK routed layer_thresholds must be None, a preset name, or 48 numbers")
+    if any(not math.isfinite(v) or not 0.0 <= v <= 1.0 for v in vals):
+        raise BlockError("BLOCK routed layer_thresholds values must be finite numbers in [0, 1]")
+    return vals
 
 
 @dataclass(frozen=True)
@@ -42,11 +88,17 @@ class DynamicPolicy:
     layer_cap: int = 2
     prefill_cap: int = 8
     selection: str = "refill"
+    layer_thresholds: tuple[float, ...] | None = None  # E-H34: 層ごとの閾値（48 要素）。None なら全層一律 `threshold`
 
     def __post_init__(self) -> None:
         """範囲外・bool・非有限値・未知の選択は黙って補正せず BLOCK する。"""
         if type(self.threshold) not in (int, float) or not math.isfinite(self.threshold) or not 0.0 <= self.threshold <= 1.0:
             raise BlockError("BLOCK routed threshold must be a finite value in [0, 1]")
+        if self.layer_thresholds is not None:
+            if not isinstance(self.layer_thresholds, tuple) or len(self.layer_thresholds) != LAYERS_COUNT:
+                raise BlockError(f"BLOCK routed layer_thresholds must be a tuple of {LAYERS_COUNT} floats")
+            if any(type(v) not in (int, float) or not math.isfinite(v) or not 0.0 <= v <= 1.0 for v in self.layer_thresholds):
+                raise BlockError("BLOCK routed layer_thresholds values must be finite numbers in [0, 1]")
         for name, value, high in (
             ("token_cap", self.token_cap, MAX_TOKEN_CAP),
             ("layer_cap", self.layer_cap, MAX_LAYER_CAP),
@@ -56,6 +108,26 @@ class DynamicPolicy:
                 raise BlockError(f"BLOCK routed {name} must be an integer in [0, {high}]")
         if type(self.selection) is not str or self.selection not in SELECTIONS:
             raise BlockError(f"BLOCK routed selection must be one of {SELECTIONS}: {self.selection!r}")
+
+    def threshold_for(self, layer: int) -> float:
+        """指定層の実効閾値を返す。`layer_thresholds` 未設定時は一律 `threshold`。"""
+        if self.layer_thresholds is None:
+            return float(self.threshold)
+        if not 0 <= layer < len(self.layer_thresholds):
+            raise BlockError(f"BLOCK layer index out of range for layer_thresholds: {layer}")
+        return float(self.layer_thresholds[layer])
+
+    def for_layer(self, layer: int) -> DynamicPolicy:
+        """指定層の単一閾値へ解決した `DynamicPolicy` を返す（参照・MLX 経路の 1 層呼出し用）。"""
+        if self.layer_thresholds is None:
+            return self
+        return DynamicPolicy(
+            threshold=self.threshold_for(layer),
+            token_cap=self.token_cap,
+            layer_cap=self.layer_cap,
+            prefill_cap=self.prefill_cap,
+            selection=self.selection,
+        )
 
 
 @dataclass(frozen=True)

@@ -229,7 +229,7 @@ class Executor:
             policy = getattr(self.dynamic, "policy", None)
             if lru is not None and policy is not None and hasattr(lru, "resident"):
                 handshake.hint_next(layer + 1, predicted, resident=lru.resident[layer + 1],
-                                    threshold=float(policy.threshold), cap=int(policy.layer_cap))
+                                    threshold=float(policy.threshold_for(layer + 1)), cap=int(policy.layer_cap))
             else:
                 handshake.hint_next(layer + 1, predicted)
             return

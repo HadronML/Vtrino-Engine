@@ -190,6 +190,11 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._plan_fn: PlanFn | None = None
         self._stacks: dict[int, _Stacks] = {}
         self._layer_ids = torch.arange(resident.layers, dtype=torch.int64, device=self.device)
+        # E-H34: 層ごとの閾値テーブル（device 常駐 float32[layers]、CUDA Graph から直接参照）
+        self._layer_thresholds = torch.tensor(
+            [policy.threshold_for(layer) for layer in range(resident.layers)],
+            dtype=torch.float32, device=self.device,
+        )
         self._plan: tuple[int, Tensor, tuple[Tensor, ...] | None] | None = None  # 直前の層の (層, compute ids, 計画)
         self.route_steps: dict[str, int] = {"graph": 0, "eager": 0}  # 層の routing を graph の口・eager で走らせた回数
         # E-H13 (2): 2 段 cache の段の数（plan_fn の戻りの末尾）を check の読出しに載せるか、直前の層の (層, n_ram, n_gpu)
@@ -414,6 +419,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         lru, policy, errors = self.lru, self.policy, self.errors
         standin_rank = self._gpu_standin_rank
         row_table = self._gpu_row_table
+        layer_thrs = self._layer_thresholds if policy.layer_thresholds is not None else None
         slots_2d = lru.slot[: lru.keys].view(lru.layers, lru.experts)
         lmax = int(stacks.fields["token_loads"].shape[2])
         use_fused = (not optimistic and policy.selection == "refill" and lru.resident.device.type == "cuda"
@@ -429,6 +435,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                     lmax=lmax, thr=float(policy.threshold), token_cap=int(policy.token_cap),
                     layer_cap=int(policy.layer_cap), semantics_union=(semantics == "union"),
                     count_forced_in_used=count_forced_in_used, standin_rank=standin_rank,
+                    layer_thr=layer_thrs,
                 ):
                     if static_layer is not None:
                         ids = stacks.fields["ids"][static_layer]
@@ -446,9 +453,10 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             gpu_row: Tensor | None = None
             if standin_rank > 0 and row_table is not None:
                 gpu_row = torch.where(slots >= 0, row_table[slots.clamp(min=0)], -1) >= 0
+            thr_arg = layer_thrs.index_select(0, layer_t) if layer_thrs is not None else None
             route = device_block_route(raw, resident_row=row, used=stacks.used, policy=policy, semantics=semantics,
                                        count_forced_in_used=count_forced_in_used, errors=errors,
-                                       gpu_row=gpu_row, gpu_standin_rank=standin_rank)
+                                       gpu_row=gpu_row, gpu_standin_rank=standin_rank, threshold=thr_arg)
             stacks.used.copy_(route.used_out)
             for name in ROUTE_FIELDS:
                 stacks.fields[name].index_copy_(0, layer_t, getattr(route, name).unsqueeze(0))

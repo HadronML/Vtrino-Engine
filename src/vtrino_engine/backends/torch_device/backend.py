@@ -2045,7 +2045,8 @@ class TorchDeviceBackend(ReferenceBackend):
         # 先読みを読込みの規則と同じ形で選ぶ時（`RamHandshake.prefetch_rule`）に使う、次の層の常駐の印（device）と規則の値
         lru_resident = self._dev_routing.lru.resident
         pf_policy = self._dev_routing.policy
-        pf_threshold, pf_cap = float(np.float32(pf_policy.threshold)), int(pf_policy.layer_cap)
+        pf_thr_raw = pf_policy.threshold_for(layer + 1) if layer + 1 < cfg.layers else pf_policy.threshold
+        pf_threshold, pf_cap = float(np.float32(pf_thr_raw)), int(pf_policy.layer_cap)
         tier = self.tier_adaptive is not None and self._segment is not None
         if tier:
             self._tier_buffers()  # graph の外で確保（E-H24: 使用回数を graph の中で数える）

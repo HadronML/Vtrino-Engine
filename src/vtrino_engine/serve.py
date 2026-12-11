@@ -167,7 +167,8 @@ def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: st
         raise BlockError("BLOCK MLX serve partial residency is not wired; specify pool_resident_all=True explicitly")
     policy = distribution_policy(manifest, allow_legacy=settings.allow_legacy_policy)
     explicit = settings.model_fields_set
-    fields = {"p2t_threshold": policy.threshold, "p2t_token_cap": policy.token_cap, "p2t_layer_cap": policy.layer_cap,
+    fields = {"p2t_threshold": policy.threshold, "p2t_layer_thresholds": policy.layer_thresholds,
+              "p2t_token_cap": policy.token_cap, "p2t_layer_cap": policy.layer_cap,
               "p2t_prefill_cap": policy.prefill_cap, "p2t_selection": policy.selection, "p2t_budget_slots": manifest["budget"]}
     defaults = {k: v for k, v in fields.items() if k not in explicit}
     settings = load_settings(None, {**settings.model_dump(), **defaults})

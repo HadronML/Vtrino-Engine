@@ -1401,6 +1401,7 @@ __global__ void k_device_block_route(
     float* __restrict__ out_lane_probs,
     uint8_t* __restrict__ out_keep,
     int64_t* __restrict__ out_record,
+    const float* __restrict__ layer_thr,
     /* 実行パラメータ */
     int N, int lmax, float thr, int token_cap, int layer_cap,
     int semantics_union, int count_forced_in_used, int standin_rank
@@ -1411,6 +1412,7 @@ __global__ void k_device_block_route(
     int wid = tid >> 5;
     int lane = tid & 31;
     int64_t layer = layer_t[0];
+    float thr_eff = (layer_thr != nullptr) ? layer_thr[layer] : thr;
     const uint8_t* resident = resident_all + layer * E;
     const int64_t* slots = slots_all + layer * E;
 
@@ -1536,7 +1538,7 @@ __global__ void k_device_block_route(
                 s_orig[j][k] *= inv10;
                 int e = s_lanes[j][k];
                 float p = s_lprobs[j][k];
-                uint8_t c = (!s_res[e]) && (p >= thr) && (p > 0.0f);
+                uint8_t c = (!s_res[e]) && (p >= thr_eff) && (p > 0.0f);
                 if (standin_rank > 0 && row_table != nullptr && k >= standin_rank) c = 0;
                 s_cand[j][k] = c;
                 s_order[j][k] = k;
@@ -1767,7 +1769,7 @@ extern "C" int vt_device_block_route_run(
     void* out_used_out, void* out_loads, void* out_n_loads, void* out_added,
     void* out_forced, void* out_hits, void* out_misses, void* out_refilled,
     void* out_dropped, void* out_retention, void* out_lanes, void* out_lane_probs,
-    void* out_keep, void* out_record,
+    void* out_keep, void* out_record, const void* layer_thr,
     int N, int lmax, float thr, int token_cap, int layer_cap,
     int semantics_union, int count_forced_in_used, int standin_rank, void* stream_ptr
 ) {
@@ -1799,6 +1801,7 @@ extern "C" int vt_device_block_route_run(
         reinterpret_cast<float*>(out_lane_probs),
         reinterpret_cast<uint8_t*>(out_keep),
         reinterpret_cast<int64_t*>(out_record),
+        reinterpret_cast<const float*>(layer_thr),
         N, lmax, thr, token_cap, layer_cap,
         semantics_union, count_forced_in_used, standin_rank
     );

@@ -172,12 +172,14 @@ class DynamicRouting:
         """
         doc = self.stats.document()
         loads, size, evictions = self._baseline
+        policy_doc: dict[str, Any] = {"threshold": self.policy.threshold, "token_cap": self.policy.token_cap,
+                                      "layer_cap": self.policy.layer_cap, "prefill_cap": self.policy.prefill_cap}
+        if self.policy.layer_thresholds is not None:
+            policy_doc["layer_thresholds"] = list(self.policy.layer_thresholds)
         doc.update(loaded_experts=self.resident.loads - loads, loaded_bytes=self.resident.load_bytes - size,
                    evictions=self.resident.evictions - evictions, routing_loaded_experts=self.stats.loads,
                    overlap=self.overlap_mode, overlap_window_layers=self.overlap_window_layers,
-                   async_copies=self.async_copies, selection=self.policy.selection,
-                   policy={"threshold": self.policy.threshold, "token_cap": self.policy.token_cap,
-                           "layer_cap": self.policy.layer_cap, "prefill_cap": self.policy.prefill_cap})
+                   async_copies=self.async_copies, selection=self.policy.selection, policy=policy_doc)
         if self._reads is not None:
             now = self._reads()
             doc.update({k: now.get(k, 0) - self._reads_base.get(k, 0) for k in ("device_slot_reads", "host_staged_reads", "cpu_host_reads")})
@@ -231,13 +233,14 @@ class DynamicRouting:
         top = np.argsort(-rows, axis=1, kind="stable")[:, :TOP]
         keys: list[Key] = []
         seen: set[Key] = set()
+        layer_thr = self.policy.threshold_for(layer)
         for r in range(rows.shape[0]):
             taken = 0
             for e in top[r]:
                 if taken >= per_row:
                     break
                 key = (layer, int(e))
-                if probs[r, e] < self.policy.threshold or self.resident.present(key):
+                if probs[r, e] < layer_thr or self.resident.present(key):
                     continue
                 taken += 1
                 if key not in seen:
@@ -260,10 +263,10 @@ class DynamicRouting:
             raise BlockError("BLOCK previous layer loads are not awaited (the next layer must not start before the wait)")
         resident = tuple(self.resident.resident_ids(layer))
         if phase == "decode":
-            out = self._route_fn(logits, resident, self._used, self.policy, phase="decode")
+            out = self._route_fn(logits, resident, self._used, self.policy.for_layer(layer), phase="decode")
             self._used = out.used_out
         else:
-            out = self._route_fn(logits, resident, (0,) * logits.shape[0], self.policy, phase="prefill")
+            out = self._route_fn(logits, resident, (0,) * logits.shape[0], self.policy.for_layer(layer), phase="prefill")
         kept_resident: list[Key] = [(layer, e) for e in out.kept if self.resident.contains((layer, e))]
         self.resident.touch(kept_resident)
         keys: list[Key] = [(layer, e) for e in out.loads]
@@ -329,7 +332,7 @@ class DynamicRouting:
         route_fn = self._block_route_fn
         if route_fn is None:
             raise BlockError("BLOCK verify routing is not configured for this dynamic routing")
-        plan_out = route_fn(inputs, resident, block.used, self.policy, semantics=block.semantics,
+        plan_out = route_fn(inputs, resident, block.used, self.policy.for_layer(layer), semantics=block.semantics,
                             count_forced_in_used=block.count_forced_in_used)
         loads = [(layer, e) for e in plan_out.loads if not self.resident.contains((layer, e))]
         self.resident.reserve_keys(loads)

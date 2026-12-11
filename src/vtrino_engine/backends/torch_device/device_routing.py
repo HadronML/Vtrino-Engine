@@ -102,7 +102,8 @@ def _scatter_mask(index: Tensor, values: Tensor, size: int) -> Tensor:
 
 def device_block_route(raw: Tensor, *, resident_row: Tensor, used: Tensor, policy: DynamicPolicy, semantics: str,
                        count_forced_in_used: bool, errors: Tensor | None = None,
-                       gpu_row: Tensor | None = None, gpu_standin_rank: int = 0) -> DeviceBlockRoute:
+                       gpu_row: Tensor | None = None, gpu_standin_rank: int = 0,
+                       threshold: float | Tensor | None = None) -> DeviceBlockRoute:
     """検証 block の 1 層の routing（reference `block_route` と同じ演算列、host への読出しなし）。
 
     raw は [B,512] の mask 前 logit（B は 1〜8）、resident_row はこの層の常駐の印 [512] bool、used は token ごとの
@@ -126,7 +127,9 @@ def device_block_route(raw: Tensor, *, resident_row: Tensor, used: Tensor, polic
     original = torch.softmax(x.gather(1, lanes), dim=-1)
     probs = torch.softmax(x, dim=-1).gather(1, lanes)
     res_lane = resident_row[lanes]
-    thr = float(np.float32(policy.threshold))  # 閾値は確率と同じ FP32 に丸めてから比べる（plan_block と同じ）
+    thr: float | Tensor = float(np.float32(policy.threshold)) if threshold is None else (
+        threshold if isinstance(threshold, Tensor) else float(np.float32(threshold))
+    )  # 閾値は確率と同じ FP32 に丸めてから比べる（plan_block と同じ）。層別閾値時は device の float32[1] をそのまま比較
     cand = (~res_lane) & (probs >= thr) & (probs > 0)
     use_standin = gpu_row is not None and 0 < gpu_standin_rank < TOP
     if use_standin:

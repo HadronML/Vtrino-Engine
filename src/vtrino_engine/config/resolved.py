@@ -5,19 +5,23 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from vtrino_engine.errors import BlockError
-from vtrino_engine.routed.dynamic_types import DynamicPolicy
+from vtrino_engine.routed.dynamic_types import DynamicPolicy, parse_layer_thresholds
 
 if TYPE_CHECKING:
     from vtrino_engine.config import VtrinoSettings
 
 POLICY_KEYS = frozenset({"threshold", "token_cap", "layer_cap", "prefill_cap", "selection"})
+OPTIONAL_POLICY_KEYS = frozenset({"layer_thresholds"})
 
 
 def policy_from_document(value: Any) -> DynamicPolicy:
     """完全なpolicy文書だけを読む。欠落・未知項目を既定で補わない。"""
-    if not isinstance(value, dict) or set(value) != POLICY_KEYS:
+    if not isinstance(value, dict) or not (POLICY_KEYS <= set(value) <= (POLICY_KEYS | OPTIONAL_POLICY_KEYS)):
         raise BlockError("BLOCK routing policy schema mismatch")
-    return DynamicPolicy(**value)
+    doc = dict(value)
+    if "layer_thresholds" in doc:
+        doc["layer_thresholds"] = parse_layer_thresholds(doc["layer_thresholds"])
+    return DynamicPolicy(**doc)
 
 
 def distribution_policy(manifest: dict[str, Any], *, allow_legacy: bool) -> DynamicPolicy:
