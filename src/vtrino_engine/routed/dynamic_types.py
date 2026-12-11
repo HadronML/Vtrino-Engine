@@ -141,9 +141,10 @@ def parse_layer_thresholds(value: Any) -> tuple[float, ...] | None:
 
 @dataclass(frozen=True)
 class DynamicPolicy:
-    """動的 cache の読込み方針。既定は最終の配り方（閾値 1.5%・1 token 96・1 層 2・prefill 8、ユーザー決定 2026-12-02。11-28 までは閾値 1%）。
+    """動的 cache の読込み方針。既定は最終の配り方（層別閾値 `LAYER_THRESHOLDS_14`・基準閾値 1.5%・1 token 96・1 層 2・prefill 8・refill）。
 
-    - threshold: full-512 softmax の確率の閾値。cache に無い top-10 の expert を、これ以上なら読む候補にする。
+    - threshold: full-512 softmax の確率の基準閾値。`layer_thresholds` が None のときに全層一律の閾値として使う。
+    - layer_thresholds: 層ごとの閾値（48 要素、既定 `LAYER_THRESHOLDS_14` = 平均読込み ~14 個/tok）。None で全層一律 `threshold`。
     - token_cap: 1 token あたりの読込みの合計上限（全層）。既使用数を含む。
     - layer_cap: 1 層あたりの読込み上限。
     - prefill_cap: prefill の chunk 1 回・1 層あたりに読む cache 外 expert の上限（B_prefill）。
@@ -154,12 +155,12 @@ class DynamicPolicy:
       drop（比較用、明示時だけ）: 元の top-10 のうち使えない lane を捨てて残りで再正規化する（2026-11-20 までの既定）。
     """
 
-    threshold: float = 0.015  # ユーザー決定 2026-12-02「15で決定する」（A29 の KL・A30 の DeepSWE、読込み −48%）。それまでは 0.01
+    threshold: float = 0.015  # 基準閾値（一律比較時の既定。層別閾値未設定時に全層へ適用）
     token_cap: int = 96
     layer_cap: int = 2
     prefill_cap: int = 8
     selection: str = "refill"
-    layer_thresholds: tuple[float, ...] | None = None  # E-H34: 層ごとの閾値（48 要素）。None なら全層一律 `threshold`
+    layer_thresholds: tuple[float, ...] | None = LAYER_THRESHOLDS_14  # E-H34 公式既定: 平均読込み ~14 個/tok の 48 層別閾値
 
     def __post_init__(self) -> None:
         """範囲外・bool・非有限値・未知の選択は黙って補正せず BLOCK する。"""
@@ -198,6 +199,7 @@ class DynamicPolicy:
             layer_cap=self.layer_cap,
             prefill_cap=self.prefill_cap,
             selection=self.selection,
+            layer_thresholds=None,
         )
 
 

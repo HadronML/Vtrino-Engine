@@ -21,6 +21,9 @@ def policy_from_document(value: Any) -> DynamicPolicy:
     doc = dict(value)
     if "layer_thresholds" in doc:
         doc["layer_thresholds"] = parse_layer_thresholds(doc["layer_thresholds"])
+    else:
+        # 旧 5 項目 policy 文書は一律閾値として扱い、新既定の層別閾値へ黙って変換しない
+        doc["layer_thresholds"] = None
     return DynamicPolicy(**doc)
 
 
@@ -29,7 +32,7 @@ def distribution_policy(manifest: dict[str, Any], *, allow_legacy: bool) -> Dyna
     if "routing_policy" not in manifest:
         if not allow_legacy:
             raise BlockError("BLOCK legacy distribution has no routing policy; explicit allow_legacy_policy is required")
-        return DynamicPolicy(threshold=.005, token_cap=16)
+        return DynamicPolicy(threshold=.005, token_cap=16, layer_thresholds=None)
     policy = policy_from_document(manifest["routing_policy"])
     if policy != DynamicPolicy() and not allow_legacy:
         raise BlockError("BLOCK legacy routing policy requires explicit allow_legacy_policy")
@@ -45,7 +48,7 @@ class ResolvedExecutionPlan:
     speculative_block: int = 4  # 暫定の既定（親の判断 4。最終は 2026-11-17 の事前登録判定）
     max_total_tokens: int = 262144
     max_output_tokens: int = 65536
-    prefill_chunk_tokens: int = 1680
+    prefill_chunk_tokens: int = 2560
     d1_identity: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:

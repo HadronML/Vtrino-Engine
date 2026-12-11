@@ -43,7 +43,12 @@ def test_missing_policy_requires_explicit_legacy() -> None:
 
     with pytest.raises(BlockError, match="legacy"):
         distribution_policy({}, allow_legacy=False)
-    assert distribution_policy({}, allow_legacy=True) == DynamicPolicy(threshold=.005, token_cap=16)
+    assert distribution_policy({}, allow_legacy=True) == DynamicPolicy(threshold=.005, token_cap=16, layer_thresholds=None)
+    # 旧 5 項目 policy 文書（layer_thresholds なし）も legacy 扱いとなり、allow_legacy=False では拒否される
+    legacy_uniform = {"routing_policy": {"threshold": .015, "token_cap": 96, "layer_cap": 2, "prefill_cap": 8, "selection": "refill"}}
+    with pytest.raises(BlockError, match="legacy"):
+        distribution_policy(legacy_uniform, allow_legacy=False)
+    assert distribution_policy(legacy_uniform, allow_legacy=True) == DynamicPolicy(layer_thresholds=None)
     with pytest.raises(BlockError):
         distribution_policy({"routing_policy": {"threshold": .01}}, allow_legacy=True)
 

@@ -47,15 +47,16 @@ uv run vtrino serve --root PATH --manifest-sha256 SHA --backend reference|torch|
 
 | 項目 | 値 | 注記 |
 |---|---|---|
-| P2PR policy | 閾値 .015 / token 上限 96 / 層上限 2 / prefill 上限 8 / refill | 閾値は 2026-12-02 のユーザー決定（.01 から変更）。旧 `.005/16/2` は legacy |
+| P2PR policy | 48 層別閾値 `LAYER_THRESHOLDS_14`（0.005–0.030、平均 ~14 読込/tok、基準 .015） / token 上限 96 / 層上限 2 / prefill 上限 8 / refill | 2026-12-11 昇格（旧一律 .015・旧 `.005/16/2` は `--allow-legacy-policy` 互換） |
 | 論理 LRU | 5,500 slot | 配布の budget。旧 6,300 は履歴 |
-| 投機 block | 既定 4（暫定） | 最終は事前登録の判定で決める予定。配布の `supported_blocks` は [4, 8]、実行時は 4 だけ |
+| 投機 block | 既定 4（暫定） | 配布の `supported_blocks` は [4, 8] |
 | 予備 slot | `(token_cap + 48) × max(1, B)` | B8 は 1,152、B4 は 576、投機 off は 144 |
-| prefill 区切り | 1,680 token | `prefill_chunk_tokens` |
+| prefill 区切り | 2,560 token | `prefill_chunk_tokens`（8GB VRAM 環境は `--prefill-chunk-tokens 1680` で縮小可） |
+| CUDA 高速経路 | 既定 on（`--backend torch --device cuda:N`） | `--prefill-fast`・`--ram-handshake`・`--ram-handshake-loads`・`--spec-state-capture`・`--drafter-shared-head`・`--verify-graph`（kv_host 時）・`--routed-int8`・`--expert-prefetch`・`--prefetch-rule`・`--gpu-standin balanced`（`--no-...` / `--gpu-standin 0` で個別無効化可） |
 | 長さ | 最大 262,144 入力、65,536 出力 | 長さを黙って縮めない |
 | routing 経路 | CUDA graph が有効なら device routing の check、CPU と cuda_graphs off は host | `Engine.routing_receipt` に出る |
-| KV | K FP8 ＋ V NVFP4（`kv_mode=k_fp8_v_nvfp4`）、置き場は device（12GB 構成） | `bf16` は比較用 |
-| GPU 段の slot 数 | 式 `floor((VRAM − margin − 固定 GPU) / expert)` | margin は仮値 1 GiB（当日の実測で決める） |
+| KV | K FP8 ＋ V NVFP4（`kv_mode=k_fp8_v_nvfp4`）、12GB/8GB CUDA は `ram_pinned` 自動選択 | `bf16` は比較用 |
+| GPU 段の slot 数 | 式 `floor((VRAM − margin − 固定 GPU) / expert)` | RTX 3060 12GB 実機では約 1,695 slot（`drafter_shared_head` + Triton QSA 還元込み） |
 
 ## 構成（ハードウェアの target）
 

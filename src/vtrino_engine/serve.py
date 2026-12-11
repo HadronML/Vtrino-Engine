@@ -149,7 +149,7 @@ def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: st
     """配布pinを先に検査し、config/CLI/配布の値を共通planへ解決する。"""
     from dataclasses import asdict, replace
 
-    from vtrino_engine.config import _load_file, load_settings
+    from vtrino_engine.config import VtrinoSettings, _load_file, load_settings
     from vtrino_engine.config.resolved import ResolvedExecutionPlan, distribution_policy
     from vtrino_engine.dist.drafter_manifest import normalize_drafter_item
     from vtrino_engine.dist.preflight import preflight
@@ -170,8 +170,11 @@ def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: st
     fields = {"p2t_threshold": policy.threshold, "p2t_layer_thresholds": policy.layer_thresholds,
               "p2t_token_cap": policy.token_cap, "p2t_layer_cap": policy.layer_cap,
               "p2t_prefill_cap": policy.prefill_cap, "p2t_selection": policy.selection, "p2t_budget_slots": manifest["budget"]}
+    # 明示で p2t_threshold だけを配布値から変えた時、未指定の p2t_layer_thresholds を配布の層別表で埋めると閾値変更が無効化されるため None に保つ
+    if "p2t_threshold" in explicit and "p2t_layer_thresholds" not in explicit and settings.p2t_threshold != policy.threshold:
+        fields["p2t_layer_thresholds"] = None
     defaults = {k: v for k, v in fields.items() if k not in explicit}
-    settings = load_settings(None, {**settings.model_dump(), **defaults})
+    settings = VtrinoSettings.model_validate({**settings.model_dump(), **defaults})
     if settings.p2t_budget_slots != manifest["budget"]:
         raise BlockError("BLOCK config policy/budget differs from the distribution")
     if settings.dynamic_policy != policy:
@@ -194,7 +197,7 @@ def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: st
         block = speculative.block
     if block not in (0, 1):
         SpeculativeConfig(block=block)  # B2 metadata is not runtime qualification
-    settings = load_settings(None, {**settings.model_dump(), "speculative_block": 0 if block == 1 else block})
+    settings = VtrinoSettings.model_validate({**settings.model_dump(), "speculative_block": 0 if block == 1 else block})
     plan = ResolvedExecutionPlan.from_settings(settings)
     d1 = manifest.get("materials", {}).get("decode_router", {})
     pin = manifest["files"].get("prouter/D1/model.safetensors", {})
@@ -218,7 +221,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
                             prefill_observe_gpu: bool = False,
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
-                            ram_handshake_loads: bool = False, drafter_shared_head: bool = False, verify_graph: bool = False,
+                            ram_handshake_loads: bool = False, drafter_shared_head: bool = False,
+                            verify_graph: bool | None = False,
                             gpu_tier_policy: str = "lfu", gpu_tier_swaps: int | None = None, pcie_share: float = 0.0,
                             gpu_standin: int | str | tuple[int, ...] = 0,
                             routed_int8: bool = False,
@@ -349,14 +353,19 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 chosen.routed_int8 = True
                 print("vtrino serve: routed_int8=on (experimental B3: q8_16 int8 activation x 2*E2M1 int8 integer dot products for "
                       "GPU routed MoE; values change by rounding, judge by KL)", file=sys.stderr)
-            if verify_graph:
-                # E-H23: 前提が揃わない時は起動しない（検証ごとに黙って層ごとの経路へ戻さない）
+            verify_graph_effective = verify_graph
+            if verify_graph_effective is None:
+                # CUDA 既定 (auto): 前提（ram_handshake・ram_handshake_loads・spec_state_capture・kv_host）が揃う構成のみ有効化
+                verify_graph_effective = bool(ram_handshake and ram_handshake_loads and spec_state_capture
+                                              and kv_host and str(device).startswith("cuda"))
+            if verify_graph_effective:
+                # E-H23: 明示指定時に前提が揃わない時は起動しない（検証ごとに黙って層ごとの経路へ戻さない）
                 if not (ram_handshake and ram_handshake_loads and spec_state_capture and kv_host and str(device).startswith("cuda")):
                     raise BlockError("BLOCK --verify-graph needs CUDA, --ram-handshake --ram-handshake-loads, --spec-state-capture "
                                      "and kv_placement=ram_pinned")
                 chosen.verify_graph = True
                 chosen.drafter_graph = True
-                print("vtrino serve: verify_graph=on (experimental E-H23: the whole verify forward is one CUDA graph; QSA score/attention "
+                print("vtrino serve: verify_graph=on (E-H23: the whole verify forward is one CUDA graph; QSA score/attention "
                       "in a static form, values change by rounding)", file=sys.stderr)
             if ram_handshake:
                 print("vtrino serve: ram_handshake=on (experimental E-H21: RAM-tier experts via a C worker and pinned tables; values "

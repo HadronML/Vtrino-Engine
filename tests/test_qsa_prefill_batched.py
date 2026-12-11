@@ -78,7 +78,7 @@ def test_batched_prefill_needs_the_resident_qsa() -> None:
 
 
 def test_cli_flag_reaches_the_torch_backend_and_blocks_other_backends(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`vtrino serve --qsa-prefill-batched` は torch の backend にだけ渡る（他の backend は BLOCK、既定は off）。"""
+    """`vtrino serve --qsa-prefill-batched` は CUDA 既定 on・`--no-qsa-prefill-batched` で off・CPU 既定 off・他 backend は BLOCK。"""
     from vtrino_engine import cli, serve
 
     got: dict[str, Any] = {}
@@ -89,8 +89,12 @@ def test_cli_flag_reaches_the_torch_backend_and_blocks_other_backends(monkeypatc
 
     monkeypatch.setattr(serve, "run_distribution_server", fake_run)
     base = ["serve", "--root", "/nonexistent", "--manifest-sha256", "0" * 64]
-    assert cli.main([*base, "--backend", "torch", "--device", "cuda:0", "--qsa-prefill-batched"]) == 0
-    assert got["qsa_prefill_batched"] is True
     assert cli.main([*base, "--backend", "torch", "--device", "cuda:0"]) == 0
+    assert got["qsa_prefill_batched"] is True
+    assert cli.main([*base, "--backend", "torch", "--device", "cuda:0", "--no-qsa-prefill-batched"]) == 0
     assert got["qsa_prefill_batched"] is False
+    assert cli.main([*base, "--backend", "torch", "--device", "cpu"]) == 0
+    assert got["qsa_prefill_batched"] is False
+    assert cli.main([*base, "--backend", "torch", "--device", "cpu", "--qsa-prefill-batched"]) == 0
+    assert got["qsa_prefill_batched"] is True
     assert cli.main([*base, "--qsa-prefill-batched"]) == 2

@@ -50,19 +50,23 @@ def test_layer_thresholds_14_and_parser() -> None:
 
 
 def test_policy_document_roundtrip_and_settings() -> None:
-    """`policy_from_document` は従来の 5 項目と `layer_thresholds` 付き 6 項目の両方を受理する。"""
+    """`policy_from_document` は従来の 5 項目（一律）と `layer_thresholds` 付き 6 項目（既定）の両方を受理する。"""
     base = DynamicPolicy()
-    assert policy_from_document({"threshold": 0.015, "token_cap": 96, "layer_cap": 2, "prefill_cap": 8, "selection": "refill"}) == base
+    assert base.layer_thresholds == LAYER_THRESHOLDS_14
+    uniform = DynamicPolicy(layer_thresholds=None)
+    assert policy_from_document({"threshold": 0.015, "token_cap": 96, "layer_cap": 2, "prefill_cap": 8, "selection": "refill"}) == uniform
     p14 = DynamicPolicy(layer_thresholds=LAYER_THRESHOLDS_14)
     doc = asdict(p14)
     doc["layer_thresholds"] = list(LAYER_THRESHOLDS_14)
-    assert policy_from_document(doc) == p14
+    assert policy_from_document(doc) == p14 == base
     assert p14.threshold_for(0) == 0.03
     assert p14.threshold_for(3) == 0.005
     assert p14.for_layer(15).threshold == 0.0075
+    assert p14.for_layer(15).layer_thresholds is None
 
-    s = VtrinoSettings(p2t_layer_thresholds="14")  # type: ignore[arg-type]
-    assert s.dynamic_policy == p14
+    assert VtrinoSettings().dynamic_policy == p14
+    assert VtrinoSettings(p2t_layer_thresholds="14").dynamic_policy == p14  # type: ignore[arg-type]
+    assert VtrinoSettings(p2t_layer_thresholds="off").dynamic_policy == uniform  # type: ignore[arg-type]
 
 
 def test_per_layer_threshold_parity_across_ref_device_mlx() -> None:
@@ -114,7 +118,7 @@ def test_per_layer_threshold_parity_across_ref_device_mlx() -> None:
 
 
 def test_cli_and_serve_wire_layer_thresholds_14(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """CLI `--p2t-layer-thresholds 14 --p2t-policy-experiment` が serve・Engine まで正しく伝播する。"""
+    """層別閾値 '14' が既定配布と一致し、`off` への実験上書きも CLI・serve・Engine まで正しく伝播する。"""
     from vtrino_engine import serve
 
     got: dict[str, Any] = {}
@@ -125,16 +129,20 @@ def test_cli_and_serve_wire_layer_thresholds_14(tmp_path: Path, monkeypatch: pyt
 
     monkeypatch.setattr(serve, "run_distribution_server", fake_run)
     base = ["serve", "--root", "/nonexistent", "--manifest-sha256", "0" * 64, "--backend", "reference"]
-    assert cli.main([*base, "--p2t-layer-thresholds", "14", "--p2t-policy-experiment"]) == 0
-    assert got["policy_experiment"] is True
+    assert cli.main([*base, "--p2t-layer-thresholds", "14"]) == 0
+    assert got["policy_experiment"] is False
     assert got["settings_overrides"]["p2t_layer_thresholds"] == "14"
 
     sha = write_distribution_with_drafter(tmp_path, toy_geometry(), block=4)
     _, cfg = resolve_distribution_config(tmp_path, manifest_sha256=sha, backend="reference", device=None,
-                                         speculative=None, overrides={"p2t_layer_thresholds": "14"},
-                                         policy_experiment=True)
+                                         speculative=None)
     assert cfg.dynamic_policy.layer_thresholds == LAYER_THRESHOLDS_14
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=cfg)
     assert eng.dynamic is not None
     assert eng.dynamic.policy.layer_thresholds == LAYER_THRESHOLDS_14
     assert eng.dynamic.document()["policy"]["layer_thresholds"] == list(LAYER_THRESHOLDS_14)
+
+    _, cfg_off = resolve_distribution_config(tmp_path, manifest_sha256=sha, backend="reference", device=None,
+                                             speculative=None, overrides={"p2t_layer_thresholds": "off"},
+                                             policy_experiment=True)
+    assert cfg_off.dynamic_policy.layer_thresholds is None

@@ -389,7 +389,9 @@ def test_commit_touches_the_experts_used_for_compute(selection: str) -> None:
     keys = [(0, e) for e in (100, 101, 102, 103, 104, 0, 1, 2, 3, 4)]
     for layer in range(1, LAYERS):
         keys += [(layer, e) for e in range(10)]
-    routing, res = _routing(DynamicPolicy(threshold=1.0, token_cap=16, layer_cap=2, selection=selection), keys, len(keys))
+    routing, res = _routing(
+        DynamicPolicy(threshold=1.0, token_cap=16, layer_cap=2, selection=selection, layer_thresholds=None), keys, len(keys),
+    )
     raw0 = np.full((1, EXPERTS), -9.0, dtype=np.float32)
     raw0[0, :10] = np.linspace(5.0, 4.0, 10)
     raw0[0, 100:105] = np.linspace(1.0, 0.5, 5)

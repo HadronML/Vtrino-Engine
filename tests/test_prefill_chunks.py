@@ -98,11 +98,11 @@ def test_prefill_chunks_of_uses_the_grid_from_the_new_interval_head() -> None:
 
 
 def test_prefill_chunk_tokens_default_is_the_distribution_design() -> None:
-    """既定は 1,680（2026-11-21 ユーザー決定 案 A。学生 engine の vLLM の attention block と同じ、DFlash2 の有無によらない）。起動時設定の既定も同じ値。"""
+    """既定は 2,560（RTX 3060 12GB E-H42 実測に基づく既定）。起動時設定の既定も同じ値。"""
     from vtrino_engine.config import VtrinoSettings
 
-    assert DEFAULT_PREFILL_CHUNK_TOKENS == 1680
-    assert EngineConfig(speculative=None).prefill_chunk_tokens == 1680
+    assert DEFAULT_PREFILL_CHUNK_TOKENS == 2560
+    assert EngineConfig(speculative=None).prefill_chunk_tokens == 2560
     assert VtrinoSettings().prefill_chunk_tokens == DEFAULT_PREFILL_CHUNK_TOKENS
 
 
@@ -265,7 +265,8 @@ def test_chunked_prefill_on_mlx_matches_the_cpu_reference(tmp_path: Path, monkey
 
         def wrapped(fn: Any, raw: Any, resident: tuple[int, ...], used: tuple[int, ...],
                     policy: DynamicPolicy, **kwargs: Any) -> Any:
-            assert policy == cfg.dynamic_policy == DynamicPolicy()
+            assert cfg.dynamic_policy == DynamicPolicy()
+            assert policy == cfg.dynamic_policy.for_layer(calls[0] % 48)
             out = fn(raw, resident, used, policy, **kwargs)
             raw_array = array(raw)
             if mode == "record":

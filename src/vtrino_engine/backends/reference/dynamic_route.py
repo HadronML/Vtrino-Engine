@@ -177,7 +177,7 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
     ranked = sorted((e for e in range(EXPERTS) if e not in res_set and host_demand[e] > 0), key=lambda e: (-host_demand[e], e))
     loads_set = set(ranked[: policy.prefill_cap])
     # E-H40e: res_mask と pool を CPU で連続配列として一括構築し 1 回の H2D で転送する（fancy indexing の暗黙同期を排除）
-    masks_host = torch.zeros((2, EXPERTS), dtype=torch.bool)
+    masks_host = torch.zeros((2, EXPERTS), dtype=torch.bool, device="cpu")
     if resident:
         masks_host[0, list(resident)] = True
         masks_host[1, list(resident)] = True

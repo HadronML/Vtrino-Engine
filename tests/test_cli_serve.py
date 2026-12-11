@@ -174,3 +174,44 @@ def test_speculative_option_maps_auto_off_and_blocks() -> None:
     assert _speculative_option("8") == SpeculativeConfig(block=8)
     with pytest.raises(SystemExit):
         main(["serve", "--toy", "--backend", "reference", "--speculative", "16"])
+
+
+def test_serve_cuda_fast_path_defaults_and_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CUDA では高速経路と `--gpu-standin balanced` が既定 on、`--no-...`/`--gpu-standin 0` で個別無効化でき、他 backend は既定 off。"""
+    from vtrino_engine import serve
+
+    got: dict[str, Any] = {}
+
+    def fake_run(**kwargs: Any) -> int:
+        got.clear()
+        got.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(serve, "run_distribution_server", fake_run)
+    base = ["serve", "--root", "/nonexistent", "--manifest-sha256", "0" * 64]
+
+    # CUDA 既定: 高速経路すべて on + gpu_standin="balanced" + verify_graph=None(auto)
+    assert main([*base, "--backend", "torch", "--device", "cuda:0"]) == 0
+    for key in ("qsa_prefill_batched", "qsa_triton_attention", "routed_prefill_bf16", "prefill_observe_gpu",
+                "ram_handshake", "ram_handshake_loads", "spec_state_capture", "drafter_shared_head",
+                "routed_int8", "expert_prefetch", "prefetch_rule"):
+        assert got[key] is True, key
+    assert got["gpu_standin"] == "balanced"
+    assert got["verify_graph"] is None
+
+    # 明示 opt-out: --no-prefill-fast, --no-ram-handshake, --gpu-standin 0, --no-routed-int8
+    assert main([*base, "--backend", "torch", "--device", "cuda:0",
+                 "--no-prefill-fast", "--no-ram-handshake", "--gpu-standin", "0", "--no-routed-int8"]) == 0
+    for key in ("qsa_prefill_batched", "qsa_triton_attention", "routed_prefill_bf16", "prefill_observe_gpu",
+                "ram_handshake", "ram_handshake_loads", "prefetch_rule", "routed_int8"):
+        assert got[key] is False, key
+    assert got["gpu_standin"] == "0"
+
+    # torch CPU / reference / mlx は CUDA 高速経路すべて既定 off
+    for extra in (["--backend", "torch", "--device", "cpu"], ["--backend", "reference"], ["--backend", "mlx"]):
+        assert main([*base, *extra]) == 0
+        for key in ("qsa_prefill_batched", "qsa_triton_attention", "routed_prefill_bf16", "prefill_observe_gpu",
+                    "ram_handshake", "ram_handshake_loads", "spec_state_capture", "drafter_shared_head",
+                    "verify_graph", "routed_int8", "expert_prefetch", "prefetch_rule"):
+            assert got[key] is False, (extra, key)
+        assert got["gpu_standin"] == "0"

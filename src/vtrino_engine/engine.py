@@ -56,10 +56,9 @@ SPECULATIVE_AUTO = "auto"  # 既定の投機: 配布の drafter の block（mani
 DEFAULT_MAX_TOTAL_TOKENS = 262_144
 DEFAULT_MAX_OUTPUT_TOKENS = 65_536
 DEFAULT_EFFORT = "xhigh"
-# prefill の区切り（ユーザー決定 2026-11-20、配布の設計）: 新しい区間を先頭から 1,680 token ずつ区切り、各区切りを 1 forward。
-# 2026-11-21 ユーザー決定（案 A）で 1,568 → 1,680: 学生 engine は vLLM の attention block を 1,680 に明示する（DFlash2 ありで vLLM が
-# 1,648 を選び QSA の ring 12 で割り切れなかったため。1,680 は 16・12 の倍数）。学生 engine の prefill の chunk と同じ値（V1-Flash a5cb482）。
-DEFAULT_PREFILL_CHUNK_TOKENS = 1680
+# prefill の区切り: RTX 3060 12GB 実測（E-H42）で 2,560 token へ引き上げ（617–679 tok/s、ピーク VRAM 11.18 GiB）。
+# 8GB VRAM 環境では `--prefill-chunk-tokens 1680` で明示縮小可能。
+DEFAULT_PREFILL_CHUNK_TOKENS = 2560
 
 
 @dataclass(frozen=True)

@@ -424,11 +424,14 @@ class Executor:
         if self.dynamic is not None:
             # 動的 cache（全部動的・LRU・閾値＋上限）。読込みは置き場が行い、Route を既存の routed_moe へ渡す。
             # overlap 方針では、読込みの完了を routed 計算の直前まで遅らせ、その間に shared expert の計算を重ねる。
-            route: Route = self.dynamic.route_layer(layer, self._dynamic_logits(logits), self._phase)
+            defer_check = getattr(b, "supports_deferred_prefill_admit", None)
+            can_defer = (self.dynamic.overlap_mode == "overlap" and self._phase == "prefill"
+                         and callable(defer_check) and bool(defer_check(mixed_m)))
+            dyn_logits = self._dynamic_logits(logits)
+            route: Route = (self.dynamic.route_layer(layer, dyn_logits, self._phase, defer_admit=True)
+                            if can_defer else self.dynamic.route_layer(layer, dyn_logits, self._phase))
             self._prefetch_next(layer, mixed_m)
             if self.dynamic.overlap_mode == "overlap":
-                defer_check = getattr(b, "supports_deferred_prefill_admit", None)
-                can_defer = (self._phase == "prefill" and callable(defer_check) and bool(defer_check(mixed_m)))
                 try:
                     shared = b.shared_expert(mixed_m, w, p + "mlp.")
                     if not can_defer:

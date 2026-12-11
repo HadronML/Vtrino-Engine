@@ -135,7 +135,7 @@ def test_engine_decode_matches_direct_routing_then_moe(byte_tokenizer: ChatToken
         used = eng.dynamic._block.used
         resident = tuple(eng.residency.resident_ids(layer))
         out = observed(layer, inputs)
-        indep = block_route(inputs, resident, used, eng.dynamic.policy, semantics="union", count_forced_in_used=True)
+        indep = block_route(inputs, resident, used, eng.dynamic.policy.for_layer(layer), semantics="union", count_forced_in_used=True)
         pending[layer] = Route(indep.ids, indep.weights)
         return out
 

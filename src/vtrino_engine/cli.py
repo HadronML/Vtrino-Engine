@@ -80,31 +80,27 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--malloc", choices=["default", "fixed-trim"], default="default",
                         help="glibc malloc policy (E-H16a): fixed-trim fixes the mmap threshold at start and calls malloc_trim(0) after "
                              "each request so that freed expert buffers return to the OS (default: leave glibc as is)")
-    parser.add_argument("--qsa-prefill-batched", action="store_true",
-                        help="experimental (E-H17, default off): compute the QSA indexer and attention of prefill forwards "
-                             "(9 rows or more) in batches instead of row by row. Values are not bit-identical to the row-wise path")
-    parser.add_argument("--prefill-bf16", action="store_true",
-                        help="experimental (E-H19, default off, CUDA): run the fused routed MoE and the dense FP8 linear for prefill (9 or "
-                             "more rows) on BF16 tensor cores with larger tiles. Values may change by rounding")
-    parser.add_argument("--prefill-observe-gpu", action="store_true",
-                        help="experimental (B8, default off, backend=torch): aggregate prefill P2T observations into [1, E] FP64 on device "
-                             "(cuts 330MB D2H per chunk to 192KB). Summation order may differ slightly in FP64")
-    parser.add_argument("--prefill-fast", action="store_true",
-                        help="experimental (B8 preset, default off, CUDA): enable --qsa-prefill-batched, --qsa-triton-attention, "
-                             "--prefill-bf16 and --prefill-observe-gpu together")
-    parser.add_argument("--ram-handshake", action="store_true",
-                        help="experimental (E-H21, default off, CUDA two-tier cache): compute RAM-tier experts of verify blocks in a C "
-                             "worker that exchanges pinned tables with the GPU (values unchanged)")
-    parser.add_argument("--drafter-shared-head", action="store_true",
-                        help="experimental (E-H21, default off): the drafter uses the target lm_head linear instead of its own BF16 "
-                             "copy (frees about 1.27GB of VRAM). Drafts may change; greedy outputs are decided by the target")
-    parser.add_argument("--ram-handshake-loads", action="store_true",
-                        help="experimental (E-H21 stage 2, default off, needs --ram-handshake): the worker also reads missing experts "
-                             "so the routing has no per-layer host sync (values unchanged; deterministic on the RTX 3060)")
-    parser.add_argument("--verify-graph", action="store_true",
-                        help="experimental (E-H23, default off, CUDA; needs --ram-handshake-loads, --spec-state-capture and KV in RAM): "
-                             "run the whole verify forward (48 layers, final norm, lm_head) as one CUDA graph. QSA score/attention "
-                             "use a static form, so values change by rounding (judge by quality)")
+    parser.add_argument("--qsa-prefill-batched", action=argparse.BooleanOptionalAction, default=None,
+                        help="prefill QSA indexer/attention batching (CUDA default: on; use --no-qsa-prefill-batched to disable)")
+    parser.add_argument("--prefill-bf16", action=argparse.BooleanOptionalAction, default=None,
+                        help="prefill routed MoE and dense FP8 linear on BF16 tensor cores (CUDA default: on; use --no-prefill-bf16 to disable)")
+    parser.add_argument("--prefill-observe-gpu", action=argparse.BooleanOptionalAction, default=None,
+                        help="aggregate prefill P2T observations into [1, E] FP64 on device (CUDA default: on; use --no-prefill-observe-gpu to disable)")
+    parser.add_argument("--prefill-fast", action=argparse.BooleanOptionalAction, default=None,
+                        help="prefill fast-path preset enabling --qsa-prefill-batched, --qsa-triton-attention, --prefill-bf16, and "
+                             "--prefill-observe-gpu together (CUDA default: on; use --no-prefill-fast to disable all four)")
+    parser.add_argument("--ram-handshake", action=argparse.BooleanOptionalAction, default=None,
+                        help="compute RAM-tier experts in a C worker exchanging pinned tables with the GPU (CUDA default: on; "
+                             "use --no-ram-handshake to disable)")
+    parser.add_argument("--drafter-shared-head", action=argparse.BooleanOptionalAction, default=None,
+                        help="share the target lm_head linear with the drafter instead of keeping a BF16 copy (frees ~1.27GB VRAM; "
+                             "CUDA default: on; use --no-drafter-shared-head to disable)")
+    parser.add_argument("--ram-handshake-loads", action=argparse.BooleanOptionalAction, default=None,
+                        help="read missing experts in the C worker without per-layer host sync (CUDA default: on with --ram-handshake; "
+                             "use --no-ram-handshake-loads to disable)")
+    parser.add_argument("--verify-graph", action=argparse.BooleanOptionalAction, default=None,
+                        help="capture the verify forward and drafter as CUDA graphs (CUDA default: on when kv_placement=ram_pinned and "
+                             "prerequisites are enabled; use --no-verify-graph to disable)")
     parser.add_argument("--gpu-tier-adaptive", action="store_true",
                         help="experimental (E-H20, default off, backend=torch two-tier cache): swap GPU-tier experts by recent use "
                              "within a turn (after each verify block). Values may change by rounding (RAM vs GPU kernels)")
@@ -115,26 +111,24 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--pcie-share", type=float, default=0.0,
                         help="experimental (E-H24 C, default 0.0, CUDA; needs --ram-handshake --ram-handshake-loads): fraction [0, 1] of "
                              "RAM-tier experts computed on the GPU via UVA from pinned host buffers. Values change by rounding")
-    parser.add_argument("--gpu-standin", type=str, default="0",
-                        help="experimental (E-H32/E-H37, default 0=off, CUDA two-tier): Strata-HotRod GPU stand-in rank K in [0, 9], "
+    parser.add_argument("--gpu-standin", type=str, default=None,
+                        help="Strata-HotRod GPU stand-in (CUDA default: balanced; use 0/off for exact routing): rank K in [0, 9], "
                              "per-layer preset ('hiq', 'balanced', 'fast'), or 48 comma-separated ints in [0, 9]")
-    parser.add_argument("--routed-int8", action="store_true",
-                        help="experimental (B3, default off, CUDA): compute GPU-tier routed MoE with q8_16 int8 activation x 2*E2M1 int8 "
-                             "integer dot products instead of elementwise BF16 dequant. Values change by rounding (judge by KL)")
-    parser.add_argument("--qsa-triton-attention", action="store_true",
-                        help="experimental (E-H19, default off, CUDA): compute the prefill QSA attention (9 or more rows) with one "
-                             "Triton sparse-gather kernel instead of a per-row loop. Values may change by rounding")
-    parser.add_argument("--spec-state-capture", action="store_true",
-                        help="experimental (E-H21, default off, backend=torch): after a partial accept, switch to the per-position "
-                             "state captured in the verify forward instead of re-running the accepted tokens. Values may change by "
-                             "rounding (accepted positions use the verify forward's rows)")
-    parser.add_argument("--expert-prefetch", action="store_true",
-                        help="experimental (E-H18 D2, default off): predict the next layer's experts with its router on the current layer's "
-                             "input and read them from the file ahead of time. Values are unchanged (prefetched bytes are used only when the "
-                             "cache really reads the same expert)")
-    parser.add_argument("--prefetch-rule", action="store_true",
-                        help="B6 (default off, needs --expert-prefetch --ram-handshake-loads): narrow worker prefetch to the load rule "
-                             "(non-resident, prob >= threshold * scale, per-row cap). Values unchanged")
+    parser.add_argument("--routed-int8", action=argparse.BooleanOptionalAction, default=None,
+                        help="compute GPU-tier routed MoE with q8_16 int8 dp4a integer dot products (CUDA default: on; "
+                             "use --no-routed-int8 to disable)")
+    parser.add_argument("--qsa-triton-attention", action=argparse.BooleanOptionalAction, default=None,
+                        help="compute prefill QSA attention with a Triton sparse-gather kernel (CUDA default: on; "
+                             "use --no-qsa-triton-attention to disable)")
+    parser.add_argument("--spec-state-capture", action=argparse.BooleanOptionalAction, default=None,
+                        help="switch to per-position verify state after partial accept without re-running accepted tokens "
+                             "(CUDA default: on; use --no-spec-state-capture to disable)")
+    parser.add_argument("--expert-prefetch", action=argparse.BooleanOptionalAction, default=None,
+                        help="predict next-layer experts and read ahead from NVMe (values unchanged; CUDA default: on; "
+                             "use --no-expert-prefetch to disable)")
+    parser.add_argument("--prefetch-rule", action=argparse.BooleanOptionalAction, default=None,
+                        help="narrow worker prefetch to the load rule and piggyback L+2 hints (values unchanged; "
+                             "CUDA default: on with --expert-prefetch --ram-handshake-loads; use --no-prefetch-rule to disable)")
     parser.add_argument("--prefetch-top-k", type=int, default=10,
                         help="B6 (default 10, range 1..10, needs --prefetch-rule): only prefetch within the top-K predicted ranks (e.g. 2 "
                              "for ranks 0..1). Values unchanged")
@@ -167,13 +161,13 @@ def _serve(arguments: list[str]) -> int:
     if args.mlx_dynamic_block < 1:
         print("BLOCK --mlx-dynamic-block must be ≥ 1.", file=sys.stderr)
         return 2
-    if args.qsa_prefill_batched and args.backend != "torch":
+    if args.qsa_prefill_batched is True and args.backend != "torch":
         print("BLOCK --qsa-prefill-batched can only be specified with --backend torch.", file=sys.stderr)
         return 2
-    if args.prefill_observe_gpu and args.backend != "torch":
+    if args.prefill_observe_gpu is True and args.backend != "torch":
         print("BLOCK --prefill-observe-gpu can only be specified with --backend torch.", file=sys.stderr)
         return 2
-    if args.prefill_fast and args.backend != "torch":
+    if args.prefill_fast is True and args.backend != "torch":
         print("BLOCK --prefill-fast can only be specified with --backend torch.", file=sys.stderr)
         return 2
     if args.gpu_slots is not None and args.backend != "torch":
@@ -188,42 +182,58 @@ def _serve(arguments: list[str]) -> int:
     from vtrino_engine.errors import BlockError
     from vtrino_engine.routed.dynamic_types import parse_gpu_standin
 
+    is_cuda = args.backend == "torch" and isinstance(args.device, str) and args.device.startswith("cuda")
+    gpu_standin_raw = ("balanced" if is_cuda else "0") if args.gpu_standin is None else args.gpu_standin
     try:
-        standin_rank, standin_layers = parse_gpu_standin(args.gpu_standin)
+        standin_rank, standin_layers = parse_gpu_standin(gpu_standin_raw)
     except BlockError as exc:
         print(str(exc), file=sys.stderr)
         return 2
     if (standin_rank > 0 or standin_layers is not None) and args.backend != "torch":
         print("BLOCK --gpu-standin can only be specified with --backend torch.", file=sys.stderr)
         return 2
-    if args.routed_int8 and args.backend != "torch":
+    if args.routed_int8 is True and args.backend != "torch":
         print("BLOCK --routed-int8 can only be specified with --backend torch.", file=sys.stderr)
         return 2
+    # CUDA 実機実行時の既定高速経路（明示 --no-... で個別に無効化可能。reference / mlx / torch-cpu では既定 off）
+    prefill_fast_default = is_cuda if args.prefill_fast is None else args.prefill_fast
+    qsa_prefill_batched = prefill_fast_default if args.qsa_prefill_batched is None else args.qsa_prefill_batched
+    qsa_triton_attention = prefill_fast_default if args.qsa_triton_attention is None else args.qsa_triton_attention
+    routed_prefill_bf16 = prefill_fast_default if args.prefill_bf16 is None else args.prefill_bf16
+    prefill_observe_gpu = prefill_fast_default if args.prefill_observe_gpu is None else args.prefill_observe_gpu
+    ram_handshake = is_cuda if args.ram_handshake is None else args.ram_handshake
+    ram_handshake_loads = (is_cuda and ram_handshake) if args.ram_handshake_loads is None else args.ram_handshake_loads
+    spec_state_capture = is_cuda if args.spec_state_capture is None else args.spec_state_capture
+    drafter_shared_head = is_cuda if args.drafter_shared_head is None else args.drafter_shared_head
+    routed_int8 = is_cuda if args.routed_int8 is None else args.routed_int8
+    expert_prefetch = is_cuda if args.expert_prefetch is None else args.expert_prefetch
+    prefetch_rule = (is_cuda and expert_prefetch and ram_handshake_loads) if args.prefetch_rule is None else args.prefetch_rule
+    verify_graph_opt: bool | None = (None if is_cuda else False) if args.verify_graph is None else args.verify_graph
     if args.gpu_tier_swaps is not None and (not args.gpu_tier_adaptive or args.gpu_tier_swaps < 1):
         print("BLOCK --gpu-tier-swaps requires --gpu-tier-adaptive and must be ≥ 1.", file=sys.stderr)
         return 2
     if args.gpu_tier_policy != "lfu" and not args.gpu_tier_adaptive:
         print("BLOCK --gpu-tier-policy requires --gpu-tier-adaptive.", file=sys.stderr)
         return 2
-    if args.prefetch_rule and not (args.expert_prefetch and args.ram_handshake_loads):
+    if prefetch_rule and not (expert_prefetch and ram_handshake_loads):
         print("BLOCK --prefetch-rule requires --expert-prefetch and --ram-handshake-loads.", file=sys.stderr)
         return 2
     if not (1 <= args.prefetch_top_k <= 10):
         print(f"BLOCK --prefetch-top-k must be within [1, 10] (got {args.prefetch_top_k}).", file=sys.stderr)
         return 2
-    if args.prefetch_top_k != 10 and not args.prefetch_rule:
+    if args.prefetch_top_k != 10 and not prefetch_rule:
         print("BLOCK --prefetch-top-k requires --prefetch-rule.", file=sys.stderr)
         return 2
     if args.prefetch_max_rows < 0:
         print(f"BLOCK --prefetch-max-rows must be >= 0 (got {args.prefetch_max_rows}).", file=sys.stderr)
         return 2
-    if args.prefetch_max_rows > 0 and not (args.expert_prefetch and args.ram_handshake_loads):
+    if args.prefetch_max_rows > 0 and not (expert_prefetch and ram_handshake_loads):
         print("BLOCK --prefetch-max-rows requires --expert-prefetch and --ram-handshake-loads.", file=sys.stderr)
         return 2
     if args.prefetch_scale <= 0.0:
         print(f"BLOCK --prefetch-scale must be > 0 (got {args.prefetch_scale}).", file=sys.stderr)
         return 2
-    if args.prefetch_scale != 1.0 and not args.prefetch_rule:
+    if args.prefetch_scale != 1.0 and not prefetch_rule:
         print("BLOCK --prefetch-scale requires --prefetch-rule.", file=sys.stderr)
         return 2
     if args.root is not None and args.toy:
@@ -262,27 +272,27 @@ def _serve(arguments: list[str]) -> int:
                                        backend=args.backend, device=args.device, p2t_mode=args.p2t_mode,
                                        speculative=speculative, speculative_explicit=args.speculative is not None,
                                        gpu_slots=args.gpu_slots, settings_path=args.config,
-                                       qsa_prefill_batched=args.qsa_prefill_batched or args.prefill_fast,
+                                       qsa_prefill_batched=qsa_prefill_batched,
                                        malloc_policy=args.malloc,
-                                       expert_prefetch=args.expert_prefetch, mlx_dynamic_block=args.mlx_dynamic_block,
-                                       spec_state_capture=args.spec_state_capture,
-                                       qsa_triton_attention=args.qsa_triton_attention or args.prefill_fast,
-                                       routed_prefill_bf16=args.prefill_bf16 or args.prefill_fast,
-                                       prefill_observe_gpu=args.prefill_observe_gpu or args.prefill_fast,
+                                       expert_prefetch=expert_prefetch, mlx_dynamic_block=args.mlx_dynamic_block,
+                                       spec_state_capture=spec_state_capture,
+                                       qsa_triton_attention=qsa_triton_attention,
+                                       routed_prefill_bf16=routed_prefill_bf16,
+                                       prefill_observe_gpu=prefill_observe_gpu,
                                        gpu_tier_adaptive=args.gpu_tier_adaptive,
                                        gpu_tier_policy=args.gpu_tier_policy,
                                        gpu_tier_swaps=args.gpu_tier_swaps,
                                        pcie_share=args.pcie_share,
-                                       gpu_standin=args.gpu_standin,
-                                       routed_int8=args.routed_int8,
-                                       prefetch_rule=args.prefetch_rule,
+                                       gpu_standin=gpu_standin_raw,
+                                       routed_int8=routed_int8,
+                                       prefetch_rule=prefetch_rule,
                                        prefetch_top_k=args.prefetch_top_k,
                                        prefetch_max_rows=args.prefetch_max_rows,
                                        prefetch_scale=args.prefetch_scale,
-                                       ram_handshake=args.ram_handshake,
-                                       ram_handshake_loads=args.ram_handshake_loads,
-                                       verify_graph=args.verify_graph,
-                                       drafter_shared_head=args.drafter_shared_head,
+                                       ram_handshake=ram_handshake,
+                                       ram_handshake_loads=ram_handshake_loads,
+                                       verify_graph=verify_graph_opt,
+                                       drafter_shared_head=drafter_shared_head,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
                                        mlx_gdn_kernel=args.mlx_gdn_kernel == "on",
                                        policy_experiment=args.p2t_policy_experiment,

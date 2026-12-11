@@ -533,8 +533,11 @@ def _vtrino_config(plan: BuildPlan) -> dict[str, Any]:
     from dataclasses import asdict
     from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
+    policy_doc = asdict(DynamicPolicy())
+    if policy_doc.get("layer_thresholds") is not None:
+        policy_doc["layer_thresholds"] = list(policy_doc["layer_thresholds"])
     return {"schema_version": 2, "format": FORMAT, "origin": plan.origin, "budget": plan.budget,
-            "routing_policy": asdict(DynamicPolicy()),
+            "routing_policy": policy_doc,
             "routed_offsets": "routed/expert-offsets.json", "ngram_manifest": "ngram/ngram-manifest.json",
             "p1s": "prouter/P1s", "d1": "prouter/D1", "kv_scales": "kv/k-scales.safetensors",
             "kv_policy": "kv/kv-policy.json", "routed_activation": "W4A16_NVFP4"}

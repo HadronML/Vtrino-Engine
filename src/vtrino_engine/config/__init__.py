@@ -16,6 +16,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError, field_validator, model_validator
 
 from vtrino_engine.errors import BlockError
+from vtrino_engine.routed.dynamic_types import LAYER_THRESHOLDS_14
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +59,8 @@ class VtrinoSettings(BaseModel):
     pool_gpu_cache_bytes: StrictInt = Field(default=2**28, ge=0)
     decode_miss_compute: Literal["cpu", "gpu"] = "cpu"
     prefill_compute: Literal["gpu", "cpu"] = "gpu"
-    # prefill の区切り（1 forward の最大 token 数）。配布の設計の 1,680（2026-11-21 案 A、engine の EngineConfig.prefill_chunk_tokens と同じ値）
-    prefill_chunk_tokens: StrictInt = Field(default=1680, ge=1)
+    # prefill の区切り（1 forward の最大 token 数）。RTX 3060 12GB 実測（E-H42）の既定 2,560（engine の EngineConfig.prefill_chunk_tokens と同じ値）
+    prefill_chunk_tokens: StrictInt = Field(default=2560, ge=1)
     ngram: Literal["gpu", "cpu", "nvme"] = "nvme"
     ngram_cache_bytes: StrictInt = Field(default=64 * 1024**2, ge=0)
     ngram_prefetch_tokens: StrictInt = Field(default=256, ge=1)
@@ -73,8 +74,8 @@ class VtrinoSettings(BaseModel):
     kv_placement: Literal["ram_pinned", "unified", "gpu"] = "gpu"
     # 明示GPU枠だけを使い、残りはpinned RAM。既定は全KVをRAMに置く保守案。
     kv_gpu_budget_bytes: StrictInt = Field(default=0, ge=0)
-    p2t_threshold: float = Field(default=0.015, ge=0, le=1, strict=True)  # 2026-12-02 決定、DynamicPolicy と同じ
-    p2t_layer_thresholds: tuple[float, ...] | None = None  # E-H34: 層別閾値（プリセット '14' または 48 要素）
+    p2t_threshold: float = Field(default=0.015, ge=0, le=1, strict=True)  # 基準閾値（一律指定時。DynamicPolicy と同じ）
+    p2t_layer_thresholds: tuple[float, ...] | None = LAYER_THRESHOLDS_14  # E-H34 公式既定: 平均読込み ~14 個/tok の 48 層別閾値（'off' で一律）
     p2t_token_cap: StrictInt = Field(default=96, ge=0, le=480)
     p2t_layer_cap: StrictInt = Field(default=2, ge=0, le=10)
     p2t_prefill_cap: StrictInt = Field(default=8, ge=0, le=512)
@@ -128,6 +129,15 @@ class VtrinoSettings(BaseModel):
     extra_reserve_bytes: StrictInt = Field(default=0, ge=0)
     driver_reserve_bytes: StrictInt = Field(default=2**29, ge=0)
     repack_reserve_bytes: StrictInt = Field(default=(2**30 + 9) // 10, ge=0)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _threshold_override_clears_layer_default(cls, value: Any) -> Any:
+        """`p2t_threshold` だけを既定と異なる値へ明示変更した時は、`p2t_layer_thresholds` が既定の層別表のまま上書きを無効化しないよう None にする。"""
+        if (isinstance(value, Mapping) and "p2t_threshold" in value
+                and "p2t_layer_thresholds" not in value and value["p2t_threshold"] != 0.015):
+            return {**value, "p2t_layer_thresholds": None}
+        return value
 
     @model_validator(mode="before")
     @classmethod

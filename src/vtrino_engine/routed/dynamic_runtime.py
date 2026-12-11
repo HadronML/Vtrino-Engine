@@ -249,7 +249,7 @@ class DynamicRouting:
                     keys.append(key)
         return int(prefetcher.hint(keys))
 
-    def route_layer(self, layer: int, logits: Any, phase: Phase) -> Route:
+    def route_layer(self, layer: int, logits: Any, phase: Phase, *, defer_admit: bool = False) -> Route:
         """1 層の routing と読込み。戻りは既存の routed_moe に渡す Route（ids・weights）。
 
         順序: 前の層の読込みが残っていれば BLOCK（待たずに次の層へ進まない）→ 使う常駐を LRU の末尾へ（touch）
@@ -273,7 +273,7 @@ class DynamicRouting:
         keys: list[Key] = [(layer, e) for e in out.loads]
         if keys:
             begin_async = getattr(self.resident, "begin_admit_async", None)
-            if (phase == "prefill" and self.overlap_mode == "overlap" and callable(begin_async)
+            if (defer_admit and phase == "prefill" and self.overlap_mode == "overlap" and callable(begin_async)
                     and getattr(self.resident, "_read_pool", None) is not None):
                 # E-H42b: Prefill の NVMe 読込を背景 thread で先行開始し、shared_expert＋常駐 routed_moe 計算と重ねる
                 finish_fn, cancel_fn = begin_async(keys, protect=kept_resident)
