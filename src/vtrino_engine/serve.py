@@ -58,7 +58,7 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
     return 0
 
 
-def _mlx_backend(*, dynamic_block: int = 32, fp8_kernel: bool = True, gdn_kernel: bool = False) -> object:
+def _mlx_backend(*, dynamic_block: int = 1, fp8_kernel: bool = True, gdn_kernel: bool = True) -> object:
     """MLX backend を作る。mlx が無い・Metal GPU で無い環境は理由付きで BLOCK（CPU へ黙って落とさない）。"""
     import importlib.util
 
@@ -216,8 +216,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
                             malloc_policy: str = "default", policy_experiment: bool = False, expert_prefetch: bool = False,
-                            mlx_dynamic_block: int = 32, mlx_fp8_kernel: bool = True,
-                            mlx_gdn_kernel: bool = False, spec_state_capture: bool = False,
+                            mlx_dynamic_block: int = 1, mlx_fp8_kernel: bool = True,
+                            mlx_gdn_kernel: bool = True, spec_state_capture: bool = False,
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
                             prefill_observe_gpu: bool = False,
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
@@ -252,10 +252,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                                                               speculative_explicit=speculative_explicit,
                                                               policy_experiment=policy_experiment)
         if spec_state_capture:
-            if backend != "torch":
-                raise BlockError("BLOCK --spec-state-capture needs backend=torch (resident QSA)")
+            if backend not in ("torch", "mlx"):
+                raise BlockError("BLOCK --spec-state-capture needs backend=torch or backend=mlx")
             engine_config = dataclasses.replace(engine_config, spec_state_capture=True)
-            print("vtrino serve: spec_state_capture=on (experimental E-H21: no re-forward after a partial accept; values may change "
+            print("vtrino serve: spec_state_capture=on (no re-forward after a partial accept; values may change "
                   "by rounding)", file=sys.stderr)
         if drafter_shared_head:
             engine_config = dataclasses.replace(engine_config, drafter_shared_head=True)

@@ -83,7 +83,7 @@ class LoadedModel:
 # 常駐の置き場を作る factory（`(置き場の寸法, expert 読み) → 置き場`）。expert 読みは (層, expert) → 9 tensor の dict。
 ResidentFactory = Callable[[SharedStore, Callable[[int, int], dict[str, Tensor]]], Any]
 # 動的 cache の置き場の factory。1 expert の bytes（全 expert 同一寸法を検査した値）を 3 つ目に渡す（A11: MLX の読込み計上）。
-DynamicFactory = Callable[[SharedStore, Callable[[int, int], dict[str, Tensor]], int], Any]
+DynamicFactory = Callable[[SharedStore, Callable[[int, int], Mapping[str, Any]], int], Any]
 
 
 def executor_name(name: str) -> str | None:
@@ -244,6 +244,22 @@ def expert_pieces(layer: int, expert: int, record: ExpertRecord) -> list[ExpertP
     return out
 
 
+def _split_expert_numpy(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray) -> dict[str, np.ndarray]:
+    """expert の連続 bytes を 9 つの numpy 配列へ直接切り出す（MLX 用。PyTorch を経由せず thread 安全）。"""
+    out: dict[str, np.ndarray] = {}
+    for p in expert_pieces(layer, expert, record):
+        chunk = raw[p.begin:p.begin + p.size]
+        if p.dtype in ("U8", "F8_E4M3"):
+            out[p.key] = chunk.reshape(p.shape)
+        else:
+            out[p.key] = np.frombuffer(chunk.tobytes(), dtype="<f4").copy().reshape(p.shape)
+    for proj in ("gate", "up", "down"):
+        gl = out[proj + ".global"].reshape(-1)
+        if gl.size != 1 or not np.isfinite(gl[0]) or float(gl[0]) <= 0.0:
+            raise BlockError("BLOCK NVFP4 global must be a finite positive FP32 scalar")
+    return out
+
+
 def _split_expert(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray) -> dict[str, Tensor]:
     """expert の連続 bytes を 9 tensor に分ける。packed code と block scale はコピーしない（置き場の view）。
 
@@ -369,9 +385,16 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     source = _routed_source(root, table, manifest, procedural_routed=procedural_routed, cfg=cfg)
     if dynamic_factory is not None:
         # 動的 cache の置き場は factory（MLX）が持つ。RAM の SourceDynamicResident と RoutedExperts は作らない（二重持ちを作らない）。
-        def get_dynamic_expert(layer: int, expert: int) -> dict[str, Tensor]:
+        # MLX 動的読込は PyTorch を経由せず numpy 配列へ直接切り出し、worker thread から安全に並列 pread できるようにする。
+        def get_dynamic_expert(layer: int, expert: int) -> dict[str, np.ndarray]:
             record = source.record(layer, expert)
-            return _split_expert(layer, expert, record, read_expert_array(source, layer, expert))
+            return _split_expert_numpy(layer, expert, record, read_expert_array(source, layer, expert))
+
+        def _record_key(layer: int, expert: int) -> tuple[str, int]:
+            rec = source.record(layer, expert)
+            return rec.file, rec.offset
+
+        get_dynamic_expert.record_key = _record_key  # type: ignore[attr-defined]
 
         if resident_slots is None:  # 上で検査済み
             raise BlockError("BLOCK a dynamic factory requires resident_slots (the cache capacity)")

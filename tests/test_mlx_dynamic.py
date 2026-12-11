@@ -266,3 +266,106 @@ def test_dynamic_store_pool_loader_streams_in_batches_and_frees_empty_blocks() -
     store.resident.restore(((0, 20), (0, 21), (1, 20), (1, 21)))
     non_empty_blocks = sum(1 for blk in store._blocks if blk is not None)
     assert non_empty_blocks <= 2
+
+
+def test_dynamic_store_block1_zero_copy_parallel_and_prefetch() -> None:
+    """block=1 ゼロコピー更新 + 並列読込 + 先読み（enable_prefetch）が単一スレッド読込と bit 一致する。"""
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+
+    fake = _FakeExpert(2, 32)
+    store = MLXDynamicStore(capacity=16, layers=2, experts=32, get_expert=fake, block=1, read_workers=4)
+    prefetcher = store.resident.enable_prefetch(max_inflight=16)  # type: ignore[attr-defined]
+    prefetcher.hint([(0, 0), (0, 1), (0, 2), (1, 3)])
+    store.resident.fill([(0, e) for e in range(8)] + [(1, e) for e in range(8)])
+    assert prefetcher.stats["used"] >= 1
+    for layer in (0, 1):
+        for e in range(8):
+            got = store.slot_arrays(store.resident.slot_of((layer, e)))
+            want = fake(layer, e)
+            assert np.array_equal(np.array(got["gate"][0]), np.ascontiguousarray(want["gate"]).view(np.uint32))
+            assert np.array_equal(np.array(got["gate"][1]), want["gate.scale"])
+
+
+@metal_only
+def test_mlx_spec_state_capture_gdn_and_qsa_truncate_match_prefix() -> None:
+    """MLX の `gdn_rows_capture`・`qsa_truncate`・`capture_state`/`install_state` が部分採用の prefix 実行と一致する。"""
+    from dataclasses import replace
+
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+
+    cfg = replace(Geometry(), layers=4, experts=16, vocab=4096, eos=4000)
+    rng = np.random.default_rng(42)
+    kh, kd, vh, vd, h = cfg.key_heads, cfg.key_dim, cfg.value_heads, cfg.value_dim, cfg.hidden
+    ch = 2 * kh * kd + vh * vd
+
+    def bf(*shape: int, sc: float = 0.05) -> Any:
+        return mx.array((rng.standard_normal(shape) * sc).astype(np.float32)).astype(mx.bfloat16)
+
+    # 1. GDN rows capture（gdn_kernel on / off 両方）が 1 行ずつの gdn 状態遷移と一致する
+    w_gdn = {
+        "layers.0.linear_attn.in_proj_qkv.weight": bf(ch, h),
+        "layers.0.linear_attn.in_proj_z.weight": bf(vh * vd, h),
+        "layers.0.linear_attn.in_proj_a.weight": bf(vh, h),
+        "layers.0.linear_attn.in_proj_b.weight": bf(vh, h),
+        "layers.0.linear_attn.out_proj.weight": bf(h, vh * vd),
+        "layers.0.linear_attn.conv1d.weight": bf(ch, 4, sc=0.3),
+        "layers.0.linear_attn.A_log": mx.array(rng.uniform(-1, 1, vh).astype(np.float32)),
+        "layers.0.linear_attn.dt_bias": mx.array(rng.uniform(-1, 1, vh).astype(np.float32)),
+        "layers.0.linear_attn.norm.weight": bf(vd, sc=0.2),
+    }
+    x4 = bf(4, h, sc=0.3)
+    for use_k in (False, True):
+        b = MLXBackend(gdn_kernel=use_k)
+        st_cap = b.new_state(cfg, "cap")
+        out_cap, states = b.gdn_rows_capture(x4, w_gdn, st_cap, 0, cfg)
+        assert len(states) == 4
+        # k=2 に切り戻した状態が、先頭 2 行だけ 1 行ずつ回した状態と一致する
+        st_ref = b.new_state(cfg, "ref")
+        y_ref = [b.gdn(x4[t:t + 1], w_gdn, st_ref, 0, cfg) for t in range(2)]
+        b.install_state(st_cap, states[1])
+        assert np.allclose(np.array(out_cap[:2].astype(mx.float32)),
+                           np.array(mx.concatenate(y_ref, axis=0).astype(mx.float32)), rtol=2e-2, atol=2e-2)
+        assert np.allclose(np.array(st_cap.data["gdn.0.S"]), np.array(st_ref.data["gdn.0.S"]), rtol=1e-3, atol=1e-4)
+        assert np.allclose(np.array(st_cap.data["gdn.0.ctx"].astype(mx.float32)),
+                           np.array(st_ref.data["gdn.0.ctx"].astype(mx.float32)), rtol=2e-2, atol=2e-2)
+
+    # 2. QSA truncate が全剰余 (length % 4 == 0, 1, 2, 3) で groups・tail・tail_pos・KV を厳密復元する
+    b = MLXBackend()
+    ih, idim = cfg.index_heads, cfg.index_dim
+    w_qsa = {
+        "layers.3.self_attn.indexer.index_qk_proj.weight": bf((ih + 1) * idim, h),
+        "layers.3.self_attn.indexer.q_layernorm.weight": bf(idim, sc=0.2),
+        "layers.3.self_attn.indexer.k_layernorm.weight": bf(idim, sc=0.2),
+    }
+    x_pre = bf(6, h, sc=0.3)
+    k_pre = bf(6, cfg.kv_heads, cfg.head_dim, sc=0.3)
+    v_pre = bf(6, cfg.kv_heads, cfg.head_dim, sc=0.3)
+    x_blk = bf(4, h, sc=0.3)
+    k_blk = bf(4, cfg.kv_heads, cfg.head_dim, sc=0.3)
+    v_blk = bf(4, cfg.kv_heads, cfg.head_dim, sc=0.3)
+    for keep_k in (1, 2, 3):  # new length = 7 (rem=3), 8 (rem=0), 9 (rem=1)
+        st = b.new_state(cfg, f"q{keep_k}")
+        b.kv_append(st, 3, k_pre, v_pre, k_scale=0.5)
+        b.qsa_index(x_pre, w_qsa, st, 3, tuple(range(6)), cfg)
+        b.kv_append(st, 3, k_blk, v_blk, k_scale=0.5)
+        b.qsa_index(x_blk, w_qsa, st, 3, tuple(range(6, 10)), cfg)
+        b.qsa_truncate(st, 3, 6 + keep_k)
+
+        st_ref = b.new_state(cfg, f"r{keep_k}")
+        b.kv_append(st_ref, 3, k_pre, v_pre, k_scale=0.5)
+        b.qsa_index(x_pre, w_qsa, st_ref, 3, tuple(range(6)), cfg)
+        b.kv_append(st_ref, 3, k_blk[:keep_k], v_blk[:keep_k], k_scale=0.5)
+        b.qsa_index(x_blk[:keep_k], w_qsa, st_ref, 3, tuple(range(6, 6 + keep_k)), cfg)
+
+        idx_got: Any = st.data["idx.3"]
+        idx_ref: Any = st_ref.data["idx.3"]
+        assert set(idx_got) == {"groups", "tail", "tail_pos"}
+        assert idx_got["tail_pos"] == idx_ref["tail_pos"]
+        assert np.allclose(np.array(idx_got["groups"].astype(mx.float32)),
+                           np.array(idx_ref["groups"].astype(mx.float32)), rtol=2e-2, atol=2e-2)
+        assert np.allclose(np.array(idx_got["tail"].astype(mx.float32)),
+                           np.array(idx_ref["tail"].astype(mx.float32)), rtol=2e-2, atol=2e-2)
+        # conversation layout 検査も通ること（st.data に余計な key を増やさない）
+        assert idx_got["groups"].shape == ((6 + keep_k) // 4, idim)
+        assert idx_got["tail"].shape == ((6 + keep_k) % 4, idim)

@@ -50,10 +50,10 @@ def test_cli_flag_reaches_mlx_only(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(serve, "run_distribution_server", fake_run)
     base = ["serve", "--root", "/nonexistent", "--manifest-sha256", "0" * 64]
-    assert cli.main([*base, "--backend", "mlx", "--mlx-dynamic-block", "1"]) == 0
-    assert got["mlx_dynamic_block"] == 1
-    assert cli.main([*base, "--backend", "mlx"]) == 0
+    assert cli.main([*base, "--backend", "mlx", "--mlx-dynamic-block", "32"]) == 0
     assert got["mlx_dynamic_block"] == 32
+    assert cli.main([*base, "--backend", "mlx"]) == 0
+    assert got["mlx_dynamic_block"] == 1
     assert cli.main([*base, "--backend", "torch", "--device", "cpu", "--mlx-dynamic-block", "1"]) == 2
     assert cli.main([*base, "--backend", "mlx", "--mlx-dynamic-block", "0"]) == 2
 

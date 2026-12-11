@@ -25,10 +25,115 @@ import numpy as np
 
 from vtrino_engine.backends.mlx.resident import PROJS, RESIDENT_BLOCK, _Block, expert_arrays
 from vtrino_engine.errors import BlockError
-from vtrino_engine.routed.dynamic import DynamicResident
+from vtrino_engine.routed.dynamic import DynamicResident, Hook, Key, Loader
+from vtrino_engine.routed.prefetch import ExpertPrefetcher
 
 ExpertGetter = Callable[[int, int], Mapping[str, Any]]
 Arrays = dict[str, tuple[mx.array, mx.array, mx.array]]
+RecordKeyFn = Callable[[int, int], tuple[str, int]]
+
+
+class _MLXDynamicResident(DynamicResident):
+    """MLX 用の動的常駐管理: POSIX pread（numpy 取得）だけを並列 thread で行い、MLX 配列化はメインスレッドで行う。
+
+    Metal / MLX allocator のスレッド競合を避けつつ、NVMe の並列 pread（`(file, offset)` 昇順ソート）と
+    `ExpertPrefetcher` による次層先読みを安全に両立する。slot 割当・LRU 順・数値は 1 本読みと完全一致。
+    """
+
+    READ_WORKERS = 8
+
+    def __init__(
+        self,
+        capacity: int,
+        layers: int,
+        experts: int,
+        *,
+        raw_getter: ExpertGetter,
+        to_arrays: Callable[[Mapping[str, Any]], Arrays],
+        loader: Loader,
+        place: Hook,
+        vacate: Hook,
+        reserve_slots: int = 0,
+        expert_bytes: int = 0,
+        bulk_batch_size: int | None = None,
+        on_bulk_batch: Callable[[], None] | None = None,
+        read_workers: int = READ_WORKERS,
+        record_key: RecordKeyFn | None = None,
+    ) -> None:
+        super().__init__(
+            capacity,
+            layers,
+            experts,
+            loader=loader,
+            expert_bytes=expert_bytes,
+            place=place,
+            vacate=vacate,
+            reserve_slots=reserve_slots,
+            bulk_batch_size=bulk_batch_size,
+            on_bulk_batch=on_bulk_batch,
+        )
+        self._raw_getter = raw_getter
+        self._to_arrays = to_arrays
+        self._default_loader = loader
+        self._record_key = record_key
+        self.prefetcher: ExpertPrefetcher | None = None
+        if read_workers > 1:
+            self.set_parallel_reads(read_workers)
+
+    def enable_prefetch(self, *, max_inflight: int = 32) -> ExpertPrefetcher:
+        """先読み（E-H18 D2）を MLX 経路で有効化する。worker は numpy 読込のみ行い、Metal 配列は作らない（32 件 ≈ 88 MB 上限）。"""
+        if self._read_pool is None:
+            self.set_parallel_reads(self.READ_WORKERS)
+        assert self._read_pool is not None
+        self.prefetcher = ExpertPrefetcher(self._raw_getter, self._read_pool, max_inflight=max_inflight)
+        return self.prefetcher
+
+    def _take_or_read_raw(self, layer: int, expert: int) -> Mapping[str, Any]:
+        prefetcher = self.prefetcher
+        if prefetcher is not None:
+            got = prefetcher.take(layer, expert)
+            if got is not None:
+                return got  # type: ignore[no-any-return]
+        return self._raw_getter(layer, expert)
+
+    def _read_values(self, keys: list[Key]) -> list[Any]:
+        if not keys:
+            return []
+        # テスト等で _loader が差し替えられている場合は基底の経路を使う
+        if self._loader is not self._default_loader:
+            return super()._read_values(keys)
+        pool = self._read_pool
+        if pool is None or len(keys) < 2:
+            return [self._to_arrays(self._take_or_read_raw(layer, expert)) for layer, expert in keys]
+        # 先読み済みを先に回収し、未取得分だけ (file, offset) 昇順で並列 pread する
+        raw_out: list[Mapping[str, Any] | None] = [None] * len(keys)
+        missing_idx: list[int] = []
+        prefetcher = self.prefetcher
+        for idx, (layer, expert) in enumerate(keys):
+            got = prefetcher.take(layer, expert) if prefetcher is not None else None
+            if got is not None:
+                raw_out[idx] = got
+            else:
+                missing_idx.append(idx)
+        if len(missing_idx) == 1:
+            idx = missing_idx[0]
+            layer, expert = keys[idx]
+            raw_out[idx] = self._raw_getter(layer, expert)
+        elif len(missing_idx) >= 2:
+            rk = self._record_key
+            order = sorted(missing_idx, key=lambda i: rk(keys[i][0], keys[i][1])) if rk is not None else missing_idx
+            futures = [(idx, pool.submit(self._raw_getter, keys[idx][0], keys[idx][1])) for idx in order]
+            try:
+                for idx, f in futures:
+                    raw_out[idx] = f.result()
+            except BaseException:
+                for _, f in futures:
+                    f.cancel()
+                for _, f in futures:
+                    if not f.cancelled():
+                        f.exception()
+                raise
+        return [self._to_arrays(raw) for raw in raw_out if raw is not None]
 
 
 class MLXDynamicLayer(Mapping[int, Any]):
@@ -64,7 +169,8 @@ class MLXDynamicStore:
     """MLX の動的 cache の置き場。`resident` は LRU（正本は DynamicResident）。値は slot 単位の block。"""
 
     def __init__(self, *, capacity: int, layers: int, experts: int, get_expert: ExpertGetter,
-                 block: int = RESIDENT_BLOCK, reserve_slots: int = 0, expert_bytes: int = 0) -> None:
+                 block: int = RESIDENT_BLOCK, reserve_slots: int = 0, expert_bytes: int = 0,
+                 read_workers: int = _MLXDynamicResident.READ_WORKERS) -> None:
         """寸法を検査し、LRU の hook を結ぶ。block 配列は最初の書込みで作る（空の置き場は作らない）。
 
         物理 slot は capacity（常駐）＋ reserve_slots（検証 block の予備）。配列の寸法は物理 slot 数で作る。
@@ -89,9 +195,23 @@ class MLXDynamicStore:
         self._shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None = None
         # M6 32GB 統一メモリ対策: pool_loader / fill 時に全件を一括読込せず max(block, 32) 件ごとに block 反映＋clear_cache する
         # （旧 block 15.2 GiB + 未反映 2,500〜3,000 件 7〜8.5 GiB の二重保持スパイクを +0.1 GiB 程度へ圧縮）
-        self.resident = DynamicResident(capacity, layers, experts, loader=self._read, place=self._place,
-                                        vacate=self._vacate, reserve_slots=reserve_slots, expert_bytes=expert_bytes,
-                                        bulk_batch_size=max(block, 32), on_bulk_batch=self._flush_bulk_batch)
+        record_key: RecordKeyFn | None = getattr(get_expert, "record_key", None)
+        self.resident: DynamicResident = _MLXDynamicResident(
+            capacity,
+            layers,
+            experts,
+            raw_getter=get_expert,
+            to_arrays=self._convert_arrays,
+            loader=self._read,
+            place=self._place,
+            vacate=self._vacate,
+            reserve_slots=reserve_slots,
+            expert_bytes=expert_bytes,
+            bulk_batch_size=max(block, 32),
+            on_bulk_batch=self._flush_bulk_batch,
+            read_workers=read_workers,
+            record_key=record_key,
+        )
 
     def layer(self, layer: int) -> MLXDynamicLayer:
         """層の expert の view（Executor の `experts[layer]` に渡す）。計算は `routed_moe` が置き場から行う（ResidentLayer と同じ口）。"""
@@ -137,6 +257,33 @@ class MLXDynamicStore:
         if not dirty:
             return 0
         rebuilt = 0
+        if self.block == 1:
+            # block=1 ゼロコピー高速経路: concatenate せず reshape のみ行い、バッチ全体で 1 回だけ mx.eval する
+            if self._shapes is None:
+                raise BlockError("BLOCK dynamic store has no expert shape yet")
+            to_eval: list[mx.array] = []
+            for b in sorted(dirty):
+                if not self.resident.has_value(b):
+                    self._blocks[b] = None
+                    continue
+                val = self.resident.slot_value(b)
+                w: dict[str, mx.array] = {}
+                s: dict[str, mx.array] = {}
+                g: dict[str, mx.array] = {}
+                for proj in PROJS:
+                    wshape, sshape = self._shapes[proj]
+                    rw_, rs_, rg_ = val[proj]
+                    w[proj] = rw_.reshape((1,) + wshape)
+                    s[proj] = rs_.reshape((1,) + sshape)
+                    g[proj] = rg_.reshape(1)
+                    to_eval.extend((w[proj], s[proj], g[proj]))
+                self._blocks[b] = _Block(w, s, g)
+                self.block_rebuilds += 1
+                rebuilt += 1
+                self.resident.settle_value(b)
+            if to_eval:
+                mx.eval(*to_eval)
+            return rebuilt
         for b in sorted(dirty):
             base = b * self.block
             live = {slot for slot in range(base, base + self.block_len(b)) if self.resident.has_value(slot)}
@@ -156,15 +303,19 @@ class MLXDynamicStore:
         """block b の行数（最後の block は capacity までの端数）。"""
         return min(self.block, self.physical_slots - b * self.block)
 
-    def _read(self, layer: int, expert: int) -> Arrays:
-        """配布の expert を nvfp4 の形で読む。寸法は最初の expert で決め、以後は一致を検査する。"""
-        arrays = expert_arrays(self.get_expert(layer, expert))
+    def _convert_arrays(self, raw: Mapping[str, Any]) -> Arrays:
+        """numpy / tensor 辞書を MLX nvfp4 配列へ変換し、初回寸法との一致を検査する（メインスレッド専用）。"""
+        arrays = expert_arrays(raw)
         shapes = {proj: (tuple(w.shape), tuple(s.shape)) for proj, (w, s, _g) in arrays.items()}
         if self._shapes is None:
             self._shapes = shapes
         elif shapes != self._shapes:
             raise BlockError("BLOCK dynamic expert shape differs from the store")
         return arrays
+
+    def _read(self, layer: int, expert: int) -> Arrays:
+        """配布の expert を nvfp4 の形で読む。寸法は最初の expert で決め、以後は一致を検査する。"""
+        return self._convert_arrays(self.get_expert(layer, expert))
 
     def _place(self, slot: int, layer: int, expert: int) -> None:
         """slot に expert を置いた印だけを付ける（block の作り直しは `blocks` を読む時にまとめて行う）。"""

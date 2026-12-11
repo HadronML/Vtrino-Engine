@@ -91,10 +91,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if args.cache_limit_mb is not None and args.cache_limit_mb >= 0:
         mx.set_cache_limit(int(args.cache_limit_mb) * 2**20)
     t0 = time.perf_counter()
-    backend = MLXBackend(fp8_kernel=args.fp8_kernel == "on", gdn_kernel=args.gdn_kernel == "on")
+    backend = MLXBackend(
+        dynamic_block=args.dynamic_block,
+        fp8_kernel=args.fp8_kernel == "on",
+        gdn_kernel=args.gdn_kernel == "on",
+    )
     config_kwargs: dict[str, Any] = {
         "speculative": None if args.speculative == "off" else SPECULATIVE_AUTO,
         "allow_legacy_policy": bool(args.allow_legacy_policy),
+        "spec_state_capture": bool(args.spec_state_capture),
+        "expert_prefetch": bool(args.expert_prefetch),
     }
     if args.allow_legacy_policy:
         from vtrino_engine.routed.dynamic_types import DynamicPolicy
@@ -132,15 +138,20 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     end = time.perf_counter()
     n = len(out.generated)
     decode_s = (end - t3) - one_s
-    res_slots = getattr(getattr(eng, "resident", None), "capacity", None)
+    res_slots = getattr(getattr(eng, "residency", None), "capacity", None)
+    dyn_doc = eng.dynamic.document() if eng.dynamic is not None else {}
     return {
-        "root": str(args.root), "fp8_kernel": args.fp8_kernel, "gdn_kernel": args.gdn_kernel, "speculative": args.speculative,
+        "root": str(args.root), "dynamic_block": args.dynamic_block,
+        "fp8_kernel": args.fp8_kernel, "gdn_kernel": args.gdn_kernel, "speculative": args.speculative,
+        "spec_state_capture": bool(args.spec_state_capture), "expert_prefetch": bool(args.expert_prefetch),
         "procedural": args.procedural, "cache_limit_mb": args.cache_limit_mb, "resident_slots": res_slots,
         "load_s": round(load_s, 2), "warm_s": round(warm_s, 2), "prompt_tokens": len(out.prompt_ids), "generated": n,
         "first_output_s": round(one_s, 3), "prefill_tok_per_s": round(len(out.prompt_ids) / one_s, 1),
         "decode_tok_per_s": None if n < 2 or decode_s <= 0 else round((n - 1) / decode_s, 3),
         "total_s": round(end - t3, 3), "routes": dict(backend.route_counts),
-        "speculative_stats": out.speculative, **_peak_bytes(),
+        "speculative_stats": out.speculative,
+        "prefetch_stats": dyn_doc.get("prefetch_process_total"),
+        **_peak_bytes(),
     }
 
 
@@ -150,9 +161,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--root", required=True)
     p.add_argument("--manifest-sha256", required=True)
     p.add_argument("--tokens", type=int, default=64)
+    p.add_argument("--dynamic-block", type=int, default=1, help="MLX dynamic store block size (既定 1 = ゼロコピー更新、32 で従来互換)")
     p.add_argument("--fp8-kernel", choices=("on", "off"), default="on")
-    p.add_argument("--gdn-kernel", choices=("on", "off"), default="off")
+    p.add_argument("--gdn-kernel", choices=("on", "off"), default="on")
     p.add_argument("--speculative", choices=("auto", "off"), default="auto")
+    p.add_argument("--spec-state-capture", action=argparse.BooleanOptionalAction, default=True,
+                   help="部分採用時の再 forward を省く状態切替（既定 on）")
+    p.add_argument("--expert-prefetch", action=argparse.BooleanOptionalAction, default=True,
+                   help="次層 expert の並列先読み（既定 on）")
     p.add_argument("--procedural", action="store_true")
     p.add_argument("--budget", type=int, default=None, help="P2T の slot 数（既定は Engine の既定 5500。配布の budget と一致させる）")
     p.add_argument("--resident-slots", type=int, default=None, help="RAM 常駐の expert slot 数（省略時は空き RAM から自動算出）")

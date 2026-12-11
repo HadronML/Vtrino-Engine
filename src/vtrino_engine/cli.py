@@ -137,19 +137,19 @@ def _serve(arguments: list[str]) -> int:
                              "of a verify block to avoid wasted reads on rejected draft lanes. Values unchanged")
     parser.add_argument("--prefetch-scale", type=float, default=1.0,
                         help="B6 (default 1.0, >0, needs --prefetch-rule): multiplier on threshold for rule-based prefetch. Values unchanged")
-    parser.add_argument("--mlx-dynamic-block", type=int, default=32,
-                        help="experimental (E-H18, default 32): slots per block of the MLX dynamic expert store. 1 makes expert loads about "
-                             "6x faster on M2, but prefill values may differ from 32 (MLX picks a different kernel). Only with --backend mlx")
+    parser.add_argument("--mlx-dynamic-block", type=int, default=None,
+                        help="slots per block of the MLX dynamic expert store (MLX default: 1 = zero-copy slot updates; "
+                             "use 32 for legacy block layout). Only with --backend mlx")
     parser.add_argument("--mlx-fp8-kernel", choices=("on", "off"), default=None,
                         help="E-H18 B (default on): compute 1-8 row dense FP8 linears with a Metal kernel that reads FP8 directly "
                              "(4-12x faster on M2). 0.01-0.12%% of output elements differ by ~1 BF16 ulp from 'off' (summation order). "
                              "Only with --backend mlx")
     parser.add_argument("--mlx-gdn-kernel", choices=("on", "off"), default=None,
-                        help="experimental (E-H18 B, default off): run the GDN recurrence of decode/verify blocks (1-15 rows) as one "
-                             "Metal kernel. Values are not bit-identical to 'off' (summation order). Only with --backend mlx")
+                        help="run the GDN recurrence of decode/verify blocks (1-15 rows) as one Metal kernel (MLX default: on; "
+                             "use 'off' for chunk path). Only with --backend mlx")
     args = parser.parse_args(arguments)
     speculative = _speculative_option(args.speculative or "auto")
-    if args.mlx_dynamic_block != 32 and args.backend != "mlx":
+    if args.mlx_dynamic_block is not None and args.backend != "mlx":
         print("BLOCK --mlx-dynamic-block can only be specified with --backend mlx.", file=sys.stderr)
         return 2
     if args.mlx_gdn_kernel is not None and args.backend != "mlx":
@@ -158,7 +158,8 @@ def _serve(arguments: list[str]) -> int:
     if args.mlx_fp8_kernel is not None and args.backend != "mlx":
         print("BLOCK --mlx-fp8-kernel can only be specified with --backend mlx.", file=sys.stderr)
         return 2
-    if args.mlx_dynamic_block < 1:
+    mlx_dynamic_block = 1 if args.mlx_dynamic_block is None else args.mlx_dynamic_block
+    if mlx_dynamic_block < 1:
         print("BLOCK --mlx-dynamic-block must be ≥ 1.", file=sys.stderr)
         return 2
     if args.qsa_prefill_batched is True and args.backend != "torch":
@@ -183,6 +184,7 @@ def _serve(arguments: list[str]) -> int:
     from vtrino_engine.routed.dynamic_types import parse_gpu_standin
 
     is_cuda = args.backend == "torch" and isinstance(args.device, str) and args.device.startswith("cuda")
+    is_mlx = args.backend == "mlx"
     gpu_standin_raw = ("balanced" if is_cuda else "0") if args.gpu_standin is None else args.gpu_standin
     try:
         standin_rank, standin_layers = parse_gpu_standin(gpu_standin_raw)
@@ -203,10 +205,10 @@ def _serve(arguments: list[str]) -> int:
     prefill_observe_gpu = prefill_fast_default if args.prefill_observe_gpu is None else args.prefill_observe_gpu
     ram_handshake = is_cuda if args.ram_handshake is None else args.ram_handshake
     ram_handshake_loads = (is_cuda and ram_handshake) if args.ram_handshake_loads is None else args.ram_handshake_loads
-    spec_state_capture = is_cuda if args.spec_state_capture is None else args.spec_state_capture
+    spec_state_capture = (is_cuda or is_mlx) if args.spec_state_capture is None else args.spec_state_capture
     drafter_shared_head = is_cuda if args.drafter_shared_head is None else args.drafter_shared_head
     routed_int8 = is_cuda if args.routed_int8 is None else args.routed_int8
-    expert_prefetch = is_cuda if args.expert_prefetch is None else args.expert_prefetch
+    expert_prefetch = (is_cuda or is_mlx) if args.expert_prefetch is None else args.expert_prefetch
     prefetch_rule = (is_cuda and expert_prefetch and ram_handshake_loads) if args.prefetch_rule is None else args.prefetch_rule
     verify_graph_opt: bool | None = (None if is_cuda else False) if args.verify_graph is None else args.verify_graph
     if args.gpu_tier_swaps is not None and (not args.gpu_tier_adaptive or args.gpu_tier_swaps < 1):
@@ -274,7 +276,7 @@ def _serve(arguments: list[str]) -> int:
                                        gpu_slots=args.gpu_slots, settings_path=args.config,
                                        qsa_prefill_batched=qsa_prefill_batched,
                                        malloc_policy=args.malloc,
-                                       expert_prefetch=expert_prefetch, mlx_dynamic_block=args.mlx_dynamic_block,
+                                       expert_prefetch=expert_prefetch, mlx_dynamic_block=mlx_dynamic_block,
                                        spec_state_capture=spec_state_capture,
                                        qsa_triton_attention=qsa_triton_attention,
                                        routed_prefill_bf16=routed_prefill_bf16,
@@ -294,7 +296,7 @@ def _serve(arguments: list[str]) -> int:
                                        verify_graph=verify_graph_opt,
                                        drafter_shared_head=drafter_shared_head,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
-                                       mlx_gdn_kernel=args.mlx_gdn_kernel == "on",
+                                       mlx_gdn_kernel=args.mlx_gdn_kernel != "off",
                                        policy_experiment=args.p2t_policy_experiment,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_layer_thresholds", "p2t_token_cap",

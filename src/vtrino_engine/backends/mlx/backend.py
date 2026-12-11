@@ -292,6 +292,8 @@ class MLXBackend:
         self.hooks = KernelHooks(known=KNOWN_MLX_HOOKS)
         # 名前 → (codes, scale) の同一 object で「厳密 BF16 に復元できる」と確かめた記録（同じ配列では再検査しない）。
         self._exact_fp8: dict[str, tuple[mx.array, mx.array]] = {}
+        # spec_state_capture 用: 直近の qsa_index が処理した未圧縮 key 射影（qsa_truncate での tail 復元用、st.data には置かない）
+        self._idx_recent: dict[tuple[int, int], tuple[mx.array, tuple[int, ...]]] = {}
 
     # --- 能力・配置 ---------------------------------------------------------------------
 
@@ -628,6 +630,69 @@ class MLXBackend:
         st.conversation_writes += 1
         return self.linear(y.reshape(n, vh * vd), weights, p + "out_proj.weight")
 
+    def gdn_rows_capture(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
+                         cfg: Geometry) -> tuple[mx.array, list[dict[str, object]]]:
+        """spec_state_capture 用の GDN 検証 block: 5 本の線形射影は全行一括で 1 回だけ実行し、再帰のみ 1 行ずつ進めて各位置の状態を採取する。"""
+        st = check_state(state)
+        a = as_mx(x)
+        p = f"layers.{layer}.linear_attn."
+        n, kh, kd, vh, vd = a.shape[0], cfg.key_heads, cfg.key_dim, cfg.value_heads, cfg.value_dim
+        channels = 2 * kh * kd + vh * vd
+        conv_ctx = self._state_tensor(st, f"gdn.{layer}.ctx", (channels, cfg.conv_width - 1), BF)
+        recur = self._state_tensor(st, f"gdn.{layer}.S", (vh, kd, vd), F32)
+        proj = self.linear(a, weights, p + "in_proj_qkv.weight")
+        a_proj_raw = self.linear(a, weights, p + "in_proj_a.weight")
+        b_proj_raw = self.linear(a, weights, p + "in_proj_b.weight")
+        z_raw = self.linear(a, weights, p + "in_proj_z.weight")
+        a_log = _f(as_mx(weights[p + "A_log"]))
+        dt_bias = _f(as_mx(weights[p + "dt_bias"]))
+        norm_w = _f(as_mx(weights[p + "norm.weight"]))
+        states: list[dict[str, object]] = []
+        if self.gdn_kernel and gk.supported(1, kd, vd) and conv_ctx.shape[1] == 3 and cfg.conv_width == 4:
+            conv_w_mx = as_mx(weights[p + "conv1d.weight"])
+            y_rows: list[mx.array] = []
+            for t in range(n):
+                pt = proj[t:t + 1]
+                y_t, recur = gk.gdn_fused(
+                    pt, conv_ctx, conv_w_mx, a_proj_raw[t:t + 1], b_proj_raw[t:t + 1], z_raw[t:t + 1],
+                    a_log, dt_bias, norm_w, recur, key_heads=kh, eps=cfg.eps)
+                conv_ctx = _bf(mx.concatenate([_f(conv_ctx).T, _f(pt)], axis=0)[-(cfg.conv_width - 1):].T)
+                y_rows.append(y_t)
+                states.append({f"gdn.{layer}.ctx": conv_ctx, f"gdn.{layer}.S": recur})
+            self.route_counts["gdn_kernel"] = self.route_counts.get("gdn_kernel", 0) + n
+            y_flat = mx.concatenate(y_rows, axis=0)
+        else:
+            hist = mx.concatenate([_f(conv_ctx).T, _f(proj)], axis=0)
+            conv_w = _f(as_mx(weights[p + "conv1d.weight"]))
+            raw = mx.zeros((n, channels), dtype=F32)
+            for j in range(cfg.conv_width):
+                raw = raw + hist[j:j + n] * conv_w[:, j]
+            conv = _bf(_silu(raw))
+            split = kh * kd
+            qv = _l2_rows(conv[:, :split].reshape(n, kh, kd), cfg.eps)
+            kv_ = _l2_rows(conv[:, split:2 * split].reshape(n, kh, kd), cfg.eps)
+            v = conv[:, 2 * split:].reshape(n, vh, vd)
+            head_map = mx.arange(vh, dtype=I32) // (vh // kh)
+            qf = _f(mx.take(qv, head_map, axis=1)) * (kd ** -0.5)
+            kf = _f(mx.take(kv_, head_map, axis=1))
+            g = -mx.exp(a_log) * _softplus(_f(a_proj_raw) + dt_bias)
+            beta = mx.sigmoid(_f(b_proj_raw))
+            vf = _f(v)
+            u_rows: list[mx.array] = []
+            for t in range(n):
+                u_t, recur = _gdn_scan(qf[t:t + 1], kf[t:t + 1], vf[t:t + 1], g[t:t + 1], beta[t:t + 1], recur, 1)
+                conv_ctx = _bf(hist[t + 1:t + cfg.conv_width].T)
+                u_rows.append(u_t)
+                states.append({f"gdn.{layer}.ctx": conv_ctx, f"gdn.{layer}.S": recur})
+            u_f = mx.concatenate(u_rows, axis=0)
+            uf = _f(_bf(u_f))
+            z = _f(z_raw).reshape(n, vh, vd)
+            y_flat = _bf(uf * mx.rsqrt(mx.mean(uf * uf, axis=-1, keepdims=True) + cfg.eps) * norm_w * mx.sigmoid(z)).reshape(n, vh * vd)
+        st.data[f"gdn.{layer}.ctx"] = conv_ctx
+        st.data[f"gdn.{layer}.S"] = recur
+        st.conversation_writes += 1
+        return self.linear(y_flat, weights, p + "out_proj.weight"), states
+
     # --- QSA ----------------------------------------------------------------------------
 
     def qsa_project(self, x: TensorHandle, weights: Mapping[str, TensorHandle], layer: int,
@@ -718,8 +783,52 @@ class MLXBackend:
             "tail": comb_proj[4 * new_groups:],
             "tail_pos": tuple(comb_pos[4 * new_groups:]),
         }
+        self._idx_recent[(id(st.owner), layer)] = (comb_proj, tuple(comb_pos))
         st.conversation_writes += 1
         return mx.array(packed)
+
+    def qsa_truncate(self, state: StateHandle, layer: int, length: int) -> None:
+        """spec_state_capture 用: QSA の KV と indexer 状態を指定長 length へ縮める。"""
+        st = check_state(state)
+        self.kv_truncate(st, layer, length)
+        key = f"idx.{layer}"
+        raw_state = st.data.get(key)
+        if raw_state is None:
+            if length != 0:
+                raise BlockError(f"BLOCK qsa_truncate missing indexer state for layer {layer} length {length}")
+            return
+        sd = _state_dict(raw_state)
+        groups_all = sd["groups"]
+        g_keep = length // 4
+        rem = length % 4
+        groups = groups_all[:g_keep]
+        idim = st.cfg.index_dim
+        if rem == 0:
+            tail = mx.zeros((0, idim), dtype=BF)
+            tail_pos: tuple[int, ...] = ()
+        else:
+            want_pos = tuple(range(g_keep * 4, length))
+            cur_tail = sd["tail"]
+            cur_pos = tuple(sd["tail_pos"])
+            if len(cur_pos) >= rem and cur_pos[:rem] == want_pos:
+                tail = cur_tail[:rem]
+                tail_pos = want_pos
+            else:
+                recent = self._idx_recent.get((id(st.owner), layer))
+                if recent is None:
+                    raise BlockError(f"BLOCK qsa_truncate cannot reconstruct indexer tail for layer {layer} length {length}")
+                r_proj, r_pos = recent
+                pos_to_idx = {p: i for i, p in enumerate(r_pos)}
+                if not all(p in pos_to_idx for p in want_pos):
+                    raise BlockError(f"BLOCK qsa_truncate missing recent indexer rows for layer {layer} length {length}")
+                indices = [pos_to_idx[p] for p in want_pos]
+                if indices == list(range(indices[0], indices[0] + rem)):
+                    tail = r_proj[indices[0]:indices[0] + rem]
+                else:
+                    tail = mx.take(r_proj, mx.array(indices, dtype=I64), axis=0)
+                tail_pos = want_pos
+        st.data[key] = {"groups": groups, "tail": tail, "tail_pos": tail_pos}
+        st.conversation_writes += 1
 
     def _qsa_topk(self, q: mx.array, keys_bf: mx.array, avail: np.ndarray, g_total: int, budget: int,
                   idim: int) -> mx.array:
@@ -952,13 +1061,14 @@ class MLXBackend:
         blocks = slots // pool.block
         local = (slots % pool.block).astype(np.uint32)
         weights_flat = rw_s.reshape(-1)
+        blocks_list = pool.blocks  # 層ごとに 1 回だけ flush 検査・参照する
         contribs: list[mx.array] = []
         pair_index: list[np.ndarray] = []
         for b in np.unique(blocks).tolist():
             sel0 = np.nonzero(blocks == b)[0]
             # 同じ expert の対を続けて並べる（gather_qmm の sorted_indices で重みを再利用する）。安定ソートで順序を決定的にする。
             sel = sel0[np.argsort(local[sel0], kind="stable")]
-            blk = pool.blocks[int(b)]
+            blk = blocks_list[int(b)]
             if blk is None:
                 raise BlockError("BLOCK resident block is empty (pool miss)")
             for c0 in range(0, len(sel), GATHER_PAIRS):
@@ -1170,6 +1280,24 @@ class MLXBackend:
         observed = getattr(target, "observed", None)
         revision = getattr(target, "_conversation_revision", None)
         return (observed, revision, id(target)) if type(observed) is int and type(revision) is int else None
+
+    def capture_state(self, state: StateHandle, keys: tuple[str, ...]) -> dict[str, object]:
+        """spec_state_capture 用: 指定 key の小状態（不変 mx.array と小 list）を採取する。"""
+        st = check_state(state)
+        return {k: clone_data(st.data[k]) for k in keys if k in st.data}
+
+    def install_state(self, state: StateHandle, values: Mapping[str, object]) -> None:
+        """spec_state_capture 用: 採取済みの小状態を state へ反映する。"""
+        st = check_state(state)
+        if st.frozen:
+            raise ValueError("cannot install state into a frozen checkpoint")
+        for k, v in values.items():
+            st.data[k] = clone_data(v)
+        st.conversation_writes += 1
+
+    def concat_rows(self, rows: list[TensorHandle]) -> mx.array:
+        """spec_state_capture 用: 行ごとの出力を軸 0 で結合する。"""
+        return mx.concatenate([as_mx(r) for r in rows], axis=0)
 
     def snapshot_light(self, state: StateHandle) -> MLXState:
         """round の巻戻し用の軽い checkpoint（E-H12c の MLX 版）。配列は不変なので dict の浅い写しで足りる（値は複製しない）。
