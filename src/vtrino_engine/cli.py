@@ -147,6 +147,9 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--mlx-gdn-kernel", choices=("on", "off"), default=None,
                         help="run the GDN recurrence of decode/verify blocks (1-15 rows) as one Metal kernel (MLX default: on; "
                              "use 'off' for chunk path). Only with --backend mlx")
+    parser.add_argument("--mlx-routed-kernel", choices=("on", "off"), default=None,
+                        help="run block=1 NVFP4 routed MoE (1-8 rows) with fused gate+up+SiLU and down Metal kernels (MLX default: on; "
+                             "use 'off' for gather_qmm). Only with --backend mlx")
     args = parser.parse_args(arguments)
     speculative = _speculative_option(args.speculative or "auto")
     if args.mlx_dynamic_block is not None and args.backend != "mlx":
@@ -154,6 +157,9 @@ def _serve(arguments: list[str]) -> int:
         return 2
     if args.mlx_gdn_kernel is not None and args.backend != "mlx":
         print("BLOCK --mlx-gdn-kernel can only be specified with --backend mlx.", file=sys.stderr)
+        return 2
+    if args.mlx_routed_kernel is not None and args.backend != "mlx":
+        print("BLOCK --mlx-routed-kernel can only be specified with --backend mlx.", file=sys.stderr)
         return 2
     if args.mlx_fp8_kernel is not None and args.backend != "mlx":
         print("BLOCK --mlx-fp8-kernel can only be specified with --backend mlx.", file=sys.stderr)
@@ -297,6 +303,7 @@ def _serve(arguments: list[str]) -> int:
                                        drafter_shared_head=drafter_shared_head,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
                                        mlx_gdn_kernel=args.mlx_gdn_kernel != "off",
+                                       mlx_routed_kernel=args.mlx_routed_kernel != "off",
                                        policy_experiment=args.p2t_policy_experiment,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_layer_thresholds", "p2t_token_cap",

@@ -216,7 +216,7 @@ def test_serve_cuda_fast_path_defaults_and_opt_out(monkeypatch: pytest.MonkeyPat
             assert got[key] is False, (extra, key)
         assert got["gpu_standin"] == "0"
 
-    # MLX は CUDA 専用経路は off、MLX 高速経路（dynamic_block=1, gdn_kernel=on, spec_state_capture, expert_prefetch）は既定 on
+    # MLX は CUDA 専用経路は off、MLX 高速経路（dynamic_block=1, gdn_kernel=on, routed_kernel=on, spec_state_capture, expert_prefetch）は既定 on
     assert main([*base, "--backend", "mlx"]) == 0
     for key in ("qsa_prefill_batched", "qsa_triton_attention", "routed_prefill_bf16", "prefill_observe_gpu",
                 "ram_handshake", "ram_handshake_loads", "drafter_shared_head", "verify_graph", "routed_int8", "prefetch_rule"):
@@ -224,12 +224,16 @@ def test_serve_cuda_fast_path_defaults_and_opt_out(monkeypatch: pytest.MonkeyPat
     assert got["gpu_standin"] == "0"
     assert got["mlx_dynamic_block"] == 1
     assert got["mlx_gdn_kernel"] is True
+    assert got["mlx_routed_kernel"] is True
     assert got["spec_state_capture"] is True
     assert got["expert_prefetch"] is True
     # MLX 明示 opt-out
     assert main([*base, "--backend", "mlx", "--mlx-dynamic-block", "32", "--mlx-gdn-kernel", "off",
-                 "--no-spec-state-capture", "--no-expert-prefetch"]) == 0
+                 "--mlx-routed-kernel", "off", "--no-spec-state-capture", "--no-expert-prefetch"]) == 0
     assert got["mlx_dynamic_block"] == 32
     assert got["mlx_gdn_kernel"] is False
+    assert got["mlx_routed_kernel"] is False
     assert got["spec_state_capture"] is False
     assert got["expert_prefetch"] is False
+    # 非 MLX バックエンドに --mlx-routed-kernel を渡すとエラー終了する
+    assert main([*base, "--backend", "torch", "--device", "cpu", "--mlx-routed-kernel", "on"]) == 2

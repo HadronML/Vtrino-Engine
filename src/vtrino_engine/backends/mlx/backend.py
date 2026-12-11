@@ -28,6 +28,7 @@ from vtrino_engine.backends.base import Capabilities, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.mlx import fp8_kernel as fk
 from vtrino_engine.backends.mlx import gdn_kernel as gk
+from vtrino_engine.backends.mlx import nvfp4_moe_kernel as nk
 from vtrino_engine.backends.mlx import quant as q
 from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicLayer
 from vtrino_engine.backends.mlx.resident import MLXResidentPool, ResidentLayer
@@ -262,12 +263,70 @@ def _gdn_chunk_for(n: int) -> int:
     return GDN_CHUNK
 
 
+@mx.compile
+def _hc_combine_c(s: mx.array, y: mx.array, coef: mx.array) -> mx.array:
+    """HC combine の融合版（`hc_combine` と bit 一致）。"""
+    n, c = coef.shape
+    out = s.astype(F32).reshape(n, c, -1) + y.astype(F32)[:, None, :] * coef.astype(F32)[:, :, None]
+    return out.reshape(n, -1).astype(BF)
+
+
+@mx.compile
+def _hc_mix_post_c(mix_pre_3d: mx.array, normed_3d: mx.array) -> mx.array:
+    """HC mix の sigmoid → stream 平均の融合版（bit 一致）。"""
+    mix = mx.sigmoid(mix_pre_3d.astype(F32)).astype(BF)
+    return mx.mean(mix.astype(F32) * normed_3d.astype(F32), axis=1).astype(BF)
+
+
+@mx.compile
+def _shared_swiglu_c(gate: mx.array, up: mx.array) -> mx.array:
+    """shared expert の SwiGLU 融合版（bit 一致）。"""
+    gf = gate.astype(F32)
+    s = (gf / (1.0 + mx.exp(-gf))).astype(BF)
+    return (s.astype(F32) * up.astype(F32)).astype(BF)
+
+
+@mx.compile
+def _shared_scale_c(down: mx.array, scalar_gate: mx.array) -> mx.array:
+    """shared expert の scalar sigmoid gate 乗算の融合版（bit 一致）。"""
+    return (down.astype(F32) * mx.sigmoid(scalar_gate.astype(F32))).astype(BF)
+
+
+@mx.compile
+def _qsa_tile_attn_c(
+    qtile: mx.array,
+    k_buf: mx.array,
+    v_buf: mx.array,
+    vs_buf: mx.array,
+    vg_buf: mx.array,
+    idx_mx: mx.array,
+    valid_mx: mx.array,
+    scale_arr: mx.array,
+    inv_sqrt_d: mx.array,
+) -> mx.array:
+    """QSA attention 1 tile の KV 復元＋softmax＋V 集約の融合版（`qsa_attention` と bit 一致）。"""
+    t_len, kvh, grp, d = qtile.shape
+    k = (mx.from_fp8(mx.take(k_buf, idx_mx, axis=0), dtype=F32) * scale_arr).astype(BF).astype(F32)
+    v = q.nvfp4_decode_trusted(
+        mx.take(v_buf, idx_mx, axis=0),
+        mx.take(vs_buf, idx_mx, axis=0),
+        mx.take(vg_buf, idx_mx, axis=0),
+    ).astype(F32)
+    k_t = mx.transpose(k, (0, 2, 3, 1))
+    logits = mx.matmul(qtile.astype(F32), k_t) * inv_sqrt_d
+    logits = mx.where(valid_mx[:, None, None, :], logits, mx.array(-np.inf, dtype=F32))
+    prob = mx.softmax(logits, axis=-1, precise=True).astype(BF).astype(F32)
+    u = mx.matmul(prob, mx.transpose(v, (0, 2, 1, 3)))
+    return u.astype(BF).reshape(t_len, kvh * grp, d).astype(F32)
+
+
 class MLXBackend:
     """Metal 上の MLX 計算。Backend protocol の全操作を実装する（正しさの版）。"""
 
     conversation_supported = True  # 段c: 長期会話印（boundary は小状態＋長さ、terminal は live 照合）を宣言する
 
-    def __init__(self, *, dynamic_block: int = 32, fp8_kernel: bool = True, gdn_kernel: bool = False) -> None:
+    def __init__(self, *, dynamic_block: int = 32, fp8_kernel: bool = True, gdn_kernel: bool = False,
+                 routed_kernel: bool = False) -> None:
         """Metal GPU で動くことを確かめる（CPU へ黙って落ちない）。差し込み口は空（全て参照の式）。
 
         dynamic_block（E-H18、既定 32＝従来）: 動的 cache の置き場の 1 block の slot 数。1 にすると expert の読込みの書込みが
@@ -288,6 +347,10 @@ class MLXBackend:
             raise BlockError("BLOCK MLX gdn_kernel must be a bool")
         # E-H18 B 段 4（実験、既定 off）: GDN の decode・検証 block（1〜15 行）を 1 kernel で（`gdn_kernel.py`。値は bit 一致しない）
         self.gdn_kernel = gdn_kernel
+        if type(routed_kernel) is not bool:
+            raise BlockError("BLOCK MLX routed_kernel must be a bool")
+        # NVFP4 routed MoE（block=1・1〜8 行）を融合 Metal カーネル（gate+up+SiLU / down）で実行する
+        self.routed_kernel = routed_kernel
         self.route_counts: dict[str, int] = {"mlx": 0}
         self.hooks = KernelHooks(known=KNOWN_MLX_HOOKS)
         # 名前 → (codes, scale) の同一 object で「厳密 BF16 に復元できる」と確かめた記録（同じ配列では再検査しない）。
@@ -525,8 +588,7 @@ class MLXBackend:
         z = _bf(self._matmul_f32(normed, weights, prefix + "down", route="fp8_kernel_hc") / cfg.streams)
         s1 = _bf(_silu(_f(z)))
         mix_pre = _bf(self._matmul_f32(s1, weights, prefix + "up", route="fp8_kernel_hc"))
-        mix = _bf(mx.sigmoid(_f(mix_pre))).reshape(n, cfg.streams, cfg.hidden)
-        mixed = _bf(mx.mean(_f(mix) * _f(normed).reshape(n, cfg.streams, cfg.hidden), axis=1))
+        mixed = _hc_mix_post_c(mix_pre.reshape(n, cfg.streams, cfg.hidden), normed.reshape(n, cfg.streams, cfg.hidden))
         if final:
             return mixed, None
         inject = self._dense_f32(weights, prefix + "inject")
@@ -541,11 +603,10 @@ class MLXBackend:
         n = s.shape[0]
         if s.shape != (n, cfg.streams * cfg.hidden) or y.shape != (n, cfg.hidden):
             raise ValueError("invalid hc_combine shape")
-        coef = mx.ones((n, cfg.streams), dtype=F32) if injection is None else _f(as_mx(injection))
+        coef = mx.ones((n, cfg.streams), dtype=F32) if injection is None else as_mx(injection)
         if coef.shape != (n, cfg.streams):
             raise ValueError("invalid injection shape")
-        out = _f(s).reshape(n, cfg.streams, cfg.hidden) + _f(y)[:, None, :] * coef[:, :, None]
-        return _bf(out.reshape(n, -1))
+        return _hc_combine_c(s, y, coef)
 
     def hc_mean(self, stream: TensorHandle, cfg: Geometry) -> mx.array:
         """stream の平均（FP32）→ BF16。読取りのみ。"""
@@ -885,24 +946,35 @@ class MLXBackend:
             raise ValueError("invalid selection: empty, duplicate, or future reference")
         group = cfg.query_heads // cfg.kv_heads
         d = cfg.head_dim
+        kv_key = f"kv.{layer}"
+        kv_len = _kv_length(st, kv_key)
+        k_scale = st.data.get(kv_key + ".scale")
+        if not isinstance(k_scale, float):
+            raise TypeError(f"{kv_key}.scale must be a float")
+        k_buf = _get(st, kv_key + ".k")
+        v_buf = _get(st, kv_key + ".v")
+        vs_buf = _get(st, kv_key + ".vs")
+        vg_buf = _get(st, kv_key + ".vg")
+        scale_arr = mx.array(k_scale, dtype=F32)
+        inv_sqrt_d = mx.array(d ** -0.5, dtype=F32)
         outs: list[mx.array] = []
+        multi_tile = n > QSA_ATTN_TILE
         for t0 in range(0, n, QSA_ATTN_TILE):
             t1 = min(n, t0 + QSA_ATTN_TILE)
             w = int(counts[t0:t1].max())
             ids = np.where(valid[t0:t1, :w], body[t0:t1, :w], 0)
-            keys, values = self._kv_gather_rows(st, layer, ids)  # [T, w, kvh, d] FP32（BF16 値）
-            qtile = _f(qt[t0:t1]).reshape(t1 - t0, cfg.kv_heads, group, d)
-            kT = mx.transpose(keys, (0, 2, 3, 1))
-            logits = mx.matmul(qtile, kT) * (d ** -0.5)
-            mask = mx.array(valid[t0:t1, :w])[:, None, None, :]
-            logits = mx.where(mask, logits, mx.array(-np.inf, dtype=F32))
-            prob = _f(_bf(mx.softmax(logits, axis=-1, precise=True)))
-            u = mx.matmul(prob, mx.transpose(values, (0, 2, 1, 3)))
-            tile_out = _bf(u).reshape(t1 - t0, cfg.query_heads, d).astype(F32)
-            # tile ごとに評価して gather した KV の中間配列を解放する（遅延グラフに全 tile を積まない）。
-            mx.eval(tile_out)
+            if int(ids.min()) < 0 or int(ids.max()) >= kv_len:
+                raise ValueError("KV gather ID out of range")
+            qtile = qt[t0:t1].reshape(t1 - t0, cfg.kv_heads, group, d)
+            tile_out = _qsa_tile_attn_c(
+                qtile, k_buf, v_buf, vs_buf, vg_buf,
+                mx.array(ids.astype(np.int64)), mx.array(valid[t0:t1, :w]), scale_arr, inv_sqrt_d,
+            )
+            if multi_tile:
+                # prefill の複数 tile 時だけ中間解放のため評価する（decode/verify の単一 tile では不要な同期を避ける）
+                mx.eval(tile_out)
             outs.append(tile_out)
-        out = mx.concatenate(outs, axis=0)
+        out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
         gated = _bf(out * mx.sigmoid(_f(gt)))
         return gated.reshape(n, cfg.query_heads * d)
 
@@ -1064,24 +1136,50 @@ class MLXBackend:
         blocks_list = pool.blocks  # 層ごとに 1 回だけ flush 検査・参照する
         contribs: list[mx.array] = []
         pair_index: list[np.ndarray] = []
-        for b in np.unique(blocks).tolist():
-            sel0 = np.nonzero(blocks == b)[0]
-            # 同じ expert の対を続けて並べる（gather_qmm の sorted_indices で重みを再利用する）。安定ソートで順序を決定的にする。
-            sel = sel0[np.argsort(local[sel0], kind="stable")]
-            blk = blocks_list[int(b)]
-            if blk is None:
+        use_nk = (self.routed_kernel and pool.block == 1 and n <= nk.MAX_TOKENS)
+        if use_nk:
+            first_blk = blocks_list[int(blocks[0])]
+            if first_blk is None:
                 raise BlockError("BLOCK resident block is empty (pool miss)")
-            for c0 in range(0, len(sel), GATHER_PAIRS):
-                part = sel[c0:c0 + GATHER_PAIRS]
-                xr = mx.take(a, mx.array((part // 10).astype(np.int64)), axis=0)[:, None, :]
-                rhs = mx.array(local[part])
-                gate = self._gather_proj(xr, blk, "gate", rhs)
-                up = self._gather_proj(xr, blk, "up", rhs)
-                mixed = _bf(_f(_bf(_silu(_f(gate)))) * _f(up))
-                down = self._gather_proj(mixed, blk, "down", rhs)
-                wgt = mx.array(weights_flat[part].astype(np.float32))
-                contribs.append(_f(down.reshape(len(part), -1)) * wgt[:, None])
-                pair_index.append(part)
+            inter_dim = int(first_blk.w["gate"].shape[1])
+            hidden_dim = int(first_blk.w["down"].shape[1])
+            use_nk = nk.supported(n, hidden_dim, inter_dim)
+        if use_nk:
+            order_s = np.argsort(slots, kind="stable")
+            slots_s = slots[order_s]
+            starts = np.flatnonzero(np.r_[True, slots_s[1:] != slots_s[:-1]])
+            ends = np.r_[starts[1:], len(slots_s)]
+            a_contig = mx.contiguous(a)
+            tok_all = mx.array((order_s // 10).astype(np.uint32))
+            rw_all = mx.array(weights_flat[order_s].astype(np.float32))
+            for s0, s1 in zip(starts.tolist(), ends.tolist(), strict=True):
+                blk = blocks_list[int(slots_s[s0])]
+                if blk is None:
+                    raise BlockError("BLOCK resident block is empty (pool miss)")
+                contribs.append(nk.expert_ffn_weighted(a_contig, tok_all[s0:s1], rw_all[s0:s1], blk))
+            self.route_counts["nvfp4_routed_kernel"] = self.route_counts.get("nvfp4_routed_kernel", 0) + len(starts)
+            cat = mx.concatenate(contribs, axis=0)
+            flat = mx.take(cat, mx.array(np.argsort(order_s).astype(np.int64)), axis=0).reshape(n, 10, -1)
+            return _bf(mx.sum(flat, axis=1))
+        else:
+            for b in np.unique(blocks).tolist():
+                sel0 = np.nonzero(blocks == b)[0]
+                # 同じ expert の対を続けて並べる（gather_qmm の sorted_indices で重みを再利用する）。安定ソートで順序を決定的にする。
+                sel = sel0[np.argsort(local[sel0], kind="stable")]
+                blk = blocks_list[int(b)]
+                if blk is None:
+                    raise BlockError("BLOCK resident block is empty (pool miss)")
+                for c0 in range(0, len(sel), GATHER_PAIRS):
+                    part = sel[c0:c0 + GATHER_PAIRS]
+                    xr = mx.take(a, mx.array((part // 10).astype(np.int64)), axis=0)[:, None, :]
+                    rhs = mx.array(local[part])
+                    gate = self._gather_proj(xr, blk, "gate", rhs)
+                    up = self._gather_proj(xr, blk, "up", rhs)
+                    mixed = _shared_swiglu_c(gate, up)
+                    down = self._gather_proj(mixed, blk, "down", rhs)
+                    wgt = mx.array(weights_flat[part].astype(np.float32))
+                    contribs.append(_f(down.reshape(len(part), -1)) * wgt[:, None])
+                    pair_index.append(part)
         order = np.concatenate(pair_index)
         cat = mx.concatenate(contribs, axis=0)
         flat = mx.take(cat, mx.array(np.argsort(order).astype(np.int64)), axis=0).reshape(n, 10, -1)
@@ -1107,10 +1205,10 @@ class MLXBackend:
         a = as_mx(x)
         gate = self.linear(a, weights, prefix + "shared_expert.gate_proj.weight")
         up = self.linear(a, weights, prefix + "shared_expert.up_proj.weight")
-        mixed = _bf(_f(_bf(_silu(_f(gate)))) * _f(up))
+        mixed = _shared_swiglu_c(gate, up)
         down = self.linear(mixed, weights, prefix + "shared_expert.down_proj.weight")
-        scalar_gate = _f(self.linear(a, weights, prefix + "shared_expert_gate.weight"))
-        return _bf(_f(down) * mx.sigmoid(scalar_gate))
+        scalar_gate = self.linear(a, weights, prefix + "shared_expert_gate.weight")
+        return _shared_scale_c(down, scalar_gate)
 
     # --- KV --------------------------------------------------------------------------------
 

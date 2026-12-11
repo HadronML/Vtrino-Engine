@@ -55,6 +55,60 @@ def _log_mem(stage: str, elapsed_s: float) -> None:
     )
 
 
+class _PhaseProfiler:
+    """余分な GPU 同期を入れずに pool_loader・route/SSD読込・drafter・commit の実時間を集計する軽量プロファイラ。"""
+
+    def __init__(self, eng: Any) -> None:
+        self._eng = eng
+        self._restores: list[tuple[Any, str, Any]] = []
+        self.times: dict[str, float] = {}
+        self.counts: dict[str, int] = {}
+        self._store: Any = getattr(eng.experts.get(0), "pool", None) if isinstance(getattr(eng, "experts", None), dict) else None
+        self._rebuilds0 = int(getattr(self._store, "block_rebuilds", 0)) if self._store is not None else 0
+
+    def _wrap(self, obj: Any, attr: str, label: str) -> None:
+        if obj is None or not hasattr(obj, attr):
+            return
+        orig = getattr(obj, attr)
+        self._restores.append((obj, attr, orig))
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            t0 = time.perf_counter()
+            try:
+                return orig(*args, **kwargs)
+            finally:
+                self.times[label] = self.times.get(label, 0.0) + (time.perf_counter() - t0)
+                self.counts[label] = self.counts.get(label, 0) + 1
+
+        setattr(obj, attr, wrapped)
+
+    def install(self) -> None:
+        self._wrap(getattr(self._eng, "residency", None), "pool_loader", "pool_switch")
+        dyn = getattr(self._eng, "dynamic", None)
+        self._wrap(dyn, "route_layer", "prefill_route_load")
+        self._wrap(dyn, "route_block_layer", "decode_route_load")
+        self._wrap(dyn, "commit_block", "commit_block")
+        self._wrap(getattr(self._eng, "draft_source", None), "propose", "drafter")
+
+    def restore(self) -> None:
+        for obj, attr, orig in reversed(self._restores):
+            setattr(obj, attr, orig)
+        self._restores.clear()
+
+    def summary(self) -> dict[str, Any]:
+        rebuilds = (int(getattr(self._store, "block_rebuilds", 0)) - self._rebuilds0) if self._store is not None else 0
+        out: dict[str, Any] = {f"{k}_ms": round(v * 1000.0, 1) for k, v in sorted(self.times.items())}
+        out["counts"] = dict(sorted(self.counts.items()))
+        out["block_rebuilds"] = rebuilds
+        return out
+
+
+def _install_phase_profiler(eng: Any) -> _PhaseProfiler:
+    prof = _PhaseProfiler(eng)
+    prof.install()
+    return prof
+
+
 def _auto_expert_cache_bytes(root: Path, *, budget: int, speculative_off: bool) -> int | None:
     """実機の空き RAM（`detect_hardware(backend="mlx")`）から、スワップを起こさない安全な常駐 expert 枠（bytes）を算出する。"""
     from vtrino_engine.config import load_settings
@@ -95,6 +149,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         dynamic_block=args.dynamic_block,
         fp8_kernel=args.fp8_kernel == "on",
         gdn_kernel=args.gdn_kernel == "on",
+        routed_kernel=args.routed_kernel == "on",
     )
     config_kwargs: dict[str, Any] = {
         "speculative": None if args.speculative == "off" else SPECULATIVE_AUTO,
@@ -134,15 +189,24 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     eng.generate(messages, sampling=GREEDY, max_tokens=1, stop=(), request_id="bench-1")
     one_s = time.perf_counter() - t2
     t3 = time.perf_counter()
-    out = eng.generate(messages, sampling=GREEDY, max_tokens=args.tokens, stop=(), request_id="bench")
+    prof = _install_phase_profiler(eng) if args.profile else None
+    try:
+        out = eng.generate(messages, sampling=GREEDY, max_tokens=args.tokens, stop=(), request_id="bench")
+    finally:
+        if prof is not None:
+            prof.restore()
     end = time.perf_counter()
     n = len(out.generated)
     decode_s = (end - t3) - one_s
     res_slots = getattr(getattr(eng, "residency", None), "capacity", None)
     dyn_doc = eng.dynamic.document() if eng.dynamic is not None else {}
+    breakdown = prof.summary() if prof is not None else None
+    if breakdown is not None:
+        print(f"[bench_mlx_decode] breakdown: {json.dumps(breakdown, ensure_ascii=False)}", file=sys.stderr, flush=True)
     return {
         "root": str(args.root), "dynamic_block": args.dynamic_block,
-        "fp8_kernel": args.fp8_kernel, "gdn_kernel": args.gdn_kernel, "speculative": args.speculative,
+        "fp8_kernel": args.fp8_kernel, "gdn_kernel": args.gdn_kernel, "routed_kernel": args.routed_kernel,
+        "speculative": args.speculative,
         "spec_state_capture": bool(args.spec_state_capture), "expert_prefetch": bool(args.expert_prefetch),
         "procedural": args.procedural, "cache_limit_mb": args.cache_limit_mb, "resident_slots": res_slots,
         "load_s": round(load_s, 2), "warm_s": round(warm_s, 2), "prompt_tokens": len(out.prompt_ids), "generated": n,
@@ -151,6 +215,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "total_s": round(end - t3, 3), "routes": dict(backend.route_counts),
         "speculative_stats": out.speculative,
         "prefetch_stats": dyn_doc.get("prefetch_process_total"),
+        "phase_breakdown": breakdown,
         **_peak_bytes(),
     }
 
@@ -164,11 +229,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dynamic-block", type=int, default=1, help="MLX dynamic store block size (既定 1 = ゼロコピー更新、32 で従来互換)")
     p.add_argument("--fp8-kernel", choices=("on", "off"), default="on")
     p.add_argument("--gdn-kernel", choices=("on", "off"), default="on")
+    p.add_argument("--routed-kernel", choices=("on", "off"), default="on",
+                   help="block=1 NVFP4 routed MoE 融合 Metal カーネル（既定 on）")
     p.add_argument("--speculative", choices=("auto", "off"), default="auto")
     p.add_argument("--spec-state-capture", action=argparse.BooleanOptionalAction, default=True,
                    help="部分採用時の再 forward を省く状態切替（既定 on）")
     p.add_argument("--expert-prefetch", action=argparse.BooleanOptionalAction, default=True,
                    help="次層 expert の並列先読み（既定 on）")
+    p.add_argument("--profile", action=argparse.BooleanOptionalAction, default=True,
+                   help="bench 実行時のフェーズ別時間内訳を出力する（既定 on）")
     p.add_argument("--procedural", action="store_true")
     p.add_argument("--budget", type=int, default=None, help="P2T の slot 数（既定は Engine の既定 5500。配布の budget と一致させる）")
     p.add_argument("--resident-slots", type=int, default=None, help="RAM 常駐の expert slot 数（省略時は空き RAM から自動算出）")

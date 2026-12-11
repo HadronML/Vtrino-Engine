@@ -369,3 +369,43 @@ def test_mlx_spec_state_capture_gdn_and_qsa_truncate_match_prefix() -> None:
         # conversation layout 検査も通ること（st.data に余計な key を増やさない）
         assert idx_got["groups"].shape == ((6 + keep_k) // 4, idim)
         assert idx_got["tail"].shape == ((6 + keep_k) % 4, idim)
+
+
+@metal_only
+def test_mlx_nvfp4_routed_kernel_matches_gather_qmm_at_real_size() -> None:
+    """実寸（hidden=2560, inter=640）で `routed_kernel=True` が `gather_qmm` と丸め誤差内で一致する。"""
+    from vtrino_engine.backends.base import Route
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+
+    h, inter = 2560, 640
+    rng = np.random.default_rng(19)
+    exps = []
+    for _ in range(16):
+        exps.append({
+            "gate": rng.integers(0, 256, (inter, h // 2), dtype=np.uint8),
+            "gate.scale": rng.integers(0x30, 0x38, (inter, h // 16), dtype=np.uint8),
+            "gate.global": np.array([1.0], dtype=np.float32),
+            "up": rng.integers(0, 256, (inter, h // 2), dtype=np.uint8),
+            "up.scale": rng.integers(0x30, 0x38, (inter, h // 16), dtype=np.uint8),
+            "up.global": np.array([1.0], dtype=np.float32),
+            "down": rng.integers(0, 256, (h, inter // 2), dtype=np.uint8),
+            "down.scale": rng.integers(0x30, 0x38, (h, inter // 16), dtype=np.uint8),
+            "down.global": np.array([1.0], dtype=np.float32),
+        })
+    store = MLXDynamicStore(capacity=16, layers=48, experts=512, get_expert=lambda _l, e: exps[e], block=1, read_workers=1)
+    store.resident.fill([(0, e) for e in range(16)])
+    ref_b = MLXBackend(dynamic_block=1, routed_kernel=False)
+    fast_b = MLXBackend(dynamic_block=1, routed_kernel=True)
+    emap = {e: e for e in range(512)}
+    for n in (1, 4):
+        x = mx.array((rng.standard_normal((n, h)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+        ids = np.stack([rng.choice(16, 10, replace=False) for _ in range(n)]).astype(np.int64)
+        rw = np.full((n, 10), 0.1, dtype=np.float32)
+        o_ref = ref_b.routed_moe(x, Route(ids=ids, weights=rw), store.layer(0), emap)
+        o_fast = fast_b.routed_moe(x, Route(ids=ids, weights=rw), store.layer(0), emap)
+        mx.eval(o_ref, o_fast)
+        a, b_arr = np.array(o_ref.astype(mx.float32)), np.array(o_fast.astype(mx.float32))
+        rel_l2 = float(np.linalg.norm(a - b_arr) / max(float(np.linalg.norm(a)), 1e-6))
+        assert rel_l2 < 5e-3, (n, rel_l2)
+    assert fast_b.route_counts["nvfp4_routed_kernel"] > 0

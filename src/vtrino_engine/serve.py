@@ -58,7 +58,8 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
     return 0
 
 
-def _mlx_backend(*, dynamic_block: int = 1, fp8_kernel: bool = True, gdn_kernel: bool = True) -> object:
+def _mlx_backend(*, dynamic_block: int = 1, fp8_kernel: bool = True, gdn_kernel: bool = True,
+                 routed_kernel: bool = True) -> object:
     """MLX backend を作る。mlx が無い・Metal GPU で無い環境は理由付きで BLOCK（CPU へ黙って落とさない）。"""
     import importlib.util
 
@@ -74,9 +75,13 @@ def _mlx_backend(*, dynamic_block: int = 1, fp8_kernel: bool = True, gdn_kernel:
     print(f"vtrino serve: mlx_fp8_kernel={'on' if fp8_kernel else 'off'} (E-H18 B: 1-8 row FP8 linears read FP8 directly; "
           "~0.1% of outputs differ by ~1 BF16 ulp from off)", file=sys.stderr)
     if gdn_kernel:
-        print("vtrino serve: mlx_gdn_kernel=on (experimental E-H18 B: GDN decode recurrence as one Metal kernel; values differ "
+        print("vtrino serve: mlx_gdn_kernel=on (GDN decode recurrence as one Metal kernel; values differ "
               "slightly from off)", file=sys.stderr)
-    return MLXBackend(dynamic_block=dynamic_block, fp8_kernel=fp8_kernel, gdn_kernel=gdn_kernel)
+    if routed_kernel and dynamic_block == 1:
+        print("vtrino serve: mlx_routed_kernel=on (fused NVFP4 Metal kernel for block=1 decode/verify routed MoE; "
+              "~1 BF16 ulp summation order difference from off)", file=sys.stderr)
+    return MLXBackend(dynamic_block=dynamic_block, fp8_kernel=fp8_kernel, gdn_kernel=gdn_kernel,
+                      routed_kernel=routed_kernel)
 
 
 def _torch_placement(*, root: Path, settings: Any, device: str, drafter_shared_head: bool = False,
@@ -217,7 +222,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
                             malloc_policy: str = "default", policy_experiment: bool = False, expert_prefetch: bool = False,
                             mlx_dynamic_block: int = 1, mlx_fp8_kernel: bool = True,
-                            mlx_gdn_kernel: bool = True, spec_state_capture: bool = False,
+                            mlx_gdn_kernel: bool = True, mlx_routed_kernel: bool = True,
+                            spec_state_capture: bool = False,
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
                             prefill_observe_gpu: bool = False,
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
@@ -396,7 +402,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             import mlx.core as mx
 
             mx.set_cache_limit(256 * 2**20)
-            chosen = _mlx_backend(dynamic_block=mlx_dynamic_block, fp8_kernel=mlx_fp8_kernel, gdn_kernel=mlx_gdn_kernel)
+            chosen = _mlx_backend(dynamic_block=mlx_dynamic_block, fp8_kernel=mlx_fp8_kernel,
+                                  gdn_kernel=mlx_gdn_kernel, routed_kernel=mlx_routed_kernel)
             plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,
                                      settings=settings, execution=engine_config.execution_plan)
             print(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})",
