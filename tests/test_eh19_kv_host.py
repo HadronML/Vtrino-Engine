@@ -46,20 +46,38 @@ def test_settings_accept_ram_pinned_only_for_torch_and_reject_partial_budget() -
 
 
 def test_8gb_target_does_not_fit_262k_even_with_kv_in_host_ram(capsys: pytest.CaptureFixture[str]) -> None:
-    """E-H18（実機の作業領域 2.75GiB を計上）: 8GB は KV を host に置いても VRAM を超える（BLOCK、黙って縮めない）。
-    12GB と Apple は自動で KV の置き場を変えない（収まる）。"""
+    """8GB は KV を host に置いても VRAM を超える（BLOCK）。12GB/16GB/24GB CUDA は全 slot＋KV が VRAM に収まらないため
+    自動で ram_pinned を選び、32GB+ VRAM は gpu のまま、Apple は unified のまま、明示 gpu はそのまま尊重する。"""
     import json
+    from dataclasses import replace
 
     from vtrino_engine.check import run
+    from vtrino_engine.config import load_settings
+    from vtrino_engine.config.hardware import GiB, target_hardware
+    from vtrino_engine.config.memory import target_geometry
+    from vtrino_engine.config.placement import auto_kv_placement
+    from vtrino_engine.config.resolved import ResolvedExecutionPlan
 
     assert run(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json", "--vtrino-kv-placement", "ram_pinned"]) != 0
     out = json.loads(capsys.readouterr().out)
     assert out["capacity_status"] == "BLOCK"
     assert run(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json"]) != 0
     capsys.readouterr()
-    for target, kv in (("nvidia-32gb-12gb", "gpu"), ("nvidia-24gb-12gb", "gpu"), ("apple-32gb", "unified")):
+    for target, kv in (("nvidia-32gb-12gb", "ram_pinned"), ("nvidia-24gb-12gb", "ram_pinned"), ("apple-32gb", "unified")):
         assert run(["--target", target, "--capacity-only", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["settings"]["kv_placement"] == kv, target
+    # 明示の gpu 指定は上書きしない
+    assert run(["--target", "nvidia-32gb-12gb", "--capacity-only", "--json", "--vtrino-kv-placement", "gpu"]) == 0
+    assert json.loads(capsys.readouterr().out)["settings"]["kv_placement"] == "gpu"
+    # 16GB / 24GB VRAM は自動 ram_pinned、32GB VRAM（全 6,076 slot＋KV が収まる）は gpu 維持
+    g = target_geometry()
+    base_hw = target_hardware("nvidia-32gb-12gb")
+    s_auto = load_settings(None, {"backend": "torch", "device": "cuda:0"})
+    ex = ResolvedExecutionPlan.from_settings(s_auto)
+    for vram_gb, want_kv in ((16, "ram_pinned"), (24, "ram_pinned"), (32, "gpu")):
+        hw = replace(base_hw, host_ram_bytes=64 * GiB, gpu_total_bytes=vram_gb * GiB)
+        chosen, _ = auto_kv_placement(s_auto, g, hw, execution=ex)
+        assert chosen.kv_placement == want_kv, (vram_gb, chosen.kv_placement)
 
 
 

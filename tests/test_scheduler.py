@@ -15,6 +15,7 @@ from vtrino_engine.scheduler import (
     QueueFull,
     Scheduler,
     SchedulerError,
+    State,
     Timeout,
 )
 
@@ -168,5 +169,17 @@ def test_invalid_submit_arguments_are_rejected() -> None:
             sch.submit("x", (), timeout=1)
         with pytest.raises(ValueError):
             sch.submit("x", (1,), timeout=0)
+    finally:
+        sch.close()
+
+
+def test_unlimited_timeout_none_completes_cleanly() -> None:
+    engine = FakeEngine({"u": [1, 2]})
+    sch = Scheduler(engine.run, max_queue=1)
+    try:
+        h = sch.submit("u", (1,), timeout=None)
+        assert h.deadline is None
+        assert [e.delta for e in h.events(timeout=None) if e.delta is not None] == [1, 2]
+        assert h.state == State.DONE
     finally:
         sch.close()

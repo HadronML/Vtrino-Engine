@@ -57,7 +57,7 @@ uv run vtrino serve --root PATH --manifest-sha256 SHA --backend reference|torch|
 | 配布 manifest SHA256 | `81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f` | `HadronML/Vtrino-V1-Flash`（2026-12-11 更新、`LAYER_THRESHOLDS_14`・`prefill_chunk_tokens=2560` 反映） |
 | 長さ | 最大 262,144 入力、65,536 出力 | 長さを黙って縮めない |
 | routing 経路 | CUDA graph が有効なら device routing の check、CPU と cuda_graphs off は host | `Engine.routing_receipt` に出る |
-| KV | K FP8 ＋ V NVFP4（`kv_mode=k_fp8_v_nvfp4`）、12GB/8GB CUDA は `ram_pinned` 自動選択 | `bf16` は比較用 |
+| KV | K FP8 ＋ V NVFP4（`kv_mode=k_fp8_v_nvfp4`）、32GB 未満 CUDA（12/16/24GB）は `ram_pinned` 自動選択 | `bf16` は比較用、`--kv-placement` で明示上書き可 |
 | GPU 段の slot 数 | 式 `floor((VRAM − margin − 固定 GPU) / expert)` | RTX 3060 12GB 実機では約 1,695 slot（`drafter_shared_head` + Triton QSA 還元込み） |
 
 ## 構成（ハードウェアの target）

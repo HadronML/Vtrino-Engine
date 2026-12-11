@@ -24,7 +24,7 @@ CHAT_TEMPLATE = Path(__file__).parent / "chat" / "assets" / "chat_template.jinja
 # E-H20: 適応の入替えの既定の値（window, swaps, decay）。h20 の routing の記録の比較で最も GPU 段の割合が高かった組（0.743）
 GPU_TIER_ADAPTIVE: tuple[int, int, float] = (1, 32, 0.9)
 
-def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float, history_pool: str = "c",
+def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float | None = None, history_pool: str = "c",
                    p2t_mode: str = "dynamic", speculative: Any = None) -> int:
     """合成モデルで engine を作り、serve_forever を回す。Ctrl-C で終了する。
 
@@ -215,7 +215,7 @@ def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: st
 
 
 def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port: int, max_queue: int,
-                            request_timeout: float, history_pool: str = "c", expert_cache_bytes: int = 2**30,
+                            request_timeout: float | None = None, history_pool: str = "c", expert_cache_bytes: int = 2**30,
                             backend: str = "reference", device: str | None = None, p2t_mode: str = "dynamic",
                             speculative: Any = None, gpu_slots: int | None = None,
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,

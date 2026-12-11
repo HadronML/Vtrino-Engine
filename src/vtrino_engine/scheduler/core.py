@@ -67,7 +67,7 @@ class _Check:
         """cancel 要求・期限切れなら例外を投げる（engine はそこで生成を止める）。"""
         if self._h._cancel.is_set():
             raise Cancelled("request was cancelled")
-        if time.monotonic() > self._h.deadline:
+        if self._h.deadline is not None and time.monotonic() > self._h.deadline:
             raise Timeout("request exceeded its time limit")
 
 
@@ -77,8 +77,8 @@ EngineRun = Callable[[str, tuple[int, ...], Callable[[], None]], Iterator[Genera
 class RequestHandle:
     """submit の戻り値。イベントの取得・cancel・状態の参照だけを持つ。"""
 
-    def __init__(self, request_id: str, deadline: float) -> None:
-        """QUEUED で作る。"""
+    def __init__(self, request_id: str, deadline: float | None) -> None:
+        """QUEUED で作る（deadline=None はタイムアウトなし）。"""
         self.request_id = request_id
         self.deadline = deadline
         self.state = State.QUEUED
@@ -90,7 +90,7 @@ class RequestHandle:
         """cancel を要求する。待ち中なら開始せず、実行中なら次の token 境界で止まる。"""
         self._cancel.set()
 
-    def events(self, timeout: float) -> Iterator[GenerationEvent]:
+    def events(self, timeout: float | None = None) -> Iterator[GenerationEvent]:
         """イベントを順に返す。終端で例外（Cancelled・Timeout・RequestLimitError・SchedulerError）を投げる。"""
         while True:
             try:
@@ -122,18 +122,19 @@ class Scheduler:
         self._thread = threading.Thread(target=self._work, name="vtrino-scheduler", daemon=True)
         self._thread.start()
 
-    def submit(self, request_id: str, prompt: tuple[int, ...], *, timeout: float) -> RequestHandle:
-        """request を待ち行列へ入れる。上限超過は QueueFull、停止後は SchedulerError。"""
+    def submit(self, request_id: str, prompt: tuple[int, ...], *, timeout: float | None = None) -> RequestHandle:
+        """request を待ち行列へ入れる。上限超過は QueueFull、停止後は SchedulerError（timeout=None は無制限）。"""
         if not request_id or not isinstance(request_id, str):
             raise ValueError("request_id must be a non-empty string")
         if not prompt or any(type(t) is not int or t < 0 for t in prompt):
             raise ValueError("prompt must be a non-empty sequence of non-negative integers")
-        if not timeout > 0:
+        if timeout is not None and not timeout > 0:
             raise ValueError("timeout must be a positive number")
         with self._lock:
             if self._broken is not None:
                 raise SchedulerError(f"BLOCK scheduler is stopped: {self._broken}")
-            handle = RequestHandle(request_id, time.monotonic() + timeout)
+            deadline = None if timeout is None else time.monotonic() + timeout
+            handle = RequestHandle(request_id, deadline)
             try:
                 self._queue.put_nowait((handle, prompt))
             except queue.Full as exc:

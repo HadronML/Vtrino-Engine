@@ -35,17 +35,17 @@ class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 18085
     max_queue: int = 4
-    request_timeout: float = 600.0
+    request_timeout: float | None = None  # 既定は無制限（クライアント切断で自動キャンセル）。正数指定時のみ上限適用
     trim_after_request: bool = False  # E-H16a: 各 request の終わりに malloc_trim(0)（解放済みの領域を OS に返す）
     # A30 の教訓: engine が壊れたら HTTP だけ生き残らない。True なら障害の応答を返した後に server を止める（serve は非 0 で終了）
     exit_on_engine_failure: bool = False
 
     def __post_init__(self) -> None:
-        """待ち上限と期限の正値を検査する。"""
+        """待ち上限と期限の妥当性を検査する。"""
         if type(self.max_queue) is not int or self.max_queue < 1:
             raise BlockError("BLOCK max_queue must be an integer ≥ 1")
-        if not self.request_timeout > 0:
-            raise BlockError("BLOCK request_timeout must be a positive number")
+        if self.request_timeout is not None and not self.request_timeout > 0:
+            raise BlockError("BLOCK request_timeout must be None (unlimited) or a positive number")
 
 
 class _App:

@@ -78,21 +78,34 @@ def _gpu_fits(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, ex
     return used <= int(hw.gpu_total_bytes * settings.gpu_memory_utilization)
 
 
+def _all_slots_fit_in_gpu(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo,
+                          execution: ResolvedExecutionPlan) -> bool:
+    """全論理 pool＋予備 slot と GPU KV が同時に VRAM（total×util）へ収まるか。"""
+    plan = compute_plan(settings, geometry, hw, execution=execution)
+    fixed_gpu = sum(i.bytes for i in plan.items if i.location == "gpu" and i.name not in ("prompt_pool_gpu", "expert_cache"))
+    all_slots_bytes = (execution.reserve_slots + 5500) * geometry.expert_nvfp4_bytes
+    return fixed_gpu + all_slots_bytes <= int(hw.gpu_total_bytes * settings.gpu_memory_utilization)
+
+
 def auto_kv_placement(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,
                       execution: ResolvedExecutionPlan) -> tuple[VtrinoSettings, str | None]:
-    """KV の置き場を構成から選ぶ（E-H19、値は変わらない）。戻りは (使う設定, 自動で変えた理由 or None)。
+    """KV の置き場を構成から選ぶ（E-H19、値は bit 一致）。戻りは (使う設定, 自動で変えた理由 or None)。
 
-    明示の kv_placement は変えない。NVIDIA（unified でない）で、KV を GPU に置くと VRAM に収まらず、host に置けば収まる時だけ
-    ram_pinned を選ぶ（8GB＋32GB の 262K など）。どちらでも収まらなければ変えない（容量の判定が理由付きで BLOCK する）。
+    明示の kv_placement は変えない。NVIDIA（unified でない）で、全 pool slot＋GPU KV が VRAM に収まらない構成
+    （12GB / 16GB / 24GB など）では、host RAM に収まる限り `ram_pinned` を自動選択する
+    （VRAM に 3.39+ GiB の空きを作って GPU expert slot を増やし、`verify_graph` も有効化する）。
+    全 slot＋KV が VRAM に収まる構成（32GB+ 等）は `gpu` のまま維持する。
     """
     if "kv_placement" in settings.model_fields_set or hw.unified or settings.backend == "mlx":
         return settings, None
-    if _gpu_fits(settings, geometry, hw, execution):
+    if _all_slots_fit_in_gpu(settings, geometry, hw, execution):
         return settings, None
     host = settings.model_copy(update={"kv_placement": "ram_pinned"})
-    if not _gpu_fits(host, geometry, hw, execution):
+    if not compute_plan(host, geometry, hw, execution=execution).fits:
         return settings, None
-    return host, "kv_placement=ram_pinned (auto: the KV does not fit in VRAM; it fits in host RAM, selected rows go to the GPU)"
+    if not _gpu_fits(settings, geometry, hw, execution):
+        return host, "kv_placement=ram_pinned (auto: the KV does not fit in VRAM; it fits in host RAM, selected rows go to the GPU)"
+    return host, "kv_placement=ram_pinned (auto: frees VRAM for GPU expert slots and enables CUDA verify_graph; bit-identical to GPU KV)"
 
 
 def resolve_placement(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,

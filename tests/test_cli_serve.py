@@ -237,3 +237,10 @@ def test_serve_cuda_fast_path_defaults_and_opt_out(monkeypatch: pytest.MonkeyPat
     assert got["expert_prefetch"] is False
     # 非 MLX バックエンドに --mlx-routed-kernel を渡すとエラー終了する
     assert main([*base, "--backend", "torch", "--device", "cpu", "--mlx-routed-kernel", "on"]) == 2
+    # --request-timeout 既定は無制限（None）、正数指定はその秒数、負数はエラー終了
+    assert main([*base, "--backend", "torch", "--device", "cuda:0"]) == 0
+    assert got["request_timeout"] is None
+    assert main([*base, "--backend", "torch", "--device", "cuda:0", "--request-timeout", "45.5", "--kv-placement", "ram_pinned"]) == 0
+    assert got["request_timeout"] == 45.5
+    assert got["settings_overrides"]["kv_placement"] == "ram_pinned"
+    assert main([*base, "--backend", "torch", "--device", "cuda:0", "--request-timeout", "-1"]) == 2

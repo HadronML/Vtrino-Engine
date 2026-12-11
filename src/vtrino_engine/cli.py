@@ -65,7 +65,10 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--port", type=int, default=18085, help="listen port")
     parser.add_argument("--allow-remote", action="store_true", help="explicitly allow binding to non-loopback addresses")
     parser.add_argument("--max-queue", type=int, default=4, help="queue limit (429 when exceeded)")
-    parser.add_argument("--request-timeout", type=float, default=600.0, help="time limit per request (seconds)")
+    parser.add_argument("--request-timeout", type=float, default=0.0,
+                        help="time limit per request in seconds (default: 0 = unlimited; cancelled on client disconnect)")
+    parser.add_argument("--kv-placement", choices=["gpu", "ram_pinned", "unified"], default=None,
+                        help="KV cache placement override (CUDA auto-selects ram_pinned unless all pool slots + KV fit in VRAM)")
     parser.add_argument("--p2t-mode", choices=["dynamic", "fixed"], default="dynamic",
                         help="P2T selection mode (default: dynamic; fixed: comparison mode)")
     parser.add_argument("--history-pool", choices=["a", "b", "c"], default="c",
@@ -271,11 +274,15 @@ def _serve(arguments: list[str]) -> int:
     if args.host not in LOOPBACK_HOSTS and not args.allow_remote:
         print(f"BLOCK {args.host} is not loopback. External listening requires explicit --allow-remote.", file=sys.stderr)
         return 2
+    if args.request_timeout < 0:
+        print("BLOCK --request-timeout must be >= 0 (0 = unlimited).", file=sys.stderr)
+        return 2
+    request_timeout = None if args.request_timeout == 0 else args.request_timeout
     if args.root is not None:
         from vtrino_engine.serve import run_distribution_server
 
         return run_distribution_server(root=args.root, manifest_sha256=args.manifest_sha256, host=args.host, port=args.port,
-                                       max_queue=args.max_queue, request_timeout=args.request_timeout,
+                                       max_queue=args.max_queue, request_timeout=request_timeout,
                                        history_pool=args.history_pool, expert_cache_bytes=args.expert_cache_bytes,
                                        backend=args.backend, device=args.device, p2t_mode=args.p2t_mode,
                                        speculative=speculative, speculative_explicit=args.speculative is not None,
@@ -309,10 +316,11 @@ def _serve(arguments: list[str]) -> int:
                                                            ("p2t_threshold", "p2t_layer_thresholds", "p2t_token_cap",
                                                             "p2t_layer_cap", "p2t_prefill_cap",
                                                             "p2t_selection", "p2t_budget_slots", "max_total_tokens", "max_output_tokens",
-                                                            "prefill_chunk_tokens", "allow_legacy_policy") if getattr(args, name) is not None})
+                                                            "prefill_chunk_tokens", "allow_legacy_policy", "kv_placement")
+                                                           if getattr(args, name) is not None})
     from vtrino_engine.serve import run_toy_server
 
-    return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=args.request_timeout,
+    return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=request_timeout,
                           history_pool=args.history_pool, p2t_mode=args.p2t_mode, speculative=speculative)
 
 
