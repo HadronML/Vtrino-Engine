@@ -16,6 +16,7 @@ prefill と decode は同じ手順（token 数だけが違う）。投機的デ�
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -333,18 +334,20 @@ class Executor:
         self._phase = phase
         if self.dynamic is not None:
             self.dynamic.begin_token(len(tokens))
-        h = b.hc_expand(b.embedding(tokens, self.weights["embed.weight"]), cfg)
-        taps: dict[int, TensorHandle] = {}
-        for layer in range(cfg.layers):
-            h = self._layer(layer, h, tokens, positions)
-            if layer in self.spec_taps:
-                taps[layer] = b.hc_mean(h, cfg)
-        final, _ = b.hc_mix(h, self.weights, cfg, "final_hc.", final=True)
-        if last_only:
-            final = b.rows(final, (len(tokens) - 1,))
-        logits = b.linear(final, self.weights, "lm_head.weight")
-        self._flush_observe()  # forward の終わりに、溜めた mask 前観測を層順で 1 回取り出す（P2T の観測の順）
-        self._flush_finite()  # device 経路の有限検査を 1 回で判定する（CPU は no-op。非有限なら BLOCK）
+        suspend = getattr(b, "suspend_graphs", None)
+        with suspend() if (phase == "prefill" and callable(suspend)) else nullcontext():
+            h = b.hc_expand(b.embedding(tokens, self.weights["embed.weight"]), cfg)
+            taps: dict[int, TensorHandle] = {}
+            for layer in range(cfg.layers):
+                h = self._layer(layer, h, tokens, positions)
+                if layer in self.spec_taps:
+                    taps[layer] = b.hc_mean(h, cfg)
+            final, _ = b.hc_mix(h, self.weights, cfg, "final_hc.", final=True)
+            if last_only:
+                final = b.rows(final, (len(tokens) - 1,))
+            logits = b.linear(final, self.weights, "lm_head.weight")
+            self._flush_observe()  # forward の終わりに、溜めた mask 前観測を層順で 1 回取り出す（P2T の観測の順）
+            self._flush_finite()  # device 経路の有限検査を 1 回で判定する（CPU は no-op。非有限なら BLOCK）
         self.position += len(tokens)
         self.observed_tokens += len(tokens)
         if self.dynamic is not None:

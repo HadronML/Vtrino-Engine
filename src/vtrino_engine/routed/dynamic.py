@@ -100,6 +100,13 @@ class DynamicResident:
         self._loader, self._place, self._vacate = loader, place, vacate
         self._settle: Callable[[], None] | None = None  # 入替えの終わりに呼ぶ（device slot の copy の完了待ち）
         self._lru: OrderedDict[Key, int] = OrderedDict()  # 常駐: key → 物理 slot（先頭ほど古い＝追い出し候補）
+        # E-H39c: DeviceLRU.push / _handshake_prepare の 22,000 件 Python 走査を廃する O(1) フラット索引
+        total_keys = layers * experts
+        self._flat_res: np.ndarray = np.zeros(total_keys, dtype=np.bool_)
+        self._flat_slot: np.ndarray = np.full(total_keys + 1, -1, dtype=np.int64)
+        self._flat_stamp: np.ndarray = np.zeros(total_keys + 1, dtype=np.int64)
+        self._stamp_lo: int = 0
+        self._stamp_hi: int = 0
         # E-H18 B: 層 → 常駐の expert 番号（resident_ids を全件走査しないための索引。_lru の追加・削除の全箇所で更新する）
         self._by_layer: list[set[int]] = [set() for _ in range(layers)]
         self._values: SlotValues = SlotValues(self.physical_slots)
@@ -206,6 +213,11 @@ class DynamicResident:
         self._write(key, slot, value)
         self._lru[key] = slot
         self._by_layer[key[0]].add(key[1])
+        flat = key[0] * self.experts + key[1]
+        self._flat_res[flat] = True
+        self._flat_slot[flat] = slot
+        self._stamp_hi += 1
+        self._flat_stamp[flat] = self._stamp_hi
         self.loads += 1
         self.load_bytes += self.expert_bytes
 
@@ -221,6 +233,10 @@ class DynamicResident:
         """常駐から key を外し、物理 slot を空けて返す（追い出しとして統計に数える）。"""
         slot = self._lru.pop(key)
         self._by_layer[key[0]].discard(key[1])
+        flat = key[0] * self.experts + key[1]
+        self._flat_res[flat] = False
+        self._flat_slot[flat] = -1
+        self._flat_stamp[flat] = 0
         self._drop_slot(slot, key)
         self.evictions += 1
         return slot
@@ -406,6 +422,8 @@ class DynamicResident:
             if key not in self._lru:
                 raise BlockError(f"BLOCK touched expert is not resident: {key}")
             self._lru.move_to_end(key)
+            self._stamp_hi += 1
+            self._flat_stamp[key[0] * self.experts + key[1]] = self._stamp_hi
             self.hits += 1
             self.mutations += 1
 
@@ -473,10 +491,19 @@ class DynamicResident:
         self.mutations += 1
         if len(self._lru) >= self.capacity:
             self._release(next(iter(self._lru)))  # 追い出した slot は空きに戻る（予備の slot は使わない）
-        self._lru[key] = self._reserve.pop(key)
+        slot = self._reserve.pop(key)
+        self._lru[key] = slot
         self._by_layer[key[0]].add(key[1])
+        flat = key[0] * self.experts + key[1]
+        self._flat_res[flat] = True
+        self._flat_slot[flat] = slot
         if at_head:
             self._lru.move_to_end(key, last=False)
+            self._stamp_lo -= 1
+            self._flat_stamp[flat] = self._stamp_lo
+        else:
+            self._stamp_hi += 1
+            self._flat_stamp[flat] = self._stamp_hi
 
     def end_reserve(self) -> None:
         """予備を閉じる（残りは捨てる。常駐の対応表は変えない）。捨てた物理 slot は空きに戻す。"""
@@ -492,6 +519,8 @@ class DynamicResident:
         if key not in self._lru:
             return False
         self._lru.move_to_end(key)
+        self._stamp_hi += 1
+        self._flat_stamp[key[0] * self.experts + key[1]] = self._stamp_hi
         self.hits += 1
         self.mutations += 1
         return True
@@ -547,6 +576,19 @@ class DynamicResident:
             raise BlockError("BLOCK reorder requires the same set of keys")
         self.mutations += 1
         self._lru = OrderedDict((k, self._lru[k]) for k in keys)
+        self._flat_res.fill(False)
+        self._flat_slot.fill(-1)
+        self._flat_stamp.fill(0)
+        n = len(keys)
+        if n:
+            experts = self.experts
+            flat = np.fromiter((lay * experts + e for lay, e in keys), dtype=np.int64, count=n)
+            slots = np.fromiter(self._lru.values(), dtype=np.int64, count=n)
+            self._flat_res[flat] = True
+            self._flat_slot[flat] = slots
+            self._flat_stamp[flat] = np.arange(1, n + 1, dtype=np.int64)
+        self._stamp_lo = 1
+        self._stamp_hi = n
 
     def snapshot(self) -> tuple[Key, ...]:
         """checkpoint: 常駐の並び（値は持たない。戻すときに読み直す）。"""
@@ -613,7 +655,7 @@ class SourceDynamicResident(DynamicResident):
         self.recycled = 0
         self._injected: dict[Key, np.ndarray] = {}  # E-H21 段 2: worker が読んだ bytes（次の読みで file の代わりに使う）
 
-    SPARE_MAX = 256  # E-H30: pool 切替時の追い出し→即読込で cudaHostRegister 済み buffer を手放さず使い回す上限
+    SPARE_MAX = 4096  # E-H30 / E-H38c: pool 切替・prefill 間で cudaHostRegister 済み buffer を手放さず使い回す上限
 
     def _drop_slot(self, slot: int, key: Key) -> None:
         """物理 slot を空きに戻す（基底と同じ）。手放した値が他から参照されていない uint8 の buffer なら使い回しに取っておく。

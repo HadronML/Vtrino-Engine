@@ -324,7 +324,8 @@ def gdn_core(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapping[str,
 
 
 def gdn_core_capture(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapping[str, TensorHandle], conv_ctx: Tensor,
-                     recur: Tensor, layer: int, cfg: Geometry) -> tuple[Tensor, list[tuple[Tensor, Tensor]]]:
+                     recur: Tensor, layer: int, cfg: Geometry, *,
+                     ctx_out: Tensor | None = None, s_out: Tensor | None = None) -> tuple[Tensor, list[tuple[Tensor, Tensor]]]:
     """E-H20: 検証 block の GDN を、行ごとの状態を取りながら計算する（投機の状態の切替え E-H21 の行ごとの経路の代わり）。
 
     射影・conv・L2・g・beta・出力の norm と射影は全行で 1 回（どれも行ごとに独立）。再帰だけを 1 token ずつ
@@ -344,7 +345,7 @@ def gdn_core_capture(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapp
     w = cfg.conv_width
     proj = backend.linear(a, weights, p + "in_proj_qkv.weight")
     conv_w_t = backend._finite(weights[p + "conv1d.weight"], "conv1d")
-    fused_conv = gdn_conv1d_silu_capture_cuda(conv_ctx, proj, conv_w_t, capture_all=True)
+    fused_conv = gdn_conv1d_silu_capture_cuda(conv_ctx, proj, conv_w_t, capture_all=True, ctx_out=ctx_out)
     ctx_all: Tensor | None = None
     hist: Tensor | None = None
     if fused_conv is not None:
@@ -356,6 +357,10 @@ def gdn_core_capture(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapp
         for j in range(w):
             raw = raw + hist[j:j + n] * conv_w[:, j]
         conv = bf(torch.nn.functional.silu(raw))
+        if ctx_out is not None:
+            for j in range(n):
+                ctx_out[j].copy_(bf(hist[j + 1:j + w].T))
+            ctx_all = ctx_out
     split = kh * kd
     q = kernels.l2norm(conv[:, :split].reshape(1, n, kh, kd))
     k = kernels.l2norm(conv[:, split:2 * split].reshape(1, n, kh, kd))
@@ -372,7 +377,7 @@ def gdn_core_capture(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapp
         g = (-torch.exp(a_log_t.float()) * torch.nn.functional.softplus(a_proj_bf.float() + dt_bias_t.float())).reshape(1, n, vh)
         beta = torch.sigmoid(b_proj_bf.float()).reshape(1, n, vh)
 
-    fused = gdn_recur_capture_cuda(q, k, v, g, beta, recur, kd ** -0.5)
+    fused = gdn_recur_capture_cuda(q, k, v, g, beta, recur, kd ** -0.5, s_out=s_out)
     if fused is not None:
         u_bf, s_all = fused
         if ctx_all is not None:
@@ -391,11 +396,15 @@ def gdn_core_capture(backend: Any, kernels: GDNKernels, a: Tensor, weights: Mapp
             if u_j.dtype != BF or tuple(u_j.shape) != (1, 1, vh, vd) or state.dtype != F32 or tuple(state.shape) != (1, vh, kd, vd):
                 raise BlockError("BLOCK GDN kernel returned an unexpected output/state shape or dtype")
             outs.append(u_j)
+            s_j = state[0]
+            if s_out is not None:
+                s_out[j].copy_(s_j)
+                s_j = s_out[j]
             if ctx_all is not None:
-                states.append((ctx_all[j], state[0]))
+                states.append((ctx_all[j], s_j))
             else:
                 assert hist is not None
-                states.append((bf(hist[j + 1:j + w].T), state[0]))
+                states.append((bf(hist[j + 1:j + w].T), s_j))
         u_bf = torch.cat(outs, dim=1)[0]
     norm_w_t = backend._finite(weights[p + "norm.weight"], "gdn norm")
     y_flat = gdn_norm_gate_cuda(u_bf, z_bf, norm_w_t, cfg.eps)

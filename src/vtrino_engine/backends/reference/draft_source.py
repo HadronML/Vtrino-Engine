@@ -147,12 +147,12 @@ class DFlashDraftSource:
         return out.draft_tokens
 
     def _update_kv_cache(self, rows: Sequence[dict[int, Tensor]], lo: int) -> tuple[Tensor, Tensor]:
-        """E-H23b: 文脈の K/V リングバッファを更新し（未射影の行のみ射影）、`(keys, values)` を返す。"""
+        """E-H23b / E-H39e: 文脈の K/V リングバッファ `[layers, window, kv_heads, head_dim]` を更新し `(keys, values)` を返す。"""
         shape = self.shape
         window = shape.window
         device = rows[0][shape.layer_ids[0]].device
         if self._kv_cache is None or self._kv_cache[0].device != device:
-            dims = (window, shape.layers, shape.kv_heads, shape.head_dim)
+            dims = (shape.layers, window, shape.kv_heads, shape.head_dim)
             self._kv_cache = (torch.zeros(dims, dtype=torch.float32, device=device),
                               torch.zeros(dims, dtype=torch.float32, device=device))
             self._kv_owner = [None] * window
@@ -170,8 +170,8 @@ class DFlashDraftSource:
             slots = pos % window
             for layer in range(shape.layers):
                 k, v = context_kv(shape, self.weights, layer, ctx, pos)
-                keys[slots, layer] = k.float()
-                values[slots, layer] = v.float()
+                keys[layer, slots] = k.float()
+                values[layer, slots] = v.float()
             for i in missing:
                 owner[(lo + i) % window] = (lo + i, rows[i])
             self.kv_cache_stats["rows_projected"] += len(missing)
@@ -181,17 +181,17 @@ class DFlashDraftSource:
     def _context_kv_cached(self, rows: Sequence[dict[int, Tensor]], lo: int) -> list[tuple[Tensor, Tensor]]:
         """E-H23b: 文脈（位置 lo から rows の行）の層ごとの K/V。控えに無い行（位置と tap の行の組が違う行）だけを射影して書く。
 
-        控えは位置 mod window の slot（[window, 層, kv_heads, head_dim] の FP32）。行の同一性は tap の dict の同一性で見る（確定した
+        控えは位置 mod window の slot（[層, window, kv_heads, head_dim] の FP32）。行の同一性は tap の dict の同一性で見る（確定した
         位置の tap は書き換わらない。会話の復元・reset は別の dict になるので射影し直す）。
         """
         shape = self.shape
         window = shape.window
         keys, values = self._update_kv_cache(rows, lo)
         if lo == 0 and len(rows) <= window:
-            return [(keys[:len(rows), layer], values[:len(rows), layer]) for layer in range(shape.layers)]
+            return [(keys[layer, :len(rows)], values[layer, :len(rows)]) for layer in range(shape.layers)]
         order = torch.arange(lo, lo + len(rows), dtype=torch.long, device=keys.device) % window
-        k_all, v_all = keys.index_select(0, order), values.index_select(0, order)
-        return [(k_all[:, layer], v_all[:, layer]) for layer in range(shape.layers)]
+        k_all, v_all = keys.index_select(1, order), values.index_select(1, order)
+        return [(k_all[layer], v_all[layer]) for layer in range(shape.layers)]
 
     def _draft_cached(self, rows: Sequence[dict[int, Tensor]], anchor: int, block: int, lo: int) -> tuple[int, ...]:
         """E-H23b: 控えた文脈の K/V で草案を作る（式は `draft_block` と同じ。文脈の射影を新しい行だけにする）。"""
@@ -214,7 +214,7 @@ class DFlashDraftSource:
         return tuple(int(t) for t in cand.gather(1, idx[:, None])[:, 0].tolist())
 
     def _draft_cached_graph(self, graphs: Any, anchor: int, block: int, lo: int, n_rows: int) -> tuple[int, ...]:
-        """常駐 KV リングバッファ `[window, layers, kv_heads, head_dim]` を固定形状のまま参照して Drafter を CUDA Graph で再生する。"""
+        """常駐 KV リングバッファ `[layers, window, kv_heads, head_dim]` を固定形状のまま参照して Drafter を CUDA Graph で再生する。"""
         assert self._kv_cache is not None
         keys, values = self._kv_cache
         device = self.lm_head.device
@@ -224,23 +224,34 @@ class DFlashDraftSource:
         lo_t = torch.tensor([lo], dtype=torch.long, device=device)
         n_rows_t = torch.tensor([n_rows], dtype=torch.long, device=device)
         weights, shape, lm_head, head_fn = self.weights, self.shape, self.lm_head, self.head_fn
-        ctx_kv = [(keys[:, layer], values[:, layer]) for layer in range(shape.layers)]
+        ctx_kv = [(keys[layer], values[layer]) for layer in range(shape.layers)]
+        use_ring_fused = False
+        if device.type == "cuda" and 32 <= shape.head_dim <= 256 and shape.head_dim % 32 == 0:
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import has_drafter_gqa_attn_cuda
+
+            use_ring_fused = has_drafter_gqa_attn_cuda(device)
         pred_table = weights.raw("candidate_selector.predecessor_codebook")
         succ_table = weights.raw("candidate_selector.successor_codebook")
         if pred_table.device != device:
             # codebook が CPU に退避されている場合は、graph で (cand, unary, rank_hidden) 計数 KB だけを出し、
             # greedy_path を CPU で実行する（CUDA Graph の host 同期禁止を守りつつ VRAM 244 MiB を節約）
             def fn_host_cb(embeds: Tensor, lo_in: Tensor, n_in: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-                slot_idx = torch.arange(window, dtype=torch.long, device=device)
-                ctx_mask = ((slot_idx - lo_in) % window) < n_in
                 blk_pos = torch.arange(block, dtype=torch.long, device=device) + (lo_in + n_in)
-                cand, unary, rank_hidden, _logits, _hidden = draft_core_candidates(
-                    weights, shape, context=None, block_embeds=embeds, positions=blk_pos,
-                    lm_head=lm_head, head_fn=head_fn, ctx_kv=ctx_kv, ctx_mask=ctx_mask,
-                )
+                if use_ring_fused:
+                    cand, unary, rank_hidden, _logits, _hidden = draft_core_candidates(
+                        weights, shape, context=None, block_embeds=embeds, positions=blk_pos,
+                        lm_head=lm_head, head_fn=head_fn, ctx_kv=ctx_kv, ring_ctx=(lo_in, n_in),
+                    )
+                else:
+                    slot_idx = torch.arange(window, dtype=torch.long, device=device)
+                    ctx_mask = ((slot_idx - lo_in) % window) < n_in
+                    cand, unary, rank_hidden, _logits, _hidden = draft_core_candidates(
+                        weights, shape, context=None, block_embeds=embeds, positions=blk_pos,
+                        lm_head=lm_head, head_fn=head_fn, ctx_kv=ctx_kv, ctx_mask=ctx_mask,
+                    )
                 return cand, unary, rank_hidden
 
-            key_h = ("drafter_cached_host_cb", block, keys.data_ptr(), values.data_ptr())
+            key_h = ("drafter_cached_host_cb", block, keys.data_ptr(), values.data_ptr(), use_ring_fused)
             cand, unary, rank_hidden = graphs.run(key_h, fn_host_cb, (block_embeds, lo_t, n_rows_t))
             anchor_cpu = torch.tensor([anchor], dtype=torch.long, device=pred_table.device)
             cand_cpu = cand.to(pred_table.device)
@@ -248,15 +259,24 @@ class DFlashDraftSource:
             return tuple(int(t) for t in cand_cpu.gather(1, idx[:, None])[:, 0].tolist())
 
         def fn(embeds: Tensor, ids_t: Tensor, lo_in: Tensor, n_in: Tensor) -> Tensor:
-            slot_idx = torch.arange(window, dtype=torch.long, device=device)
-            ctx_mask = ((slot_idx - lo_in) % window) < n_in
             blk_pos = torch.arange(block, dtype=torch.long, device=device) + (lo_in + n_in)
-            cand, idx, _logits, _hidden = draft_core(weights, shape, context=None, block_embeds=embeds, ids=ids_t,
-                                                     positions=blk_pos, lm_head=lm_head, head_fn=head_fn,
-                                                     ctx_kv=ctx_kv, ctx_mask=ctx_mask)
+            if use_ring_fused:
+                cand, idx, _logits, _hidden = draft_core(
+                    weights, shape, context=None, block_embeds=embeds, ids=ids_t,
+                    positions=blk_pos, lm_head=lm_head, head_fn=head_fn,
+                    ctx_kv=ctx_kv, ring_ctx=(lo_in, n_in),
+                )
+            else:
+                slot_idx = torch.arange(window, dtype=torch.long, device=device)
+                ctx_mask = ((slot_idx - lo_in) % window) < n_in
+                cand, idx, _logits, _hidden = draft_core(
+                    weights, shape, context=None, block_embeds=embeds, ids=ids_t,
+                    positions=blk_pos, lm_head=lm_head, head_fn=head_fn,
+                    ctx_kv=ctx_kv, ctx_mask=ctx_mask,
+                )
             return cand.gather(1, idx[:, None])[:, 0]
 
-        key = ("drafter_cached", block, keys.data_ptr(), values.data_ptr())
+        key = ("drafter_cached", block, keys.data_ptr(), values.data_ptr(), use_ring_fused)
         tokens = graphs.run(key, fn, (block_embeds, ids, lo_t, n_rows_t))
         return tuple(int(t) for t in tokens.tolist())
 

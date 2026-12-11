@@ -85,6 +85,7 @@ class OpGraphs:
         self._entries: dict[Hashable, _Entry] = {}
         self._warm: dict[Hashable, Any] = {}  # 1 回目（eager）の出力の形（capture の前に出力 buffer を確保する）
         self._capturing = False
+        self.suspended = False  # E-H38a: prefill 中（末尾 2 token の境界 chunk 等）は graph capture を抑止する
         # E-H23: share key → (入力の static な buffer、出力の形 → 出力の buffer)。同じ share の graph（同時に 1 つしか使わない）で共有する
         self._shared: dict[Hashable, tuple[dict[tuple[int, Any], Tensor], dict[Any, Any]]] = {}
         self.stats: dict[str, int] = {"eager": 0, "captures": 0, "replays": 0, "too_large": 0}
@@ -106,7 +107,7 @@ class OpGraphs:
         share（E-H23）が同じ graph は、alias でない static な入力（番号と形が同じもの）と出力（形が同じ木）の buffer を共有する。
         呼出し側は、同じ share の graph の出力を、次にどれかを再生する前に読み終えることを約束する（位相ごとの検証の graph）。
         """
-        if self._capturing:
+        if self._capturing or self.suspended:
             return fn(*inputs)
         if not inputs or int(inputs[0].shape[0]) > self.max_tokens:
             self.stats["too_large"] += 1

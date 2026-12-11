@@ -74,9 +74,10 @@ def refilled_counts(ids: torch.Tensor, usable: torch.Tensor, before: torch.Tenso
     return (usable & ~in_top).sum(1)
 
 
-def _check_inputs(logits: torch.Tensor, resident: tuple[int, ...], used: tuple[int, ...], phase: Phase) -> None:
+def _check_inputs(logits: torch.Tensor, resident: tuple[int, ...], used: tuple[int, ...], phase: Phase, *,
+                  check_finite: bool = True) -> None:
     """形・範囲・語彙を検査する（黙って直さない）。"""
-    if logits.ndim != 2 or logits.shape[1] != EXPERTS or not torch.isfinite(logits).all():
+    if logits.ndim != 2 or logits.shape[1] != EXPERTS or (check_finite and not torch.isfinite(logits).all()):
         raise ValueError("BLOCK dynamic routing logits must be a finite [N, 512] tensor")
     if phase not in ("decode", "prefill"):
         raise ValueError("BLOCK dynamic routing phase must be decode or prefill")
@@ -151,21 +152,25 @@ def prefill_route(raw: torch.Tensor, resident: tuple[int, ...], policy: DynamicP
 
     refill の使える集合は、chunk の全 token で共通の cache ∪ chunk の読込み（救済の top-1 を含む。読込みは計算の前に全て揃う）。
     """
-    _check_inputs(raw, resident, (0,) * raw.shape[0], "prefill")
+    dev = raw.device  # 生成する補助 tensor は入力と同じ device（CUDA の入力に CPU の補助を混ぜない）
+    defer_fin = dev.type == "cuda"
+    _check_inputs(raw, resident, (0,) * raw.shape[0], "prefill", check_finite=not defer_fin)
     x = raw.float()
     n = x.shape[0]
     before = _top10(x)
     original = torch.softmax(x.gather(1, before), dim=-1)
-    dev = raw.device  # 生成する補助 tensor は入力と同じ device（CUDA の入力に CPU の補助を混ぜない）
-    demand = torch.zeros(EXPERTS, dtype=torch.float64, device=dev)
-    demand.index_add_(0, before.reshape(-1), original.reshape(-1).double())
+    demand = torch.zeros(EXPERTS + (1 if defer_fin else 0), dtype=torch.float64, device=dev)
+    demand[:EXPERTS].index_add_(0, before.reshape(-1), original.reshape(-1).double())
+    if defer_fin:
+        demand[EXPERTS] = torch.isfinite(raw).all().to(torch.float64)
     res_mask = torch.zeros(EXPERTS, dtype=torch.bool, device=dev)
     res_set = set(resident)
     if resident:
         res_mask[list(resident)] = True
-    # E-H19/E-H30: demand を 1 回で host へ移してから並べる（outside は host の resident 集合から直接作り余分な GPU 同期を省く）。
-    # 比較の値（FP64）・鍵（−demand、ID）は同じなので選択は同じ。
+    # E-H19/E-H30/E-H38c: 有限フラグと demand を 1 回の D2H へ束ね、層先頭の余分な GPU 同期を省く（検査・値は bit 一致）。
     host_demand = demand.to("cpu").tolist()
+    if defer_fin and host_demand[EXPERTS] == 0.0:
+        raise ValueError("BLOCK dynamic routing logits must be a finite [N, 512] tensor")
     ranked = sorted((e for e in range(EXPERTS) if e not in res_set and host_demand[e] > 0), key=lambda e: (-host_demand[e], e))
     loads_set = set(ranked[: policy.prefill_cap])
     pool = res_mask.clone()

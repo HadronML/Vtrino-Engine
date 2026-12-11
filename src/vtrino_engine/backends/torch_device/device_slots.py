@@ -301,13 +301,8 @@ class DeviceSlotMirror:
             self.stage.lane.wait(event)
             del self._pending[row]
 
-    def read(self, slot: int) -> torch.Tensor:
-        """完了した GPU 段の slot の bytes（device の row）を返す。黙ってゼロを返さない（E-H8 の不具合の再発防止）。
-
-        - RAM 段の slot は device に載らないので BLOCK（host の bytes を CPU 経路が読む）。
-        - 発行されていない row（初期値のゼロ）は BLOCK。
-        - 発行済みで未完了（待ちの前）の row は BLOCK。完了の後だけ、_pending を外して読む。
-        """
+    def read_row_index(self, slot: int) -> int:
+        """完了した GPU 段の slot の物理 row 番号を返す（`read` と同じ完了・発行検査を行い、`torch.stack` 複製を省く）。"""
         if self.segment is None:
             row: int | None = slot if self.resident.tier_of(slot) == "gpu" else None
         else:
@@ -320,7 +315,16 @@ class DeviceSlotMirror:
             if not self.stage.lane.is_done(self._pending[row]):
                 raise BlockError(f"BLOCK slot {slot} is not awaited (its copy may still be running)")
             del self._pending[row]
-        return self.buffer[row]
+        return row
+
+    def read(self, slot: int) -> torch.Tensor:
+        """完了した GPU 段の slot の bytes（device の row）を返す。黙ってゼロを返さない（E-H8 の不具合の再発防止）。
+
+        - RAM 段の slot は device に載らないので BLOCK（host の bytes を CPU 経路が読む）。
+        - 発行されていない row（初期値のゼロ）は BLOCK。
+        - 発行済みで未完了（待ちの前）の row は BLOCK。完了の後だけ、_pending を外して読む。
+        """
+        return self.buffer[self.read_row_index(slot)]
 
     def _read_back(self, row: int) -> np.ndarray:
         """row の bytes を host へ読み戻す（同期。RAM 段へ戻す expert の bytes。値は発行した bytes と同じ）。"""

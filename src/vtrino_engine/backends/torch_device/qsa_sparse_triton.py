@@ -112,6 +112,71 @@ def _kernel() -> Any:
     return qsa_sparse
 
 
+def _kernel_bf16() -> Any:
+    """E-H38d: 事前復元済み BF16 K/V を 1-pass online FlashAttention で読む Prefill QSA カーネル。"""
+    cached = _KERNEL_CACHE.get("qsa_sparse_bf16")
+    if cached is not None:
+        return cached
+    import triton  # type: ignore[import-not-found, unused-ignore]
+    import triton.language as tl  # type: ignore[import-not-found, unused-ignore]
+
+    @triton.jit  # type: ignore[untyped-decorator, unused-ignore]
+    def qsa_sparse_bf16(q_ptr, ids_ptr, starts_ptr, counts_ptr, k_ptr, v_ptr, out_ptr, sm_scale,  # type: ignore[no-untyped-def, unused-ignore]
+                        HK: tl.constexpr, G: tl.constexpr, D: tl.constexpr, BLOCK_K: tl.constexpr, GPAD: tl.constexpr):
+        row = tl.program_id(0)
+        h = tl.program_id(1)
+        start = tl.load(starts_ptr + row)
+        count = tl.load(counts_ptr + row)
+        gi = tl.arange(0, GPAD)
+        di = tl.arange(0, D)
+        gmask = gi < G
+        qh = h * G + gi
+        q = tl.load(q_ptr + (row * HK * G + qh)[:, None] * D + di[None, :], mask=gmask[:, None], other=0.0).to(tl.bfloat16)
+        m_i = tl.full([GPAD], float("-inf"), tl.float32)
+        l_i = tl.zeros([GPAD], tl.float32)
+        acc = tl.zeros([GPAD, D], tl.float32)
+        ki = tl.arange(0, BLOCK_K)
+        for k0 in range(0, count, BLOCK_K):
+            kmask = (k0 + ki) < count
+            ids = tl.load(ids_ptr + start + k0 + ki, mask=kmask, other=0).to(tl.int64)
+            base = (ids[:, None] * HK + h) * D + di[None, :]
+            k = tl.load(k_ptr + base, mask=kmask[:, None], other=0.0).to(tl.bfloat16)
+            s = tl.dot(q, tl.trans(k)).to(tl.float32) * sm_scale
+            s = tl.where(kmask[None, :], s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, axis=1))
+            alpha = tl.exp(m_i - m_new)
+            p = tl.exp(s - m_new[:, None])
+            l_i = l_i * alpha + tl.sum(p, axis=1)
+            v = tl.load(v_ptr + base, mask=kmask[:, None], other=0.0).to(tl.bfloat16)
+            acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), v).to(tl.float32)
+            m_i = m_new
+        o = (acc / l_i[:, None]).to(tl.bfloat16)
+        tl.store(out_ptr + (row * HK * G + qh)[:, None] * D + di[None, :], o, mask=gmask[:, None])
+
+    _KERNEL_CACHE["qsa_sparse_bf16"] = qsa_sparse_bf16
+    return qsa_sparse_bf16
+
+
+def qsa_sparse_bf16_attention(
+    q: Tensor, ids: Tensor, counts: Tensor, k_bf16: Tensor, v_bf16: Tensor, *, kv_heads: int
+) -> Tensor:
+    """E-H38d: 事前復元済み BF16 K/V `[T, Hk, D]` に対する 1-pass online FlashAttention（Triton）。"""
+    n, hq, d = q.shape
+    if hq % kv_heads or d % 16 or q.dtype != torch.bfloat16 or not q.is_cuda:
+        raise BlockError("BLOCK qsa_sparse_bf16_attention: unsupported shape/dtype/device")
+    group = hq // kv_heads
+    if group > GP:
+        raise BlockError("BLOCK qsa_sparse_bf16_attention: query group larger than the kernel's 16")
+    counts = counts.to(device=q.device, dtype=torch.int64)
+    starts = torch.cumsum(counts, 0) - counts
+    out = torch.empty_like(q)
+    _kernel_bf16()[(n, kv_heads)](
+        q.contiguous(), ids.contiguous(), starts, counts, k_bf16.contiguous(), v_bf16.contiguous(),
+        out, float(d) ** -0.5, HK=kv_heads, G=group, D=d, BLOCK_K=64, GPAD=GP,
+    )
+    return out
+
+
 def qsa_sparse_attention(q: Tensor, ids: Tensor, counts: Tensor, k_code: Tensor, k_scale: float, v_data: Tensor,
                          v_block: Tensor, v_global: Tensor, *, kv_heads: int) -> Tensor:
     """BF16 [n, Hq, D] の attention（gate を掛ける前）。ids は行の順に連結した選択 ID（int64、長さ Σcounts）。

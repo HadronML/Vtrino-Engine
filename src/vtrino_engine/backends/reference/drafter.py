@@ -323,7 +323,8 @@ def project_context(weights: DrafterWeights, shape: DrafterShape, taps: Mapping[
 
 
 def _attention(shape: DrafterShape, weights: DrafterWeights, layer: int, x: Tensor, ctx_kv: tuple[Tensor, Tensor],
-               positions: Tensor, ctx: int, block: int, *, ctx_mask: Tensor | None = None) -> Tensor:
+               positions: Tensor, ctx: int, block: int, *, ctx_mask: Tensor | None = None,
+               ring_ctx: tuple[Tensor, Tensor] | None = None) -> Tensor:
     """self_attn（block の query・文脈＋block の key/value）。学習側 Attention・DecoderLayer._attend と同じ順。"""
     p = f"layers.{layer}.self_attn."
     n = x.shape[0]
@@ -335,6 +336,15 @@ def _attention(shape: DrafterShape, weights: DrafterWeights, layer: int, x: Tens
     k_blk = _rms(weights.linear(x, p + "k_proj.weight").reshape(n, shape.kv_heads, shape.head_dim), weights[p + "k_norm.weight"], shape.eps)
     k_blk = _apply_rope(k_blk, cos, sin)
     v_blk = weights.linear(x, p + "v_proj.weight").reshape(n, shape.kv_heads, shape.head_dim)
+    if ring_ctx is not None and x.device.type == "cuda":
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import drafter_gqa_attn_cuda
+
+        fast = drafter_gqa_attn_cuda(
+            q, ctx_kv[0], ctx_kv[1], k_blk, v_blk, ring_ctx[0], ring_ctx[1],
+            scale=shape.head_dim ** -0.5,
+        )
+        if fast is not None:
+            return weights.linear(fast.reshape(n, shape.heads * shape.head_dim).to(x.dtype), p + "o_proj.weight")
     k = torch.cat([ctx_kv[0], k_blk], dim=0)
     v = torch.cat([ctx_kv[1], v_blk], dim=0)
     rep = shape.heads // shape.kv_heads
@@ -393,7 +403,8 @@ def _conv_finish(shape: DrafterShape, weights: DrafterWeights, layer: int, name:
 
 def _decoder_layer(shape: DrafterShape, weights: DrafterWeights, layer: int, positions: Tensor, x: Tensor,
                    ctx_kv: tuple[Tensor, Tensor], ctx: int, block: int, residual: Tensor | None, *,
-                   ctx_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
+                   ctx_mask: Tensor | None = None,
+                   ring_ctx: tuple[Tensor, Tensor] | None = None) -> tuple[Tensor, Tensor]:
     """1 層。学習側 DecoderLayer.forward の残差融合の順序をそのまま書く。"""
     p = f"layers.{layer}."
     if residual is None:
@@ -403,7 +414,7 @@ def _decoder_layer(shape: DrafterShape, weights: DrafterWeights, layer: int, pos
         residual = x + residual
         x = _rms(residual, weights[p + "input_layernorm.weight"], shape.eps)
     conv, coef = _conv(shape, weights, layer, "attention_conv", x, block)
-    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block, ctx_mask=ctx_mask)
+    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block, ctx_mask=ctx_mask, ring_ctx=ring_ctx)
     attn = _conv_finish(shape, weights, layer, "attention_conv", attn_out, coef, block)
     residual = attn + residual
     x = _rms(residual, weights[p + "post_attention_layernorm.weight"], shape.eps)
@@ -414,11 +425,13 @@ def _decoder_layer(shape: DrafterShape, weights: DrafterWeights, layer: int, pos
 
 def backbone_forward(shape: DrafterShape, weights: DrafterWeights, block_embeds: Tensor, context: Tensor | None,
                      positions: Tensor, *, ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None,
-                     ctx_mask: Tensor | None = None) -> Tensor:
+                     ctx_mask: Tensor | None = None,
+                     ring_ctx: tuple[Tensor, Tensor] | None = None) -> Tensor:
     """backbone の forward。block_embeds [B, H]、context [ctx, H]（project_context 済み）、positions [ctx+B]。戻り [B, H]。
 
     ctx_kv（E-H23b）: 層ごとの文脈の K/V（`_context_kv` の値）を外から渡す（草案ごとに文脈全体を射影し直さない）。context は使わない。
     ctx_mask: 固定長 KV キャッシュ用の有効マスク `[ctx]`（bool）。指定時は `positions` は `[B]` でも可（CUDA Graph 用）。
+    ring_ctx: E-H39e 融合リングバッファ attention 用の `(lo_dev, n_rows_dev)`。
     """
     if ctx_kv is not None:
         if len(ctx_kv) != shape.layers:
@@ -429,7 +442,7 @@ def backbone_forward(shape: DrafterShape, weights: DrafterWeights, block_embeds:
     else:
         raise ValueError("BLOCK drafter backbone needs the context or its K/V")
     block = block_embeds.shape[0]
-    valid_pos = positions.shape == (ctx + block,) or (ctx_mask is not None and positions.shape == (block,))
+    valid_pos = positions.shape == (ctx + block,) or ((ctx_mask is not None or ring_ctx is not None) and positions.shape == (block,))
     if block not in BLOCK_CHOICES or not valid_pos:
         raise ValueError("BLOCK drafter block size (4 or 8) / positions must cover context and block")
     x = block_embeds
@@ -440,7 +453,8 @@ def backbone_forward(shape: DrafterShape, weights: DrafterWeights, block_embeds:
         else:
             assert context is not None
             kv = _context_kv(shape, weights, layer, context, positions[:ctx])
-        x, residual = _decoder_layer(shape, weights, layer, positions, x, kv, ctx, block, residual, ctx_mask=ctx_mask)
+        x, residual = _decoder_layer(shape, weights, layer, positions, x, kv, ctx, block, residual,
+                                     ctx_mask=ctx_mask, ring_ctx=ring_ctx)
     total = x + residual if residual is not None else x
     return _rms(total, weights["norm.weight"], shape.eps)
 
@@ -512,12 +526,14 @@ def select_draft_path(anchor_id: Tensor, cand: Tensor, unary: Tensor, rank_hidde
 def draft_core_candidates(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor | None, block_embeds: Tensor,
                           positions: Tensor, lm_head: Tensor, head_fn: Any = None,
                           ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None,
-                          ctx_mask: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+                          ctx_mask: Tensor | None = None,
+                          ring_ctx: tuple[Tensor, Tensor] | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """`draft_core` の codebook 参照前まで（backbone・lm_head・top-K・rank_hidden）。host 同期なし・CUDA Graph 対応。"""
     if ctx_kv is None:
         hidden = backbone_forward(shape, weights, block_embeds, context, positions)
     else:
-        hidden = backbone_forward(shape, weights, block_embeds, context, positions, ctx_kv=ctx_kv, ctx_mask=ctx_mask)
+        hidden = backbone_forward(shape, weights, block_embeds, context, positions,
+                                  ctx_kv=ctx_kv, ctx_mask=ctx_mask, ring_ctx=ring_ctx)
     pred_hidden = hidden[1:]
     rank_hidden = weights.linear(pred_hidden, "candidate_selector.hidden_projection.weight")
     if head_fn is not None:
@@ -538,15 +554,16 @@ def draft_core_candidates(weights: DrafterWeights, shape: DrafterShape, *, conte
 def draft_core(weights: DrafterWeights, shape: DrafterShape, *, context: Tensor | None, block_embeds: Tensor, ids: Tensor,
                positions: Tensor, lm_head: Tensor, head_fn: Any = None,
                ctx_kv: Sequence[tuple[Tensor, Tensor]] | None = None,
-               ctx_mask: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+               ctx_mask: Tensor | None = None,
+               ring_ctx: tuple[Tensor, Tensor] | None = None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """`draft_block` の device の計算（codebook が同一 device なら host と同期しない）。戻りは (候補, 経路, logits, hidden)。
 
-    ids は block の入力 ID（先頭が anchor）、positions は文脈＋block の絶対位置（ctx_mask 指定時は block のみ可）。
+    ids は block の入力 ID（先頭が anchor）、positions は文脈＋block の絶対位置（ctx_mask/ring_ctx 指定時は block のみ可）。
     ctx_kv（E-H23b）は `backbone_forward` と同じ（文脈の K/V を外から渡す）。
     """
     cand, unary, rank_hidden, logits, pred_hidden = draft_core_candidates(
         weights, shape, context=context, block_embeds=block_embeds, positions=positions,
-        lm_head=lm_head, head_fn=head_fn, ctx_kv=ctx_kv, ctx_mask=ctx_mask,
+        lm_head=lm_head, head_fn=head_fn, ctx_kv=ctx_kv, ctx_mask=ctx_mask, ring_ctx=ring_ctx,
     )
     pred_table = weights.raw("candidate_selector.predecessor_codebook")
     succ_table = weights.raw("candidate_selector.successor_codebook")

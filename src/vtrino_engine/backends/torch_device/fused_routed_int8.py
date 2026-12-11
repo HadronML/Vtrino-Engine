@@ -21,6 +21,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 from torch import Tensor
 
@@ -46,6 +47,9 @@ _DP4A_FP8_DEQ_FN: Any = None
 _DP4A_GDN_CAP_FN: Any = None
 _DP4A_UVA_STAGE_FN: Any = None
 _DP4A_DEV_PLAN_FN: Any = None
+_DP4A_DEV_PLAN_V2_FN: Any = None
+_DP4A_DRAFTER_ATTN_FN: Any = None
+_DP4A_OBS_MASS_FN: Any = None
 _DP4A_SILU_MUL_FN: Any = None
 _DP4A_MUL_SIG_FN: Any = None
 _DP4A_RMS_W1_FN: Any = None
@@ -60,17 +64,41 @@ _DP4A_BF16_GEMV_FN: Any = None
 _DP4A_HS_HINT_SEL_FN: Any = None
 _DP4A_QSA_POST_FN: Any = None
 _DP4A_QSA_SCORE_FN: Any = None
+_DP4A_PREFILL_TILE_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
+_PREFILL_ACT_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor, Tensor]] = {}
+
+
+def release_prefill_scratch() -> None:
+    """E-H38b: Prefill 用の作業領域（w_gu/w_down・活性バッファ）を解放し Decode 向け VRAM 余裕を戻す。"""
+    _PREFILL_EXP_SCRATCH.clear()
+    _PREFILL_ACT_SCRATCH.clear()
+
+
+def has_prefill_tile_cuda(device: torch.device) -> bool:
+    """E-H38b: C++/cuBLAS タイル実行カーネル（`vt_prefill_routed_tile_run`）が利用可能か。"""
+    if device.type != "cuda":
+        return False
+    _load_dp4a_lib(device)
+    return _DP4A_PREFILL_TILE_FN is not None
+
+
+def has_drafter_gqa_attn_cuda(device: torch.device) -> bool:
+    """E-H39e: Drafter GQA Attention 融合カーネル（`vt_drafter_gqa_attn_run`）が利用可能か。"""
+    if device.type != "cuda":
+        return False
+    _load_dp4a_lib(device)
+    return _DP4A_DRAFTER_ATTN_FN is not None
 
 
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
-    global _DP4A_DEV_PLAN_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
+    global _DP4A_DEV_PLAN_FN, _DP4A_DEV_PLAN_V2_FN, _DP4A_DRAFTER_ATTN_FN, _DP4A_OBS_MASS_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
     global _DP4A_GDN_CONV_FN, _DP4A_GDN_GB_FN, _DP4A_GDN_NG_FN, _DP4A_FP8_GUS_FN, _DP4A_BF16_GEMV_FN, _DP4A_HS_HINT_SEL_FN
-    global _DP4A_QSA_POST_FN, _DP4A_QSA_SCORE_FN
+    global _DP4A_QSA_POST_FN, _DP4A_QSA_SCORE_FN, _DP4A_PREFILL_TILE_FN
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -82,7 +110,7 @@ def _load_dp4a_lib(device: torch.device) -> Any:
     if not so.is_file() or so.stat().st_mtime < src.stat().st_mtime:
         cap = torch.cuda.get_device_capability(device)
         arch = f"sm_{cap[0]}{cap[1]}"
-        subprocess.run([nvcc, "-O3", "--shared", "-Xcompiler", "-fPIC", f"-arch={arch}", str(src), "-o", str(so)], check=True)
+        subprocess.run([nvcc, "-O3", "--shared", "-Xcompiler", "-fPIC", f"-arch={arch}", str(src), "-lcublas", "-o", str(so)], check=True)
     lib = ctypes.CDLL(str(so))
     fn = lib.vt_routed_dp4a_run
     fn.argtypes = [
@@ -143,6 +171,21 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         dplan.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_int, ctypes.c_void_p]
         dplan.restype = ctypes.c_int
         _DP4A_DEV_PLAN_FN = dplan
+    dplan2 = getattr(lib, "vt_device_plan_v2_run", None)
+    if dplan2 is not None:
+        dplan2.argtypes = [ctypes.c_void_p] * 13 + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        dplan2.restype = ctypes.c_int
+        _DP4A_DEV_PLAN_V2_FN = dplan2
+    dattn = getattr(lib, "vt_drafter_gqa_attn_run", None)
+    if dattn is not None:
+        dattn.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 5 + [ctypes.c_float, ctypes.c_void_p]
+        dattn.restype = ctypes.c_int
+        _DP4A_DRAFTER_ATTN_FN = dattn
+    omass = getattr(lib, "vt_observe_mass_e512_run", None)
+    if omass is not None:
+        omass.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        omass.restype = ctypes.c_int
+        _DP4A_OBS_MASS_FN = omass
     smul = getattr(lib, "vt_silu_mul_bf16_run", None)
     if smul is not None:
         smul.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int64, ctypes.c_void_p]
@@ -218,6 +261,17 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         qscore.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
         qscore.restype = ctypes.c_int
         _DP4A_QSA_SCORE_FN = qscore
+    pftile = getattr(lib, "vt_prefill_routed_tile_run", None)
+    if pftile is not None:
+        pftile.argtypes = (
+            [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
+            + [ctypes.c_void_p] * 3
+            + [ctypes.c_int] * 10
+            + [ctypes.c_void_p] * 4
+            + [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        )
+        pftile.restype = ctypes.c_int
+        _DP4A_PREFILL_TILE_FN = pftile
     _DP4A_LIB = fn
     return fn
 
@@ -294,16 +348,30 @@ def h2d_copy_async_cuda(dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int
     return True
 
 
-def prefill_routed_cublas_cuda(x: Tensor, sub: Plan, layout: Layout, rows: Tensor, out_pairs: Tensor) -> bool:
-    """E-H28: Prefill 向け Routed MoE の Tensor Core cuBLAS 経路（NVFP4→BF16 一括展開＋F.linear＋融合 silu_mul）。
+def prefill_routed_tile_cuda(
+    x: Tensor,
+    rows_base: Tensor,
+    row_indices: np.ndarray,
+    all_pairs: np.ndarray,
+    offs: np.ndarray,
+    ms: np.ndarray,
+    layout: Layout,
+    out_pairs: Tensor,
+) -> bool:
+    """E-H38b: Prefill Routed MoE のタイル単位 C++/cuBLAS 一括実行（1 回の gather・融合 dequant・ゼロコピー silu_mul・1 回の scatter）。
 
-    作業領域は 1 expert 分（`w_gu [2*I, H]`＋`w_down [H, I]`、実寸法で 9.8 MiB）だけを再利用するため VRAM 圧迫なし。
+    Python の expert ループ・`aten::copy_`（`.contiguous()`）・一時 tensor 確保を完全排除し、GPU 段の `torch.stack` も不要にする。
     """
     if x.device.type != "cuda" or x.dtype != BF or (layout.hidden & 15) != 0 or (layout.inter & 15) != 0:
         return False
     _load_dp4a_lib(x.device)
-    if _DP4A_DEQ_EXP_FN is None:
+    fn = _DP4A_PREFILL_TILE_FN
+    if fn is None:
         return False
+    n_exp = int(row_indices.size)
+    total_m = int(all_pairs.size)
+    if n_exp == 0 or total_m == 0:
+        return True
     dev = x.device
     h, inter = layout.hidden, layout.inter
     skey = (str(dev), inter, h)
@@ -315,7 +383,59 @@ def prefill_routed_cublas_cuda(x: Tensor, sub: Plan, layout: Layout, rows: Tenso
         )
         _PREFILL_EXP_SCRATCH[skey] = scratch
     w_gu, w_down = scratch
-    # sub の block 群を expert 行（0..len(sub.experts)-1）ごとにまとめる
+    max_m = int(ms.max())
+    act = _PREFILL_ACT_SCRATCH.get(skey)
+    if act is None or int(act[0].shape[0]) < max_m or int(act[2].shape[0]) < total_m:
+        cap_m = max(max_m, int(act[0].shape[0]) if act is not None else 256)
+        cap_tot = max(total_m, int(act[2].shape[0]) if act is not None else 4096)
+        act = (
+            torch.empty((cap_m, 2 * inter), dtype=BF, device=dev),
+            torch.empty((cap_m, inter), dtype=BF, device=dev),
+            torch.empty((cap_tot, h), dtype=BF, device=dev),
+        )
+        _PREFILL_ACT_SCRATCH[skey] = act
+    gu_buf, mid_buf, out_buf = act
+    out_sorted = out_buf[:total_m]
+    p_arr = np.ascontiguousarray(all_pairs, dtype=np.int64)
+    all_p = torch.from_numpy(p_arr).pin_memory().to(dev, non_blocking=True)
+    all_t = all_p // TOP_K
+    x_sorted = x.index_select(0, all_t)
+    r_arr = np.ascontiguousarray(row_indices, dtype=np.int32)
+    o_arr = np.ascontiguousarray(offs, dtype=np.int32)
+    m_arr = np.ascontiguousarray(ms, dtype=np.int32)
+    stream = int(torch.cuda.current_stream(dev).cuda_stream)
+    g, u, d = layout.gate, layout.up, layout.down
+    rc = int(fn(
+        int(x_sorted.data_ptr()),
+        int(out_sorted.data_ptr()),
+        int(rows_base.data_ptr()),
+        int(rows_base.stride(0)),
+        int(r_arr.ctypes.data),
+        int(o_arr.ctypes.data),
+        int(m_arr.ctypes.data),
+        n_exp,
+        g.data, g.scale, g.glob,
+        u.data, u.scale, u.glob,
+        d.data, d.scale, d.glob,
+        int(w_gu.data_ptr()),
+        int(w_down.data_ptr()),
+        int(gu_buf.data_ptr()),
+        int(mid_buf.data_ptr()),
+        h, inter, stream,
+    ))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_prefill_routed_tile_run failed (rc={rc})")
+    out_pairs.index_copy_(0, all_p, out_sorted)
+    return True
+
+
+def prefill_routed_cublas_cuda(x: Tensor, sub: Plan, layout: Layout, rows: Tensor, out_pairs: Tensor) -> bool:
+    """E-H28 / E-H38b: Prefill 向け Routed MoE の Tensor Core cuBLAS 経路（`prefill_routed_tile_cuda` へ委譲）。"""
+    if x.device.type != "cuda" or x.dtype != BF or (layout.hidden & 15) != 0 or (layout.inter & 15) != 0:
+        return False
+    _load_dp4a_lib(x.device)
+    if _DP4A_PREFILL_TILE_FN is None and _DP4A_DEQ_EXP_FN is None:
+        return False
     n_exp = len(sub.experts)
     if n_exp == 0:
         return True
@@ -330,14 +450,39 @@ def prefill_routed_cublas_cuda(x: Tensor, sub: Plan, layout: Layout, rows: Tenso
             if p >= 0:
                 lst.append(p)
     flat_p: list[int] = []
-    offsets: list[tuple[int, int, int]] = []
+    r_idx_list: list[int] = []
+    off_list: list[int] = []
+    m_list: list[int] = []
     for r_idx, plist in enumerate(by_row_pairs):
         if plist:
-            off = len(flat_p)
+            r_idx_list.append(r_idx)
+            off_list.append(len(flat_p))
+            m_list.append(len(plist))
             flat_p.extend(plist)
-            offsets.append((r_idx, off, len(plist)))
     if not flat_p:
         return True
+    if _DP4A_PREFILL_TILE_FN is not None:
+        return prefill_routed_tile_cuda(
+            x,
+            rows,
+            np.asarray(r_idx_list, dtype=np.int32),
+            np.asarray(flat_p, dtype=np.int64),
+            np.asarray(off_list, dtype=np.int32),
+            np.asarray(m_list, dtype=np.int32),
+            layout,
+            out_pairs,
+        )
+    dev = x.device
+    h, inter = layout.hidden, layout.inter
+    skey = (str(dev), inter, h)
+    scratch = _PREFILL_EXP_SCRATCH.get(skey)
+    if scratch is None:
+        scratch = (
+            torch.empty((2 * inter, h), dtype=BF, device=dev),
+            torch.empty((h, inter), dtype=BF, device=dev),
+        )
+        _PREFILL_EXP_SCRATCH[skey] = scratch
+    w_gu, w_down = scratch
     all_p = torch.tensor(flat_p, dtype=torch.int64, device=dev)
     all_t = all_p // TOP_K
     base_ptr = int(rows.data_ptr())
@@ -345,7 +490,7 @@ def prefill_routed_cublas_cuda(x: Tensor, sub: Plan, layout: Layout, rows: Tenso
     stream = int(torch.cuda.current_stream(dev).cuda_stream)
     w_gu_ptr, w_dn_ptr = int(w_gu.data_ptr()), int(w_down.data_ptr())
     g, u, d = layout.gate, layout.up, layout.down
-    for r_idx, off, m in offsets:
+    for r_idx, off, m in zip(r_idx_list, off_list, m_list, strict=True):
         rc = _DP4A_DEQ_EXP_FN(
             base_ptr + r_idx * row_stride,
             g.data, g.scale, g.glob,
@@ -367,12 +512,18 @@ def prefill_routed_cublas_cuda(x: Tensor, sub: Plan, layout: Layout, rows: Tenso
     return True
 
 
-def device_plan_cuda(ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tensor, ...] | None:
-    """E-H27b: `device_plan` を単一 CUDA C カーネルで実行（約 50 カーネル/層 → 1 カーネル/層、bit 完全一致）。"""
+def device_plan_cuda(
+    ids: Tensor, weights: Tensor, slots: Tensor, *, row_table: Tensor | None = None, gpu_only: bool = False
+) -> tuple[Tensor, ...] | None:
+    """E-H27b / E-H39a: `device_plan`（＋任意の `tier_rows`・`gpu_only`）を単一 CUDA C カーネルで実行（bit 完全一致）。"""
     if ids.device.type != "cuda" or not (1 <= int(ids.shape[0]) <= 16):
         return None
     _load_dp4a_lib(ids.device)
-    if _DP4A_DEV_PLAN_FN is None:
+    use_v2 = row_table is not None or gpu_only
+    if use_v2:
+        if _DP4A_DEV_PLAN_V2_FN is None:
+            return None
+    elif _DP4A_DEV_PLAN_FN is None:
         return None
     n = int(ids.shape[0])
     pairs = n * TOP_K
@@ -380,6 +531,7 @@ def device_plan_cuda(ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tenso
     ids_c = ids.contiguous()
     w_c = weights.contiguous()
     sl_c = slots.contiguous()
+    rt_c = row_table.contiguous() if row_table is not None else None
     blk_row = torch.empty((pairs,), dtype=torch.int64, device=dev)
     blk_tok = torch.empty((pairs, BM), dtype=torch.int32, device=dev)
     blk_pair = torch.empty((pairs * BM,), dtype=torch.int64, device=dev)
@@ -390,16 +542,87 @@ def device_plan_cuda(ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tenso
     n_blocks = torch.empty((), dtype=torch.int64, device=dev)
     experts = torch.empty((pairs,), dtype=torch.int64, device=dev)
     stream = int(torch.cuda.current_stream(dev).cuda_stream)
-    rc = _DP4A_DEV_PLAN_FN(
-        int(ids_c.data_ptr()), int(w_c.data_ptr()), int(sl_c.data_ptr()),
-        int(blk_row.data_ptr()), int(blk_tok.data_ptr()), int(blk_pair.data_ptr()),
-        int(slot_index.data_ptr()), int(pair_tok.data_ptr()), int(pair_row.data_ptr()),
-        int(folded.data_ptr()), int(n_blocks.data_ptr()), int(experts.data_ptr()),
-        n, stream,
-    )
+    if use_v2:
+        rc = _DP4A_DEV_PLAN_V2_FN(
+            int(ids_c.data_ptr()), int(w_c.data_ptr()), int(sl_c.data_ptr()),
+            int(rt_c.data_ptr()) if rt_c is not None else 0,
+            int(blk_row.data_ptr()), int(blk_tok.data_ptr()), int(blk_pair.data_ptr()),
+            int(slot_index.data_ptr()), int(pair_tok.data_ptr()), int(pair_row.data_ptr()),
+            int(folded.data_ptr()), int(n_blocks.data_ptr()), int(experts.data_ptr()),
+            n, 1 if gpu_only else 0, stream,
+        )
+    else:
+        rc = _DP4A_DEV_PLAN_FN(
+            int(ids_c.data_ptr()), int(w_c.data_ptr()), int(sl_c.data_ptr()),
+            int(blk_row.data_ptr()), int(blk_tok.data_ptr()), int(blk_pair.data_ptr()),
+            int(slot_index.data_ptr()), int(pair_tok.data_ptr()), int(pair_row.data_ptr()),
+            int(folded.data_ptr()), int(n_blocks.data_ptr()), int(experts.data_ptr()),
+            n, stream,
+        )
     if rc != 0:
         raise BlockError(f"BLOCK device_plan_cuda failed (cudaError={rc})")
     return (blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, n_blocks, experts)
+
+
+def drafter_gqa_attn_cuda(
+    q: Tensor, k_ring: Tensor, v_ring: Tensor, k_blk: Tensor, v_blk: Tensor,
+    lo_dev: Tensor, n_rows_dev: Tensor, *, scale: float,
+) -> Tensor | None:
+    """E-H39e: Drafter GQA Attention をリングバッファ直接参照＋有効長 n_rows のみ走査の融合カーネルで実行（CUDA Graph 対応）。"""
+    if q.device.type != "cuda" or q.ndim != 3 or k_ring.ndim != 3 or v_ring.ndim != 3:
+        return None
+    if k_blk.ndim != 3 or v_blk.ndim != 3 or not k_ring.is_contiguous() or not v_ring.is_contiguous():
+        return None
+    if k_ring.dtype != torch.float32 or v_ring.dtype != torch.float32:
+        return None
+    n, heads, d = int(q.shape[0]), int(q.shape[1]), int(q.shape[2])
+    window, kv_heads, dk = int(k_ring.shape[0]), int(k_ring.shape[1]), int(k_ring.shape[2])
+    if dk != d or d < 32 or d > 256 or (d & 31) != 0 or heads % kv_heads != 0:
+        return None
+    if tuple(v_ring.shape) != (window, kv_heads, d) or tuple(k_blk.shape) != (n, kv_heads, d) or tuple(v_blk.shape) != (n, kv_heads, d):
+        return None
+    if lo_dev.dtype != torch.int64 or n_rows_dev.dtype != torch.int64:
+        return None
+    _load_dp4a_lib(q.device)
+    fn = _DP4A_DRAFTER_ATTN_FN
+    if fn is None:
+        return None
+    qc = q.float().contiguous()
+    kbc = k_blk.float().contiguous()
+    vbc = v_blk.float().contiguous()
+    loc = lo_dev.contiguous()
+    nrc = n_rows_dev.contiguous()
+    out = torch.empty((n, heads, d), dtype=torch.float32, device=q.device)
+    stream = int(torch.cuda.current_stream(q.device).cuda_stream)
+    rc = int(fn(
+        int(qc.data_ptr()), int(k_ring.data_ptr()), int(v_ring.data_ptr()),
+        int(kbc.data_ptr()), int(vbc.data_ptr()),
+        int(loc.data_ptr()), int(nrc.data_ptr()),
+        int(out.data_ptr()), n, heads, kv_heads, window, d, float(scale), stream,
+    ))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_drafter_gqa_attn_run failed (cudaError={rc})")
+    return out
+
+
+def observe_mass_e512_cuda(logits: Tensor) -> Tensor | None:
+    """E-H39f: E=512, 1<=N<=16 の observe_mass（上位 10 FP64 softmax + scatter）を 1 カーネルで実行する。"""
+    if logits.device.type != "cuda" or logits.dtype != BF or logits.ndim != 2:
+        return None
+    n, e = int(logits.shape[0]), int(logits.shape[1])
+    if e != 512 or not (1 <= n <= 16):
+        return None
+    _load_dp4a_lib(logits.device)
+    fn = _DP4A_OBS_MASS_FN
+    if fn is None:
+        return None
+    lc = logits.contiguous()
+    out = torch.empty((n, 512), dtype=torch.float64, device=logits.device)
+    stream = int(torch.cuda.current_stream(logits.device).cuda_stream)
+    rc = int(fn(int(lc.data_ptr()), int(out.data_ptr()), n, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_observe_mass_e512_run failed (cudaError={rc})")
+    return out
 
 
 def silu_mul_bf16_cuda(gate: Tensor, up: Tensor) -> Tensor | None:
@@ -498,9 +721,10 @@ def fp8_dequant_bf16_cuda(codes: Tensor, scale: Tensor) -> Tensor | None:
 
 
 def gdn_recur_capture_cuda(
-    q: Tensor, k: Tensor, v: Tensor, g: Tensor, beta: Tensor, recur: Tensor, scale: float
+    q: Tensor, k: Tensor, v: Tensor, g: Tensor, beta: Tensor, recur: Tensor, scale: float,
+    *, s_out: Tensor | None = None,
 ) -> tuple[Tensor, Tensor] | None:
-    """D1: GDN 検証 block (1<=n<=16, kd=128, vd%32==0) の融合再帰＋位置別状態書出し（1 kernel で n step 完了）。"""
+    """D1 / E-H39a: GDN 検証 block (1<=n<=16, kd=128, vd%32==0) の融合再帰＋位置別状態書出し（1 kernel で n step 完了）。"""
     if q.device.type != "cuda":
         return None
     # q, k: [1, n, kh, kd] BF16, v: [1, n, vh, vd] BF16, g, beta: [1, n, vh] F32, recur: [vh, kd, vd] F32
@@ -515,13 +739,18 @@ def gdn_recur_capture_cuda(
     qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
     gc, bc, rc_in = g.float().contiguous(), beta.float().contiguous(), recur.float().contiguous()
     u_out = torch.empty((n, vh, vd), dtype=BF, device=q.device)
-    s_out = torch.empty((n, vh, kd, vd), dtype=torch.float32, device=q.device)
+    if s_out is not None:
+        if tuple(s_out.shape) != (n, vh, kd, vd) or s_out.dtype != torch.float32 or not s_out.is_contiguous() or s_out.device != q.device:
+            raise BlockError("BLOCK gdn_recur_capture_cuda s_out buffer mismatch")
+        s_dst = s_out
+    else:
+        s_dst = torch.empty((n, vh, kd, vd), dtype=torch.float32, device=q.device)
     stream = int(torch.cuda.current_stream(q.device).cuda_stream)
     rc = int(fn(qc.data_ptr(), kc.data_ptr(), vc.data_ptr(), gc.data_ptr(), bc.data_ptr(), rc_in.data_ptr(),
-                u_out.data_ptr(), s_out.data_ptr(), n, kh, vh, kd, vd, float(scale), stream))
+                u_out.data_ptr(), s_dst.data_ptr(), n, kh, vh, kd, vd, float(scale), stream))
     if rc != 0:
         raise BlockError(f"BLOCK vt_gdn_recur_capture_run failed (cudaError={rc})")
-    return u_out, s_out
+    return u_out, s_dst
 
 
 def fp8_linear_dp4a_cuda(x: Tensor, codes: Tensor, scale: Tensor, *, out_f32: bool = False) -> Tensor | None:
@@ -599,16 +828,16 @@ def fp8_gate_up_silu_cuda(x: Tensor, g_codes: Tensor, g_scale: Tensor, u_codes: 
 
 
 def gdn_conv1d_silu_capture_cuda(
-    conv_ctx: Tensor, proj: Tensor, conv_w: Tensor, *, capture_all: bool
+    conv_ctx: Tensor, proj: Tensor, conv_w: Tensor, *, capture_all: bool, ctx_out: Tensor | None = None,
 ) -> tuple[Tensor, Tensor] | None:
-    """E-H35b: GDN conv1d + SiLU + capture conv_ctx 書出しを 1 カーネルで実行。"""
+    """E-H35b / E-H39a: GDN conv1d + SiLU + capture conv_ctx 書出しを 1 カーネルで実行。"""
     if proj.device.type != "cuda" or proj.dtype != BF or conv_ctx.dtype != BF:
         return None
     if conv_w.dtype not in (BF, torch.float32) or conv_w.ndim != 2:
         return None
     n, c = int(proj.shape[0]), int(proj.shape[1])
     w = int(conv_w.shape[1])
-    if not (1 <= n <= 16) or not (2 <= w <= 8) or tuple(conv_ctx.shape) != (c, w - 1) or int(conv_w.shape[0]) != c:
+    if n < 1 or (capture_all and n > 16) or not (2 <= w <= 8) or tuple(conv_ctx.shape) != (c, w - 1) or int(conv_w.shape[0]) != c:
         return None
     _load_dp4a_lib(proj.device)
     fn = _DP4A_GDN_CONV_FN
@@ -616,13 +845,19 @@ def gdn_conv1d_silu_capture_cuda(
         return None
     ctx_c, proj_c, cw_c = conv_ctx.contiguous(), proj.contiguous(), conv_w.contiguous()
     conv_out = torch.empty((n, c), dtype=BF, device=proj.device)
-    ctx_out = torch.empty((n, c, w - 1) if capture_all else (c, w - 1), dtype=BF, device=proj.device)
+    want_shape = (n, c, w - 1) if capture_all else (c, w - 1)
+    if ctx_out is not None:
+        if tuple(ctx_out.shape) != want_shape or ctx_out.dtype != BF or not ctx_out.is_contiguous() or ctx_out.device != proj.device:
+            raise BlockError("BLOCK gdn_conv1d_silu_capture_cuda ctx_out buffer mismatch")
+        ctx_dst = ctx_out
+    else:
+        ctx_dst = torch.empty(want_shape, dtype=BF, device=proj.device)
     stream = int(torch.cuda.current_stream(proj.device).cuda_stream)
-    rc = int(fn(ctx_c.data_ptr(), proj_c.data_ptr(), cw_c.data_ptr(), conv_out.data_ptr(), ctx_out.data_ptr(),
+    rc = int(fn(ctx_c.data_ptr(), proj_c.data_ptr(), cw_c.data_ptr(), conv_out.data_ptr(), ctx_dst.data_ptr(),
                 n, c, w, 1 if cw_c.dtype == BF else 0, 1 if capture_all else 0, stream))
     if rc != 0:
         raise BlockError(f"BLOCK vt_gdn_conv1d_silu_capture_run failed (cudaError={rc})")
-    return conv_out, ctx_out
+    return conv_out, ctx_dst
 
 
 def gdn_gate_beta_cuda(a_proj: Tensor, b_proj: Tensor, a_log: Tensor, dt_bias: Tensor) -> tuple[Tensor, Tensor] | None:

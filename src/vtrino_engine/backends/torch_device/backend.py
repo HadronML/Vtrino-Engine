@@ -11,10 +11,11 @@
 
 from __future__ import annotations
 
+import math
 import time
 import weakref
-from collections.abc import Callable, Mapping
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -431,6 +432,12 @@ class TorchDeviceBackend(ReferenceBackend):
         self._gdn_kernels: Any = None
         self._graphs: OpGraphs | None = OpGraphs(self.device, self._guard) if cuda_graphs else None
         self._gdn_bufs: dict[int, _GDNBuffers] = {}
+        # E-H39a: verify_whole 向けのキャッシュ済み slot_globals・ダミー tier_counts・Zero-copy GDN capture バッファ
+        self._slot_globals_buf: Tensor | None = None
+        self._slot_globals_ver: tuple[int, int, int] = (-1, -1, -1)
+        self._dummy_tiers: Tensor | None = None
+        self._gdn_cap_bufs: dict[int, tuple[Tensor, Tensor]] = {}
+        self._gdn_cap_storages: set[int] = set()
         if qsa_resident is not None and type(qsa_resident) is not bool:
             raise BlockError("BLOCK qsa_resident must be a bool or None")
         self.qsa_resident = cuda if qsa_resident is None else qsa_resident
@@ -530,6 +537,19 @@ class TorchDeviceBackend(ReferenceBackend):
             # FP32 積和の定義を保つ（TF32 は仮数を削るため参照と違う数値になる）。
             torch.backends.cuda.matmul.allow_tf32 = False
             torch.backends.cudnn.allow_tf32 = False
+
+    @contextmanager
+    def suspend_graphs(self) -> Iterator[None]:
+        """E-H38a: prefill 中（会話境界の 2 token chunk 等）は OpGraphs の capture/replay を抑止し eager で実行する。"""
+        graphs = self._graphs
+        if graphs is None or graphs.suspended:
+            yield
+            return
+        graphs.suspended = True
+        try:
+            yield
+        finally:
+            graphs.suspended = False
 
     def _finite(self, x: TensorHandle, name: str) -> Tensor:
         """CUDA は有限検査を forward 末の 1 回の flush へ遅らせる（同期を計算の途中で起こさない）。CPU は即時（参照と同じ）。"""
@@ -1103,6 +1123,114 @@ class TorchDeviceBackend(ReferenceBackend):
                     self._qsa.matrix(placed, name)
         return placed, kept
 
+    def _ple_core_impl(self, h: Tensor, table_rows: Tensor, ctx: Tensor, weights: Mapping[str, TensorHandle], layer: int,
+                       cfg: Geometry, *, capture_all: bool) -> tuple[Tensor, list[Tensor]]:
+        """E-H39a: PLE の共通実装。CUDA では `self.linear`（FP8 W8A16 / BF16 TC）を使い FP32 157MB 常駐と逐次 GEMV を排除する。"""
+        p = f"layers.{layer}.ple."
+        n = len(h)
+        table_global = self._finite(weights[p + "table.global"], "ple global").float()
+        emb = (self._table_decode(table_rows) * table_global).reshape(n, -1)
+        if emb.shape[1] != cfg.ple_dim:
+            raise ValueError("PLE embedding width does not match ple_dim")
+        emb_b = bf(emb)
+        if self.device.type == "cuda":
+            key_lin = self.linear(emb_b, weights, p + "key_proj")
+            value = self.linear(emb_b, weights, p + "value_proj")
+        else:
+            kw, vw = self._dense(weights, p + "key_proj"), self._dense(weights, p + "value_proj")
+            key_lin = bf(matmul_rows(emb_b.float(), kw))
+            value = bf(matmul_rows(emb_b.float(), vw))
+        key = group_rms(key_lin, self._finite(weights[p + "norm_key"], "norm_key"), cfg.hidden, cfg.eps)
+        query = group_rms(h, self._finite(weights[p + "norm_query"], "norm_query"), cfg.hidden, cfg.eps)
+        key3 = key.float().reshape(n, cfg.streams, cfg.hidden)
+        query3 = query.float().reshape(n, cfg.streams, cfg.hidden)
+        gate_raw = bf((key3 * query3).sum(dim=-1) / math.sqrt(cfg.hidden))
+        del key, query, key3, query3
+        gate = bf(torch.sqrt(gate_raw.float().abs().clamp(min=1e-6)) * torch.sign(gate_raw.float()))
+        sg = bf(torch.sigmoid(gate.float()))
+        gated = bf(sg.float()[:, :, None] * value.float()[:, None, :]).reshape(n, cfg.streams * cfg.hidden)
+        del gate_raw, gate, sg, value
+        normed = group_rms(gated, self._finite(weights[p + "norm_conv"], "norm_conv"), cfg.hidden, cfg.eps)
+        span = (cfg.ple_conv - 1) * cfg.ngram_size
+        padded_bf = torch.cat((ctx, normed), dim=0)
+        del normed
+        padded = padded_bf.float()
+        conv_w = self._finite(weights[p + "conv1d.weight"], "conv1d").float()
+        raw = torch.zeros(n, cfg.streams * cfg.hidden, dtype=torch.float32, device=self.device)
+        for j in range(cfg.ple_conv):
+            raw.addcmul_(padded[j * cfg.ngram_size:j * cfg.ngram_size + n], conv_w[:, j])
+        del padded
+        conv = bf(raw)
+        del raw
+        out = bf(gated.float() + torch.nn.functional.silu(conv.float()))
+        del gated, conv
+        h_out = bf(h.float() + out.float())
+        if capture_all:
+            return h_out, [padded_bf[j + 1:j + 1 + span] for j in range(n)]
+        return h_out, [padded_bf[-span:]]
+
+    def ple_core(self, h: Tensor, table_rows: Tensor, ctx: Tensor, weights: Mapping[str, TensorHandle], layer: int,
+                 cfg: Geometry) -> tuple[Tensor, Tensor]:
+        """E-H39a: CUDA では FP8 W8A16 / BF16 TC の `self.linear` で PLE を計算し FP32 重み 157MB 展開を回避する。"""
+        if self.device.type != "cuda":
+            return super().ple_core(h, table_rows, ctx, weights, layer, cfg)
+        out, ctxs = self._ple_core_impl(h, table_rows, ctx, weights, layer, cfg, capture_all=False)
+        return out, ctxs[0]
+
+    def ple_core_capture(self, h: Tensor, table_rows: Tensor, ctx: Tensor, weights: Mapping[str, TensorHandle], layer: int,
+                         cfg: Geometry) -> tuple[Tensor, list[Tensor]]:
+        """E-H39a: 検証 block 全 n token の PLE を 1 回の batched linear で計算し、各 token 後の conv 文脈を返す。"""
+        return self._ple_core_impl(h, table_rows, ctx, weights, layer, cfg, capture_all=True)
+
+    def install_state(self, state: StateHandle, values: Mapping[str, object]) -> None:
+        """E-H39a: Zero-copy GDN capture バッファ由来の Tensor は clone を省き（113MB/step DtoD 削減）、次 verify 入口で保護する。"""
+        if not self._gdn_cap_storages:
+            super().install_state(state, values)
+            return
+        st = check_state(state)
+        if st.frozen:
+            raise ValueError("cannot install into a frozen state")
+        st.conversation_writes += 1
+        ptrs = self._gdn_cap_storages
+        for key, value in values.items():
+            if value is None:
+                st.data.pop(key, None)
+            elif isinstance(value, Tensor):
+                st.data[key] = value.detach() if int(value.untyped_storage().data_ptr()) in ptrs else value.detach().clone()
+            else:
+                st.data[key] = list(value) if isinstance(value, list) else value
+
+    def _refresh_slot_globals(self) -> Tensor:
+        """E-H39a: GPU 段 buffer の global（FP32[S, 3]）を graph の外で 1 回だけ抽出し、固定アドレスのバッファへキャッシュする。"""
+        from vtrino_engine.backends.torch_device.device_plan import slot_globals
+
+        assert self._transfers is not None
+        mirror = self._transfers
+        ver = (mirror.issued, mirror.promoted, mirror.demoted)
+        if self._slot_globals_buf is None or self._slot_globals_ver != ver:
+            layout = self._fused_layout()
+            fresh = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
+            if (self._slot_globals_buf is None or self._slot_globals_buf.shape != fresh.shape
+                    or self._slot_globals_buf.device != fresh.device):
+                self._slot_globals_buf = fresh.contiguous()
+            else:
+                self._slot_globals_buf.copy_(fresh)
+            self._slot_globals_ver = ver
+        return self._slot_globals_buf
+
+    def _gdn_cap_buffer(self, layer: int, n: int, channels: int, w: int, vh: int, kd: int, vd: int) -> tuple[Tensor, Tensor]:
+        """E-H39a: verify_whole 用の固定アドレス GDN capture 出力バッファ（層ごと 1 組）を取得・必要時のみ拡張する。"""
+        buf = self._gdn_cap_bufs.get(layer)
+        if buf is None or int(buf[0].shape[0]) < n or tuple(buf[0].shape[1:]) != (channels, w - 1) or tuple(buf[1].shape[1:]) != (vh, kd, vd):
+            cap = max(n, 4)
+            ctx_buf = torch.empty((cap, channels, w - 1), dtype=BF, device=self.device)
+            s_buf = torch.empty((cap, vh, kd, vd), dtype=torch.float32, device=self.device)
+            self._gdn_cap_bufs[layer] = (ctx_buf, s_buf)
+            self._gdn_cap_storages.add(int(ctx_buf.untyped_storage().data_ptr()))
+            self._gdn_cap_storages.add(int(s_buf.untyped_storage().data_ptr()))
+            buf = (ctx_buf, s_buf)
+        return buf[0][:n], buf[1][:n]
+
     def _dense(self, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
         """E-H19: CUDA は `dense_matrix`（FP8 の行列全体の復元・BF16 厳密性の検査・有限検査、毎回 host と同期）を重みごとに
         1 回だけ行い、結果を持つ（PLE の key・value の射影が毎 forward で呼んでいた）。値は同じ。CPU は従来どおり毎回。"""
@@ -1291,10 +1419,14 @@ class TorchDeviceBackend(ReferenceBackend):
         self.tier_moves["turns"] += 1
         self.tier_moves["promoted"] += moved["promoted"]
         self.tier_moves["demoted"] += moved["demoted"]
-        # Decode で pcie_share を使わない場合は Prefill 用の 48 slot staging（約 127 MiB）を解放して VRAM 余裕を広げる
-        if self.device.type == "cuda" and self.pcie_share == 0.0 and self._stage is not None:
-            self._stage = None
-            self._guards = []
+        # Decode で pcie_share を使わない場合は Prefill 用の 48 slot staging（約 127 MiB）と作業領域を解放して VRAM 余裕を広げる
+        if self.device.type == "cuda":
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import release_prefill_scratch
+
+            release_prefill_scratch()
+            if self.pcie_share == 0.0 and self._stage is not None:
+                self._stage = None
+                self._guards = []
         return moved
 
     def _tier_buffers(self) -> None:
@@ -1419,21 +1551,34 @@ class TorchDeviceBackend(ReferenceBackend):
                 set_standin(rank=self.gpu_standin_rank, row_table=self._transfers.row_table, layers=self.gpu_standin_layers)
 
     def _graph_plan(self, ids: Tensor, weights: Tensor, slots: Tensor) -> tuple[Tensor, ...]:
-        """E-H12c: 層の routing の graph の中で作る融合 routed の計画（`device_plan` の index・畳んだ重み）と、slot の buffer 全体の
+        """E-H12c / E-H39a: 層の routing の graph の中で作る融合 routed の計画（`device_plan` の index・畳んだ重み）と、slot の buffer 全体の
         global（`slot_globals`）。戻りの順は `_device_routed_planned` が読む順（index の 6 個・重み・global）。
 
         E-H13 (2): 2 段 cache は slot の表を row の表で引き直し（`tier_rows`、buffer の行は GPU 段の row）、末尾に段の数
-        （`tier_counts`、[n_ram, n_gpu]）を足す（`DeviceDynamicRouting` が check の読出しに載せて外す）。"""
+        （`tier_counts`、[n_ram, n_gpu]）を足す（`DeviceDynamicRouting` が check の読出しに載せて外す）。
+        E-H39a: handshake (`defer_loads`) ＋ CUDA ＋ 2 段 cache では `device_plan_v2` 1 カーネルへ融合し、キャッシュ済み
+        `_slot_globals_buf` とダミー `_dummy_tiers` を返して約 960 カーネル/step を削減する。"""
         from vtrino_engine.backends.torch_device.device_plan import device_plan, slot_globals, tier_counts, tier_rows
 
         assert self._transfers is not None
         table = self._transfers.row_table
+        defer = self._dev_routing is not None and getattr(self._dev_routing, "defer_loads", None) is not None
+        if defer and self.device.type == "cuda" and table is not None:
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import device_plan_cuda
+
+            fast = device_plan_cuda(ids, weights.float(), slots, row_table=table, gpu_only=True)
+            if fast is not None:
+                blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, _nb, _exps = fast
+                globals_ = self._slot_globals_buf if self._slot_globals_buf is not None else self._refresh_slot_globals()
+                if self._dummy_tiers is None or self._dummy_tiers.device != self.device:
+                    self._dummy_tiers = torch.zeros(2, dtype=torch.int64, device=self.device)
+                return (blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, globals_, self._dummy_tiers)
         rows = slots if table is None else tier_rows(slots, table)
         plan = device_plan(ids, weights.float(), rows)
         layout = self._fused_layout()
         globals_ = slot_globals(self._transfers.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         i = plan.index
-        if self._dev_routing is not None and getattr(self._dev_routing, "defer_loads", None) is not None:
+        if defer:
             # E-H21: handshake（読込みも worker）の構成は、RAM 段の block を graph の中で無効にした index を返す（`gpu_only`、
             # `_two_tier_handshake` の eager の計算と同じ式）。GPU 段の融合 kernel はこの index で RAM 段を飛ばす
             from vtrino_engine.backends.torch_device.device_plan import gpu_only
@@ -1700,6 +1845,10 @@ class TorchDeviceBackend(ReferenceBackend):
             x_pre = None
         if self.route_trace is not None:  # E-H20: 観測だけ（層・行数・routing の ID。値は変えない）
             self.route_trace.append(("route", layer, ids_cpu.numpy().astype(np.int16).copy()))
+        if staged and cuda and self.routed_prefill_bf16 and n >= ROUTED_BF16_MIN_ROWS:
+            fast = self._two_tier_prefill_bf16(xd, ids_cpu, rw_cpu, layer=layer)
+            if fast is not None:
+                return fast
         plan = plan_routed(ids_cpu.tolist(), rw_cpu.tolist())
         layout = self._fused_layout()
         slots = {e: resident.slot_of((layer, e)) for e in plan.experts}
@@ -1729,6 +1878,112 @@ class TorchDeviceBackend(ReferenceBackend):
         self.tier_counts["ram"] += len(ram)
         return out
 
+    def _two_tier_prefill_bf16(self, xd: Tensor, ids_cpu: Tensor, rw_cpu: Tensor, *, layer: int) -> Tensor | None:
+        """E-H38b: Prefill 向け 2 段 cache 高速経路。
+
+        - `plan_routed` / `subset_plan` の Python ループを廃し、NumPy 一括グルーピングで直接タイル計画を作る。
+        - RAM 段タイル 0 の H2D DMA を GPU 段計算より先に発行し、GPU 段計算と PCIe 転送を重ねる。
+        - GPU 段は `torch.stack` 複製を廃し `mirror.buffer` + `row_indices` を直接 C++/cuBLAS タイルカーネルへ渡す。
+        """
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import has_prefill_tile_cuda, prefill_routed_tile_cuda
+        from vtrino_engine.backends.torch_device.fused_routed_triton import DeviceIndex
+
+        assert self._transfers is not None and isinstance(self._resident, SourceDynamicResident)
+        mirror = self._transfers
+        resident = self._resident
+        layout = self._fused_layout()
+        if (layout.hidden & 15) != 0 or (layout.inter & 15) != 0 or not has_prefill_tile_cuda(self.device):
+            return None
+        ids_np = np.asarray(ids_cpu.numpy(), dtype=np.int64)
+        rw_np = np.asarray(rw_cpu.numpy(), dtype=np.float64)
+        n = int(ids_np.shape[0])
+        # 重複 lane の畳みと slot_index（combine_cuda 用）を NumPy 一括計算（_plan_routed_numpy と同一）
+        eq = ids_np[:, :, None] == ids_np[:, None, :]
+        live = ~np.tril(eq, k=-1).any(axis=2)
+        folded_np = np.where(live, (eq * rw_np[:, None, :]).sum(axis=2), 0.0).astype(np.float32)
+        slot_index_np = np.argsort(ids_np, axis=1, kind="stable").astype(np.int32)
+        # 計算に使う pair を expert 昇順へ 1 回だけ整列
+        live_pairs = np.nonzero(live.reshape(-1))[0]
+        live_experts = ids_np.reshape(-1)[live_pairs]
+        order = np.argsort(live_experts, kind="stable")
+        sorted_exp = live_experts[order]
+        sorted_pairs = live_pairs[order]
+        uniq, first, counts = np.unique(sorted_exp, return_index=True, return_counts=True)
+        uniq_list = uniq.tolist()
+        exp_span: dict[int, tuple[int, int]] = {
+            e: (int(f), int(c)) for e, f, c in zip(uniq_list, first.tolist(), counts.tolist(), strict=True)
+        }
+        slots = {e: resident.slot_of((layer, e)) for e in uniq_list}
+        gpu = [e for e in uniq_list if mirror.is_gpu(slots[e])]
+        ram = [e for e in uniq_list if not mirror.is_gpu(slots[e])]
+        pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
+        # RAM 段タイル 0 の H2D DMA を GPU 段計算より先に投入し、PCIe と GPU 計算を重ねる
+        half = max(1, DEVICE_TILE_EXPERTS // 2)
+        tiles = expert_tiles(ram, tile=half) if ram else []
+        stage = self._device_stage() if tiles else None
+        cur_off = 0
+        cur_copies: list[Any] = []
+        last_copy: Any = None
+        if stage is not None and tiles:
+            cur_copies = [self._submit_expert(stage, layer, e, slot=cur_off + i) for i, e in enumerate(tiles[0])]
+            if cur_copies:
+                last_copy = cur_copies[-1]
+
+        def _pack_tile(exps: list[int], row_ids: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            total = sum(exp_span[e][1] for e in exps)
+            p_out = np.empty(total, dtype=np.int64)
+            offs_arr = np.empty(len(exps), dtype=np.int32)
+            ms_arr = np.empty(len(exps), dtype=np.int32)
+            pos = 0
+            for idx_e, e in enumerate(exps):
+                f_i, cnt = exp_span[e]
+                p_out[pos:pos + cnt] = sorted_pairs[f_i:f_i + cnt]
+                offs_arr[idx_e] = pos
+                ms_arr[idx_e] = cnt
+                pos += cnt
+            return np.asarray(row_ids, dtype=np.int32), p_out, offs_arr, ms_arr
+
+        if gpu:
+            gpu_rows = [mirror.read_row_index(slots[e]) for e in gpu]
+            self.read_counts["device_slot_reads"] += len(gpu)
+            r_arr, p_arr, o_arr, m_arr = _pack_tile(gpu, gpu_rows)
+            if not prefill_routed_tile_cuda(xd, mirror.buffer, r_arr, p_arr, o_arr, m_arr, layout, pairs):
+                return None
+        if stage is not None and tiles:
+            for idx_t, tile in enumerate(tiles):
+                for event in cur_copies:
+                    stage.lane.wait_for_copy(event)
+                next_off = half - cur_off
+                next_copies = (
+                    [self._submit_expert(stage, layer, e, slot=next_off + i) for i, e in enumerate(tiles[idx_t + 1])]
+                    if idx_t + 1 < len(tiles)
+                    else []
+                )
+                if next_copies:
+                    last_copy = next_copies[-1]
+                r_arr, p_arr, o_arr, m_arr = _pack_tile(tile, [cur_off + i for i in range(len(tile))])
+                if not prefill_routed_tile_cuda(xd, stage.buffer, r_arr, p_arr, o_arr, m_arr, layout, pairs):
+                    return None
+                mark = stage.lane.mark_compute()
+                for i in range(len(tile)):
+                    self._guards[cur_off + i] = mark
+                cur_off, cur_copies = next_off, next_copies
+            if last_copy is not None:
+                stage.lane.wait(last_copy)
+            stage.ring.drain()
+        slot_idx_dev = torch.from_numpy(slot_index_np).pin_memory().to(self.device, non_blocking=True)
+        folded_dev = torch.from_numpy(folded_np).pin_memory().to(self.device, non_blocking=True)
+        empty_i64 = torch.empty(0, dtype=torch.int64, device=self.device)
+        empty_i32 = torch.empty(0, dtype=torch.int32, device=self.device)
+        c_idx = DeviceIndex(blk_row=empty_i64, blk_tok=empty_i32, blk_pair=empty_i64, slot_index=slot_idx_dev,
+                            pair_tok=empty_i32, pair_row=empty_i64)
+        out = combine_cuda(pairs, None, c_idx, folded_dev)
+        for e in gpu:
+            mirror.mark_guard(slots[e])
+        self.tier_counts["gpu"] += len(gpu)
+        self.tier_counts["ram"] += len(ram)
+        return out
+
     def _two_tier_handshake(self, x: Tensor, ids: Tensor, rw: Tensor, *, layer: int) -> Tensor:
         """E-H21 段 1: 2 段 cache の routed を host と同期せずに計算する（検証 block、CUDA）。
 
@@ -1751,46 +2006,49 @@ class TorchDeviceBackend(ReferenceBackend):
         assert self._transfers is not None and self._dev_routing is not None and isinstance(self._resident, SourceDynamicResident)
         mirror, resident = self._transfers, self._resident
         mirror.settle_retier()  # E-H24 A: 入替えの copy の完了（外した expert の host の bytes を worker が読む前）
+        if self.device.type == "cuda" and mirror.row_table is not None:
+            self._refresh_slot_globals()  # E-H39a: retier/issue 後の GPU 段 global を graph の外で 1 回だけ更新
         if self._handshake is None:
             self.attach_handshake()
         hs = self._handshake
         experts = int(self._dev_routing.lru.experts)
         block = self._dev_routing._block
         if block is None:
-            # 検証 block の外（8 行以下の prefill の chunk）: 常駐は層ごとに変わり得るので、この層の表を毎回作る
+            # 検証 block の外（8 行以下の prefill の chunk）: 常駐は層ごとに変わり得るので、この層の表をフラット配列から一括生成
             self._hs_block = None
             self._uva_active = False  # E-H24: PCIe share は検証 block の中だけ（表は block の始めに作る）
-            addr = np.zeros(experts, dtype=np.uint64)
-            gpu = np.zeros(experts, dtype=np.uint8)
-            for e in resident._by_layer[layer]:
-                slot = resident.slot_of((layer, e))
-                value = resident._values[slot]
-                if mirror.is_gpu(slot):
-                    gpu[e] = 1
-                elif isinstance(value, np.ndarray):
-                    addr[e] = value.ctypes.data
-            hs.set_layer_addresses(layer, addr)
-            if hs.loads_enabled:
-                hs.set_layer_gpu(layer, gpu)
-        elif self._hs_block is not block:
-            # E-H21: 検証 block の始まりに 48 層分の address・GPU 段の印を 1 回で書く（block の途中は常駐・段が変わらない）
-            self._hs_block = block
-            addr_all = np.zeros(hs.layers * experts, dtype=np.uint64)
-            gpu_all = np.zeros(hs.layers * experts, dtype=np.uint8)
-            # E-H22: 常駐の数千件を Python で 1 件ずつ回さない（3060 で検証 forward の先頭に約 9ms）。slot ごとの host の先頭は
-            # 常駐が値を書く時に控えている（`SlotValues.addr`。host の ndarray 以外は 0）。GPU 段の slot は 0 にして印を立てる
-            lru = resident._lru
-            count = len(lru)
-            flat = np.fromiter((lay * experts + e for lay, e in lru), dtype=np.int64, count=count)
-            slots = np.fromiter(lru.values(), dtype=np.int64, count=count)
+            base = layer * experts
+            slots_l = resident._flat_slot[base:base + experts]
             on_gpu = np.zeros(len(resident._values), dtype=np.bool_)
             rows_gpu = mirror.gpu_slots_host()
             if len(rows_gpu):
                 on_gpu[rows_gpu] = True
-            is_gpu = on_gpu[slots]
-            addr_all[flat] = np.where(is_gpu, np.uint64(0), resident._values.addr[slots])
-            gpu_all[flat] = is_gpu
+            present = slots_l >= 0
+            safe_slots = np.where(present, slots_l, 0)
+            is_gpu_l = present & on_gpu[safe_slots]
+            addr = np.where(present & ~is_gpu_l, resident._values.addr[safe_slots], np.uint64(0))
+            gpu = is_gpu_l.astype(np.uint8)
+            hs.set_layer_addresses(layer, addr)
+            if hs.loads_enabled:
+                hs.set_layer_gpu(layer, gpu)
+        elif self._hs_block is not block:
+            # E-H21 / E-H39c: 検証 block の始まりに 48 層分の address・GPU 段の印をフラット配列から一括生成（22,000 件の Python 走査を排除）
+            self._hs_block = block
+            total_k = hs.layers * experts
+            slots_all = resident._flat_slot[:total_k]
+            on_gpu = np.zeros(len(resident._values), dtype=np.bool_)
+            rows_gpu = mirror.gpu_slots_host()
+            if len(rows_gpu):
+                on_gpu[rows_gpu] = True
+            present = slots_all >= 0
+            safe_slots = np.where(present, slots_all, 0)
+            is_gpu_all = present & on_gpu[safe_slots]
+            addr_all = np.where(present & ~is_gpu_all, resident._values.addr[safe_slots], np.uint64(0))
+            gpu_all = is_gpu_all.astype(np.uint8)
             if self.pcie_share > 0:
+                flat = np.flatnonzero(present).astype(np.int64)
+                slots = slots_all[flat]
+                is_gpu = is_gpu_all[flat]
                 self._uva_select(flat, slots, is_gpu, gpu_all, experts)
                 addr_all[gpu_all == 2] = 0
             hs.addr[:] = addr_all
@@ -1842,6 +2100,20 @@ class TorchDeviceBackend(ReferenceBackend):
         experts = int(self._dev_routing.lru.experts)
         slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
         table = mirror.row_table
+        if self.device.type == "cuda" and table is not None:
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import device_plan_cuda
+            from vtrino_engine.backends.torch_device.fused_routed_triton import DeviceIndex
+
+            fast = device_plan_cuda(ids, rw.float(), slots, row_table=table, gpu_only=True)
+            if fast is not None:
+                blk_row, blk_tok, blk_pair, slot_index, pair_tok, pair_row, folded, _nb, _exps = fast
+                globals_ = self._slot_globals_buf if self._slot_globals_buf is not None else self._refresh_slot_globals()
+                gpu_index = DeviceIndex(blk_row=blk_row, blk_tok=blk_tok, blk_pair=blk_pair,
+                                        slot_index=slot_index, pair_tok=pair_tok, pair_row=pair_row)
+                self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
+                                 shape=(int(blk_row.shape[0]), n))
+                self._uva_pairs(x, ids, rw, layer, pairs)
+                return pairs, gpu_index, folded
         rows = slots if table is None else tier_rows(slots, table)
         plan = device_plan(ids, rw.float(), rows)
         globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
@@ -2174,20 +2446,46 @@ class TorchDeviceBackend(ReferenceBackend):
         conv_ctx = gdn_fla._state_value(self, st, ctx_key, (channels, cfg.conv_width - 1), BF)
         recur = gdn_fla._state_value(self, st, s_key, (cfg.value_heads, cfg.key_dim, cfg.value_dim), torch.float32)
         p = f"layers.{layer}."
+        zero_copy = (ahead and self.device.type == "cuda" and cfg.key_dim == 128
+                     and cfg.value_dim % 32 == 0 and 1 <= n <= 16)
+        if zero_copy:
+            ctx_buf, s_buf = self._gdn_cap_buffer(
+                layer, n, channels, cfg.conv_width, cfg.value_heads, cfg.key_dim, cfg.value_dim
+            )
+            key = (*key, int(ctx_buf.data_ptr()), int(s_buf.data_ptr()))
 
-        def body(a: Tensor, c: Tensor, r: Tensor) -> tuple[Tensor, ...]:
-            mixed_a, inj_a = self.hc_mix(a, weights, cfg, p + "attn_hc.")
-            o, rows = gdn_fla.gdn_core_capture(self, kernels, self._finite(mixed_a, "gdn input"), weights, c, r, layer, cfg)
-            h2, logits, mass = ffn(self.hc_combine(a, o, inj_a, cfg))
-            return (h2, logits, mass, *[cs for cs, _ in rows], *[ss for _, ss in rows])
+            def body(a: Tensor, c: Tensor, r: Tensor) -> tuple[Tensor, ...]:
+                mixed_a, inj_a = self.hc_mix(a, weights, cfg, p + "attn_hc.")
+                o, _rows = gdn_fla.gdn_core_capture(
+                    self, kernels, self._finite(mixed_a, "gdn input"), weights, c, r, layer, cfg,
+                    ctx_out=ctx_buf, s_out=s_buf,
+                )
+                h2, logits, mass = ffn(self.hc_combine(a, o, inj_a, cfg))
+                return (h2, logits, mass)
 
-        def finish(got: tuple[Tensor, ...], replayed: bool) -> list[dict[str, object]]:
-            done(replayed)
-            ctxs, ss = got[3:3 + n], got[3 + n:3 + 2 * n]
-            st.data[ctx_key] = ctxs[-1].clone()
-            st.data[s_key] = ss[-1].clone()
-            st.conversation_writes += 1
-            return [{ctx_key: c, s_key: r} for c, r in zip(ctxs, ss, strict=True)]
+            def finish(got: tuple[Tensor, ...], replayed: bool) -> list[dict[str, object]]:
+                del got
+                done(replayed)
+                st.data[ctx_key] = ctx_buf[-1]
+                st.data[s_key] = s_buf[-1]
+                st.conversation_writes += 1
+                return [{ctx_key: ctx_buf[j], s_key: s_buf[j]} for j in range(n)]
+
+            setattr(finish, "_zero_copy", True)  # noqa: B010
+        else:
+            def body(a: Tensor, c: Tensor, r: Tensor) -> tuple[Tensor, ...]:
+                mixed_a, inj_a = self.hc_mix(a, weights, cfg, p + "attn_hc.")
+                o, rows = gdn_fla.gdn_core_capture(self, kernels, self._finite(mixed_a, "gdn input"), weights, c, r, layer, cfg)
+                h2, logits, mass = ffn(self.hc_combine(a, o, inj_a, cfg))
+                return (h2, logits, mass, *[cs for cs, _ in rows], *[ss for _, ss in rows])
+
+            def finish(got: tuple[Tensor, ...], replayed: bool) -> list[dict[str, object]]:
+                done(replayed)
+                ctxs, ss = got[3:3 + n], got[3 + n:3 + 2 * n]
+                st.data[ctx_key] = ctxs[-1].clone()
+                st.data[s_key] = ss[-1].clone()
+                st.conversation_writes += 1
+                return [{ctx_key: c, s_key: r} for c, r in zip(ctxs, ss, strict=True)]
 
         kernels.check()  # binding の検査（graph の再生では FLA の Python 側を通らないため、ここで毎回）
         return body, (conv_ctx, recur), key, finish
@@ -2344,14 +2642,10 @@ class TorchDeviceBackend(ReferenceBackend):
             with guard.defer_checks() if guard is not None else nullcontext():
                 for kind, layer, info in steps:
                     if kind == "ple":
-                        at, heads, _hists, _hk, _ck = info
+                        at, _heads, _hists, _hk, _ck = info
                         rows_all, c = xs[at], xs[at + 1]
-                        parts: list[Tensor] = []
-                        for j in range(n):
-                            out_j, c = self.ple_core(h[j:j + 1], rows_all[j * heads:(j + 1) * heads], c, weights, layer, cfg)
-                            parts.append(out_j)
-                            extra.append(c)
-                        h = torch.cat(parts, dim=0)
+                        h, ple_ctxs = self.ple_core_capture(h, rows_all, c, weights, layer, cfg)
+                        extra.extend(ple_ctxs)
                         continue
                     if kind == "qsa":
                         plan, (ffn, _key, _done) = info
@@ -2365,7 +2659,8 @@ class TorchDeviceBackend(ReferenceBackend):
                         (gbody, _ins, _key, _finish), at = info
                         got = gbody(h, xs[at], xs[at + 1])
                         h, logits, mass = got[0], got[1], got[2]
-                        extra.extend(got[3:])
+                        if len(got) > 3:
+                            extra.extend(got[3:])
                     outs_layers.extend((logits, mass))
                     if layer in tap_set:
                         tap_out.append(self.hc_mean(h, cfg))
@@ -2414,8 +2709,11 @@ class TorchDeviceBackend(ReferenceBackend):
                 done(replayed)
             else:
                 (_gbody, _ins, _key, finish), _at = info
-                rows = finish((h0, logits, mass, *extra[ei:ei + 2 * n]), replayed)  # 先頭 3 つは finish が読まない（h' の位置）
-                ei += 2 * n
+                if getattr(finish, "_zero_copy", False):
+                    rows = finish((h0, logits, mass), replayed)
+                else:
+                    rows = finish((h0, logits, mass, *extra[ei:ei + 2 * n]), replayed)  # 先頭 3 つは finish が読まない（h' の位置）
+                    ei += 2 * n
                 captures[("gdn", layer)] = rows
             observe.append((layer, mass, logits))
         return WholeVerify(logits=logits_final, taps=tap_map, observe=observe, captures=captures)
@@ -2532,12 +2830,19 @@ class TorchDeviceBackend(ReferenceBackend):
         return view
 
     def observe_mass(self, logits: TensorHandle) -> Tensor:
-        """D2: CUDA かつ大 E (>=64) は FP64 全列 stable argsort を避け、FP32 top-10 + FP64 softmax で高速化。"""
+        """D2 / E-H39f: CUDA の E=512 (1<=N<=16) は 1 カーネル融合、大 E (>=64) は FP32 top-10 + FP64 softmax で高速化。"""
         a = self._finite(logits, "observe")
-        if a.device.type == "cuda" and a.ndim == 2 and int(a.shape[1]) >= 64:
-            top_vals, top = torch.topk(a.float(), k=10, dim=-1, largest=True, sorted=True)
-            out = torch.zeros((int(a.shape[0]), int(a.shape[1])), dtype=torch.float64, device=a.device)
-            return out.scatter(1, top, torch.softmax(top_vals.double(), dim=-1))
+        if a.device.type == "cuda" and a.ndim == 2:
+            if a.dtype == BF and int(a.shape[1]) == 512 and 1 <= int(a.shape[0]) <= 16:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import observe_mass_e512_cuda
+
+                fast = observe_mass_e512_cuda(a)
+                if fast is not None:
+                    return fast
+            if int(a.shape[1]) >= 64:
+                top_vals, top = torch.topk(a.float(), k=10, dim=-1, largest=True, sorted=True)
+                out = torch.zeros((int(a.shape[0]), int(a.shape[1])), dtype=torch.float64, device=a.device)
+                return out.scatter(1, top, torch.softmax(top_vals.double(), dim=-1))
         return super().observe_mass(logits)
 
     def observe_stack_host_array(self, masses: list[Tensor]) -> np.ndarray:

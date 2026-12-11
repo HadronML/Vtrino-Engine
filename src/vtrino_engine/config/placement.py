@@ -110,9 +110,10 @@ def resolve_placement(settings: VtrinoSettings, geometry: Geometry, hw: Hardware
         # 計上の外で実機の VRAM を使っていた）が無くなる。その分を GPU 段へ回す（3060 の実機: 1,290 slot で検証 forward 17% 減・OOM なし）
         gpu_fixed -= geometry.vocab_size * geometry.hidden * 2
     if qsa_triton_attention and backend == "cuda" and settings.kv_placement == "ram_pinned":
-        # E-H27/E-H29/E-H31: CUDA の drafter codebook CPU 退避（244 MiB）＋ QSA Triton 化による Prefill peak 削減（383 MiB）
-        # ＋ Decode 時の未使用 Prefill staging 解放（127 MiB）＝計 754 MiB 実測削減分を GPU 段へ還元（RTX 3060 で約 1,580 slot、1,650 まで OOM なし検証済み）
-        gpu_fixed = max(0, gpu_fixed - 754 * 2**20)
+        # E-H27/E-H29/E-H31/E-H39a: CUDA の drafter codebook CPU 退避（244 MiB）＋ QSA Triton 化による Prefill peak 削減（383 MiB）
+        # ＋ Decode 時の未使用 Prefill staging 解放（127 MiB）＋ E-H39a Zero-Copy GDN Capture & PLE FP8 化（610 MiB のうち安全枠 296 MiB 還元）
+        # ＝計 1,050 MiB 実測削減分を GPU 段へ還元（RTX 3060 12GB [実効 11.63 GiB] で約 1,695 slot、chunk=2560 Prefill でも余裕動作）
+        gpu_fixed = max(0, gpu_fixed - 1050 * 2**20)
     cap = execution.reserve_slots + 5500
     expert = geometry.expert_nvfp4_bytes
     formula = default_gpu_slots(vram_bytes=hw.gpu_total_bytes, fixed_gpu_bytes=gpu_fixed, expert_bytes=expert, cap=cap)

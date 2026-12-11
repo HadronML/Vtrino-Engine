@@ -562,7 +562,11 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             raise BlockError(f"BLOCK verify layers must run in order: expected {block.layers_done}, got {layer}")
         fn = self._step(db.stacks, semantics=db.semantics, count_forced_in_used=db.count_forced_in_used, optimistic=False,
                         plan_fn=self._plan_fn, static_layer=layer if ahead else None)
-        key = (db.size, db.semantics, db.count_forced_in_used, self._tiers, self._gpu_standin_rank, self._gpu_standin_layers is not None)
+        key = (
+            db.size, db.semantics, db.count_forced_in_used, self._tiers,
+            self._gpu_standin_rank,
+            int(self._gpu_standin_layers.data_ptr()) if self._gpu_standin_layers is not None else 0,
+        )
         return fn, self._layer_ids[layer:layer + 1], key
 
     def region_done(self, layer: int) -> None:

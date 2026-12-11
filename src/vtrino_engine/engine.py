@@ -1189,11 +1189,11 @@ class _Observed:
             self._flow.observe_layer(layer, value)
 
     def observe_verify_mass_all(self, mass_lne: Any) -> bool:
-        """E-H36b: 検証 forward 中かつ GPU 計算済み mass `[L, N, E]` を一括受領できる場合に True を返す。"""
-        if not self._verify_open:
-            return False
-        self._flow.observe_verify_mass_all(mass_lne)
-        return True
+        """E-H36b / E-H38c: 検証 forward（`[L, N, E]`）または prefill（`observe_mass_sum` の `[L, 1, E]`）を一括受領する。"""
+        if self._verify_open:
+            self._flow.observe_verify_mass_all(mass_lne)
+            return True
+        return self._flow.observe_prefill_mass_all(mass_lne)
 
     def end(self) -> None:
         """forward の終わりに観測を閉じる（検証中は end_verify）。"""

@@ -260,26 +260,18 @@ class DeviceLRU:
         """host の常駐の並び（先頭が古い）・常駐の印・slot の対応表（常駐と予備）を device へ写す（host → device）。"""
         if resident.layers != self.layers or resident.experts != self.experts:
             raise BlockError("BLOCK device LRU geometry does not match the dynamic cache")
-        order = resident.order_slots()
-        res = np.zeros(self.keys, dtype=bool)
-        stamp = np.zeros(self.keys + 1, dtype=np.int64)
-        slot = np.full(self.keys + 1, -1, dtype=np.int64)
-        flat, slots = order
-        if flat.size and (int(flat.min()) < 0 or int(flat.max()) >= self.keys):
-            raise BlockError("BLOCK resident key out of the device LRU range")
-        # E-H17: 常駐（約 5,500）を Python の key ごとの slot_of で写していたのを、配列でまとめて写す（値は同じ）。
-        res[flat] = True
-        stamp[flat] = np.arange(flat.size, dtype=np.int64)
-        slot[flat] = slots
-        for (layer, expert), s in resident.reserved_items():
-            slot[layer * self.experts + expert] = s
+        resident._fresh()
+        reserved = resident.reserved_items()
         if self._pin_res is not None and self._pin_stamp is not None and self._pin_slot is not None:
             if self._pin_inflight and self._pin_ev is not None:
                 self._pin_ev.synchronize()
                 self._pin_inflight = False
-            self._pin_res.numpy()[:] = res.reshape(self.layers, self.experts)
-            self._pin_stamp.numpy()[:] = stamp
-            self._pin_slot.numpy()[:] = slot
+            self._pin_res.numpy()[:] = resident._flat_res.reshape(self.layers, self.experts)
+            self._pin_stamp.numpy()[:] = resident._flat_stamp
+            pin_slot_np = self._pin_slot.numpy()
+            pin_slot_np[:] = resident._flat_slot
+            for (layer, expert), s in reserved:
+                pin_slot_np[layer * self.experts + expert] = s
             self.resident.copy_(self._pin_res, non_blocking=True)
             self.stamp.copy_(self._pin_stamp, non_blocking=True)
             self.slot.copy_(self._pin_slot, non_blocking=True)
@@ -287,10 +279,13 @@ class DeviceLRU:
                 self._pin_ev.record()
                 self._pin_inflight = True
         else:
-            self.resident.copy_(torch.from_numpy(res.reshape(self.layers, self.experts)))
-            self.stamp.copy_(torch.from_numpy(stamp))
+            slot = resident._flat_slot.copy() if reserved else resident._flat_slot
+            for (layer, expert), s in reserved:
+                slot[layer * self.experts + expert] = s
+            self.resident.copy_(torch.from_numpy(resident._flat_res.reshape(self.layers, self.experts)))
+            self.stamp.copy_(torch.from_numpy(resident._flat_stamp))
             self.slot.copy_(torch.from_numpy(slot))
-        self.tail.fill_(int(flat.size) - 1)
+        self.tail.fill_(int(resident._stamp_hi))
         self.touches.zero_()
 
     def order(self) -> tuple[list[Key], int]:

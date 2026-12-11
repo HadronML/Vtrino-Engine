@@ -1234,7 +1234,8 @@ class ResidentQSA:
             # 有効長が短い間は先頭 [:kv_len] の連続 slice を非同期 DMA で 1 回だけ転送（2,318 tok で 1.87 MB/層）。
             # 長文脈（kv_len > KV_HOST_TRITON_CONTIG_ROWS）では unique 行だけを転送し inv で引かせる。
             kl = max(view.kv_len, 1)
-            if kl <= KV_HOST_TRITON_CONTIG_ROWS:
+            is_contig_kv = kl <= KV_HOST_TRITON_CONTIG_ROWS
+            if is_contig_kv:
                 kc = b.k[:kl].to(self.device, non_blocking=True)
                 vd = b.v[:kl].to(self.device, non_blocking=True)
                 vs = b.vs[:kl].to(self.device, non_blocking=True)
@@ -1253,9 +1254,46 @@ class ResidentQSA:
                 else:
                     hid = u_ids.to("cpu")
                     kc, vd, vs, vg = (t[hid].pin_memory().to(self.device, non_blocking=True) for t in (b.k, b.v, b.vs, b.vg))
-            out = qsa_sparse_attention(q3, attn_ids, counts, kc, view.scale, vd, vs, vg, kv_heads=cfg.kv_heads)
         else:
-            out = qsa_sparse_attention(q3, ids, counts, b.k, view.scale, b.v, b.vs, b.vg, kv_heads=cfg.kv_heads)
+            kl = max(view.kv_len, 1)
+            is_contig_kv = True
+            kc, vd, vs, vg = b.k[:kl], b.v[:kl], b.vs[:kl], b.vg[:kl]
+            attn_ids = ids
+
+        if n >= 16 and int(kc.shape[0]) <= KV_HOST_TRITON_CONTIG_ROWS and self.device.type == "cuda":
+            # E-H38d: Prefill 向け高速経路。K/V を 1 回だけ BF16 へ復元し、dense causal prefix は PyTorch FlashAttention-2
+            # （SDPA enable_gqa=True）、残りの sparse 行は 1-pass online FlashAttention Triton で計算する（361ms → ~25ms）。
+            from vtrino_engine.backends.torch_device.nvfp4_triton import nvfp4_decode_rows_bf16_cuda
+            from vtrino_engine.backends.torch_device.qsa_sparse_triton import qsa_sparse_bf16_attention
+
+            k_bf16 = bf(e4m3_decode_unchecked(kc) * view.scale)
+            v_bf16 = nvfp4_decode_rows_bf16_cuda(vd, vs, vg)
+            n_dense = 0
+            if is_contig_kv and positions[0] == 0:
+                for r_i in range(n):
+                    if positions[r_i] == r_i and info.counts[r_i] == r_i + 1:
+                        n_dense = r_i + 1
+                    else:
+                        break
+            if n_dense >= 16:
+                q_d = q3[:n_dense].transpose(0, 1).unsqueeze(0)
+                k_d = k_bf16[:n_dense].transpose(0, 1).unsqueeze(0)
+                v_d = v_bf16[:n_dense].transpose(0, 1).unsqueeze(0)
+                out_d = torch.nn.functional.scaled_dot_product_attention(
+                    q_d, k_d, v_d, is_causal=True, enable_gqa=True,
+                ).squeeze(0).transpose(0, 1).contiguous()
+                if n_dense == n:
+                    out = out_d
+                else:
+                    tail_off = sum(info.counts[:n_dense])
+                    out_tail = qsa_sparse_bf16_attention(
+                        q3[n_dense:], attn_ids[tail_off:], counts[n_dense:], k_bf16, v_bf16, kv_heads=cfg.kv_heads,
+                    )
+                    out = torch.cat((out_d, out_tail), dim=0)
+            else:
+                out = qsa_sparse_bf16_attention(q3, attn_ids, counts, k_bf16, v_bf16, kv_heads=cfg.kv_heads)
+        else:
+            out = qsa_sparse_attention(q3, attn_ids, counts, kc, view.scale, vd, vs, vg, kv_heads=cfg.kv_heads)
         gated = bf(out.float() * torch.sigmoid(gt.float()))
         self.stats["triton_attention"] = self.stats.get("triton_attention", 0) + 1
         return gated.reshape(n, cfg.query_heads * cfg.head_dim)

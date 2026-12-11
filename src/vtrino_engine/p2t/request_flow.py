@@ -341,6 +341,23 @@ class RequestFlow:
         buf += np.swapaxes(arr, 0, 1)
         self._seen_layers.update(range(LAYERS))
 
+    def observe_prefill_mass_all(self, mass_sum_l1e: np.ndarray) -> bool:
+        """E-H38c: GPU の `observe_mass_sum` が集計済みの全 48 層 top-10 mass `[L, 1, E]` (FP64) を一括受領する。
+
+        234 MB の `logits` D2H 転送と 48 層分の CPU `np.argsort` 再計算（約 1.88 s/chunk）を丸ごと省く。
+        先頭除外区間があるチャンク（`_forward_observe_start > 0`）は False を返して従来の精密スライス経路を使う。
+        """
+        if not self._in_forward or self._forward_is_decode or self._forward_is_verify or self._forward_observe_start != 0:
+            return False
+        if self._seen_layers:
+            raise BlockError("BLOCK prefill layers already partially observed")
+        arr = np.asarray(mass_sum_l1e)
+        if arr.shape != (LAYERS, 1, EXPERTS) or arr.dtype != np.float64 or not np.isfinite(arr).all():
+            return False
+        self.prefill_mass += arr[:, 0, :]
+        self._seen_layers.update(range(LAYERS))
+        return True
+
     def end_verify(self) -> None:
         """検証 forward を閉じる。全 48 層の観測が揃っていなければ BLOCK。採用は accept_verify で決める。"""
         if not self._in_forward or not self._forward_is_verify:

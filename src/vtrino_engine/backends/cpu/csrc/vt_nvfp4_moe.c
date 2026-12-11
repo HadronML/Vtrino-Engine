@@ -29,8 +29,12 @@
 #include <sys/mman.h>
 
 #if defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
 #include <immintrin.h>
 #define VT_X86 1
+#if (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11) || (defined(__clang__) && __clang_major__ >= 12)
+#define VT_HAS_AVXVNNI_COMPILER 1
+#endif
 #endif
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -91,6 +95,9 @@ static inline uint16_t f32_to_bf16_exact(float f) { return (uint16_t)(f2u(f) >> 
 static inline long perm_pos(long k) { return (k & ~15L) + (k & 1) * 8 + ((k & 15) >> 1); }
 
 static int PATH = -1;
+#ifdef VT_X86
+static int HAS_AVX_VNNI = 0;
+#endif
 
 /*
  * 行列 1 個ぶんの表（scale code 256 通り × 32 byte）。値は参照と同じ BF16 重み:
@@ -475,6 +482,220 @@ static void dot_avx2_int8(const uint8_t *codes, const uint8_t *scales, int K, fl
         }
     }
 }
+
+/* E-H39b: 2 行同時 INT8 内積（x のロードを 2 行で共有し、命令並列性を倍増。結果は単行版と bit 一致） */
+__attribute__((target("avx2,fma"), always_inline))
+static inline void dot2_avx2_int8_nt(const uint8_t *c0, const uint8_t *s0, float g0,
+                                     const uint8_t *c1, const uint8_t *s1, float g1,
+                                     int K, const int8_t *const *xqs, const float *const *xss,
+                                     float *acc0, float *acc1, const int NT) {
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m256i lut_s8 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)E2M1_X2_S8));
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    int G = K / 16;
+    __m128 a0[4], a1[4];
+    const int8_t *qp[4];
+    const float *sp[4];
+    for (int t = 0; t < NT; t++) {
+        a0[t] = _mm_setzero_ps();
+        a1[t] = _mm_setzero_ps();
+        qp[t] = xqs[t];
+        sp[t] = xss[t];
+    }
+    int g = 0;
+    for (; g + 3 < G; g += 4) {
+        _mm_prefetch((const char *)(c0 + g * 8 + 512), _MM_HINT_T0);
+        _mm_prefetch((const char *)(c1 + g * 8 + 512), _MM_HINT_T0);
+        __m128i v0a = _mm_loadu_si128((const __m128i *)(const void *)(c0 + g * 8));
+        __m128i v0b = _mm_loadu_si128((const __m128i *)(const void *)(c0 + g * 8 + 16));
+        __m128i v1a = _mm_loadu_si128((const __m128i *)(const void *)(c1 + g * 8));
+        __m128i v1b = _mm_loadu_si128((const __m128i *)(const void *)(c1 + g * 8 + 16));
+        __m128i lo0a = _mm_and_si128(v0a, m4), hi0a = _mm_and_si128(_mm_srli_epi16(v0a, 4), m4);
+        __m128i lo0b = _mm_and_si128(v0b, m4), hi0b = _mm_and_si128(_mm_srli_epi16(v0b, 4), m4);
+        __m128i lo1a = _mm_and_si128(v1a, m4), hi1a = _mm_and_si128(_mm_srli_epi16(v1a, 4), m4);
+        __m128i lo1b = _mm_and_si128(v1b, m4), hi1b = _mm_and_si128(_mm_srli_epi16(v1b, 4), m4);
+        __m256i n0a = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo0a, hi0a)), _mm_unpackhi_epi64(lo0a, hi0a), 1);
+        __m256i n0b = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo0b, hi0b)), _mm_unpackhi_epi64(lo0b, hi0b), 1);
+        __m256i n1a = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo1a, hi1a)), _mm_unpackhi_epi64(lo1a, hi1a), 1);
+        __m256i n1b = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo1b, hi1b)), _mm_unpackhi_epi64(lo1b, hi1b), 1);
+        __m256i ws0a = _mm256_shuffle_epi8(lut_s8, n0a), wu0a = _mm256_abs_epi8(ws0a);
+        __m256i ws0b = _mm256_shuffle_epi8(lut_s8, n0b), wu0b = _mm256_abs_epi8(ws0b);
+        __m256i ws1a = _mm256_shuffle_epi8(lut_s8, n1a), wu1a = _mm256_abs_epi8(ws1a);
+        __m256i ws1b = _mm256_shuffle_epi8(lut_s8, n1b), wu1b = _mm256_abs_epi8(ws1b);
+        __m128 ws0_4 = _mm_setr_ps(E4M3[s0[g]], E4M3[s0[g + 1]], E4M3[s0[g + 2]], E4M3[s0[g + 3]]);
+        __m128 ws1_4 = _mm_setr_ps(E4M3[s1[g]], E4M3[s1[g + 1]], E4M3[s1[g + 2]], E4M3[s1[g + 3]]);
+        for (int t = 0; t < NT; t++) {
+            __m256i xa = _mm256_loadu_si256((const __m256i *)(const void *)(qp[t] + g * 16));
+            __m256i xb = _mm256_loadu_si256((const __m256i *)(const void *)(qp[t] + g * 16 + 32));
+            __m128 xs4 = _mm_loadu_ps(sp[t] + g);
+            __m256i p0a = _mm256_madd_epi16(_mm256_maddubs_epi16(wu0a, _mm256_sign_epi8(xa, ws0a)), ones16);
+            __m256i p0b = _mm256_madd_epi16(_mm256_maddubs_epi16(wu0b, _mm256_sign_epi8(xb, ws0b)), ones16);
+            __m256i h01 = _mm256_hadd_epi32(p0a, p0b);
+            __m256i h02 = _mm256_hadd_epi32(h01, h01);
+            __m128i d0 = _mm_unpacklo_epi32(_mm256_castsi256_si128(h02), _mm256_extracti128_si256(h02, 1));
+            a0[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(d0), _mm_mul_ps(ws0_4, xs4), a0[t]);
+
+            __m256i p1a = _mm256_madd_epi16(_mm256_maddubs_epi16(wu1a, _mm256_sign_epi8(xa, ws1a)), ones16);
+            __m256i p1b = _mm256_madd_epi16(_mm256_maddubs_epi16(wu1b, _mm256_sign_epi8(xb, ws1b)), ones16);
+            __m256i h11 = _mm256_hadd_epi32(p1a, p1b);
+            __m256i h12 = _mm256_hadd_epi32(h11, h11);
+            __m128i d1 = _mm_unpacklo_epi32(_mm256_castsi256_si128(h12), _mm256_extracti128_si256(h12, 1));
+            a1[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(d1), _mm_mul_ps(ws1_4, xs4), a1[t]);
+        }
+    }
+    float tail0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, tail1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const __m128i lut128 = _mm_loadu_si128((const __m128i *)(const void *)E2M1_X2_S8);
+    const __m128i ones128 = _mm_set1_epi16(1);
+    for (; g < G; g++) {
+        __m128i v0 = _mm_loadl_epi64((const __m128i *)(const void *)(c0 + g * 8));
+        __m128i v1 = _mm_loadl_epi64((const __m128i *)(const void *)(c1 + g * 8));
+        __m128i n0 = _mm_unpacklo_epi64(_mm_and_si128(v0, m4), _mm_and_si128(_mm_srli_epi16(v0, 4), m4));
+        __m128i n1 = _mm_unpacklo_epi64(_mm_and_si128(v1, m4), _mm_and_si128(_mm_srli_epi16(v1, 4), m4));
+        __m128i ws0 = _mm_shuffle_epi8(lut128, n0), wu0 = _mm_abs_epi8(ws0);
+        __m128i ws1 = _mm_shuffle_epi8(lut128, n1), wu1 = _mm_abs_epi8(ws1);
+        float wsc0 = E4M3[s0[g]], wsc1 = E4M3[s1[g]];
+        for (int t = 0; t < NT; t++) {
+            __m128i x16 = _mm_loadu_si128((const __m128i *)(const void *)(qp[t] + g * 16));
+            float xsc = sp[t][g];
+            __m128i p0 = _mm_madd_epi16(_mm_maddubs_epi16(wu0, _mm_sign_epi8(x16, ws0)), ones128);
+            p0 = _mm_hadd_epi32(p0, p0); p0 = _mm_hadd_epi32(p0, p0);
+            tail0[t] += (float)_mm_cvtsi128_si32(p0) * (wsc0 * xsc);
+            __m128i p1 = _mm_madd_epi16(_mm_maddubs_epi16(wu1, _mm_sign_epi8(x16, ws1)), ones128);
+            p1 = _mm_hadd_epi32(p1, p1); p1 = _mm_hadd_epi32(p1, p1);
+            tail1[t] += (float)_mm_cvtsi128_si32(p1) * (wsc1 * xsc);
+        }
+    }
+    float hg0 = 0.5f * g0, hg1 = 0.5f * g1;
+    for (int t = 0; t < NT; t++) {
+        __m128 r0 = _mm_hadd_ps(a0[t], a0[t]); r0 = _mm_hadd_ps(r0, r0);
+        acc0[t] = (_mm_cvtss_f32(r0) + tail0[t]) * hg0;
+        __m128 r1 = _mm_hadd_ps(a1[t], a1[t]); r1 = _mm_hadd_ps(r1, r1);
+        acc1[t] = (_mm_cvtss_f32(r1) + tail1[t]) * hg1;
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void dot2_avx2_int8(const uint8_t *c0, const uint8_t *s0, float g0,
+                           const uint8_t *c1, const uint8_t *s1, float g1,
+                           int K, const int8_t *const *xqs, const float *const *xss, int nt, float *acc0, float *acc1) {
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        int n = nt - t0 < 4 ? nt - t0 : 4;
+        switch (n) {
+        case 1: dot2_avx2_int8_nt(c0, s0, g0, c1, s1, g1, K, xqs + t0, xss + t0, acc0 + t0, acc1 + t0, 1); break;
+        case 2: dot2_avx2_int8_nt(c0, s0, g0, c1, s1, g1, K, xqs + t0, xss + t0, acc0 + t0, acc1 + t0, 2); break;
+        case 3: dot2_avx2_int8_nt(c0, s0, g0, c1, s1, g1, K, xqs + t0, xss + t0, acc0 + t0, acc1 + t0, 3); break;
+        default: dot2_avx2_int8_nt(c0, s0, g0, c1, s1, g1, K, xqs + t0, xss + t0, acc0 + t0, acc1 + t0, 4); break;
+        }
+    }
+}
+
+#ifdef VT_HAS_AVXVNNI_COMPILER
+/* E-H39b: Alder Lake 等の AVX-VNNI（vpdpbusd）による 2 行同時 INT8 内積（maddubs+madd を 1 命令化、bit 完全一致） */
+__attribute__((target("avx2,fma,avxvnni"), always_inline))
+static inline void dot2_avx_vnni_int8_nt(const uint8_t *c0, const uint8_t *s0, float g0,
+                                         const uint8_t *c1, const uint8_t *s1, float g1,
+                                         int K, const int8_t *const *xqs, const float *const *xss,
+                                         float *acc0, float *acc1, const int NT) {
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m256i lut_s8 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)E2M1_X2_S8));
+    const __m256i zero = _mm256_setzero_si256();
+    int G = K / 16;
+    __m128 a0[4], a1[4];
+    const int8_t *qp[4];
+    const float *sp[4];
+    for (int t = 0; t < NT; t++) {
+        a0[t] = _mm_setzero_ps();
+        a1[t] = _mm_setzero_ps();
+        qp[t] = xqs[t];
+        sp[t] = xss[t];
+    }
+    int g = 0;
+    for (; g + 3 < G; g += 4) {
+        _mm_prefetch((const char *)(c0 + g * 8 + 512), _MM_HINT_T0);
+        _mm_prefetch((const char *)(c1 + g * 8 + 512), _MM_HINT_T0);
+        __m128i v0a = _mm_loadu_si128((const __m128i *)(const void *)(c0 + g * 8));
+        __m128i v0b = _mm_loadu_si128((const __m128i *)(const void *)(c0 + g * 8 + 16));
+        __m128i v1a = _mm_loadu_si128((const __m128i *)(const void *)(c1 + g * 8));
+        __m128i v1b = _mm_loadu_si128((const __m128i *)(const void *)(c1 + g * 8 + 16));
+        __m128i lo0a = _mm_and_si128(v0a, m4), hi0a = _mm_and_si128(_mm_srli_epi16(v0a, 4), m4);
+        __m128i lo0b = _mm_and_si128(v0b, m4), hi0b = _mm_and_si128(_mm_srli_epi16(v0b, 4), m4);
+        __m128i lo1a = _mm_and_si128(v1a, m4), hi1a = _mm_and_si128(_mm_srli_epi16(v1a, 4), m4);
+        __m128i lo1b = _mm_and_si128(v1b, m4), hi1b = _mm_and_si128(_mm_srli_epi16(v1b, 4), m4);
+        __m256i n0a = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo0a, hi0a)), _mm_unpackhi_epi64(lo0a, hi0a), 1);
+        __m256i n0b = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo0b, hi0b)), _mm_unpackhi_epi64(lo0b, hi0b), 1);
+        __m256i n1a = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo1a, hi1a)), _mm_unpackhi_epi64(lo1a, hi1a), 1);
+        __m256i n1b = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi64(lo1b, hi1b)), _mm_unpackhi_epi64(lo1b, hi1b), 1);
+        __m256i ws0a = _mm256_shuffle_epi8(lut_s8, n0a), wu0a = _mm256_abs_epi8(ws0a);
+        __m256i ws0b = _mm256_shuffle_epi8(lut_s8, n0b), wu0b = _mm256_abs_epi8(ws0b);
+        __m256i ws1a = _mm256_shuffle_epi8(lut_s8, n1a), wu1a = _mm256_abs_epi8(ws1a);
+        __m256i ws1b = _mm256_shuffle_epi8(lut_s8, n1b), wu1b = _mm256_abs_epi8(ws1b);
+        __m128 ws0_4 = _mm_setr_ps(E4M3[s0[g]], E4M3[s0[g + 1]], E4M3[s0[g + 2]], E4M3[s0[g + 3]]);
+        __m128 ws1_4 = _mm_setr_ps(E4M3[s1[g]], E4M3[s1[g + 1]], E4M3[s1[g + 2]], E4M3[s1[g + 3]]);
+        for (int t = 0; t < NT; t++) {
+            __m256i xa = _mm256_loadu_si256((const __m256i *)(const void *)(qp[t] + g * 16));
+            __m256i xb = _mm256_loadu_si256((const __m256i *)(const void *)(qp[t] + g * 16 + 32));
+            __m128 xs4 = _mm_loadu_ps(sp[t] + g);
+            __m256i p0a = _mm256_dpbusd_epi32(zero, wu0a, _mm256_sign_epi8(xa, ws0a));
+            __m256i p0b = _mm256_dpbusd_epi32(zero, wu0b, _mm256_sign_epi8(xb, ws0b));
+            __m256i h01 = _mm256_hadd_epi32(p0a, p0b);
+            __m256i h02 = _mm256_hadd_epi32(h01, h01);
+            __m128i d0 = _mm_unpacklo_epi32(_mm256_castsi256_si128(h02), _mm256_extracti128_si256(h02, 1));
+            a0[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(d0), _mm_mul_ps(ws0_4, xs4), a0[t]);
+
+            __m256i p1a = _mm256_dpbusd_epi32(zero, wu1a, _mm256_sign_epi8(xa, ws1a));
+            __m256i p1b = _mm256_dpbusd_epi32(zero, wu1b, _mm256_sign_epi8(xb, ws1b));
+            __m256i h11 = _mm256_hadd_epi32(p1a, p1b);
+            __m256i h12 = _mm256_hadd_epi32(h11, h11);
+            __m128i d1 = _mm_unpacklo_epi32(_mm256_castsi256_si128(h12), _mm256_extracti128_si256(h12, 1));
+            a1[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(d1), _mm_mul_ps(ws1_4, xs4), a1[t]);
+        }
+    }
+    float tail0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, tail1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const __m128i lut128 = _mm_loadu_si128((const __m128i *)(const void *)E2M1_X2_S8);
+    const __m128i z128 = _mm_setzero_si128();
+    for (; g < G; g++) {
+        __m128i v0 = _mm_loadl_epi64((const __m128i *)(const void *)(c0 + g * 8));
+        __m128i v1 = _mm_loadl_epi64((const __m128i *)(const void *)(c1 + g * 8));
+        __m128i n0 = _mm_unpacklo_epi64(_mm_and_si128(v0, m4), _mm_and_si128(_mm_srli_epi16(v0, 4), m4));
+        __m128i n1 = _mm_unpacklo_epi64(_mm_and_si128(v1, m4), _mm_and_si128(_mm_srli_epi16(v1, 4), m4));
+        __m128i ws0 = _mm_shuffle_epi8(lut128, n0), wu0 = _mm_abs_epi8(ws0);
+        __m128i ws1 = _mm_shuffle_epi8(lut128, n1), wu1 = _mm_abs_epi8(ws1);
+        float wsc0 = E4M3[s0[g]], wsc1 = E4M3[s1[g]];
+        for (int t = 0; t < NT; t++) {
+            __m128i x16 = _mm_loadu_si128((const __m128i *)(const void *)(qp[t] + g * 16));
+            float xsc = sp[t][g];
+            __m128i p0 = _mm_dpbusd_epi32(z128, wu0, _mm_sign_epi8(x16, ws0));
+            p0 = _mm_hadd_epi32(p0, p0); p0 = _mm_hadd_epi32(p0, p0);
+            tail0[t] += (float)_mm_cvtsi128_si32(p0) * (wsc0 * xsc);
+            __m128i p1 = _mm_dpbusd_epi32(z128, wu1, _mm_sign_epi8(x16, ws1));
+            p1 = _mm_hadd_epi32(p1, p1); p1 = _mm_hadd_epi32(p1, p1);
+            tail1[t] += (float)_mm_cvtsi128_si32(p1) * (wsc1 * xsc);
+        }
+    }
+    float hg0 = 0.5f * g0, hg1 = 0.5f * g1;
+    for (int t = 0; t < NT; t++) {
+        __m128 r0 = _mm_hadd_ps(a0[t], a0[t]); r0 = _mm_hadd_ps(r0, r0);
+        acc0[t] = (_mm_cvtss_f32(r0) + tail0[t]) * hg0;
+        __m128 r1 = _mm_hadd_ps(a1[t], a1[t]); r1 = _mm_hadd_ps(r1, r1);
+        acc1[t] = (_mm_cvtss_f32(r1) + tail1[t]) * hg1;
+    }
+}
+
+__attribute__((target("avx2,fma,avxvnni")))
+static void dot2_avx_vnni_int8(const uint8_t *c0, const uint8_t *s0, float g0,
+                               const uint8_t *c1, const uint8_t *s1, float g1,
+                               int K, const int8_t *const *xqs, const float *const *xss, int nt, float *acc0, float *acc1) {
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        int n = nt - t0 < 4 ? nt - t0 : 4;
+        switch (n) {
+        case 1: dot2_avx_vnni_int8_nt(c0, s0, g0, c1, s1, g1, K, xqs + t0, xss + t0, acc0 + t0, acc1 + t0, 1); break;
+        case 2: dot2_avx_vnni_int8_nt(c0, s0, g0, c1, s1, g1, K, xqs + t0, xss + t0, acc0 + t0, acc1 + t0, 2); break;
+        case 3: dot2_avx_vnni_int8_nt(c0, s0, g0, c1, s1, g1, K, xqs + t0, xss + t0, acc0 + t0, acc1 + t0, 3); break;
+        default: dot2_avx_vnni_int8_nt(c0, s0, g0, c1, s1, g1, K, xqs + t0, xss + t0, acc0 + t0, acc1 + t0, 4); break;
+        }
+    }
+}
+#endif
 #endif
 
 #ifdef VT_ARM
@@ -631,6 +852,34 @@ static void dot_rows_int8(int path, const uint8_t *codes, const uint8_t *scales,
     }
 }
 
+static void dot2_rows_int8(int path, const uint8_t *c0, const uint8_t *s0, float g0,
+                           const uint8_t *c1, const uint8_t *s1, float g1, int K,
+                           const int8_t *qbase, const float *sbase, const int32_t *rows, int a0, int nt,
+                           float *acc0, float *acc1) {
+#ifdef VT_X86
+    if (path == PATH_AVX2_INT8) {
+        const int8_t *xqs[TOK_CHUNK];
+        const float *xss[TOK_CHUNK];
+        int G = K / 16;
+        for (int t = 0; t < nt; t++) {
+            long r = rows ? (long)rows[a0 + t] : (long)(a0 + t);
+            xqs[t] = qbase + r * K;
+            xss[t] = sbase + r * G;
+        }
+#ifdef VT_HAS_AVXVNNI_COMPILER
+        if (HAS_AVX_VNNI) {
+            dot2_avx_vnni_int8(c0, s0, g0, c1, s1, g1, K, xqs, xss, nt, acc0, acc1);
+            return;
+        }
+#endif
+        dot2_avx2_int8(c0, s0, g0, c1, s1, g1, K, xqs, xss, nt, acc0, acc1);
+        return;
+    }
+#endif
+    dot_rows_int8(path, c0, s0, K, g0, qbase, sbase, rows, a0, nt, acc0);
+    dot_rows_int8(path, c1, s1, K, g1, qbase, sbase, rows, a0, nt, acc1);
+}
+
 static void dot_rows(int path, const uint8_t *codes, const uint8_t *scales, int K, const uint8_t *T, const void *xbase,
                      const int32_t *rows, int a0, int nt, float *acc) {
     const void *xs[TOK_CHUNK];
@@ -701,8 +950,7 @@ static void stage_gate_up_int8(void *p, int item) {
             int i = ig * 16 + j;
             const uint8_t *gc = x->gate + (long)i * (H / 2), *gs = x->gate_s + (long)i * (H / 16);
             const uint8_t *uc = x->up + (long)i * (H / 2), *us = x->up_s + (long)i * (H / 16);
-            dot_rows_int8(c->path, gc, gs, H, x->g_gate, (const int8_t *)c->x, c->xs, c->tok, a, nt, ga);
-            dot_rows_int8(c->path, uc, us, H, x->g_up, (const int8_t *)c->x, c->xs, c->tok, a, nt, ua);
+            dot2_rows_int8(c->path, gc, gs, x->g_gate, uc, us, x->g_up, H, (const int8_t *)c->x, c->xs, c->tok, a, nt, ga, ua);
             for (int t = 0; t < nt; t++) {
                 float g = bf16r(ga[t]), u = bf16r(ua[t]);
                 float act = bf16r(g / (1.0f + expf(-g)));
@@ -712,6 +960,34 @@ static void stage_gate_up_int8(void *p, int item) {
         for (int t = 0; t < nt; t++) {
             long row = (long)(a + t);
             quantize_group16_perm(m16[t], mq + row * I + ig * 16, ms + row * IG + ig);
+        }
+    }
+}
+
+/* 段 2 (INT8・2 行同時 pairs): item = (expert e, 出力列ペア hh=0..H/2-1)。mixed ロードを 2 列で共有。 */
+static void stage_down_pairs_int8_x2(void *p, int item) {
+    const moe_ctx *c = p;
+    int H = c->H, I = c->I, HH = H >> 1;
+    int e = item / HH, h = (item % HH) << 1;
+    const vt_expert *x = &c->ex[e];
+    const uint8_t *dc0 = x->down + (long)h * (I / 2), *ds0 = x->down_s + (long)h * (I / 16);
+    const uint8_t *dc1 = dc0 + (I / 2), *ds1 = ds0 + (I / 16);
+    float da0[TOK_CHUNK], da1[TOK_CHUNK];
+    for (int a = c->start[e]; a < c->start[e + 1]; a += TOK_CHUNK) {
+        int nt = c->start[e + 1] - a < TOK_CHUNK ? c->start[e + 1] - a : TOK_CHUNK;
+        dot2_rows_int8(c->path, dc0, ds0, x->g_down, dc1, ds1, x->g_down, I, (const int8_t *)c->mixed, c->ms, NULL, a, nt, da0, da1);
+        if (c->pairs_bf16) {
+            for (int t = 0; t < nt; t++) {
+                long dst = (long)c->pair[a + t] * H + h;
+                c->pairs_bf16[dst] = f32_to_bf16_exact(bf16r(da0[t]));
+                c->pairs_bf16[dst + 1] = f32_to_bf16_exact(bf16r(da1[t]));
+            }
+        } else {
+            for (int t = 0; t < nt; t++) {
+                long dst = (long)c->pair[a + t] * H + h;
+                c->pairs[dst] = bf16r(da0[t]);
+                c->pairs[dst + 1] = bf16r(da1[t]);
+            }
         }
     }
 }
@@ -770,6 +1046,10 @@ static void prepare_x(int path, const uint16_t *xb, long R, int K, void *dst) {
 static int detect_path(void) {
 #ifdef VT_X86
     __builtin_cpu_init();
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_count(7, 1, &eax, &ebx, &ecx, &edx)) {
+        HAS_AVX_VNNI = (int)((eax >> 4) & 1u);
+    }
     if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return PATH_AVX512;
     if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) return PATH_AVX2;
 #endif
@@ -869,7 +1149,7 @@ static int moe_run(int R, int H, int I, int n_exp, const vt_expert *ex, const in
         moe_ctx c = {path, H, I, n_exp, ex, start, tok, wgt, xbuf, mbuf, NULL, out, pair, pairs, pairs_bf16, xs, ms};
         prepare_x_int8(xb, R, H, (int8_t *)xbuf, xs);
         parallel_for(stage_gate_up_int8, &c, n_exp * (I / 16), 2);
-        if (pairs || pairs_bf16) parallel_for(stage_down_pairs, &c, n_exp * H, 32);
+        if (pairs || pairs_bf16) parallel_for(stage_down_pairs_int8_x2, &c, n_exp * (H / 2), 16);
         else parallel_for(stage_down, &c, H, 16);
         return 0;
     }
