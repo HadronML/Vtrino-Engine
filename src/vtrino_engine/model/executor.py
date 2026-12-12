@@ -428,8 +428,18 @@ class Executor:
             can_defer = (self.dynamic.overlap_mode == "overlap" and self._phase == "prefill"
                          and callable(defer_check) and bool(defer_check(mixed_m)))
             dyn_logits = self._dynamic_logits(logits)
-            route: Route = (self.dynamic.route_layer(layer, dyn_logits, self._phase, defer_admit=True)
-                            if can_defer else self.dynamic.route_layer(layer, dyn_logits, self._phase))
+            async_submit = getattr(b, "async_submit", None)
+            if self.dynamic.overlap_mode != "overlap" and callable(async_submit):
+                # MLX 経路: logits 確定直後に shared_expert を GPU へ非同期投入し、CPU の routing・SSD 並列読込と重ねる
+                shared = b.shared_expert(mixed_m, w, p + "mlp.")
+                async_submit(shared)
+                route = self.dynamic.route_layer(layer, dyn_logits, self._phase)
+                self._prefetch_next(layer, mixed_m)
+                routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
+                moe = b.add(routed, shared)
+                return b.hc_combine(h, moe, inj_m, cfg)
+            route = (self.dynamic.route_layer(layer, dyn_logits, self._phase, defer_admit=True)
+                     if can_defer else self.dynamic.route_layer(layer, dyn_logits, self._phase))
             self._prefetch_next(layer, mixed_m)
             if self.dynamic.overlap_mode == "overlap":
                 try:
@@ -794,8 +804,14 @@ class Executor:
                 warm = getattr(b, "warm_ple_rows", None)
                 if callable(warm):  # E-H22c: 全 token の N-gram の行を先にまとめて読む（値・state は変えない）
                     warm(tokens, w, self.state, layer, cfg)
-                h = self._rowwise("ple", layer, h, (f"ple.{layer}.conv", f"ngram.{layer}.history"),
-                                  lambda x, j: b.ple(x, (tokens[j],), w, self.state, layer, cfg), len(tokens))
+                ple_batched = getattr(b, "ple_rows_capture", None)
+                ple_got = ple_batched(h, tokens, w, self.state, layer, cfg) if callable(ple_batched) else None
+                if ple_got is not None:
+                    assert self._capture is not None
+                    h, self._capture[("ple", layer)] = ple_got
+                else:
+                    h = self._rowwise("ple", layer, h, (f"ple.{layer}.conv", f"ngram.{layer}.history"),
+                                      lambda x, j: b.ple(x, (tokens[j],), w, self.state, layer, cfg), len(tokens))
             else:
                 h = b.ple(h, tokens, w, self.state, layer, cfg)
         if rowwise and not cfg.is_qsa(layer):
@@ -847,12 +863,22 @@ class Executor:
         mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
         logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
         self._defer_observe(layer, logits)
-        routed_block = self.dynamic.route_block_layer(layer, logits)
+        async_submit = getattr(b, "async_submit", None)
+        shared: TensorHandle | None = None
+        if callable(async_submit):
+            # MLX 経路: logits を host へ確定させた直後に shared_expert を GPU へ非同期投入し、SSD 並列読込と重ねる
+            dyn_logits = self._dynamic_logits(logits)
+            shared = b.shared_expert(mixed_m, w, p + "mlp.")
+            async_submit(shared)
+            routed_block = self.dynamic.route_block_layer(layer, dyn_logits)
+        else:
+            routed_block = self.dynamic.route_block_layer(layer, logits)
         self._prefetch_next(layer, mixed_m)
         self.dynamic.await_block_loads()  # 予備の発行を待つ（device slot の予備を計算に読む前に完了させる。decode の await と同じ順序）
         route = Route(ids=routed_block.ids, weights=routed_block.weights)
         routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
-        shared = b.shared_expert(mixed_m, w, p + "mlp.")
+        if shared is None:
+            shared = b.shared_expert(mixed_m, w, p + "mlp.")
         moe = b.add(routed, shared)
         return b.hc_combine(h, moe, inj_m, cfg)
 

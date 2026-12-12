@@ -198,6 +198,7 @@ class _OpProfiler:
 
         b = getattr(self._eng, "backend", None)
         self._wrap(b, "ple", "ple")
+        self._wrap(b, "ple_rows_capture", "ple")
         self._wrap(b, "hc_mix", "hc")
         self._wrap(b, "hc_combine", "hc")
         self._wrap(b, "gdn", "gdn")

@@ -98,6 +98,18 @@ def nvfp4_encode(v: mx.array, global_: mx.array) -> tuple[mx.array, mx.array]:
     return pack_nibbles(codes), block
 
 
+def nvfp4_encode_trusted(v: mx.array, global_: mx.array) -> tuple[mx.array, mx.array]:
+    """`nvfp4_encode` と同じ式（bit 一致）。`block` 復元の NaN host 同期を省き、`@mx.compile` 内で 12 層の QSA 同期を排除する。"""
+    shape = v.shape
+    groups = v.astype(F32).reshape(*shape[:-1], shape[-1] // GROUP_FP4, GROUP_FP4)
+    raw = mx.clip(mx.max(mx.abs(groups), axis=-1) / (6.0 * global_), 0.0, E4M3_MAX)
+    block = e4m3_encode(raw)
+    mult = mx.from_fp8(block, dtype=F32) * global_
+    safe = mx.where(mult > 0, mult, 1.0)
+    codes = e2m1_encode(groups / safe[..., None]).reshape(shape)
+    return pack_nibbles(codes), block
+
+
 def nvfp4_decode(data: mx.array, block: mx.array, global_: mx.array) -> mx.array:
     """E2M1 × (E4M3 × global) を FP32 で掛けて BF16 へ丸める（参照 nvfp4_decode と同じ）。global は末尾軸に broadcast する。"""
     values = e2m1_decode(unpack_nibbles(data))
@@ -185,6 +197,7 @@ __all__ = [
     "nvfp4_decode",
     "nvfp4_decode_trusted",
     "nvfp4_encode",
+    "nvfp4_encode_trusted",
     "pack_nibbles",
     "routed_projection",
     "unpack_nibbles",

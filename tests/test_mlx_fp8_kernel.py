@@ -161,3 +161,23 @@ def test_fp8_swiglu_and_dequant_bf16_match_reference_bitwise() -> None:
         mx.eval(got_sh, want_sh)
         assert np.array_equal(_np(got_sh), _np(want_sh))
     assert b.route_counts.get("fp8_kernel_swiglu", 0) >= 2
+
+    # 3. HC down+SiLU / up+mix 融合カーネルが分離経路と bit 完全一致
+    hc_w = {}
+    for sub, (o, k) in (("down", (320, 4 * 2560)), ("up", (4 * 2560, 320))):
+        part = _weights(rng, o, k)
+        hc_w[sub] = part["w"]
+        hc_w[sub + ".scale"] = part["w.scale"]
+    dn_u32 = mx.contiguous(hc_w["down"]).view(mx.uint32)
+    up_u32 = mx.contiguous(hc_w["up"]).view(mx.uint32)
+    nm = mx.array((rng.standard_normal((4, 4 * 2560)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+    s1_f = fk.fp8_hc_down_silu(nm, dn_u32, hc_w["down.scale"], o=320, k=4 * 2560, streams=4)
+    z_ref = (fk.fp8_linear(nm, hc_w["down"], hc_w["down.scale"], out_dtype=mx.float32, codes_u32=dn_u32) / 4.0).astype(mx.bfloat16).astype(mx.float32)
+    s1_ref = (z_ref / (1.0 + mx.exp(-z_ref))).astype(mx.bfloat16)
+    mx.eval(s1_f, s1_ref)
+    assert np.array_equal(_np(s1_f), _np(s1_ref))
+    up_f = fk.fp8_hc_up_mix(s1_f, up_u32, hc_w["up.scale"], nm, hidden=2560, k=320, streams=4)
+    mp_ref = fk.fp8_linear(s1_f, hc_w["up"], hc_w["up.scale"], out_dtype=mx.float32, codes_u32=up_u32).astype(mx.bfloat16)
+    up_ref = mx.mean(mx.sigmoid(mp_ref.reshape(4, 4, 2560).astype(mx.float32)).astype(mx.bfloat16).astype(mx.float32) * nm.reshape(4, 4, 2560).astype(mx.float32), axis=1).astype(mx.bfloat16)
+    mx.eval(up_f, up_ref)
+    assert np.array_equal(_np(up_f), _np(up_ref))

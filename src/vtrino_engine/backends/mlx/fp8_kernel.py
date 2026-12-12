@@ -112,6 +112,96 @@ _kernel_sub4: Any = None
 _kernel_v4: Any = None
 _kernel_swiglu: Any = None
 _kernel_deq_bf16: Any = None
+_kernel_hc_down: Any = None
+_kernel_hc_up_mix: Any = None
+
+# HC down_proj 融合: FP8 matmul / STREAMS -> BF16 -> SiLU -> BF16（`_hc_down_silu_c` と bit 完全一致）
+_SOURCE_HC_DOWN_SILU = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & 3u;
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid >> 2u);
+    if (row >= O) return;
+    float acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    auto wr = (const device uint4*)(codes + (ulong)row * (K >> 2));
+    auto sr = scale + (ulong)(row >> 7) * KB;
+    uint n16 = K >> 4;
+    for (uint i16 = sub_lane; i16 < n16; i16 += 4u) {
+        uint k = i16 << 4;
+        float s = float(sr[k >> 7]);
+        uint4 p = wr[i16];
+        float4 w0(E4M3_LUT[p.x & 0xFFu], E4M3_LUT[(p.x >> 8) & 0xFFu], E4M3_LUT[(p.x >> 16) & 0xFFu], E4M3_LUT[p.x >> 24]);
+        float4 w1(E4M3_LUT[p.y & 0xFFu], E4M3_LUT[(p.y >> 8) & 0xFFu], E4M3_LUT[(p.y >> 16) & 0xFFu], E4M3_LUT[p.y >> 24]);
+        float4 w2(E4M3_LUT[p.z & 0xFFu], E4M3_LUT[(p.z >> 8) & 0xFFu], E4M3_LUT[(p.z >> 16) & 0xFFu], E4M3_LUT[p.z >> 24]);
+        float4 w3(E4M3_LUT[p.w & 0xFFu], E4M3_LUT[(p.w >> 8) & 0xFFu], E4M3_LUT[(p.w >> 16) & 0xFFu], E4M3_LUT[p.w >> 24]);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            auto xr = (const device bfloat4*)(x + (ulong)t * K + k);
+            acc[t] = fma(s, dot(float4(xr[0]), w0) + dot(float4(xr[1]), w1)
+                          + dot(float4(xr[2]), w2) + dot(float4(xr[3]), w3), acc[t]);
+        }
+    }
+    float inv_c = 1.0f / float(STREAMS);
+    for (int t = 0; t < NT; ++t) {
+        float v = acc[t];
+        v += simd_shuffle_xor(v, 1);
+        v += simd_shuffle_xor(v, 2);
+        if (sub_lane == 0u) {
+            float z = float(bfloat16_t(v * inv_c));
+            out[(ulong)t * O + row] = bfloat16_t(z / (1.0f + metal::exp(-z)));
+        }
+    }
+"""
+
+# HC up_proj + sigmoid + stream 平均を 1 カーネル融合（中間 [N, C*H] を書き出さず `_hc_mix_post_c` と bit 完全一致）
+_SOURCE_HC_UP_MIX = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & 3u;
+    uint h = threadgroup_position_in_grid.y * ROWS + (tid >> 2u);
+    if (h >= H) return;
+    float sum_h[NT];
+    for (int t = 0; t < NT; ++t) sum_h[t] = 0.0f;
+    uint n16 = K >> 4;
+    for (uint c = 0u; c < STREAMS; ++c) {
+        uint row = c * H + h;
+        float acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+        auto wr = (const device uint4*)(codes + (ulong)row * (K >> 2));
+        auto sr = scale + (ulong)(row >> 7) * KB;
+        for (uint i16 = sub_lane; i16 < n16; i16 += 4u) {
+            uint k = i16 << 4;
+            float s = float(sr[k >> 7]);
+            uint4 p = wr[i16];
+            float4 w0(E4M3_LUT[p.x & 0xFFu], E4M3_LUT[(p.x >> 8) & 0xFFu], E4M3_LUT[(p.x >> 16) & 0xFFu], E4M3_LUT[p.x >> 24]);
+            float4 w1(E4M3_LUT[p.y & 0xFFu], E4M3_LUT[(p.y >> 8) & 0xFFu], E4M3_LUT[(p.y >> 16) & 0xFFu], E4M3_LUT[p.y >> 24]);
+            float4 w2(E4M3_LUT[p.z & 0xFFu], E4M3_LUT[(p.z >> 8) & 0xFFu], E4M3_LUT[(p.z >> 16) & 0xFFu], E4M3_LUT[p.z >> 24]);
+            float4 w3(E4M3_LUT[p.w & 0xFFu], E4M3_LUT[(p.w >> 8) & 0xFFu], E4M3_LUT[(p.w >> 16) & 0xFFu], E4M3_LUT[p.w >> 24]);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                auto xr = (const device bfloat4*)(x + (ulong)t * K + k);
+                acc[t] = fma(s, dot(float4(xr[0]), w0) + dot(float4(xr[1]), w1)
+                              + dot(float4(xr[2]), w2) + dot(float4(xr[3]), w3), acc[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) {
+            float v = acc[t];
+            v += simd_shuffle_xor(v, 1);
+            v += simd_shuffle_xor(v, 2);
+            if (sub_lane == 0u) {
+                float mp = float(bfloat16_t(v));
+                float sig = float(bfloat16_t(1.0f / (1.0f + metal::exp(-mp))));
+                float nm = float(normed[(ulong)t * (STREAMS * H) + row]);
+                sum_h[t] += sig * nm;
+            }
+        }
+    }
+    if (sub_lane == 0u) {
+        float inv_c = 1.0f / float(STREAMS);
+        for (int t = 0; t < NT; ++t) {
+            out[(ulong)t * H + h] = bfloat16_t(sum_h[t] * inv_c);
+        }
+    }
+"""
 
 # shared_expert 向け: gate + up + SiLU * up を 1 カーネルで融合（x の読込共有＋中間配列・起動数削減）
 _SOURCE_SWIGLU_SUB4_V16 = r"""
@@ -299,4 +389,73 @@ def fp8_dequant_bf16(codes: mx.array, scale: mx.array, *, codes_u32: mx.array | 
     return out
 
 
-__all__ = ["MAX_TOKENS", "fp8_dequant_bf16", "fp8_linear", "fp8_swiglu", "supported"]
+def fp8_hc_down_silu(
+    x: mx.array,
+    codes_u32: mx.array,
+    scale: mx.array,
+    *,
+    o: int,
+    k: int,
+    streams: int,
+) -> mx.array:
+    """HC down 射影＋`/streams`→BF16→SiLU→BF16 を 1 カーネルで融合（`_hc_down_silu_c` と bit 完全一致）。"""
+    global _kernel_hc_down
+    if _kernel_hc_down is None:
+        _kernel_hc_down = mx.fast.metal_kernel(
+            name="vt_fp8_hc_down_silu_v16",
+            input_names=["x", "codes", "scale"],
+            output_names=["out"],
+            source=_SOURCE_HC_DOWN_SILU,
+            header=_HEADER,
+        )
+    n = int(x.shape[0])
+    if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0 and streams > 0):
+        raise ValueError("fp8_hc_down_silu: unsupported shape")
+    rows = SUB4_ROWS_PER_GROUP
+    out: mx.array = _kernel_hc_down(
+        inputs=[mx.contiguous(x), codes_u32, scale],
+        template=[("NT", n), ("O", o), ("K", k), ("KB", int(scale.shape[1])), ("ROWS", rows), ("STREAMS", streams)],
+        grid=(128, -(-o // rows), 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n, o)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
+def fp8_hc_up_mix(
+    x: mx.array,
+    codes_u32: mx.array,
+    scale: mx.array,
+    normed: mx.array,
+    *,
+    hidden: int,
+    k: int,
+    streams: int,
+) -> mx.array:
+    """HC up 射影＋sigmoid＋stream 平均を 1 カーネルで融合（`_hc_mix_post_c` と bit 完全一致）。"""
+    global _kernel_hc_up_mix
+    if _kernel_hc_up_mix is None:
+        _kernel_hc_up_mix = mx.fast.metal_kernel(
+            name="vt_fp8_hc_up_mix_v16",
+            input_names=["x", "codes", "scale", "normed"],
+            output_names=["out"],
+            source=_SOURCE_HC_UP_MIX,
+            header=_HEADER,
+        )
+    n = int(x.shape[0])
+    if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0 and hidden > 0 and streams > 0):
+        raise ValueError("fp8_hc_up_mix: unsupported shape")
+    rows = SUB4_ROWS_PER_GROUP
+    out: mx.array = _kernel_hc_up_mix(
+        inputs=[mx.contiguous(x), codes_u32, scale, mx.contiguous(normed)],
+        template=[("NT", n), ("H", hidden), ("K", k), ("KB", int(scale.shape[1])), ("ROWS", rows), ("STREAMS", streams)],
+        grid=(128, -(-hidden // rows), 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n, hidden)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
+__all__ = ["MAX_TOKENS", "fp8_dequant_bf16", "fp8_hc_down_silu", "fp8_hc_up_mix", "fp8_linear", "fp8_swiglu", "supported"]

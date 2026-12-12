@@ -125,18 +125,28 @@ def _softplus(x: mx.array) -> mx.array:
     return mx.where(x > 20.0, x, mx.log1p(mx.exp(x)))
 
 
+@mx.compile
+def _group_rms_fast_c(x: mx.array, weight: mx.array, group: int, eps: float) -> mx.array:
+    """group 単位の Gemma RMSNorm 融合版（`mx.fast.rms_norm` 使用、`_group_rms` と bit 一致）。"""
+    n = x.shape[0]
+    g = x.astype(F32).reshape(n, -1, group)
+    return (mx.fast.rms_norm(g, None, eps).reshape(n, -1) * (1.0 + weight.astype(F32))).astype(BF)
+
+
 def _group_rms(x: mx.array, weight: mx.array, group: int, eps: float) -> mx.array:
     """group 単位の Gemma RMSNorm（参照 group_rms）。x は BF16 [N, groups*group]。"""
-    n = x.shape[0]
-    grouped = _f(x).reshape(n, -1, group)
-    scaled = grouped * mx.rsqrt(mx.mean(grouped * grouped, axis=-1, keepdims=True) + eps)
-    return _bf(scaled.reshape(n, -1) * (1.0 + _f(weight)))
+    return _group_rms_fast_c(x, weight, group, eps)
+
+
+@mx.compile
+def _gemma_norm_c(x: mx.array, weight: mx.array, eps: float) -> mx.array:
+    """Gemma RMSNorm（1+w）融合版（`mx.fast.rms_norm` 使用、参照 gemma_norm と bit 一致）。"""
+    return (mx.fast.rms_norm(x.astype(F32), None, eps) * (1.0 + weight.astype(F32))).astype(BF)
 
 
 def _gemma_norm(x: mx.array, weight: mx.array, eps: float) -> mx.array:
     """Gemma RMSNorm（1+w）。最後の軸で FP32 計算し BF16 へ丸める（参照 gemma_norm）。"""
-    xf = _f(x)
-    return _bf(xf * mx.rsqrt(mx.mean(xf * xf, axis=-1, keepdims=True) + eps) * (1.0 + _f(weight)))
+    return _gemma_norm_c(x, weight, eps)
 
 
 def _l2_rows(x: mx.array, eps: float) -> mx.array:
@@ -145,11 +155,17 @@ def _l2_rows(x: mx.array, eps: float) -> mx.array:
     return _bf(xf * mx.rsqrt(mx.sum(xf * xf, axis=-1, keepdims=True) + eps))
 
 
+_ROPE_INV_CACHE: dict[tuple[int, float], np.ndarray] = {}
+
+
 def _neox_rope(x: mx.array, positions: tuple[int, ...], rotary: int, theta: float) -> mx.array:
     """x[N,H,D] の先頭 rotary 幅に NeoX partial RoPE を掛け BF16 へ丸める（参照 neox_rope）。"""
-    inv = mx.power(mx.array(theta, dtype=F32), -mx.array(np.arange(0, rotary, 2, dtype=np.float32)) / rotary)
-    pos = mx.array(np.array(positions, dtype=np.float32))
-    angles = pos[:, None] * inv[None, :]
+    inv_np = _ROPE_INV_CACHE.get((rotary, theta))
+    if inv_np is None:
+        inv_np = np.power(np.float32(theta), -np.arange(0, rotary, 2, dtype=np.float32) / np.float32(rotary)).astype(np.float32)
+        _ROPE_INV_CACHE[(rotary, theta)] = inv_np
+    pos_np = np.array(positions, dtype=np.float32)
+    angles = mx.array(pos_np[:, None] * inv_np[None, :])
     cos, sin = mx.cos(angles)[:, None, :], mx.sin(angles)[:, None, :]
     xf = _f(x)
     half = rotary // 2
@@ -301,6 +317,17 @@ def _shared_swiglu_c(gate: mx.array, up: mx.array) -> mx.array:
 
 
 @mx.compile
+def _kv_encode_c(kt: mx.array, vt: mx.array, k_scale: mx.array) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """KV 格納の K(E4M3)・V(NVFP4) 量子化融合版（参照 kv_append と bit 一致）。"""
+    k_code = q.e4m3_encode(kt.astype(F32) / k_scale)
+    vf = vt.astype(F32)
+    amax = mx.max(mx.abs(vf), axis=-1, keepdims=True)
+    global_ = mx.where(amax > 0, amax / q.NVFP4_GLOBAL_DIVISOR, mx.ones_like(amax))
+    v_data, v_block = q.nvfp4_encode_trusted(vf, global_)
+    return k_code, v_data, v_block, global_.astype(F32)
+
+
+@mx.compile
 def _shared_scale_c(down: mx.array, scalar_gate: mx.array) -> mx.array:
     """shared expert の scalar sigmoid gate 乗算の融合版（bit 一致）。"""
     return (down.astype(F32) * mx.sigmoid(scalar_gate.astype(F32))).astype(BF)
@@ -373,6 +400,8 @@ class MLXBackend:
         self._idx_recent: dict[tuple[int, int], tuple[mx.array, tuple[int, ...]]] = {}
         # qsa_index が返した selection の控え（同じ層・位置の qsa_attention で GPU→CPU 同期を省く）
         self._qsa_issued: dict[int, tuple[mx.array, tuple[int, ...], np.ndarray]] = {}
+        # HC streams スカラー配列のキャッシュ（毎回の mx.array 確保を省く）
+        self._streams_f_cache: dict[int, mx.array] = {}
 
     # --- 能力・配置 ---------------------------------------------------------------------
 
@@ -617,11 +646,27 @@ class MLXBackend:
             raise ValueError("hc_mix input must be BF16[N,C*H]")
         n = s.shape[0]
         normed = _group_rms(s, as_mx(weights[prefix + "norm"]), cfg.hidden, cfg.eps)
-        streams_f = mx.array(float(cfg.streams), dtype=F32)
-        # 既定 on の fp8_kernel（E-H18 B）では、検査済みの FP8 を直接読む kernel で FP32 の和を作る（式・丸めは従来と同じ）
-        s1 = _hc_down_silu_c(self._matmul_f32(normed, weights, prefix + "down", route="fp8_kernel_hc"), streams_f)
-        mix_pre = _bf(self._matmul_f32(s1, weights, prefix + "up", route="fp8_kernel_hc"))
-        mixed = _hc_mix_post_c(mix_pre.reshape(n, cfg.streams, cfg.hidden), normed.reshape(n, cfg.streams, cfg.hidden))
+        streams_f = self._streams_f_cache.get(cfg.streams)
+        if streams_f is None:
+            streams_f = mx.array(float(cfg.streams), dtype=F32)
+            self._streams_f_cache[cfg.streams] = streams_f
+        # 既定 on の fp8_kernel（E-H18 B）では、検査済みの FP8 down+SiLU / up+sigmoid+stream平均 を融合カーネルで実行
+        use_fused = self.fp8_kernel and 1 <= n <= fk.MAX_TOKENS
+        dn_fp8 = self._verified_fp8(weights, prefix + "down") if use_fused else None
+        if dn_fp8 is not None and dn_fp8[2] is not None and width % 16 == 0 and int(dn_fp8[0].shape[1]) == width:
+            self.route_counts["fp8_kernel_hc"] = self.route_counts.get("fp8_kernel_hc", 0) + 1
+            s1 = fk.fp8_hc_down_silu(normed, dn_fp8[2], dn_fp8[1], o=int(dn_fp8[0].shape[0]), k=width, streams=cfg.streams)
+        else:
+            s1 = _hc_down_silu_c(self._matmul_f32(normed, weights, prefix + "down", route="fp8_kernel_hc"), streams_f)
+        up_fp8 = self._verified_fp8(weights, prefix + "up") if use_fused else None
+        s1_k = int(s1.shape[1])
+        if (up_fp8 is not None and up_fp8[2] is not None and s1_k % 16 == 0
+                and int(up_fp8[0].shape[0]) == width and int(up_fp8[0].shape[1]) == s1_k):
+            self.route_counts["fp8_kernel_hc"] = self.route_counts.get("fp8_kernel_hc", 0) + 1
+            mixed = fk.fp8_hc_up_mix(s1, up_fp8[2], up_fp8[1], normed, hidden=cfg.hidden, k=s1_k, streams=cfg.streams)
+        else:
+            mix_pre = _bf(self._matmul_f32(s1, weights, prefix + "up", route="fp8_kernel_hc"))
+            mixed = _hc_mix_post_c(mix_pre.reshape(n, cfg.streams, cfg.hidden), normed.reshape(n, cfg.streams, cfg.hidden))
         if final:
             return mixed, None
         injection = _hc_inject_c(normed, self._dense_bf16(weights, prefix + "inject"), streams_f)
@@ -1047,9 +1092,26 @@ class MLXBackend:
 
     # --- PLE ----------------------------------------------------------------------------
 
+    def async_submit(self, *tensors: TensorHandle) -> None:
+        """GPU 計算（shared_expert 等）を非同期投入し、CPU の routing・SSD 並列読込と重ねる（値・順序は不変）。"""
+        arrs = [t for t in tensors if isinstance(t, mx.array)]
+        if arrs:
+            mx.async_eval(*arrs)  # type: ignore[no-untyped-call]
+
     def ple(self, x: TensorHandle, tokens: tuple[int, ...], weights: Mapping[str, TensorHandle], state: StateHandle,
             layer: int, cfg: Geometry) -> mx.array:
         """PLE の残差加算（参照 ple と同じ式・状態）。N-gram 行は host の表から必要行だけ復元する。"""
+        out, _ = self._ple_core(x, tokens, weights, state, layer, cfg, capture=False)
+        return out
+
+    def ple_rows_capture(self, x: TensorHandle, tokens: tuple[int, ...], weights: Mapping[str, TensorHandle],
+                         state: StateHandle, layer: int, cfg: Geometry) -> tuple[mx.array, list[dict[str, object]]]:
+        """spec_state_capture 用の 1-pass PLE: `key_proj`・`value_proj`・N-gram 読込を全行一括 1 回で行い、各位置の状態を採取する。"""
+        return self._ple_core(x, tokens, weights, state, layer, cfg, capture=True)
+
+    def _ple_core(self, x: TensorHandle, tokens: tuple[int, ...], weights: Mapping[str, TensorHandle], state: StateHandle,
+                  layer: int, cfg: Geometry, *, capture: bool) -> tuple[mx.array, list[dict[str, object]]]:
+        """PLE 本体（通常 forward と spec_state_capture 共有。各位置の conv・history 状態は 1 行ずつと bit 一致）。"""
         st = check_state(state)
         h = as_mx(x)
         p = f"layers.{layer}.ple."
@@ -1058,8 +1120,8 @@ class MLXBackend:
             raise ValueError("invalid PLE token")
         heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram
         hkey = f"ngram.{layer}.history"
-        history = list(_as_list(st.data.get(hkey, [cfg.eos] * (cfg.ngram_size - 1))))
-        rows, new_history = ngram_row_ids(cfg, tokens, history)
+        init_history = list(_as_list(st.data.get(hkey, [cfg.eos] * (cfg.ngram_size - 1))))
+        rows, new_history = ngram_row_ids(cfg, tokens, init_history)
         st.data[hkey] = new_history
         st.conversation_writes += 1
         ids = np.array(rows, dtype=np.int64).reshape(n * heads)
@@ -1089,9 +1151,19 @@ class MLXBackend:
             raw = raw + padded[j * cfg.ngram_size:j * cfg.ngram_size + n] * conv_w[:, j]
         conv = _bf(raw)
         out = _bf(_f(gated) + _silu(_f(conv)))
+        states: list[dict[str, object]] = []
+        if capture:
+            hist_len = cfg.ngram_size - 1
+            cur_hist = list(init_history)
+            for t in range(n):
+                cur_hist = (cur_hist + [tokens[t]])[-hist_len:]
+                states.append({
+                    f"ple.{layer}.conv": _bf(padded[t + 1:t + 1 + span]),
+                    hkey: list(cur_hist),
+                })
         st.data[f"ple.{layer}.conv"] = _bf(padded[-span:])
         st.conversation_writes += 1
-        return _bf(_f(h) + _f(out))
+        return _bf(_f(h) + _f(out)), states
 
     # --- routing・MoE ---------------------------------------------------------------------
 
@@ -1222,7 +1294,7 @@ class MLXBackend:
             a_contig = mx.contiguous(a)
             tok_np = (order_s // 10).astype(np.uint32)
             rw_np = weights_flat[order_s].astype(np.float32)
-            # m=1 の expert を 5 本ずつまとめて grid.z=5 で並列起動（B=1 は 2 起動、B=4 は ~3-4 起動で 73 GB/s 帯域）
+            # m=1 は 5 本単位で最軽量 x5、端数 (2..4 本) と m>=2 は m 昇順に最大 5 本ずつ可変長 batch カーネルで並列起動
             singles: list[int] = []
             multi: list[tuple[int, int]] = []
             for s0, s1 in zip(starts.tolist(), ends.tolist(), strict=True):
@@ -1242,25 +1314,52 @@ class MLXBackend:
                 contribs.append(nk.expert_ffn_weighted_x5(
                     a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]), blk5))
                 out_order_parts.append(order_s[g_arr])
-            rem_singles = singles[n_x5 * nk.MULTI_EXP:]
-            if rem_singles or multi:
-                tok_all = mx.array(tok_np)
-                rw_all = mx.array(rw_np)
-                for idx in rem_singles:
-                    blk = blocks_list[int(slots_s[idx])]
-                    if blk is None:
-                        raise BlockError("BLOCK resident block is empty (pool miss)")
-                    contribs.append(nk.expert_ffn_weighted(a_contig, tok_all[idx:idx + 1], rw_all[idx:idx + 1], blk))
-                    out_order_parts.append(order_s[idx:idx + 1])
-                for s0, s1 in multi:
+            rem_spans: list[tuple[int, int]] = [(idx, idx + 1) for idx in singles[n_x5 * nk.MULTI_EXP:]]
+            if multi:
+                multi.sort(key=lambda sp: sp[1] - sp[0])
+                rem_spans.extend(multi)
+            n_var = 0
+            for pos in range(0, len(rem_spans), nk.MULTI_EXP):
+                chunk = rem_spans[pos:pos + nk.MULTI_EXP]
+                if len(chunk) == 1:
+                    s0, s1 = chunk[0]
                     blk = blocks_list[int(slots_s[s0])]
                     if blk is None:
                         raise BlockError("BLOCK resident block is empty (pool miss)")
-                    contribs.append(nk.expert_ffn_weighted(a_contig, tok_all[s0:s1], rw_all[s0:s1], blk))
+                    contribs.append(nk.expert_ffn_weighted(
+                        a_contig, mx.array(tok_np[s0:s1]), mx.array(rw_np[s0:s1]), blk))
                     out_order_parts.append(order_s[s0:s1])
+                else:
+                    blks_c: list[Any] = []
+                    offs_c: list[int] = [0]
+                    tok_parts: list[np.ndarray] = []
+                    rw_parts: list[np.ndarray] = []
+                    max_m = 1
+                    for s0, s1 in chunk:
+                        blk = blocks_list[int(slots_s[s0])]
+                        if blk is None:
+                            raise BlockError("BLOCK resident block is empty (pool miss)")
+                        blks_c.append(blk)
+                        m_e = s1 - s0
+                        max_m = max(max_m, m_e)
+                        offs_c.append(offs_c[-1] + m_e)
+                        tok_parts.append(tok_np[s0:s1])
+                        rw_parts.append(rw_np[s0:s1])
+                        out_order_parts.append(order_s[s0:s1])
+                    contribs.append(nk.expert_ffn_weighted_batch(
+                        a_contig,
+                        mx.array(np.concatenate(tok_parts)),
+                        mx.array(np.concatenate(rw_parts)),
+                        mx.array(np.asarray(offs_c, dtype=np.uint32)),
+                        blks_c,
+                        max_m=max_m,
+                    ))
+                    n_var += 1
             self.route_counts["nvfp4_routed_kernel"] = self.route_counts.get("nvfp4_routed_kernel", 0) + len(starts)
             if n_x5:
                 self.route_counts["nvfp4_routed_kernel_x5"] = self.route_counts.get("nvfp4_routed_kernel_x5", 0) + n_x5
+            if n_var:
+                self.route_counts["nvfp4_routed_kernel_var"] = self.route_counts.get("nvfp4_routed_kernel_var", 0) + n_var
             cat = mx.concatenate(contribs, axis=0)
             if n == 1:
                 return _bf(mx.sum(cat, axis=0, keepdims=True))
@@ -1361,15 +1460,11 @@ class MLXBackend:
         length = _kv_length(st, key)
         if length + kt.shape[0] > c.max_tokens:
             raise ValueError("exceeds the maximum KV length")
-        k_code = q.e4m3_encode(_f(kt) / k_scale)
-        vf = _f(vt)
-        amax = mx.max(mx.abs(vf), axis=-1, keepdims=True)
-        global_ = mx.where(amax > 0, amax / q.NVFP4_GLOBAL_DIVISOR, mx.ones_like(amax))
-        v_data, v_block = q.nvfp4_encode(vf, global_)
+        k_code, v_data, v_block, global_f = _kv_encode_c(kt, vt, mx.array(k_scale, dtype=F32))
         _append(st, key + ".k", k_code)
         _append(st, key + ".v", v_data)
         _append(st, key + ".vs", v_block)
-        _append(st, key + ".vg", _f(global_))
+        _append(st, key + ".vg", global_f)
         st.data[key + ".scale"] = k_scale
 
     def kv_gather(self, state: StateHandle, layer: int, ids: tuple[int, ...]) -> tuple[mx.array, mx.array]:

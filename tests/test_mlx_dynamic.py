@@ -410,8 +410,12 @@ def test_mlx_nvfp4_routed_kernel_matches_gather_qmm_at_real_size() -> None:
         assert rel_l2 < 5e-3, (n, rel_l2)
     assert fast_b.route_counts["nvfp4_routed_kernel"] > 0
     assert fast_b.route_counts.get("nvfp4_routed_kernel_x5", 0) > 0
-    # 5 本並列 x5 カーネルは 1 本ずつ実行した結果と bit 完全一致すること
-    from vtrino_engine.backends.mlx.nvfp4_moe_kernel import expert_ffn_weighted, expert_ffn_weighted_x5
+    # 5 本並列 x5・可変 m batch カーネルは 1 本ずつ実行した結果と bit 完全一致すること
+    from vtrino_engine.backends.mlx.nvfp4_moe_kernel import (
+        expert_ffn_weighted,
+        expert_ffn_weighted_batch,
+        expert_ffn_weighted_x5,
+    )
 
     x4 = mx.array((rng.standard_normal((4, h)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
     tidx5 = mx.array(np.array([0, 1, 2, 3, 0], dtype=np.uint32))
@@ -421,6 +425,20 @@ def test_mlx_nvfp4_routed_kernel_matches_gather_qmm_at_real_size() -> None:
     ref5 = mx.concatenate([expert_ffn_weighted(x4, tidx5[i:i + 1], rw5[i:i + 1], blks5[i]) for i in range(5)], axis=0)
     mx.eval(got5, ref5)
     assert np.array_equal(np.array(got5), np.array(ref5))
+
+    tidx_v = mx.array(np.array([0, 1, 2, 3, 0, 1, 2, 3], dtype=np.uint32))
+    rw_v = mx.array(np.full((8,), 0.125, dtype=np.float32))
+    offs_v = mx.array(np.array([0, 2, 4, 7, 8], dtype=np.uint32))
+    got_v = expert_ffn_weighted_batch(x4, tidx_v, rw_v, offs_v, list(blks5[:4]), max_m=3)
+    ref_v = mx.concatenate([
+        expert_ffn_weighted(x4, tidx_v[0:2], rw_v[0:2], blks5[0]),
+        expert_ffn_weighted(x4, tidx_v[2:4], rw_v[2:4], blks5[1]),
+        expert_ffn_weighted(x4, tidx_v[4:7], rw_v[4:7], blks5[2]),
+        expert_ffn_weighted(x4, tidx_v[7:8], rw_v[7:8], blks5[3]),
+    ], axis=0)
+    mx.eval(got_v, ref_v)
+    assert np.array_equal(np.array(got_v), np.array(ref_v))
+    assert fast_b.route_counts.get("nvfp4_routed_kernel_var", 0) > 0
 
 
 @metal_only
