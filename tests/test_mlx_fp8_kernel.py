@@ -119,3 +119,45 @@ def test_hc_mix_uses_the_kernel_for_verified_fp8_and_stays_within_bf16_rounding(
         a_np, b_np = _np(a), _np(b)
         assert float((a_np == b_np).mean()) > 0.97
         assert np.all(np.abs(a_np - b_np) <= 4 * (np.abs(b_np) * 2.0 ** -7 + 2.0 ** -126))
+
+
+def test_fp8_swiglu_and_dequant_bf16_match_reference_bitwise() -> None:
+    """`fp8_swiglu`（shared_expert 融合）と `fp8_dequant_bf16`（prefill 復元）が従来経路と bit 完全一致する。"""
+    from vtrino_engine.backends.mlx import fp8_kernel as fk
+
+    rng = np.random.default_rng(17)
+    # 1. fp8_dequant_bf16（全行＋tile スライス）
+    w = _weights(rng, 2560, 2560)
+    cu32 = mx.contiguous(w["w"]).view(mx.uint32)
+    for r0, r1 in ((0, 2560), (0, 2048), (2048, 2560)):
+        got = fk.fp8_dequant_bf16(w["w"][r0:r1], w["w.scale"][r0 // 128:-(-r1 // 128)], codes_u32=cu32[r0:r1])
+        want = q.dequant_bf16_trusted(w["w"][r0:r1], w["w.scale"][r0 // 128:-(-r1 // 128)])
+        mx.eval(got, want)
+        assert np.array_equal(_np(got), _np(want))
+
+    # 2. shared_expert の fp8_swiglu が gate/up 個別計算＋SwiGLU と bit 完全一致
+    sw: dict[str, mx.array] = {}
+    for sub, (o, k) in (
+        ("shared_expert.gate_proj.weight", (640, 2560)),
+        ("shared_expert.up_proj.weight", (640, 2560)),
+        ("shared_expert.down_proj.weight", (2560, 640)),
+    ):
+        part = _weights(rng, o, k)
+        sw["p." + sub] = part["w"]
+        sw["p." + sub + ".scale"] = part["w.scale"]
+    sw["p.shared_expert_gate.weight"] = mx.array((rng.standard_normal((1, 2560)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+    b = MLXBackend(fp8_kernel=True)
+    for n in (1, 4):
+        x = mx.array((rng.standard_normal((n, 2560)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+        b.shared_expert(x, sw, "p.")  # 1 回目で FP8 検証・キャッシュ
+        got_sh = b.shared_expert(x, sw, "p.")
+        g_ref = b.linear(x, sw, "p.shared_expert.gate_proj.weight")
+        u_ref = b.linear(x, sw, "p.shared_expert.up_proj.weight")
+        gf = g_ref.astype(mx.float32)
+        mixed_ref = ((gf * mx.sigmoid(gf)).astype(mx.bfloat16).astype(mx.float32) * u_ref.astype(mx.float32)).astype(mx.bfloat16)
+        d_ref = b.linear(mixed_ref, sw, "p.shared_expert.down_proj.weight")
+        sg_ref = b.linear(x, sw, "p.shared_expert_gate.weight")
+        want_sh = (d_ref.astype(mx.float32) * mx.sigmoid(sg_ref.astype(mx.float32))).astype(mx.bfloat16)
+        mx.eval(got_sh, want_sh)
+        assert np.array_equal(_np(got_sh), _np(want_sh))
+    assert b.route_counts.get("fp8_kernel_swiglu", 0) >= 2

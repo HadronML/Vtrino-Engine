@@ -110,6 +110,74 @@ _SOURCE_VEC4 = r"""
 
 _kernel_sub4: Any = None
 _kernel_v4: Any = None
+_kernel_swiglu: Any = None
+_kernel_deq_bf16: Any = None
+
+# shared_expert 向け: gate + up + SiLU * up を 1 カーネルで融合（x の読込共有＋中間配列・起動数削減）
+_SOURCE_SWIGLU_SUB4_V16 = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & 3u;
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid >> 2u);
+    if (row >= O) return;
+
+    float acc_g[NT], acc_u[NT];
+    for (int t = 0; t < NT; ++t) { acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
+
+    auto wg = (const device uint4*)(c_gate + (ulong)row * (K >> 2));
+    auto wu = (const device uint4*)(c_up   + (ulong)row * (K >> 2));
+    auto sg = s_gate + (ulong)(row >> 7) * KB;
+    auto su = s_up   + (ulong)(row >> 7) * KB;
+
+    uint n16 = K >> 4;
+    for (uint i16 = sub_lane; i16 < n16; i16 += 4u) {
+        uint k = i16 << 4;
+        float sv_g = float(sg[k >> 7]);
+        float sv_u = float(su[k >> 7]);
+        uint4 pg = wg[i16];
+        uint4 pu = wu[i16];
+        float4 g0(E4M3_LUT[pg.x & 0xFFu], E4M3_LUT[(pg.x >> 8) & 0xFFu], E4M3_LUT[(pg.x >> 16) & 0xFFu], E4M3_LUT[pg.x >> 24]);
+        float4 g1(E4M3_LUT[pg.y & 0xFFu], E4M3_LUT[(pg.y >> 8) & 0xFFu], E4M3_LUT[(pg.y >> 16) & 0xFFu], E4M3_LUT[pg.y >> 24]);
+        float4 g2(E4M3_LUT[pg.z & 0xFFu], E4M3_LUT[(pg.z >> 8) & 0xFFu], E4M3_LUT[(pg.z >> 16) & 0xFFu], E4M3_LUT[pg.z >> 24]);
+        float4 g3(E4M3_LUT[pg.w & 0xFFu], E4M3_LUT[(pg.w >> 8) & 0xFFu], E4M3_LUT[(pg.w >> 16) & 0xFFu], E4M3_LUT[pg.w >> 24]);
+        float4 u0(E4M3_LUT[pu.x & 0xFFu], E4M3_LUT[(pu.x >> 8) & 0xFFu], E4M3_LUT[(pu.x >> 16) & 0xFFu], E4M3_LUT[pu.x >> 24]);
+        float4 u1(E4M3_LUT[pu.y & 0xFFu], E4M3_LUT[(pu.y >> 8) & 0xFFu], E4M3_LUT[(pu.y >> 16) & 0xFFu], E4M3_LUT[pu.y >> 24]);
+        float4 u2(E4M3_LUT[pu.z & 0xFFu], E4M3_LUT[(pu.z >> 8) & 0xFFu], E4M3_LUT[(pu.z >> 16) & 0xFFu], E4M3_LUT[pu.z >> 24]);
+        float4 u3(E4M3_LUT[pu.w & 0xFFu], E4M3_LUT[(pu.w >> 8) & 0xFFu], E4M3_LUT[(pu.w >> 16) & 0xFFu], E4M3_LUT[pu.w >> 24]);
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            auto xr = (const device bfloat4*)(x + (ulong)t * K + k);
+            float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+            acc_g[t] = fma(sv_g, dot(x0, g0) + dot(x1, g1) + dot(x2, g2) + dot(x3, g3), acc_g[t]);
+            acc_u[t] = fma(sv_u, dot(x0, u0) + dot(x1, u1) + dot(x2, u2) + dot(x3, u3), acc_u[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) {
+        float gv = acc_g[t], uv = acc_u[t];
+        gv += simd_shuffle_xor(gv, 1); gv += simd_shuffle_xor(gv, 2);
+        uv += simd_shuffle_xor(uv, 1); uv += simd_shuffle_xor(uv, 2);
+        if (sub_lane == 0u) {
+            float gbf = float(bfloat16_t(gv));
+            float ubf = float(bfloat16_t(uv));
+            float sv = float(bfloat16_t(gbf / (1.0f + metal::exp(-gbf))));
+            out[(ulong)t * O + row] = bfloat16_t(sv * ubf);
+        }
+    }
+"""
+
+# prefill / _dense_bf16 向け: E4M3 block128 → BF16 直接復元カーネル（uint4 一括・E4M3_LUT[256]・dequant_bf16_trusted と bit 完全一致）
+_SOURCE_DEQ_BF16 = r"""
+    uint col16 = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    if (col16 >= (K >> 4) || row >= O) return;
+    uint k = col16 << 4;
+    float s = float(scale[(ulong)(row >> 7) * KB + (k >> 7)]);
+    uint4 p = ((const device uint4*)(codes + (ulong)row * (K >> 2)))[col16];
+    auto dst = (device bfloat4*)(out + (ulong)row * K + k);
+    dst[0] = bfloat4(float4(E4M3_LUT[p.x & 0xFFu], E4M3_LUT[(p.x >> 8) & 0xFFu], E4M3_LUT[(p.x >> 16) & 0xFFu], E4M3_LUT[p.x >> 24]) * s);
+    dst[1] = bfloat4(float4(E4M3_LUT[p.y & 0xFFu], E4M3_LUT[(p.y >> 8) & 0xFFu], E4M3_LUT[(p.y >> 16) & 0xFFu], E4M3_LUT[p.y >> 24]) * s);
+    dst[2] = bfloat4(float4(E4M3_LUT[p.z & 0xFFu], E4M3_LUT[(p.z >> 8) & 0xFFu], E4M3_LUT[(p.z >> 16) & 0xFFu], E4M3_LUT[p.z >> 24]) * s);
+    dst[3] = bfloat4(float4(E4M3_LUT[p.w & 0xFFu], E4M3_LUT[(p.w >> 8) & 0xFFu], E4M3_LUT[(p.w >> 16) & 0xFFu], E4M3_LUT[p.w >> 24]) * s);
+"""
 
 
 def supported(n: int, k: int) -> bool:
@@ -117,10 +185,18 @@ def supported(n: int, k: int) -> bool:
     return 1 <= n <= MAX_TOKENS and k % 4 == 0 and k > 0
 
 
-def fp8_linear(x: mx.array, codes: mx.array, scale: mx.array, *, out_dtype: mx.Dtype = mx.bfloat16) -> mx.array:
+def fp8_linear(
+    x: mx.array,
+    codes: mx.array,
+    scale: mx.array,
+    *,
+    out_dtype: mx.Dtype = mx.bfloat16,
+    codes_u32: mx.array | None = None,
+) -> mx.array:
     """BF16[N,K] × FP8[O,K]ᵀ（block128 の BF16 scale）→ [N,O]。前提は module の docstring。
 
     out_dtype は BF16（`linear` と同じ丸め）か FP32（FP32 の和をそのまま返す。HC の mixer のように和を割ってから丸める式用）。
+    `codes_u32` が渡されれば毎回の `mx.contiguous(codes).view(mx.uint32)` を省く。
     """
     global _kernel_sub4, _kernel_v4
     if _kernel_sub4 is None:
@@ -138,10 +214,11 @@ def fp8_linear(x: mx.array, codes: mx.array, scale: mx.array, *, out_dtype: mx.D
         raise ValueError("fp8_linear: out_dtype must be bfloat16 or float32")
     if not supported(n, k) or codes.shape[1] != k or tuple(scale.shape) != (-(-o // 128), -(-k // 128)):
         raise ValueError("fp8_linear: unsupported shape")
+    cu32 = codes_u32 if codes_u32 is not None else mx.contiguous(codes).view(mx.uint32)
     if k % 16 == 0:
         rows = SUB4_ROWS_PER_GROUP
         out: mx.array = _kernel_sub4(
-            inputs=[mx.contiguous(x), mx.contiguous(codes).view(mx.uint32), scale],
+            inputs=[mx.contiguous(x), cu32, scale],
             template=[("NT", n), ("O", o), ("K", k), ("KB", scale.shape[1]), ("ROWS", rows), ("OutT", out_dtype)],
             grid=(128, -(-o // rows), 1),
             threadgroup=(128, 1, 1),
@@ -151,7 +228,7 @@ def fp8_linear(x: mx.array, codes: mx.array, scale: mx.array, *, out_dtype: mx.D
         return out
     rows = VEC4_ROWS_PER_GROUP
     out_v4: mx.array = _kernel_v4(
-        inputs=[mx.contiguous(x), mx.contiguous(codes).view(mx.uint32), scale],
+        inputs=[mx.contiguous(x), cu32, scale],
         template=[("NT", n), ("O", o), ("K", k), ("KB", scale.shape[1]), ("ROWS", rows), ("OutT", out_dtype)],
         grid=(32 * rows, -(-o // rows), 1),
         threadgroup=(32 * rows, 1, 1),
@@ -161,4 +238,65 @@ def fp8_linear(x: mx.array, codes: mx.array, scale: mx.array, *, out_dtype: mx.D
     return out_v4
 
 
-__all__ = ["MAX_TOKENS", "fp8_linear", "supported"]
+def fp8_swiglu(
+    x: mx.array,
+    c_gate_u32: mx.array,
+    s_gate: mx.array,
+    c_up_u32: mx.array,
+    s_up: mx.array,
+    *,
+    o: int,
+    k: int,
+) -> mx.array:
+    """BF16[N,K] → `BF16(SiLU(BF16(x @ gateᵀ)) * BF16(x @ upᵀ))` を 1 カーネルで融合（`shared_expert` 向け）。"""
+    global _kernel_swiglu
+    if _kernel_swiglu is None:
+        _kernel_swiglu = mx.fast.metal_kernel(
+            name="vt_fp8_swiglu_sub4_v16",
+            input_names=["x", "c_gate", "s_gate", "c_up", "s_up"],
+            output_names=["out"],
+            source=_SOURCE_SWIGLU_SUB4_V16,
+            header=_HEADER,
+        )
+    n = int(x.shape[0])
+    if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0):
+        raise ValueError("fp8_swiglu: unsupported shape")
+    rows = SUB4_ROWS_PER_GROUP
+    out: mx.array = _kernel_swiglu(
+        inputs=[mx.contiguous(x), c_gate_u32, s_gate, c_up_u32, s_up],
+        template=[("NT", n), ("O", o), ("K", k), ("KB", int(s_gate.shape[1])), ("ROWS", rows)],
+        grid=(128, -(-o // rows), 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n, o)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
+def fp8_dequant_bf16(codes: mx.array, scale: mx.array, *, codes_u32: mx.array | None = None) -> mx.array:
+    """検査済み E4M3 block128 行列を BF16[O, K] へ直接復元する（`K % 16 == 0`、`dequant_bf16_trusted` と bit 完全一致）。"""
+    global _kernel_deq_bf16
+    if _kernel_deq_bf16 is None:
+        _kernel_deq_bf16 = mx.fast.metal_kernel(
+            name="vt_fp8_deq_bf16_v16",
+            input_names=["codes", "scale"],
+            output_names=["out"],
+            source=_SOURCE_DEQ_BF16,
+            header=_HEADER,
+        )
+    o, k = int(codes.shape[0]), int(codes.shape[1])
+    if k % 16 != 0 or k <= 0 or o <= 0 or tuple(scale.shape) != (-(-o // 128), -(-k // 128)):
+        raise ValueError("fp8_dequant_bf16: unsupported shape")
+    cu32 = codes_u32 if codes_u32 is not None else mx.contiguous(codes).view(mx.uint32)
+    out: mx.array = _kernel_deq_bf16(
+        inputs=[cu32, scale],
+        template=[("O", o), ("K", k), ("KB", int(scale.shape[1]))],
+        grid=(k // 16, o, 1),
+        threadgroup=(min(32, k // 16), min(4, o), 1),
+        output_shapes=[(o, k)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
+__all__ = ["MAX_TOKENS", "fp8_dequant_bf16", "fp8_linear", "fp8_swiglu", "supported"]

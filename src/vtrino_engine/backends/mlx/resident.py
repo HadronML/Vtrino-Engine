@@ -60,6 +60,7 @@ class _Block:
     w: dict[str, mx.array]
     s: dict[str, mx.array]
     g: dict[str, mx.array]
+    g_f: dict[str, float] | None = None  # block=1 用の global_scale スカラーキャッシュ（x5 融合カーネル向け）
 
 
 class MLXResidentPool:

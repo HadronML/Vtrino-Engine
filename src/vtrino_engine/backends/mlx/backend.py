@@ -56,7 +56,7 @@ QSA_GROUP_BLOCK = 256
 QSA_ATTN_TILE = 8
 # 第3段: FP8 block128 の dense 重みは行 tile ごとに BF16 へ復元して matmul する（全体の復元を作らない）。
 # 行数は block128 の倍数（scale の格子に揃える）。既定 256 行（2 格子）。
-DENSE_TILE_ROWS = 256
+DENSE_TILE_ROWS = 2048  # block128 の倍数（2048×6144 BF16 ≈ 24 MiB。prefill の tile 起動数を 8× 削減）
 # routed の 1 回の gather_qmm に入れる (token, expert) 対の上限。MLX 0.32.4 の sorted_indices=True は、1 回の対が
 # 128 以上だと結果を誤るため（最小再現: 昇順・乱順とも P>=128 で誤差。127 以下は正解と一致）。127 で分割する。
 GATHER_PAIRS = 127
@@ -367,8 +367,8 @@ class MLXBackend:
         self.routed_kernel = routed_kernel
         self.route_counts: dict[str, int] = {"mlx": 0}
         self.hooks = KernelHooks(known=KNOWN_MLX_HOOKS)
-        # 名前 → (codes, scale) の同一 object で「厳密 BF16 に復元できる」と確かめた記録（同じ配列では再検査しない）。
-        self._exact_fp8: dict[str, tuple[mx.array, mx.array]] = {}
+        # 名前 → (codes, scale, codes_u32) の同一 object で「厳密 BF16 に復元できる」と確かめた記録（同じ配列では再検査しない）。
+        self._exact_fp8: dict[str, tuple[mx.array, mx.array, mx.array | None]] = {}
         # spec_state_capture 用: 直近の qsa_index が処理した未圧縮 key 射影（qsa_truncate での tail 復元用、st.data には置かない）
         self._idx_recent: dict[tuple[int, int], tuple[mx.array, tuple[int, ...]]] = {}
         # qsa_index が返した selection の控え（同じ層・位置の qsa_attention で GPU→CPU 同期を省く）
@@ -474,6 +474,15 @@ class MLXBackend:
         """行列として読む重みの厳密 BF16（drafter の embed・lm_head が使う）。`_dense_bf16` の公開名。"""
         return self._dense_bf16(weights, name)
 
+    def _cache_exact_fp8(self, name: str, w: mx.array, scale: mx.array) -> mx.array | None:
+        """検査済み FP8 重みと事前 view 済み uint32（`fp8_kernel` 用・ゼロコピー view）を記録する。"""
+        cu32: mx.array | None = None
+        if w.ndim == 2 and int(w.shape[1]) % 4 == 0:
+            cu32 = mx.contiguous(w).view(mx.uint32)
+            mx.eval(cu32)
+        self._exact_fp8[name] = (w, scale, cu32)
+        return cu32
+
     def _dense_bf16(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
         """行列として読む重みを BF16（厳密）で返す。BF16 はそのまま、E4M3 code は block128 scale で復元し、BF16 で厳密に表せる時だけ受理。"""
         w = as_mx(weights[name])
@@ -490,26 +499,28 @@ class MLXBackend:
             exact = self._exact_fp8.get(name)
             verified = exact is not None and exact[0] is w and exact[1] is scale
             if verified:
-                return q.dequant_bf16_trusted(w, scale)  # 検査済み: 復元と BF16 化を 1 つの compile 済み kernel で（値は同じ）
+                assert exact is not None
+                if int(w.shape[1]) % 16 == 0:
+                    return fk.fp8_dequant_bf16(w, scale, codes_u32=exact[2])
+                return q.dequant_bf16_trusted(w, scale)
             wf = q.block_dequant(w, scale)
             out = _bf(wf)
-            if not verified:
-                if not bool(mx.array_equal(_f(out), wf).item()):
-                    raise ValueError(f"{name}: FP8 restored value cannot be represented exactly in BF16 (rounding would be involved; BLOCK)")
-                # E-H18 B: 同じ配列（同一 object）の NaN・BF16 厳密性の検査は 1 回だけ（毎回の同期と全要素の走査を省く。値は同じ）
-                self._exact_fp8[name] = (w, scale)
+            if not bool(mx.array_equal(_f(out), wf).item()):
+                raise ValueError(f"{name}: FP8 restored value cannot be represented exactly in BF16 (rounding would be involved; BLOCK)")
+            # E-H18 B: 同じ配列（同一 object）の NaN・BF16 厳密性の検査は 1 回だけ（毎回の同期と全要素の走査を省く。値は同じ）
+            self._cache_exact_fp8(name, w, scale)
             return out
         raise ValueError(f"{name}: unsupported weight dtype {w.dtype}")
 
-    def _verified_fp8(self, weights: Mapping[str, TensorHandle], name: str) -> tuple[mx.array, mx.array] | None:
-        """検査済み（`_exact_fp8` に同じ配列の記録がある）の FP8 の (codes, scale)。それ以外（BF16・未検査）は None。"""
+    def _verified_fp8(self, weights: Mapping[str, TensorHandle], name: str) -> tuple[mx.array, mx.array, mx.array | None] | None:
+        """検査済み（`_exact_fp8` に同じ配列の記録がある）の FP8 の (codes, scale, codes_u32)。それ以外（BF16・未検査）は None。"""
         if name + ".scale" not in weights:
             return None
         w, scale = as_mx(weights[name]), as_mx(weights[name + ".scale"])
         exact = self._exact_fp8.get(name)
         if w.dtype != U8 or exact is None or exact[0] is not w or exact[1] is not scale:
             return None
-        return w, scale
+        return exact
 
     def _matmul_f32(self, x: mx.array, weights: Mapping[str, TensorHandle], name: str, *, route: str) -> mx.array:
         """`matmul(FP32(x), _dense_f32(name).T)`（FP32 の和）。x は BF16[N,K]。
@@ -521,7 +532,7 @@ class MLXBackend:
             fp8 = self._verified_fp8(weights, name)
             if fp8 is not None and fk.supported(x.shape[0], x.shape[1]) and fp8[0].shape[1] == x.shape[1]:
                 self.route_counts[route] = self.route_counts.get(route, 0) + 1
-                return fk.fp8_linear(x, *fp8, out_dtype=F32)
+                return fk.fp8_linear(x, fp8[0], fp8[1], out_dtype=F32, codes_u32=fp8[2])
         return mx.matmul(_f(x), self._dense_f32(weights, name).T)
 
     def _dense_f32(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
@@ -556,23 +567,30 @@ class MLXBackend:
         exact = self._exact_fp8.get(name)
         verified = exact is not None and exact[0] is w and exact[1] is scale
         if verified and self.fp8_kernel and fk.supported(a.shape[0], a.shape[1]):
+            assert exact is not None
             self.route_counts["fp8_kernel"] = self.route_counts.get("fp8_kernel", 0) + 1
-            return fk.fp8_linear(a, w, scale)  # 既定 on: FP8 を直接読む kernel（値が 1 ulp ほど変わりうる。off で従来の経路）
+            return fk.fp8_linear(a, w, scale, codes_u32=exact[2])  # 既定 on: FP8 を直接読む kernel
+        cu32 = exact[2] if (verified and exact is not None) else None
+        use_fast_deq = verified and int(w.shape[1]) % 16 == 0
         parts: list[mx.array] = []
         for r0 in range(0, w.shape[0], DENSE_TILE_ROWS):
             r1 = min(w.shape[0], r0 + DENSE_TILE_ROWS)
             ws, ss = w[r0:r1], scale[r0 // q.BLOCK_FP8:-(-r1 // q.BLOCK_FP8)]
             if verified:
-                parts.append(mx.matmul(a, q.dequant_bf16_trusted(ws, ss).T))  # 検査済み: compile 済みの復元（値は同じ）
+                if use_fast_deq:
+                    cu_tile = cu32 if (r0 == 0 and r1 == w.shape[0]) else (cu32[r0:r1] if cu32 is not None else None)
+                    parts.append(mx.matmul(a, fk.fp8_dequant_bf16(ws, ss, codes_u32=cu_tile).T))
+                else:
+                    parts.append(mx.matmul(a, q.dequant_bf16_trusted(ws, ss).T))
                 continue
             wf = q.block_dequant(ws, ss)
             tile = _bf(wf)
-            if not verified and not bool(mx.array_equal(_f(tile), wf).item()):
+            if not bool(mx.array_equal(_f(tile), wf).item()):
                 raise ValueError(f"{name}: FP8 restored value cannot be represented exactly in BF16 (rounding would be involved; BLOCK)")
             parts.append(mx.matmul(a, tile.T))
         if not verified:
-            self._exact_fp8[name] = (w, scale)  # 同じ配列（同一 object）の検査は1回だけ（毎回の host 同期を省く）
-        return mx.concatenate(parts, axis=1)
+            self._cache_exact_fp8(name, w, scale)  # 同じ配列（同一 object）の検査は1回だけ（毎回の host 同期を省く）
+        return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=1)
 
     def rows(self, x: TensorHandle, indices: tuple[int, ...]) -> mx.array:
         """指定行の取り出し。範囲外は拒否する。"""
@@ -1175,9 +1193,12 @@ class MLXBackend:
         keyed.sort(axis=1)
         if bool((np.diff(keyed, axis=1) == 0).any()):
             raise ValueError("routed top-10 has a repeated expert (among live lanes)")
-        for e in np.unique(ids_s).tolist():
-            if expert_map.get(int(e)) != int(e):
-                raise BlockError("BLOCK expert_map must be the identity for the resident pool (the slot is the pool's map)")
+        n_experts = len(layer)
+        if not (type(expert_map).__name__ == "IdentityMap" and len(expert_map) == n_experts
+                and 0 <= int(ids_s.min()) and int(ids_s.max()) < n_experts):
+            for e in np.unique(ids_s).tolist():
+                if expert_map.get(int(e)) != int(e):
+                    raise BlockError("BLOCK expert_map must be the identity for the resident pool (the slot is the pool's map)")
         slots = pool.slots_of(layer.layer, ids_s.reshape(-1))
         blocks = slots // pool.block
         local = (slots % pool.block).astype(np.uint32)
@@ -1199,16 +1220,52 @@ class MLXBackend:
             starts = np.flatnonzero(np.r_[True, slots_s[1:] != slots_s[:-1]])
             ends = np.r_[starts[1:], len(slots_s)]
             a_contig = mx.contiguous(a)
-            tok_all = mx.array((order_s // 10).astype(np.uint32))
-            rw_all = mx.array(weights_flat[order_s].astype(np.float32))
+            tok_np = (order_s // 10).astype(np.uint32)
+            rw_np = weights_flat[order_s].astype(np.float32)
+            # m=1 の expert を 5 本ずつまとめて grid.z=5 で並列起動（B=1 は 2 起動、B=4 は ~3-4 起動で 73 GB/s 帯域）
+            singles: list[int] = []
+            multi: list[tuple[int, int]] = []
             for s0, s1 in zip(starts.tolist(), ends.tolist(), strict=True):
-                blk = blocks_list[int(slots_s[s0])]
-                if blk is None:
+                if s1 - s0 == 1:
+                    singles.append(s0)
+                else:
+                    multi.append((s0, s1))
+            out_order_parts: list[np.ndarray] = []
+            n_x5 = len(singles) // nk.MULTI_EXP
+            for g_idx in range(n_x5):
+                group = singles[g_idx * nk.MULTI_EXP:(g_idx + 1) * nk.MULTI_EXP]
+                blk_list = [blocks_list[int(slots_s[idx])] for idx in group]
+                if any(blk is None for blk in blk_list):
                     raise BlockError("BLOCK resident block is empty (pool miss)")
-                contribs.append(nk.expert_ffn_weighted(a_contig, tok_all[s0:s1], rw_all[s0:s1], blk))
+                blk5 = (blk_list[0], blk_list[1], blk_list[2], blk_list[3], blk_list[4])
+                g_arr = np.asarray(group, dtype=np.intp)
+                contribs.append(nk.expert_ffn_weighted_x5(
+                    a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]), blk5))
+                out_order_parts.append(order_s[g_arr])
+            rem_singles = singles[n_x5 * nk.MULTI_EXP:]
+            if rem_singles or multi:
+                tok_all = mx.array(tok_np)
+                rw_all = mx.array(rw_np)
+                for idx in rem_singles:
+                    blk = blocks_list[int(slots_s[idx])]
+                    if blk is None:
+                        raise BlockError("BLOCK resident block is empty (pool miss)")
+                    contribs.append(nk.expert_ffn_weighted(a_contig, tok_all[idx:idx + 1], rw_all[idx:idx + 1], blk))
+                    out_order_parts.append(order_s[idx:idx + 1])
+                for s0, s1 in multi:
+                    blk = blocks_list[int(slots_s[s0])]
+                    if blk is None:
+                        raise BlockError("BLOCK resident block is empty (pool miss)")
+                    contribs.append(nk.expert_ffn_weighted(a_contig, tok_all[s0:s1], rw_all[s0:s1], blk))
+                    out_order_parts.append(order_s[s0:s1])
             self.route_counts["nvfp4_routed_kernel"] = self.route_counts.get("nvfp4_routed_kernel", 0) + len(starts)
+            if n_x5:
+                self.route_counts["nvfp4_routed_kernel_x5"] = self.route_counts.get("nvfp4_routed_kernel_x5", 0) + n_x5
             cat = mx.concatenate(contribs, axis=0)
-            flat = mx.take(cat, mx.array(np.argsort(order_s).astype(np.int64)), axis=0).reshape(n, 10, -1)
+            if n == 1:
+                return _bf(mx.sum(cat, axis=0, keepdims=True))
+            out_order = np.concatenate(out_order_parts)
+            flat = mx.take(cat, mx.array(np.argsort(out_order).astype(np.int64)), axis=0).reshape(n, 10, -1)
             return _bf(mx.sum(flat, axis=1))
         else:
             for b in np.unique(blocks).tolist():
@@ -1262,11 +1319,26 @@ class MLXBackend:
 
 
     def shared_expert(self, x: TensorHandle, weights: Mapping[str, TensorHandle], prefix: str) -> mx.array:
-        """shared SwiGLU と scalar sigmoid gate（参照と同じ）。"""
+        """shared SwiGLU と scalar sigmoid gate（参照と同じ）。検査済み FP8・1〜8 行は `fp8_swiglu` 1 カーネルで融合。"""
         a = as_mx(x)
-        gate = self.linear(a, weights, prefix + "shared_expert.gate_proj.weight")
-        up = self.linear(a, weights, prefix + "shared_expert.up_proj.weight")
-        mixed = _shared_swiglu_c(gate, up)
+        g_name = prefix + "shared_expert.gate_proj.weight"
+        u_name = prefix + "shared_expert.up_proj.weight"
+        mixed: mx.array | None = None
+        if (self.fp8_kernel and a.dtype == BF and a.ndim == 2
+                and 1 <= int(a.shape[0]) <= fk.MAX_TOKENS and int(a.shape[1]) % 16 == 0):
+            g_fp8 = self._verified_fp8(weights, g_name)
+            u_fp8 = self._verified_fp8(weights, u_name)
+            if (g_fp8 is not None and u_fp8 is not None and g_fp8[2] is not None and u_fp8[2] is not None
+                    and g_fp8[0].shape == u_fp8[0].shape and int(g_fp8[0].shape[1]) == int(a.shape[1])):
+                self.route_counts["fp8_kernel_swiglu"] = self.route_counts.get("fp8_kernel_swiglu", 0) + 1
+                mixed = fk.fp8_swiglu(
+                    a, g_fp8[2], g_fp8[1], u_fp8[2], u_fp8[1],
+                    o=int(g_fp8[0].shape[0]), k=int(a.shape[1]),
+                )
+        if mixed is None:
+            gate = self.linear(a, weights, g_name)
+            up = self.linear(a, weights, u_name)
+            mixed = _shared_swiglu_c(gate, up)
         down = self.linear(mixed, weights, prefix + "shared_expert.down_proj.weight")
         scalar_gate = self.linear(a, weights, prefix + "shared_expert_gate.weight")
         return _shared_scale_c(down, scalar_gate)

@@ -409,6 +409,18 @@ def test_mlx_nvfp4_routed_kernel_matches_gather_qmm_at_real_size() -> None:
         rel_l2 = float(np.linalg.norm(a - b_arr) / max(float(np.linalg.norm(a)), 1e-6))
         assert rel_l2 < 5e-3, (n, rel_l2)
     assert fast_b.route_counts["nvfp4_routed_kernel"] > 0
+    assert fast_b.route_counts.get("nvfp4_routed_kernel_x5", 0) > 0
+    # 5 本並列 x5 カーネルは 1 本ずつ実行した結果と bit 完全一致すること
+    from vtrino_engine.backends.mlx.nvfp4_moe_kernel import expert_ffn_weighted, expert_ffn_weighted_x5
+
+    x4 = mx.array((rng.standard_normal((4, h)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+    tidx5 = mx.array(np.array([0, 1, 2, 3, 0], dtype=np.uint32))
+    rw5 = mx.array(np.array([0.1, 0.2, 0.3, 0.15, 0.25], dtype=np.float32))
+    blks5 = (store.blocks[0], store.blocks[1], store.blocks[2], store.blocks[3], store.blocks[4])
+    got5 = expert_ffn_weighted_x5(x4, tidx5, rw5, blks5)
+    ref5 = mx.concatenate([expert_ffn_weighted(x4, tidx5[i:i + 1], rw5[i:i + 1], blks5[i]) for i in range(5)], axis=0)
+    mx.eval(got5, ref5)
+    assert np.array_equal(np.array(got5), np.array(ref5))
 
 
 @metal_only

@@ -267,6 +267,7 @@ class MLXDynamicStore:
             if self._shapes is None:
                 raise BlockError("BLOCK dynamic store has no expert shape yet")
             to_eval: list[mx.array] = []
+            rebuilt_blks: list[_Block] = []
             for b in sorted(dirty):
                 if not self.resident.has_value(b):
                     self._blocks[b] = None
@@ -282,12 +283,16 @@ class MLXDynamicStore:
                     s[proj] = rs_.reshape((1,) + sshape)
                     g[proj] = rg_.reshape(1)
                     to_eval.extend((w[proj], s[proj], g[proj]))
-                self._blocks[b] = _Block(w, s, g)
+                blk = _Block(w, s, g)
+                self._blocks[b] = blk
+                rebuilt_blks.append(blk)
                 self.block_rebuilds += 1
                 rebuilt += 1
                 self.resident.settle_value(b)
             if to_eval:
                 mx.eval(*to_eval)
+                for blk in rebuilt_blks:
+                    blk.g_f = {proj: float(np.asarray(blk.g[proj]).reshape(-1)[0]) for proj in PROJS}
             return rebuilt
         for b in sorted(dirty):
             base = b * self.block

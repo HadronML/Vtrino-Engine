@@ -183,7 +183,99 @@ _SRC_LINEAR_F32 = r"""
 
 _k_gu: Any = None
 _k_dn: Any = None
+_k_gu_x5: Any = None
+_k_dn_x5: Any = None
 _k_lin: Any = None
+
+MULTI_EXP = 5  # 1 カーネルで並列処理する m=1 expert 数（B=1 の 10 expert がちょうど 2 回で完了、M2 実測 73.1 GB/s）
+
+_SRC_GATE_UP_SILU_X5 = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & 7u;
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid >> 3u);
+    if (row >= OUT_I) return;
+    uint e = threadgroup_position_in_grid.z;
+
+    const device uint* w_g; const device uchar* s_g;
+    const device uint* w_u; const device uchar* s_u;
+    if (e == 0u)      { w_g = wg0; s_g = sg0; w_u = wu0; s_u = su0; }
+    else if (e == 1u) { w_g = wg1; s_g = sg1; w_u = wu1; s_u = su1; }
+    else if (e == 2u) { w_g = wg2; s_g = sg2; w_u = wu2; s_u = su2; }
+    else if (e == 3u) { w_g = wg3; s_g = sg3; w_u = wu3; s_u = su3; }
+    else              { w_g = wg4; s_g = sg4; w_u = wu4; s_u = su4; }
+
+    uint tidx = tok_idx[e];
+    auto xbase = (const device bfloat4*)(x + (ulong)tidx * K);
+    auto gw = (const device uint2*)(w_g + (ulong)row * (K >> 3));
+    auto uw = (const device uint2*)(w_u + (ulong)row * (K >> 3));
+    auto gs = s_g + (ulong)row * (K >> 4);
+    auto us = s_u + (ulong)row * (K >> 4);
+
+    float acc_g = 0.0f, acc_u = 0.0f;
+    uint ng = K >> 4;
+    for (uint g = sub_lane; g < ng; g += 8u) {
+        uint2 gp = gw[g];
+        uint2 up = uw[g];
+        float sg_v = E4M3_LUT[uint(gs[g])];
+        float su_v = E4M3_LUT[uint(us[g])];
+        auto xr = xbase + (g << 2);
+        float4 x0 = float4(xr[0]), x1 = float4(xr[1]), x2 = float4(xr[2]), x3 = float4(xr[3]);
+        float4 gw0(E2M1_LUT[gp.x & 15u], E2M1_LUT[(gp.x >> 4) & 15u], E2M1_LUT[(gp.x >> 8) & 15u], E2M1_LUT[(gp.x >> 12) & 15u]);
+        float4 gw1(E2M1_LUT[(gp.x >> 16) & 15u], E2M1_LUT[(gp.x >> 20) & 15u], E2M1_LUT[(gp.x >> 24) & 15u], E2M1_LUT[(gp.x >> 28) & 15u]);
+        float4 gw2(E2M1_LUT[gp.y & 15u], E2M1_LUT[(gp.y >> 4) & 15u], E2M1_LUT[(gp.y >> 8) & 15u], E2M1_LUT[(gp.y >> 12) & 15u]);
+        float4 gw3(E2M1_LUT[(gp.y >> 16) & 15u], E2M1_LUT[(gp.y >> 20) & 15u], E2M1_LUT[(gp.y >> 24) & 15u], E2M1_LUT[(gp.y >> 28) & 15u]);
+        acc_g = fma(sg_v, dot(x0, gw0) + dot(x1, gw1) + dot(x2, gw2) + dot(x3, gw3), acc_g);
+        float4 uw0(E2M1_LUT[up.x & 15u], E2M1_LUT[(up.x >> 4) & 15u], E2M1_LUT[(up.x >> 8) & 15u], E2M1_LUT[(up.x >> 12) & 15u]);
+        float4 uw1(E2M1_LUT[(up.x >> 16) & 15u], E2M1_LUT[(up.x >> 20) & 15u], E2M1_LUT[(up.x >> 24) & 15u], E2M1_LUT[(up.x >> 28) & 15u]);
+        float4 uw2(E2M1_LUT[up.y & 15u], E2M1_LUT[(up.y >> 4) & 15u], E2M1_LUT[(up.y >> 8) & 15u], E2M1_LUT[(up.y >> 12) & 15u]);
+        float4 uw3(E2M1_LUT[(up.y >> 16) & 15u], E2M1_LUT[(up.y >> 20) & 15u], E2M1_LUT[(up.y >> 24) & 15u], E2M1_LUT[(up.y >> 28) & 15u]);
+        acc_u = fma(su_v, dot(x0, uw0) + dot(x1, uw1) + dot(x2, uw2) + dot(x3, uw3), acc_u);
+    }
+    acc_g += simd_shuffle_xor(acc_g, 1); acc_g += simd_shuffle_xor(acc_g, 2); acc_g += simd_shuffle_xor(acc_g, 4);
+    acc_u += simd_shuffle_xor(acc_u, 1); acc_u += simd_shuffle_xor(acc_u, 2); acc_u += simd_shuffle_xor(acc_u, 4);
+    if (sub_lane == 0u) {
+        float gbf = float(bfloat16_t(acc_g * (g_gu[2u * e] * (1.0f / 2688.0f))));
+        float ubf = float(bfloat16_t(acc_u * (g_gu[2u * e + 1u] * (1.0f / 2688.0f))));
+        float sv = float(bfloat16_t(gbf / (1.0f + metal::exp(-gbf))));
+        out[(ulong)e * OUT_I + row] = bfloat16_t(sv * ubf);
+    }
+"""
+
+_SRC_DOWN_WEIGHTED_X5 = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & 7u;
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid >> 3u);
+    if (row >= OUT_H) return;
+    uint e = threadgroup_position_in_grid.z;
+
+    const device uint* w_d; const device uchar* s_d;
+    if (e == 0u)      { w_d = wd0; s_d = sd0; }
+    else if (e == 1u) { w_d = wd1; s_d = sd1; }
+    else if (e == 2u) { w_d = wd2; s_d = sd2; }
+    else if (e == 3u) { w_d = wd3; s_d = sd3; }
+    else              { w_d = wd4; s_d = sd4; }
+
+    auto xbase = (const device bfloat4*)(x + (ulong)e * K);
+    auto dw = (const device uint2*)(w_d + (ulong)row * (K >> 3));
+    auto ds = s_d + (ulong)row * (K >> 4);
+
+    float acc = 0.0f;
+    uint ng = K >> 4;
+    for (uint g = sub_lane; g < ng; g += 8u) {
+        uint2 dp = dw[g];
+        float s_v = E4M3_LUT[uint(ds[g])];
+        auto xr = xbase + (g << 2);
+        float4 w0(E2M1_LUT[dp.x & 15u], E2M1_LUT[(dp.x >> 4) & 15u], E2M1_LUT[(dp.x >> 8) & 15u], E2M1_LUT[(dp.x >> 12) & 15u]);
+        float4 w1(E2M1_LUT[(dp.x >> 16) & 15u], E2M1_LUT[(dp.x >> 20) & 15u], E2M1_LUT[(dp.x >> 24) & 15u], E2M1_LUT[(dp.x >> 28) & 15u]);
+        float4 w2(E2M1_LUT[dp.y & 15u], E2M1_LUT[(dp.y >> 4) & 15u], E2M1_LUT[(dp.y >> 8) & 15u], E2M1_LUT[(dp.y >> 12) & 15u]);
+        float4 w3(E2M1_LUT[(dp.y >> 16) & 15u], E2M1_LUT[(dp.y >> 20) & 15u], E2M1_LUT[(dp.y >> 24) & 15u], E2M1_LUT[(dp.y >> 28) & 15u]);
+        acc = fma(s_v, dot(float4(xr[0]), w0) + dot(float4(xr[1]), w1) + dot(float4(xr[2]), w2) + dot(float4(xr[3]), w3), acc);
+    }
+    acc += simd_shuffle_xor(acc, 1); acc += simd_shuffle_xor(acc, 2); acc += simd_shuffle_xor(acc, 4);
+    if (sub_lane == 0u) {
+        out[(ulong)e * OUT_H + row] = float(bfloat16_t(acc * (g_dn[e] * (1.0f / 2688.0f)))) * rw[e];
+    }
+"""
 
 
 def supported(n: int, hidden: int, inter: int) -> bool:
@@ -255,6 +347,64 @@ def expert_ffn_weighted(
     return out
 
 
+def expert_ffn_weighted_x5(
+    x_contig: mx.array,
+    tok_idx_u32: mx.array,
+    weights_f32: mx.array,
+    blks: tuple[Any, Any, Any, Any, Any],
+) -> mx.array:
+    """m=1 の 5 expert（`block=1` の `_Block` 5 個）を `grid.z=5` の 2 カーネル起動で並列実行し FP32[5, H] を返す。"""
+    global _k_gu_x5, _k_dn_x5
+    if _k_gu_x5 is None:
+        gu_in = ["x", "tok_idx", "g_gu"] + [f"{p}{i}" for i in range(MULTI_EXP) for p in ("wg", "sg", "wu", "su")]
+        dn_in = ["x", "rw", "g_dn"] + [f"{p}{i}" for i in range(MULTI_EXP) for p in ("wd", "sd")]
+        _k_gu_x5 = mx.fast.metal_kernel(
+            name="vt_nvfp4_gate_up_silu_x5_s8",
+            input_names=gu_in,
+            output_names=["out"],
+            source=_SRC_GATE_UP_SILU_X5,
+            header=_HEADER,
+        )
+        _k_dn_x5 = mx.fast.metal_kernel(
+            name="vt_nvfp4_down_weighted_x5_s8",
+            input_names=dn_in,
+            output_names=["out"],
+            source=_SRC_DOWN_WEIGHTED_X5,
+            header=_HEADER,
+        )
+    inter = int(blks[0].w["gate"].shape[1])
+    hidden = int(blks[0].w["down"].shape[1])
+    if all(blk.g_f is not None for blk in blks):
+        g_gu = mx.array([v for blk in blks for v in (blk.g_f["gate"], blk.g_f["up"])], dtype=mx.float32)
+        g_dn = mx.array([blk.g_f["down"] for blk in blks], dtype=mx.float32)
+    else:
+        g_gu = mx.concatenate([a for blk in blks for a in (blk.g["gate"], blk.g["up"])], axis=0)
+        g_dn = mx.concatenate([blk.g["down"] for blk in blks], axis=0)
+    inp_g: list[mx.array] = [x_contig, tok_idx_u32, g_gu]
+    for blk in blks:
+        inp_g.extend((blk.w["gate"], blk.s["gate"], blk.w["up"], blk.s["up"]))
+    mid: mx.array = _k_gu_x5(
+        inputs=inp_g,
+        template=[("OUT_I", inter), ("K", hidden), ("ROWS", MOE_ROWS_PER_GROUP)],
+        grid=(128, -(-inter // MOE_ROWS_PER_GROUP), MULTI_EXP),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(MULTI_EXP, inter)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    inp_d: list[mx.array] = [mid, weights_f32, g_dn]
+    for blk in blks:
+        inp_d.extend((blk.w["down"], blk.s["down"]))
+    out: mx.array = _k_dn_x5(
+        inputs=inp_d,
+        template=[("OUT_H", hidden), ("K", inter), ("ROWS", MOE_ROWS_PER_GROUP)],
+        grid=(128, -(-hidden // MOE_ROWS_PER_GROUP), MULTI_EXP),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(MULTI_EXP, hidden)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out
+
+
 def nvfp4_linear_f32(x: mx.array, w_u32: mx.array, scale: mx.array, g_scale: mx.array) -> mx.array:
     """FP32[N, K] × NVFP4[O, K]ᵀ（`nvfp4_decode` と同じ BF16 重み丸め）→ FP32[N, O]（BF16 全展開なし）。"""
     global _k_lin
@@ -282,4 +432,4 @@ def nvfp4_linear_f32(x: mx.array, w_u32: mx.array, scale: mx.array, g_scale: mx.
     return out
 
 
-__all__ = ["MAX_TOKENS", "expert_ffn_weighted", "nvfp4_linear_f32", "supported"]
+__all__ = ["MAX_TOKENS", "MULTI_EXP", "expert_ffn_weighted", "expert_ffn_weighted_x5", "nvfp4_linear_f32", "supported"]
