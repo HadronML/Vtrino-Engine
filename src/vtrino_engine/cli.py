@@ -217,7 +217,8 @@ def _serve(arguments: list[str]) -> int:
     spec_state_capture = (is_cuda or is_mlx) if args.spec_state_capture is None else args.spec_state_capture
     drafter_shared_head = is_cuda if args.drafter_shared_head is None else args.drafter_shared_head
     routed_int8 = is_cuda if args.routed_int8 is None else args.routed_int8
-    expert_prefetch = (is_cuda or is_mlx) if args.expert_prefetch is None else args.expert_prefetch
+    # MLX は M6 32GB 実測で先読みの 63–67% が無駄読みとなり帯域競合で減速するため既定 off（明示 --expert-prefetch で有効化可）
+    expert_prefetch = is_cuda if args.expert_prefetch is None else args.expert_prefetch
     prefetch_rule = (is_cuda and expert_prefetch and ram_handshake_loads) if args.prefetch_rule is None else args.prefetch_rule
     verify_graph_opt: bool | None = (None if is_cuda else False) if args.verify_graph is None else args.verify_graph
     if args.gpu_tier_swaps is not None and (not args.gpu_tier_adaptive or args.gpu_tier_swaps < 1):

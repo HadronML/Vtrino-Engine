@@ -60,8 +60,14 @@ def _engine(args: argparse.Namespace, on: bool) -> tuple[Engine, MLXBackend]:
 
 def _run(eng: Engine, backend: MLXBackend, prompt: str, tokens: int, forced: tuple[int, ...] | None,
          request_id: str) -> tuple[tuple[int, ...], list[np.ndarray]]:
-    """1 prompt を流し、(生成した token 列, 各 step の logits) を返す。forced があればその token を返す（teacher forcing）。"""
+    """1 prompt を流し、(sample が返した token 列, 各 step の logits) を返す。forced があればその token を返す（teacher forcing）。
+
+    注: `out.generated` は EOS（`<|im_end|>` 等）を除いた列を返すため、EOS で早期終了した prompt では
+    `len(out.generated) == len(rows) - 1` になる。EOS 自体も含めて teacher forcing しないと強制側が
+    終了できず 1 step 余分に走ってしまうため、ここでは sample の戻り値列 `sampled` を記録して返す。
+    """
     rows: list[np.ndarray] = []
+    sampled: list[int] = []
     real_sample = MLXBackend.sample
 
     def recording(logits: Any, policy: Sampling, history: tuple[int, ...], *, uniform: float) -> int:
@@ -70,16 +76,19 @@ def _run(eng: Engine, backend: MLXBackend, prompt: str, tokens: int, forced: tup
             i = len(rows) - 1
             if i >= len(forced):
                 raise RuntimeError("forced run produced more steps than the reference run")
-            return forced[i]
-        return real_sample(backend, logits, policy, history, uniform=uniform)
+            tok = forced[i]
+        else:
+            tok = real_sample(backend, logits, policy, history, uniform=uniform)
+        sampled.append(tok)
+        return tok
 
     backend.sample = recording  # type: ignore[method-assign]
     try:
-        out = eng.generate([{"role": "user", "content": prompt}], sampling=GREEDY, max_tokens=tokens, stop=(),
-                           request_id=request_id)
+        eng.generate([{"role": "user", "content": prompt}], sampling=GREEDY, max_tokens=tokens, stop=(),
+                     request_id=request_id)
     finally:
         del backend.sample
-    return tuple(out.generated), rows
+    return tuple(sampled), rows
 
 
 def compare(args: argparse.Namespace) -> dict[str, Any]:

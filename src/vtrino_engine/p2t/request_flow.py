@@ -153,6 +153,11 @@ class RequestFlow:
         """cache に無い token を全て prefill で観測し終えたか。"""
         return self._prefill_seen == self._new_tokens
 
+    def can_save_boundary(self, position: int) -> bool:
+        """position で境界の P2T 観測を保存できるか。既存記録の累積（`_record_prefix_tokens`）が position を超えている場合は
+        `prefill_mass` に position 以降の質量が混ざるため保存しない。"""
+        return self._record_prefix_tokens <= position
+
     def boundary_observation(self, position: int) -> BoundaryObservation:
         """prefill が position（絶対位置・新しい区間の境界）まで終わった時点の観測を保存用に取る（E-H16b）。
 

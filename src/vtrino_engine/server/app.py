@@ -59,19 +59,14 @@ class _App:
         self.stats = ServerStats()  # U3: vtrino top・GET /v1/vtrino/stats（観測だけ）
         self._lock = threading.Lock()
         self._requests: dict[str, _Job] = {}
+        # MLX のスレッド別ストリーム制約を守るため、全 request の generate を同一の常駐ワーカー 1 本で直列実行する
+        self._gen_queue: queue.Queue[tuple[_Job, str, Callable[[], None], queue.Queue[object], dict[str, object]]] = queue.Queue()
+        self._gen_thread = threading.Thread(target=self._gen_loop, name="vtrino-generate", daemon=True)
+        self._gen_thread.start()
 
-    def _run(self, request_id: str, prompt: tuple[int, ...], check: Callable[[], None]) -> Iterator[GenerationEvent]:
-        """生成本体。Engine.generate は同期的なので別スレッドで回し、差分を queue 経由で順に返す。
-
-        cancel・timeout の検査（check）は生成スレッド側で token 境界ごとに呼ばれ、例外は呼出側へ伝える。
-        """
-        del prompt
-        with self._lock:
-            job = self._requests[request_id]
-        q: queue.Queue[object] = queue.Queue()
-        box: dict[str, object] = {}
-
-        def work() -> None:
+    def _gen_loop(self) -> None:
+        while True:
+            job, request_id, check, q, box = self._gen_queue.get()
             try:
                 req = job.req
                 box["result"] = self.engine.generate(
@@ -84,7 +79,7 @@ class _App:
                     template_kwargs=req.template_kwargs,
                     seed=req.seed,
                     check=check,
-                    on_delta=lambda d: q.put(d),
+                    on_delta=q.put,
                     history_pool=req.history_pool,
                 )
             except BaseException as exc:  # noqa: BLE001  生成スレッドの例外は呼出側（scheduler）へそのまま渡す
@@ -92,10 +87,19 @@ class _App:
             finally:
                 q.put(_DONE)
 
-        worker = threading.Thread(target=work, name="vtrino-generate", daemon=True)
+    def _run(self, request_id: str, prompt: tuple[int, ...], check: Callable[[], None]) -> Iterator[GenerationEvent]:
+        """生成本体。Engine.generate は同期的なので常駐ワーカーで回し、差分を queue 経由で順に返す。
+
+        cancel・timeout の検査（check）は生成スレッド側で token 境界ごとに呼ばれ、例外は呼出側へ伝える。
+        """
+        del prompt
+        with self._lock:
+            job = self._requests[request_id]
+        q: queue.Queue[object] = queue.Queue()
+        box: dict[str, object] = {}
         started = time.monotonic()
         first: float | None = None
-        worker.start()
+        self._gen_queue.put((job, request_id, check, q, box))
         while True:
             item = q.get()
             if item is _DONE:
@@ -103,7 +107,6 @@ class _App:
             if first is None:
                 first = time.monotonic() - started
             yield GenerationEvent(delta=item)
-        worker.join()
         self._record(request_id, job, box, time.monotonic() - started, first)
         if self.config.trim_after_request:
             from vtrino_engine import runtime_malloc

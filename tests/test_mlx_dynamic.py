@@ -465,3 +465,101 @@ def test_mlx_qsa_index_attention_zero_sync_matches_fallback() -> None:
     bad[0, 0] = 999
     with pytest.raises(ValueError, match="invalid selection"):
         b.qsa_attention(q_b, g_b, bad, st, 3, pos, cfg)
+
+
+@metal_only
+def test_mlx_cross_thread_place_weights_and_packed_drafter() -> None:
+    """メインスレッドで構築した MLXBackend.place_weights・MLXPackedWeights を別スレッドから評価しても stream 違反にならない。"""
+    import threading
+
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.backends.mlx.drafter import MLXPackedWeights
+    from vtrino_engine.backends.mlx.nvfp4_moe_kernel import nvfp4_linear_f32
+    from vtrino_engine.backends.mlx.quant import nvfp4_encode
+
+    rng = np.random.default_rng(31)
+    # 1. place_weights(release_source=False) の FP8 / BF16 配列
+    b = MLXBackend()
+    raw_weights = {
+        "layers.0.linear_attn.out_proj.weight": rng.integers(0, 120, (16, 16), dtype=np.uint8),
+        "layers.0.linear_attn.out_proj.weight.scale": np.ones((1, 1), dtype=np.float32),
+        "norm.weight": rng.standard_normal(16).astype(np.float32),
+    }
+    placed, _ = b.place_weights(raw_weights, release_source=False)
+
+    # 2. MLXPackedWeights（NVFP4 遅延 view を含んでいた箇所）
+    wf = mx.array((rng.standard_normal((16, 32)) * 0.2).astype(np.float32))
+    g = mx.array([1.0], dtype=mx.float32)
+    data_u8, scale_u8 = nvfp4_encode(wf, g)
+    mx.eval(data_u8, scale_u8)
+    packed = MLXPackedWeights(
+        nvfp4={"w_nv": (data_u8, scale_u8, g)},
+        bf16_raw={"w_bf": mx.array((rng.standard_normal((16, 32)) * 0.2).astype(np.float32)).astype(mx.bfloat16)},
+        dense={"w_dense": mx.array((rng.standard_normal((16, 32)) * 0.2).astype(np.float32))},
+    )
+
+    err: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            x = mx.array((rng.standard_normal((2, 32)) * 0.2).astype(np.float32))
+            nv = packed.nvfp4_packed("w_nv")
+            assert nv is not None
+            y1 = nvfp4_linear_f32(x, nv[0], nv[1], nv[2])
+            y2 = mx.matmul(x, packed["w_bf"].T)
+            y3 = mx.matmul(x, packed["w_dense"].T)
+            n = placed["norm.weight"]
+            mx.eval(y1, y2, y3, n)
+        except Exception as exc:  # noqa: BLE001
+            err.append(exc)
+
+    th = threading.Thread(target=worker)
+    th.start()
+    th.join(timeout=15)
+    assert not err, err[0]
+
+
+@metal_only
+def test_mlx_serve_two_sequential_http_requests(tmp_path: Any) -> None:
+    """メインスレッドで構築した MLX Engine（投機+高速経路）を make_server の専用生成スレッドで 2 連続 HTTP 処理しても stream 違反にならない。"""
+    import http.client
+    import json
+    import threading
+
+    from tests.dflash2_dist_support import write_distribution_with_drafter
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.dist.io import file_pin
+    from vtrino_engine.engine import Engine, EngineConfig, toy_geometry
+    from vtrino_engine.server.app import ServerConfig, make_server
+
+    write_distribution_with_drafter(tmp_path, toy_geometry(), block=4, budget=5500)
+    sha = file_pin(tmp_path / "vtrino-manifest.json")["sha256"]
+    cfg = EngineConfig(p2t_budget_slots=5500, speculative="auto", max_verify_block=4, spec_state_capture=True)
+    eng = Engine.from_distribution(
+        tmp_path, manifest_sha256=sha, config=cfg,
+        backend=MLXBackend(dynamic_block=1, gdn_kernel=True, routed_kernel=True),
+    )
+    server = make_server(eng, ServerConfig(host="127.0.0.1", port=0, max_queue=2, request_timeout=60.0))
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    host, port = server.server_address[:2]
+    addr = f"{host}:{port}"
+    try:
+        for i in range(2):
+            conn = http.client.HTTPConnection(addr, timeout=60)
+            body = json.dumps({
+                "model": "Vtrino-V1-Flash",
+                "messages": [{"role": "user", "content": f"hi {i}"}],
+                "max_tokens": 4,
+                "temperature": 0.0,
+            }).encode()
+            conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+            res = conn.getresponse()
+            raw = res.read().decode("utf-8")
+            conn.close()
+            assert res.status == 200, (i, res.status, raw)
+            data = json.loads(raw)
+            assert data["choices"][0]["message"]["role"] == "assistant"
+    finally:
+        server.shutdown()
+        server.server_close()

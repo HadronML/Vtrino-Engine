@@ -398,8 +398,7 @@ class MLXBackend:
                 kept.append(name)
             else:
                 arr = as_mx(value)
-                if release_source:
-                    mx.eval(arr)
+                mx.eval(arr)
                 placed[name] = arr
             del value
         if release_source:
@@ -1242,8 +1241,20 @@ class MLXBackend:
         """常駐 block の1射影（nvfp4・per-slot global）を gather_qmm で計算する。出力は BF16（参照 packed_linear と同じ丸め）。
 
         rhs は昇順に並べてあり、1 回の対数は GATHER_PAIRS 以下であること（sorted_indices=True の前提。呼出し側が分割する）。
+        block=1（単一 expert）では MLX の `gather_qmm(sorted_indices=True)` が M≥32 で NaN を出す不具合を避け、
+        M≥16 は BF16 復元＋matmul（prefill で 1.3–2.5× 高速、参照 `_routed_proj` と同式）、M<16 は `sorted_indices=False` を使う。
         """
-        out: mx.array = mx.gather_qmm(x, blk.w[proj], blk.s[proj], None, rhs_indices=rhs, transpose=True,
+        w = blk.w[proj]
+        if int(w.shape[0]) == 1:
+            if int(x.shape[0]) >= 16:
+                wb = mx.dequantize(w[0], blk.s[proj][0], None, group_size=q.GROUP_FP4, bits=4, mode="nvfp4",
+                                   global_scale=blk.g[proj][0], dtype=BF)
+                return _bf(mx.matmul(x[:, 0, :], wb.T))[:, None, :]
+            out1: mx.array = mx.gather_qmm(x, w, blk.s[proj], None, rhs_indices=rhs, transpose=True,
+                                           group_size=q.GROUP_FP4, bits=4, mode="nvfp4", global_scale=blk.g[proj],
+                                           sorted_indices=False)
+            return out1
+        out: mx.array = mx.gather_qmm(x, w, blk.s[proj], None, rhs_indices=rhs, transpose=True,
                                       group_size=q.GROUP_FP4, bits=4, mode="nvfp4", global_scale=blk.g[proj],
                                       sorted_indices=True)
         return out

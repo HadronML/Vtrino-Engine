@@ -609,7 +609,8 @@ class Engine:
         draft_boundary: Any = None
         # 会話の境界 B（E-H16b）: 生成の見出しの直後。新しい区間が B を含む時だけ区切り・観測を取る（経路に依らず同じ規則）。
         # B が再利用の範囲内・末尾の外（無い）なら区切らない。B が無い prompt は prompt-end（従来の位置）。
-        boundary_pos = found if found is not None and flow_cached < found < len(prompt) else None
+        boundary_pos = (found if found is not None and flow_cached < found < len(prompt)
+                        and flow.can_save_boundary(found) else None)
         boundary_p2t: BoundaryObservation | None = None
         boundary_taps: tuple[list[dict[int, Any]], int] | None = None  # B までの drafter の tap（窓）と観測数
         if found is not None and found == flow_cached and saved_p2t is not None and saved_p2t.position == found:

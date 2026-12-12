@@ -133,7 +133,12 @@ class _MLXDynamicResident(DynamicResident):
                     if not f.cancelled():
                         f.exception()
                 raise
-        return [self._to_arrays(raw) for raw in raw_out if raw is not None]
+        out: list[Any] = []
+        for idx, raw in enumerate(raw_out):
+            if raw is not None:
+                raw_out[idx] = None
+                out.append(self._to_arrays(raw))
+        return out
 
 
 class MLXDynamicLayer(Mapping[int, Any]):

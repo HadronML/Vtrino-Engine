@@ -53,7 +53,7 @@ uv run vtrino serve --root PATH --manifest-sha256 SHA --backend reference|torch|
 | 予備 slot | `(token_cap + 48) × max(1, B)` | B8 は 1,152、B4 は 576、投機 off は 144 |
 | prefill 区切り | 2,560 token | `prefill_chunk_tokens`（8GB VRAM 環境は `--prefill-chunk-tokens 1680` で縮小可） |
 | CUDA 高速経路 | 既定 on（`--backend torch --device cuda:N`） | `--prefill-fast`・`--ram-handshake`・`--ram-handshake-loads`・`--spec-state-capture`・`--drafter-shared-head`・`--verify-graph`（kv_host 時）・`--routed-int8`・`--expert-prefetch`・`--prefetch-rule`・`--gpu-standin balanced`（`--no-...` / `--gpu-standin 0` で個別無効化可） |
-| MLX 高速経路 | 既定 on（`--backend mlx`） | `--mlx-dynamic-block 1`・`--mlx-gdn-kernel on`・`--mlx-routed-kernel on`・`--spec-state-capture`・`--expert-prefetch`・8 並列 pread・QSA GPU 同期レス化（`--mlx-dynamic-block 32` / `off` / `--no-...` で個別無効化可） |
+| MLX 高速経路 | 既定 on（`--backend mlx`） | `--mlx-dynamic-block 1`・`--mlx-gdn-kernel on`・`--mlx-routed-kernel on`・`--spec-state-capture`・8 並列 pread・QSA GPU 同期レス化（`--expert-prefetch` は MLX では既定 off、`--mlx-dynamic-block 32` / `off` / `--no-...` で個別切替可） |
 | 配布 manifest SHA256 | `81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f` | `HadronML/Vtrino-V1-Flash`（2026-12-11 更新、`LAYER_THRESHOLDS_14`・`prefill_chunk_tokens=2560` 反映） |
 | 長さ | 最大 262,144 入力、65,536 出力 | 長さを黙って縮めない |
 | routing 経路 | CUDA graph が有効なら device routing の check、CPU と cuda_graphs off は host | `Engine.routing_receipt` に出る |

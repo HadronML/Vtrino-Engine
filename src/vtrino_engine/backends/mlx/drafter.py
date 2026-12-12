@@ -114,6 +114,14 @@ class MLXPackedWeights(Mapping[str, mx.array]):
         }
         self._bf16_raw = bf16_raw
         self._dense = dense
+        # 別スレッド（vtrino serve の生成ワーカー等）から参照しても MLX のスレッド別ストリーム例外が出ないよう実体化する
+        to_eval: list[mx.array] = []
+        for d_u32, s, g in self._nvfp4_u32.values():
+            to_eval.extend((d_u32, s, g))
+        to_eval.extend(self._bf16_raw.values())
+        to_eval.extend(self._dense.values())
+        if to_eval:
+            mx.eval(*to_eval)
 
     def nvfp4_packed(self, name: str) -> tuple[mx.array, mx.array, mx.array] | None:
         """NVFP4 線形重みを `(uint32[O, K//8], scale uint8[O, K//16], global FP32[1])` で返す（非対象なら None）。"""

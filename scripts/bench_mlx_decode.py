@@ -56,7 +56,7 @@ def _log_mem(stage: str, elapsed_s: float) -> None:
 
 
 class _PhaseProfiler:
-    """余分な GPU 同期を入れずに pool_loader・route/SSD読込・drafter・commit の実時間を集計する軽量プロファイラ。"""
+    """余分な GPU 同期を入れずに pool_loader・GPU同期・route/SSD読込・drafter・observe の実時間を集計する軽量プロファイラ。"""
 
     def __init__(self, eng: Any) -> None:
         self._eng = eng
@@ -83,12 +83,19 @@ class _PhaseProfiler:
         setattr(obj, attr, wrapped)
 
     def install(self) -> None:
+        from vtrino_engine.model.executor import Executor
+
         self._wrap(getattr(self._eng, "residency", None), "pool_loader", "pool_switch")
         dyn = getattr(self._eng, "dynamic", None)
         self._wrap(dyn, "route_layer", "prefill_route_load")
         self._wrap(dyn, "route_block_layer", "decode_route_load")
         self._wrap(dyn, "commit_block", "commit_block")
-        self._wrap(getattr(self._eng, "draft_source", None), "propose", "drafter")
+        self._wrap(Executor, "_dynamic_logits", "gpu_sync_logits")
+        self._wrap(Executor, "_flush_observe", "flush_observe")
+        ds = getattr(self._eng, "draft_source", None)
+        self._wrap(ds, "draft", "drafter_draft")
+        self._wrap(ds, "observe_inputs", "drafter_observe")
+        self._wrap(getattr(self._eng, "backend", None), "routed_moe", "routed_moe_dispatch")
 
     def restore(self) -> None:
         for obj, attr, orig in reversed(self._restores):
@@ -103,10 +110,150 @@ class _PhaseProfiler:
         return out
 
 
+def _eval_nested(value: Any) -> None:
+    """戻り値に含まれる全 mx.array を評価して Metal GPU 実行を完了させる（op 内訳計測専用）。"""
+    arrays: list[mx.array] = []
+
+    def _collect(v: Any) -> None:
+        if isinstance(v, mx.array):
+            arrays.append(v)
+        elif isinstance(v, (tuple, list)):
+            for item in v:
+                _collect(item)
+        elif isinstance(v, dict):
+            for item in v.values():
+                _collect(item)
+
+    _collect(value)
+    if arrays:
+        mx.eval(*arrays)
+    mx.synchronize()
+
+
+class _OpProfiler:
+    """本計測とは別に短い生成を流し、演算カテゴリ別の GPU 実時間を prefill / decode 別に集計する。"""
+
+    def __init__(self, eng: Any) -> None:
+        self._eng = eng
+        self._restores: list[tuple[Any, str, Any]] = []
+        self._depth = 0
+        self._phase = "prefill"
+        self.times: dict[str, dict[str, float]] = {"prefill": {}, "decode": {}}
+        self.counts: dict[str, dict[str, int]] = {"prefill": {}, "decode": {}}
+
+    def _wrap(self, obj: Any, attr: str, label: str, *, sync: bool = True, switch_to_decode_after: bool = False) -> None:
+        if obj is None or not hasattr(obj, attr):
+            return
+        orig = getattr(obj, attr)
+        self._restores.append((obj, attr, orig))
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            if self._depth > 0:
+                return orig(*args, **kwargs)
+            self._depth += 1
+            phase = self._phase
+            t0 = time.perf_counter()
+            try:
+                res = orig(*args, **kwargs)
+                if sync:
+                    _eval_nested(res)
+                return res
+            finally:
+                dt = time.perf_counter() - t0
+                self._depth -= 1
+                self.times[phase][label] = self.times[phase].get(label, 0.0) + dt
+                self.counts[phase][label] = self.counts[phase].get(label, 0) + 1
+                if switch_to_decode_after:
+                    self._phase = "decode"
+
+        setattr(obj, attr, wrapped)
+
+    def _wrap_linear(self, backend: Any) -> None:
+        if backend is None or not hasattr(backend, "linear"):
+            return
+        orig = backend.linear
+        self._restores.append((backend, "linear", orig))
+
+        def wrapped(x: Any, weights: Any, key: str, *args: Any, **kwargs: Any) -> Any:
+            if self._depth > 0:
+                return orig(x, weights, key, *args, **kwargs)
+            label = "lm_head" if key == "lm_head.weight" else "linear_other"
+            self._depth += 1
+            phase = self._phase
+            t0 = time.perf_counter()
+            try:
+                res = orig(x, weights, key, *args, **kwargs)
+                _eval_nested(res)
+                return res
+            finally:
+                dt = time.perf_counter() - t0
+                self._depth -= 1
+                self.times[phase][label] = self.times[phase].get(label, 0.0) + dt
+                self.counts[phase][label] = self.counts[phase].get(label, 0) + 1
+
+        backend.linear = wrapped
+
+    def install(self) -> None:
+        from vtrino_engine.model.executor import Executor
+
+        b = getattr(self._eng, "backend", None)
+        self._wrap(b, "ple", "ple")
+        self._wrap(b, "hc_mix", "hc")
+        self._wrap(b, "hc_combine", "hc")
+        self._wrap(b, "gdn", "gdn")
+        self._wrap(b, "gdn_rows_capture", "gdn")
+        self._wrap(b, "qsa_project", "qsa")
+        self._wrap(b, "kv_append", "qsa", sync=False)
+        self._wrap(b, "qsa_index", "qsa")
+        self._wrap(b, "qsa_attention", "qsa")
+        self._wrap(b, "routed_moe", "routed_moe")
+        self._wrap(b, "shared_expert", "shared_expert")
+        self._wrap_linear(b)
+        self._wrap(b, "sample", "sample", sync=False, switch_to_decode_after=True)
+        dyn = getattr(self._eng, "dynamic", None)
+        self._wrap(dyn, "route_layer", "route_load", sync=False)
+        self._wrap(dyn, "route_block_layer", "route_load", sync=False)
+        self._wrap(dyn, "commit_block", "commit_block", sync=False)
+        self._wrap(Executor, "_flush_observe", "flush_observe", sync=False)
+        ds = getattr(self._eng, "draft_source", None)
+        self._wrap(ds, "draft", "drafter_draft", sync=False)
+        self._wrap(ds, "observe_inputs", "drafter_observe", sync=False)
+
+    def restore(self) -> None:
+        for obj, attr, orig in reversed(self._restores):
+            setattr(obj, attr, orig)
+        self._restores.clear()
+
+    def summary(self, *, generated: int, verify_steps: int | None) -> dict[str, Any]:
+        dec_ms = {k: round(v * 1000.0, 1) for k, v in sorted(self.times["decode"].items(), key=lambda kv: -kv[1])}
+        pre_ms = {k: round(v * 1000.0, 1) for k, v in sorted(self.times["prefill"].items(), key=lambda kv: -kv[1])}
+        steps = verify_steps if verify_steps and verify_steps > 0 else max(1, generated - 1)
+        return {
+            "generated": generated,
+            "decode_steps": steps,
+            "prefill_ms": pre_ms,
+            "decode_ms": dec_ms,
+            "decode_ms_per_step": {k: round(v / steps, 2) for k, v in dec_ms.items()},
+            "decode_counts": dict(sorted(self.counts["decode"].items())),
+        }
+
+
 def _install_phase_profiler(eng: Any) -> _PhaseProfiler:
     prof = _PhaseProfiler(eng)
     prof.install()
     return prof
+
+
+def _run_op_profile(eng: Any, messages: list[dict[str, str]], *, tokens: int) -> dict[str, Any]:
+    """本計測・メモリ計測の後に短い生成で演算別 GPU 時間を測る。"""
+    prof = _OpProfiler(eng)
+    prof.install()
+    try:
+        out = eng.generate(messages, sampling=GREEDY, max_tokens=tokens, stop=(), request_id="op-profile")
+    finally:
+        prof.restore()
+    vsteps = out.speculative.get("verify_steps") if isinstance(out.speculative, dict) else None
+    return prof.summary(generated=len(out.generated), verify_steps=vsteps)
 
 
 def _auto_expert_cache_bytes(root: Path, *, budget: int, speculative_off: bool) -> int | None:
@@ -201,8 +348,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     res_slots = getattr(getattr(eng, "residency", None), "capacity", None)
     dyn_doc = eng.dynamic.document() if eng.dynamic is not None else {}
     breakdown = prof.summary() if prof is not None else None
+    routes_snapshot = dict(backend.route_counts)
+    mem_snapshot = _peak_bytes()
     if breakdown is not None:
         print(f"[bench_mlx_decode] breakdown: {json.dumps(breakdown, ensure_ascii=False)}", file=sys.stderr, flush=True)
+    prof_msgs = [{"role": "user", "content": f"{args.prompt}\n"}]
+    op_breakdown = _run_op_profile(eng, prof_msgs, tokens=args.profile_ops_tokens) if args.profile_ops else None
+    if op_breakdown is not None:
+        print(f"[bench_mlx_decode] op_breakdown: {json.dumps(op_breakdown, ensure_ascii=False)}", file=sys.stderr, flush=True)
     return {
         "root": str(args.root), "dynamic_block": args.dynamic_block,
         "fp8_kernel": args.fp8_kernel, "gdn_kernel": args.gdn_kernel, "routed_kernel": args.routed_kernel,
@@ -212,11 +365,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "load_s": round(load_s, 2), "warm_s": round(warm_s, 2), "prompt_tokens": len(out.prompt_ids), "generated": n,
         "first_output_s": round(one_s, 3), "prefill_tok_per_s": round(len(out.prompt_ids) / one_s, 1),
         "decode_tok_per_s": None if n < 2 or decode_s <= 0 else round((n - 1) / decode_s, 3),
-        "total_s": round(end - t3, 3), "routes": dict(backend.route_counts),
+        "total_s": round(end - t3, 3), "routes": routes_snapshot,
         "speculative_stats": out.speculative,
         "prefetch_stats": dyn_doc.get("prefetch_process_total"),
         "phase_breakdown": breakdown,
-        **_peak_bytes(),
+        "op_breakdown": op_breakdown,
+        **mem_snapshot,
     }
 
 
@@ -234,10 +388,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--speculative", choices=("auto", "off"), default="auto")
     p.add_argument("--spec-state-capture", action=argparse.BooleanOptionalAction, default=True,
                    help="部分採用時の再 forward を省く状態切替（既定 on）")
-    p.add_argument("--expert-prefetch", action=argparse.BooleanOptionalAction, default=True,
-                   help="次層 expert の並列先読み（既定 on）")
+    p.add_argument("--expert-prefetch", action=argparse.BooleanOptionalAction, default=False,
+                   help="次層 expert の並列先読み（MLX では既定 off、明示 --expert-prefetch で有効化）")
     p.add_argument("--profile", action=argparse.BooleanOptionalAction, default=True,
                    help="bench 実行時のフェーズ別時間内訳を出力する（既定 on）")
+    p.add_argument("--profile-ops", action=argparse.BooleanOptionalAction, default=True,
+                   help="本計測後に短い追加生成で演算別 GPU 実時間内訳を出力する（既定 on）")
+    p.add_argument("--profile-ops-tokens", type=int, default=8,
+                   help="演算別 GPU プロファイルの生成トークン数（既定 8）")
     p.add_argument("--procedural", action="store_true")
     p.add_argument("--budget", type=int, default=None, help="P2T の slot 数（既定は Engine の既定 5500。配布の budget と一致させる）")
     p.add_argument("--resident-slots", type=int, default=None, help="RAM 常駐の expert slot 数（省略時は空き RAM から自動算出）")
