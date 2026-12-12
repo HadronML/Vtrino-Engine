@@ -697,7 +697,14 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 loads_list = loads_np.tolist()
                 has_load = (loads_np >= 0).any(axis=2).tolist()
                 if self.defer_loads is not None:
-                    self._adopt_worker_loads(update_lru=False)
+                    accepted_keys: set[Key] = set()
+                    if accepted > 0:
+                        acc_slice = loads_np[:, :accepted, :]
+                        ls_i, _, _ = (acc_slice >= 0).nonzero()
+                        if len(ls_i):
+                            es_i = acc_slice[acc_slice >= 0]
+                            accepted_keys = {(int(l_v), int(e_v)) for l_v, e_v in zip(ls_i.tolist(), es_i.tolist(), strict=True)}
+                    self._adopt_worker_loads(update_lru=False, promote_keys=accepted_keys)
                 if self.transfers is not None:
                     self.transfers.await_all(host=True)
                 self._pending = []
@@ -720,11 +727,13 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._pending = []
         return installed
 
-    def _adopt_worker_loads(self, *, update_lru: bool = True) -> None:
+    def _adopt_worker_loads(self, *, update_lru: bool = True, promote_keys: set[Key] | None = None) -> None:
         """E-H21 段 2 / E-H41a: worker がこの block で読んだ expert を、常駐の予備へ入れる（file を読み直さない。値は同じ bytes）。
 
         commit_block 直前は直後に `self.lru.push(self.resident)` で全 slot 表を上書きするため、`update_lru=False` で余分な `set_slots` を省く。
         """
+        pinned_fn = getattr(self.defer_loads, "pinned_ptrs", None)
+        pinned = pinned_fn() if callable(pinned_fn) else None
         loaded = self.defer_loads.take_loaded(spare=getattr(self.resident, "_spare", None))
         if not loaded:
             return
@@ -733,12 +742,21 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         if not callable(inject):
             raise BlockError("BLOCK worker loads need the file-backed dynamic cache (SourceDynamicResident)")
         inject(dict(loaded))
-        self.resident.reserve_keys(keys)
-        if update_lru:
-            self.lru.set_slots([(k, self.resident.slot_of(k)) for k in keys])
-        self._pending = list(keys)
-        if self.transfers is not None:
-            self.transfers.await_all(host=True)  # GPU 段へ置く予備の copy を commit の前に終える
+        transfers = self.transfers
+        if transfers is not None and hasattr(transfers, "_adopt_promote_keys"):
+            transfers._adopt_promote_keys = promote_keys
+            transfers._adopt_pinned_ptrs = pinned if pinned else None
+        try:
+            self.resident.reserve_keys(keys)
+            if update_lru:
+                self.lru.set_slots([(k, self.resident.slot_of(k)) for k in keys])
+            self._pending = list(keys)
+            if transfers is not None:
+                transfers.await_all(host=True)  # GPU 段へ置く予備の copy を commit の前に終える
+        finally:
+            if transfers is not None and hasattr(transfers, "_adopt_promote_keys"):
+                transfers._adopt_promote_keys = None
+                transfers._adopt_pinned_ptrs = None
         self._pending = []
 
     def discard_block(self) -> None:

@@ -505,6 +505,8 @@ class TorchDeviceBackend(ReferenceBackend):
         if ram_handshake_loads and not ram_handshake:
             raise BlockError("BLOCK ram_handshake_loads needs ram_handshake")
         self.ram_handshake_loads = ram_handshake_loads
+        # 16GB/24GB+ GPU 向け高速化: 動的ロード・RAM 段 expert を CPU で計算せず pinned slab → VRAM staging 経由で GPU 計算する
+        self.hs_gpu_loads = False
         self._handshake: Any = None
         self._hs_block: Any = None  # E-H21: address の表を書いた block（block ごとに 1 回）
         self.handshake_calls = 0
@@ -1460,7 +1462,7 @@ class TorchDeviceBackend(ReferenceBackend):
             from vtrino_engine.backends.torch_device.fused_routed_int8 import release_prefill_scratch
 
             release_prefill_scratch()
-            if self.pcie_share == 0.0 and self._stage is not None:
+            if self.pcie_share == 0.0 and not self.hs_gpu_loads and self._stage is not None:
                 self._stage = None
                 self._guards = []
         return moved
@@ -1478,7 +1480,8 @@ class TorchDeviceBackend(ReferenceBackend):
 
     def _retier_uva(self) -> Any:
         """E-H24 A: GPU 段の入替えを UVA の copy kernel で非同期にする口（CUDA・worker の読込みの時。それ以外は None で従来の経路）。"""
-        if self.device.type != "cuda" or self._handshake is None or not self._handshake.loads_enabled or not self.tier_async_copy:
+        if (self.device.type != "cuda" or self._handshake is None or not self._handshake.loads_enabled
+                or not self.tier_async_copy or (self.hs_gpu_loads and self.pcie_share == 0.0)):
             return None
         return self._uva_tables()
 
@@ -2288,8 +2291,8 @@ class TorchDeviceBackend(ReferenceBackend):
         return self._handshake_end(*self._handshake_begin(x, ids, rw, pre, layer=layer))
 
     def _handshake_begin(self, x: Tensor, ids: Tensor, rw: Tensor, pre: tuple[Tensor, ...] | None, *,
-                         layer: int) -> tuple[Tensor, Any, Tensor]:
-        """handshake の前半: worker へ要求を出し（publish）、GPU 段の融合 pair を計算する。戻りは (pair 表, index, 畳んだ重み)。
+                         layer: int) -> tuple[Tensor, Any, Tensor, Tensor]:
+        """handshake の前半: worker へ要求を出し（publish）、GPU 段の融合 pair を計算する。戻りは (pair 表, index, 畳んだ重み, x)。
 
         後半（`_handshake_end`）との間に、routed に依らない計算（shared expert など）を置くと、worker の計算と重なる（値は同じ）。
         """
@@ -2311,7 +2314,7 @@ class TorchDeviceBackend(ReferenceBackend):
             self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
                              shape=(int(blk_row.shape[0]), n))
             self._uva_pairs(x, ids, rw, layer, pairs)
-            return pairs, gpu_index, folded
+            return pairs, gpu_index, folded, x
         experts = int(self._dev_routing.lru.experts)
         slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
         table = mirror.row_table
@@ -2328,14 +2331,14 @@ class TorchDeviceBackend(ReferenceBackend):
                 self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
                                  shape=(int(blk_row.shape[0]), n))
                 self._uva_pairs(x, ids, rw, layer, pairs)
-                return pairs, gpu_index, folded
+                return pairs, gpu_index, folded, x
         rows = slots if table is None else tier_rows(slots, table)
         plan = device_plan(ids, rw.float(), rows)
         globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_only(plan, rows), self._routed_tiling(n), out=pairs,
                          shape=(plan.blocks, n))
         self._uva_pairs(x, ids, rw, layer, pairs)
-        return pairs, plan.index, plan.weights
+        return pairs, plan.index, plan.weights, x
 
     def _pairs_fn(self) -> Any:
         """B3: `routed_int8` が on なら整数積和 kernel、off なら従来の BF16 復元 kernel を返す。"""
@@ -2516,11 +2519,21 @@ class TorchDeviceBackend(ReferenceBackend):
         uva.dma_calls += 1
         uva.dma_experts += len(active)
 
-    def _handshake_end(self, pairs: Tensor, index: Any, folded: Tensor) -> Tensor:
-        """handshake の後半: worker の応答を待って RAM 段の pair を写し、expert ID 昇順で combine する。"""
+    def _handshake_end(self, pairs: Tensor, index: Any, folded: Tensor, x: Tensor) -> Tensor:
+        """handshake の後半: worker の応答を待って RAM 段・動的ロードの pair を反映し、expert ID 昇順で combine する。"""
         assert self._handshake is not None
         hs = self._handshake
-        hs.collect(pairs)
+        if hs.gpu_loads:
+            hs.collect(
+                pairs,
+                x=x,
+                layout=self._fused_layout(),
+                stage_buf=self._device_stage().buffer,
+                pairs_fn=self._pairs_fn(),
+                tiling=self._routed_tiling(int(x.shape[0])),
+            )
+        else:
+            hs.collect(pairs)
         out = combine_cuda(pairs, None, index, folded)
         flag = hs.error_flag()
         if self._guard is not None and flag is not None:
@@ -2952,11 +2965,16 @@ class TorchDeviceBackend(ReferenceBackend):
         resident = self._resident
         layout = self._fused_layout()
         loads = self.ram_handshake_loads
+        use_gpu_loads = bool(self.hs_gpu_loads and loads and self.device.type == "cuda" and not self.expert_mmap)
+        if use_gpu_loads:
+            # CUDA Graph capture 前に VRAM staging バッファを確保しておく
+            self._device_stage()
         self._handshake = RamHandshake(self.device, layers=self._segment.shape[0], layout=native_layout(layout), max_rows=8,
                                        moe=self._cpu_moe, source=resident.source if loads else None,
                                        pool_size=resident.reserve_slots if loads else 0,
                                        expert_bytes=resident.expert_bytes if loads else 0,
-                                       expert_mmap=bool(loads and self.expert_mmap))
+                                       expert_mmap=bool(loads and self.expert_mmap),
+                                       gpu_loads=use_gpu_loads)
         self._handshake.prefetch_rule = bool(self.prefetch_rule)
         self._handshake.prefetch_top_k = int(self.prefetch_top_k)
         self._handshake.prefetch_max_rows = int(self.prefetch_max_rows)
@@ -3199,7 +3217,7 @@ class TorchDeviceBackend(ReferenceBackend):
         """E-H30: RAM 段 expert の ndarray を cudaHostRegister でピン留めする（未登録分のみ、失敗時は staging ring へ安全にフォールバック）。"""
         if self._stage_uva_disabled or self.device.type != "cuda":
             return False
-        if not (raw.dtype == np.uint8 and raw.ndim == 1 and raw.flags.c_contiguous):
+        if not (raw.dtype == np.uint8 and raw.ndim == 1 and raw.flags.c_contiguous and raw.flags.writeable):
             return False
         reg = self._uva.registry if self._uva is not None else self._stage_uva
         if reg is None:

@@ -112,7 +112,7 @@ class RamHandshake:
 
     def __init__(self, device: torch.device, *, layers: int, layout: ExpertLayout, max_rows: int = 8,
                  moe: NativeMoE | None = None, source: Any = None, pool_size: int = 0, expert_bytes: int = 0,
-                 expert_mmap: bool = False) -> None:
+                 expert_mmap: bool = False, gpu_loads: bool = False) -> None:
         """pinned の表を確保し、worker を起動する。max_rows は 1 回の要求の token 数の上限（検証 block）。
 
         E-H21 段 2: source（`ExpertSource`）と pool_size・expert_bytes を与えると、addr が 0 で GPU 段でもない expert（非常駐）を
@@ -160,6 +160,23 @@ class RamHandshake:
         self.expert_mmap = bool(expert_mmap)
         if self.expert_mmap and source is None:
             raise BlockError("BLOCK expert_mmap needs worker loads (an expert source)")
+        self.gpu_loads = bool(gpu_loads)
+        if self.gpu_loads and (device.type != "cuda" or source is None or self.expert_mmap):
+            raise BlockError("BLOCK gpu_loads needs CUDA, worker loads, and non-mmap pool")
+        max_jobs = max_rows * TOP_K
+        self._pool_tensor: Tensor | None = None
+        self.gpu_job_n: Tensor | None = None
+        self.gpu_job_slot: Tensor | None = None
+        self.gpu_job_glob: Tensor | None = None
+        self.gpu_job_tok: Tensor | None = None
+        self.gpu_job_pair: Tensor | None = None
+        self._gpu_stage_cap = 48
+        self._gpu_stage_meta: Tensor | None = None
+        self._gpu_stage_glob: Tensor | None = None
+        self._gpu_stage_blk_row: Tensor | None = None
+        self._gpu_stage_blk_tok: Tensor | None = None
+        self._gpu_stage_blk_pair: Tensor | None = None
+        self._gpu_dummy_i64: Tensor | None = None
         self.map_of = np.zeros(layers * EXPERTS, dtype=np.uint64)
         self._maps: dict[str, np.memmap[Any, Any]] = {}  # file 名 → read-only の mapping（worker を止めるまで生かす）
         self._map_key: dict[int, tuple[str, int]] = {}
@@ -189,17 +206,60 @@ class RamHandshake:
                         key = layer * EXPERTS + expert
                         self.map_of[key] = int(mapped.ctypes.data) + int(record.offset)
                         self._map_key[key] = (record.file, int(record.offset))
+            elif self.gpu_loads:
+                # 16B 整列 stride の固定 pinned slab: [0..pool_size-1] は動的ロード用、[pool_size..+max_jobs-1] は RAM 段常駐用
+                pool_stride = ((self.expert_bytes + 15) // 16) * 16
+                total_slots = pool_size + max_jobs
+                self._pool_tensor = torch.empty((total_slots, pool_stride), dtype=torch.uint8, pin_memory=True)
+                pool_np = self._pool_tensor.numpy()
+                self.pool = [pool_np[i, :self.expert_bytes] for i in range(pool_size)]
+                base_ptr = int(self._pool_tensor.data_ptr())
+                self.pool_addr = np.array([base_ptr + i * pool_stride for i in range(total_slots)], dtype=np.uint64)
+                self.gpu_job_n = buf(1, torch.int32)
+                self.gpu_job_slot = buf(max_jobs, torch.int32)
+                self.gpu_job_glob = buf(max_jobs * 3, torch.float32)
+                self.gpu_job_tok = buf(max_jobs * 16, torch.int32)
+                self.gpu_job_pair = buf(max_jobs * 16, torch.int32)
+                cap = self._gpu_stage_cap
+                self._gpu_stage_meta = torch.zeros((1 + cap,), dtype=torch.int32, device=device)
+                self._gpu_stage_glob = torch.zeros((cap, 3), dtype=torch.float32, device=device)
+                self._gpu_stage_blk_row = torch.zeros((cap,), dtype=torch.int64, device=device)
+                self._gpu_stage_blk_tok = torch.full((cap, 16), -1, dtype=torch.int32, device=device)
+                self._gpu_stage_blk_pair = torch.full((cap * 16,), -1, dtype=torch.int64, device=device)
+                self._gpu_dummy_i64 = torch.zeros((1,), dtype=torch.int64, device=device)
+                # read-only mmap を張って pread のカーネルコピーを排除（Linux Page Cache 上で memcpy 3.4x 高速化＋take_loaded ゼロコピー）
+                if getattr(source, "_root", None) is not None:
+                    from vtrino_engine.dist.io import safe_path
+
+                    for layer in range(layers):
+                        for expert in range(EXPERTS):
+                            record = source.record(layer, expert)
+                            mapped = self._maps.get(record.file)
+                            if mapped is None:
+                                mapped = np.memmap(safe_path(source._root, record.file), dtype=np.uint8, mode="r")
+                                self._maps[record.file] = mapped
+                            if int(record.offset) + self.expert_bytes > int(mapped.shape[0]):
+                                raise BlockError(f"BLOCK routed file is too short for the table range: {record.file}")
+                            key = layer * EXPERTS + expert
+                            self.map_of[key] = int(mapped.ctypes.data) + int(record.offset)
+                            self._map_key[key] = (record.file, int(record.offset))
             else:
                 self.pool = [np.empty(self.expert_bytes, dtype=np.uint8) for _ in range(pool_size)]
                 self.pool_addr[:] = [a.ctypes.data for a in self.pool]
         ptr = (lambda a: a.ctypes.data) if source is not None else (lambda a: None)
+        flags = (1 if self.expert_mmap else 0) | (2 if self.gpu_loads else 0)
         self._cfg = HandshakeConfig(self.req.data_ptr(), self.done.data_ptr(), self.ids.data_ptr(), self.xb.data_ptr(),
                                     self.resp.data_ptr(), self.ram_mask.data_ptr(), self.addr.ctypes.data,
                                     self.offsets.ctypes.data, layers, h, layout.inter, max_rows,
                                     ptr(self.gpu_of), ptr(self.fd_of), ptr(self.foff), ptr(self.pool_addr), ptr(self.loaded),
                                     ptr(self.loaded_n), self.expert_bytes, pool_size if source is not None else 0,
-                                    1 if self.expert_mmap else 0, self.hint.data_ptr() if source is not None else None,
-                                    self.map_of.ctypes.data if self.expert_mmap else None)
+                                    flags, self.hint.data_ptr() if source is not None else None,
+                                    self.map_of.ctypes.data if (self.expert_mmap or bool(self._maps)) else None,
+                                    self.gpu_job_n.data_ptr() if self.gpu_job_n is not None else None,
+                                    self.gpu_job_slot.data_ptr() if self.gpu_job_slot is not None else None,
+                                    self.gpu_job_glob.data_ptr() if self.gpu_job_glob is not None else None,
+                                    self.gpu_job_tok.data_ptr() if self.gpu_job_tok is not None else None,
+                                    self.gpu_job_pair.data_ptr() if self.gpu_job_pair is not None else None)
         rc = self.moe.lib.vt_hs_start(self._cfg)
         if rc != 0:
             raise BlockError(f"BLOCK RAM handshake worker failed to start ({rc})")
@@ -236,6 +296,18 @@ class RamHandshake:
                 return True
         return False
 
+    def pinned_ptrs(self) -> dict[tuple[int, int], int]:
+        """HS_FLAG_GPU_LOADS: この block で実際に使った worker 読込み key → 固定 pinned pool 内アドレスの写像。
+        次の `begin_block()` まで書き換わらないため、`commit_block` の GPU 昇格 H2D DMA にそのまま使える（CPU memcpy 0）。"""
+        if not self.gpu_loads or self._pool_tensor is None:
+            return {}
+        n = int(self.loaded_n[0])
+        out: dict[tuple[int, int], int] = {}
+        for i in range(n):
+            if self.loaded[3 * i + 2]:
+                out[(int(self.loaded[3 * i]), int(self.loaded[3 * i + 1]))] = int(self.pool_addr[i])
+        return out
+
     def take_loaded(self, spare: list[np.ndarray] | None = None) -> list[tuple[tuple[int, int], np.ndarray]]:
         """この block で worker が読んだ (層, expert) と bytes を受け取る（buffer の所有を移し、pool は新しい buffer に替える）。
 
@@ -251,6 +323,16 @@ class RamHandshake:
                 # mmap の view を渡す（写さない。書込み不可で base を持つので、常駐の buffer の使い回しには入らない）
                 name, offset = self._map_key[key[0] * EXPERTS + key[1]]
                 out.append((key, self._maps[name][offset:offset + self.expert_bytes]))
+                continue
+            if self.gpu_loads:
+                if self._maps:
+                    name, offset = self._map_key[key[0] * EXPERTS + key[1]]
+                    out.append((key, self._maps[name][offset:offset + self.expert_bytes]))
+                    continue
+                # mmap 非対応 source 向けフォールバック: 固定 pinned slab は保持し通常バッファへコピー
+                dst = spare.pop() if spare else np.empty(self.expert_bytes, dtype=np.uint8)
+                np.copyto(dst, self.pool[i])
+                out.append((key, dst))
                 continue
             out.append((key, self.pool[i]))
             fresh = spare.pop() if spare else np.empty(self.expert_bytes, dtype=np.uint8)
@@ -295,16 +377,54 @@ class RamHandshake:
         if self.moe.lib.vt_hs_publish(self.seq, layer, rows) != 0:
             raise BlockError("BLOCK RAM handshake worker is not running")
 
-    def collect(self, pairs: Tensor) -> None:
-        """worker の応答を待ち、RAM 段の pair の行を pairs（BF16 [rows*10, hidden]）へ写す。CUDA は待ちも copy も kernel。"""
+    def collect(self, pairs: Tensor, *, x: Tensor | None = None, layout: Any = None,
+                stage_buf: Tensor | None = None, pairs_fn: Any = None, tiling: Any = None) -> None:
+        """worker の応答を待ち、RAM 段・動的ロードの pair を pairs（BF16 [rows*10, hidden]）へ書く。CUDA は待ちも copy も kernel。"""
         n = int(pairs.shape[0])
         if pairs.dtype != torch.bfloat16 or pairs.shape[1] != self.hidden or n % TOP_K or n > self.max_rows * TOP_K:
             raise BlockError("BLOCK RAM handshake pairs must be BF16 [rows*10, hidden]")
         if self.device.type == "cuda":
             assert self.seq_dev is not None and self.err_dev is not None
-            from vtrino_engine.backends.torch_device.fused_routed_int8 import hs_cuda_ops
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import hs_cuda_ops, hs_gpu_stage_cuda
 
             ops = hs_cuda_ops(self.device)
+            if self.gpu_loads:
+                if (ops is None or x is None or layout is None or stage_buf is None or pairs_fn is None
+                        or self._pool_tensor is None or self.gpu_job_n is None or self.gpu_job_slot is None
+                        or self.gpu_job_glob is None or self.gpu_job_tok is None or self.gpu_job_pair is None
+                        or self._gpu_stage_meta is None or self._gpu_stage_glob is None
+                        or self._gpu_stage_blk_row is None or self._gpu_stage_blk_tok is None
+                        or self._gpu_stage_blk_pair is None or self._gpu_dummy_i64 is None):
+                    raise BlockError("BLOCK hs gpu_loads requires CUDA dp4a kernels and staging buffer")
+                from vtrino_engine.backends.torch_device.fused_routed_triton import DeviceIndex
+
+                stream = int(torch.cuda.current_stream(self.device).cuda_stream)
+                rc1 = int(ops[1](self.done.data_ptr(), self.seq_dev.data_ptr(), self.err_dev.data_ptr(), int(SPIN_LIMIT), stream))
+                if rc1 != 0:
+                    raise BlockError(f"BLOCK vt_hs_wait_sys_run failed (cudaError={rc1})")
+                n_tok = n // TOP_K
+                cap = min(int(stage_buf.shape[0]), self._gpu_stage_cap)
+                for off in range(0, n, cap):
+                    cnt = min(cap, n - off)
+                    ok = hs_gpu_stage_cuda(
+                        self.gpu_job_n, self.gpu_job_slot, self.gpu_job_glob, self.gpu_job_tok, self.gpu_job_pair,
+                        self._pool_tensor, self._gpu_stage_meta[:1 + cnt],
+                        stage_buf[:cnt], self._gpu_stage_glob[:cnt],
+                        self._gpu_stage_blk_row[:cnt], self._gpu_stage_blk_tok[:cnt], self._gpu_stage_blk_pair[:cnt * 16],
+                        blocks=cnt, job_offset=off, expert_bytes=self.expert_bytes,
+                    )
+                    if not ok:
+                        raise BlockError("BLOCK vt_hs_gpu_stage_sys_run is unavailable")
+                    idx = DeviceIndex(
+                        blk_row=self._gpu_stage_blk_row[:cnt],
+                        blk_tok=self._gpu_stage_blk_tok[:cnt],
+                        blk_pair=self._gpu_stage_blk_pair[:cnt * 16],
+                        slot_index=self._gpu_dummy_i64,
+                        pair_tok=self._gpu_dummy_i64,
+                        pair_row=self._gpu_dummy_i64,
+                    )
+                    pairs_fn(x, None, layout, stage_buf[:cnt], self._gpu_stage_glob[:cnt], idx, tiling, out=pairs, shape=(cnt, n_tok))
+                return
             if ops is not None:
                 stream = int(torch.cuda.current_stream(self.device).cuda_stream)
                 rc1 = int(ops[1](self.done.data_ptr(), self.seq_dev.data_ptr(), self.err_dev.data_ptr(), int(SPIN_LIMIT), stream))

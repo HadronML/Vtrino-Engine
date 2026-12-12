@@ -66,6 +66,7 @@ _DP4A_HS_HINT_SEL_FN: Any = None
 _DP4A_QSA_POST_FN: Any = None
 _DP4A_QSA_SCORE_FN: Any = None
 _DP4A_PREFILL_TILE_FN: Any = None
+_DP4A_HS_GPU_STAGE_FN: Any = None
 _DP4A_HS_FNS: tuple[Any, Any, Any, Any] | None = None
 _DP4A_LIN_SCRATCH: dict[str, tuple[Tensor, Tensor]] = {}
 _PREFILL_EXP_SCRATCH: dict[tuple[str, int, int], tuple[Tensor, Tensor]] = {}
@@ -101,7 +102,7 @@ def _load_dp4a_lib(device: torch.device) -> Any:
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
     global _DP4A_DEV_PLAN_FN, _DP4A_DEV_PLAN_V2_FN, _DP4A_DRAFTER_ATTN_FN, _DP4A_OBS_MASS_FN, _DP4A_TOP10_E512_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
     global _DP4A_GDN_CONV_FN, _DP4A_GDN_GB_FN, _DP4A_GDN_NG_FN, _DP4A_FP8_GUS_FN, _DP4A_BF16_GEMV_FN, _DP4A_HS_HINT_SEL_FN
-    global _DP4A_QSA_POST_FN, _DP4A_QSA_SCORE_FN, _DP4A_PREFILL_TILE_FN
+    global _DP4A_QSA_POST_FN, _DP4A_QSA_SCORE_FN, _DP4A_PREFILL_TILE_FN, _DP4A_HS_GPU_STAGE_FN
     if _DP4A_LIB is not False:
         return _DP4A_LIB
     src = Path(__file__).parent / "csrc" / "vt_routed_dp4a.cu"
@@ -149,6 +150,11 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         hsh.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         hsh.restype = ctypes.c_int
         _DP4A_HS_FNS = (hsp, hsw, hsc, hsh)
+    hs_gs = getattr(lib, "vt_hs_gpu_stage_sys_run", None)
+    if hs_gs is not None:
+        hs_gs.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+        hs_gs.restype = ctypes.c_int
+        _DP4A_HS_GPU_STAGE_FN = hs_gs
     fp8 = getattr(lib, "vt_fp8_linear_run", None)
     if fp8 is not None:
         fp8.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 5 + [ctypes.c_void_p]
@@ -341,6 +347,58 @@ def device_block_route_fused_cuda(
     ))
     if rc != 0:
         raise BlockError(f"BLOCK vt_device_block_route_run failed (cudaError={rc})")
+    return True
+
+
+def hs_gpu_stage_cuda(
+    job_n: Tensor,
+    job_slot: Tensor,
+    job_glob: Tensor,
+    job_tok: Tensor,
+    job_pair: Tensor,
+    pool_tensor: Tensor,
+    stage_meta: Tensor,
+    stage_buf: Tensor,
+    stage_glob: Tensor,
+    stage_blk_row: Tensor,
+    stage_blk_tok: Tensor,
+    stage_blk_pair: Tensor,
+    *,
+    blocks: int,
+    job_offset: int,
+    expert_bytes: int,
+) -> bool:
+    """HS_FLAG_GPU_LOADS: pinned pool_tensor から VRAM stage_buf へ cache-volatile UVA コピーし dp4a 用 index を構築する。"""
+    dev = stage_buf.device
+    if dev.type != "cuda":
+        return False
+    _load_dp4a_lib(dev)
+    fn = _DP4A_HS_GPU_STAGE_FN
+    if fn is None:
+        return False
+    pool_stride = int(pool_tensor.shape[1])
+    stream = int(torch.cuda.current_stream(dev).cuda_stream)
+    rc = int(fn(
+        ctypes.c_void_p(int(job_n.data_ptr())),
+        ctypes.c_void_p(int(job_slot.data_ptr())),
+        ctypes.c_void_p(int(job_glob.data_ptr())),
+        ctypes.c_void_p(int(job_tok.data_ptr())),
+        ctypes.c_void_p(int(job_pair.data_ptr())),
+        ctypes.c_void_p(int(pool_tensor.data_ptr())),
+        ctypes.c_void_p(int(stage_meta.data_ptr())),
+        ctypes.c_void_p(int(stage_buf.data_ptr())),
+        ctypes.c_void_p(int(stage_glob.data_ptr())),
+        ctypes.c_void_p(int(stage_blk_row.data_ptr())),
+        ctypes.c_void_p(int(stage_blk_tok.data_ptr())),
+        ctypes.c_void_p(int(stage_blk_pair.data_ptr())),
+        int(blocks),
+        int(job_offset),
+        int(pool_stride),
+        int(expert_bytes),
+        ctypes.c_void_p(stream),
+    ))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_hs_gpu_stage_sys_run failed (cudaError={rc})")
     return True
 
 

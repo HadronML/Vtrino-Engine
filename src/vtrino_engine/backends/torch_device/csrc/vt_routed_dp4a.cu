@@ -409,6 +409,176 @@ __device__ __forceinline__ uint4 ld_cv_v4_u32(const uint4* p) {
     return v;
 }
 
+__device__ __forceinline__ uint32_t ld_cv_u32(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint8_t ld_cv_u8(const uint8_t* p) {
+    uint32_t v;
+    asm volatile("ld.global.cv.u8 %0, [%1];" : "=r"(v) : "l"(p));
+    return (uint8_t)v;
+}
+
+/* HS_FLAG_GPU_LOADS: 段 1（1 CTA 固定）。host pinned job_n_ptr を 1 回だけ PCIe 経由で読み、
+ * VRAM 側の d_meta[0]=nj, d_meta[1+b]=slot と dp4a 用 index / globals を構築する。
+ * nj == 0 の層で他 CTA が PCIe read を起こす無駄（48 層で ~32ms）を完全に排除する。 */
+__global__ void k_hs_gpu_stage_meta(
+    const int32_t* __restrict__ job_n_ptr,
+    const int32_t* __restrict__ job_slot,
+    const float* __restrict__ job_glob,
+    const int32_t* __restrict__ job_tok,
+    const int32_t* __restrict__ job_pair,
+    int32_t* __restrict__ d_meta,
+    float* __restrict__ stage_glob,
+    int64_t* __restrict__ stage_blk_row,
+    int32_t* __restrict__ stage_blk_tok,
+    int64_t* __restrict__ stage_blk_pair,
+    int blocks,
+    int job_offset
+) {
+    __shared__ int s_nj;
+    if (threadIdx.x == 0) {
+        s_nj = *(const volatile int32_t*)job_n_ptr;
+        d_meta[0] = s_nj;
+    }
+    __syncthreads();
+    int nj = s_nj;
+    for (int b = threadIdx.x; b < blocks; b += blockDim.x) {
+        int j = job_offset + b;
+        if (j < nj) {
+            int slot = *(const volatile int32_t*)(job_slot + j);
+            d_meta[1 + b] = slot;
+            stage_blk_row[b] = b;
+            stage_glob[b * 3 + 0] = *(const volatile float*)(job_glob + j * 3 + 0);
+            stage_glob[b * 3 + 1] = *(const volatile float*)(job_glob + j * 3 + 1);
+            stage_glob[b * 3 + 2] = *(const volatile float*)(job_glob + j * 3 + 2);
+        } else {
+            d_meta[1 + b] = -1;
+            stage_blk_row[b] = 0;
+        }
+    }
+    __syncthreads();
+    int total16 = blocks * 16;
+    for (int idx = threadIdx.x; idx < total16; idx += blockDim.x) {
+        int b = idx >> 4;
+        int m = idx & 15;
+        int j = job_offset + b;
+        if (j < nj && d_meta[1 + b] >= 0) {
+            stage_blk_tok[idx] = *(const volatile int32_t*)(job_tok + j * 16 + m);
+            stage_blk_pair[idx] = (int64_t)(*(const volatile int32_t*)(job_pair + j * 16 + m));
+        } else {
+            stage_blk_tok[idx] = -1;
+            stage_blk_pair[idx] = -1;
+        }
+    }
+}
+
+/* HS_FLAG_GPU_LOADS: 段 2。VRAM の d_meta を参照し、active な block のみ pinned pool_base から
+ * VRAM stage_buf へ 16B×4 アンロール cache-volatile UVA コピーする。非 active block は PCIe 読込 0 で即時終了。 */
+__global__ void k_hs_gpu_stage_copy(
+    const int32_t* __restrict__ d_meta,
+    const uint8_t* __restrict__ pool_base,
+    uint8_t* __restrict__ stage_buf,
+    int job_offset,
+    int64_t pool_stride,
+    int64_t expert_bytes
+) {
+    int b = blockIdx.x;
+    int nj = d_meta[0];
+    int j = job_offset + b;
+    if (j >= nj) return;
+    int s_slot = d_meta[1 + b];
+    if (s_slot < 0) return;
+    const uint8_t* src = pool_base + (int64_t)s_slot * pool_stride;
+    uint8_t* dst = stage_buf + (int64_t)b * expert_bytes;
+    int64_t tid = (int64_t)blockIdx.y * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.y * blockDim.x;
+    if ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0) {
+        int64_t n16 = expert_bytes >> 4;
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint4* d16 = reinterpret_cast<uint4*>(dst);
+        int64_t i = tid;
+        for (; i + 3 * stride < n16; i += 4 * stride) {
+            uint4 v0 = ld_cv_v4_u32(s16 + i);
+            uint4 v1 = ld_cv_v4_u32(s16 + i + stride);
+            uint4 v2 = ld_cv_v4_u32(s16 + i + 2 * stride);
+            uint4 v3 = ld_cv_v4_u32(s16 + i + 3 * stride);
+            d16[i] = v0;
+            d16[i + stride] = v1;
+            d16[i + 2 * stride] = v2;
+            d16[i + 3 * stride] = v3;
+        }
+        for (; i < n16; i += stride) {
+            d16[i] = ld_cv_v4_u32(s16 + i);
+        }
+        int64_t tail = n16 << 4;
+        for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
+            dst[k] = ld_cv_u8(src + k);
+        }
+    } else if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
+        int64_t n4 = expert_bytes >> 2;
+        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+        int64_t i = tid;
+        for (; i + 3 * stride < n4; i += 4 * stride) {
+            uint32_t v0 = ld_cv_u32(s4 + i);
+            uint32_t v1 = ld_cv_u32(s4 + i + stride);
+            uint32_t v2 = ld_cv_u32(s4 + i + 2 * stride);
+            uint32_t v3 = ld_cv_u32(s4 + i + 3 * stride);
+            d4[i] = v0;
+            d4[i + stride] = v1;
+            d4[i + 2 * stride] = v2;
+            d4[i + 3 * stride] = v3;
+        }
+        for (; i < n4; i += stride) {
+            d4[i] = ld_cv_u32(s4 + i);
+        }
+        int64_t tail = n4 << 2;
+        for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
+            dst[k] = ld_cv_u8(src + k);
+        }
+    } else {
+        for (int64_t i = tid; i < expert_bytes; i += stride) {
+            dst[i] = ld_cv_u8(src + i);
+        }
+    }
+}
+
+extern "C" int vt_hs_gpu_stage_sys_run(
+    const void* job_n_ptr, const void* job_slot, const void* job_glob,
+    const void* job_tok, const void* job_pair, const void* pool_base,
+    void* stage_meta, void* stage_buf, void* stage_glob, void* stage_blk_row,
+    void* stage_blk_tok, void* stage_blk_pair,
+    int blocks, int job_offset, int64_t pool_stride, int64_t expert_bytes, void* stream_ptr
+) {
+    if (blocks <= 0 || expert_bytes <= 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    k_hs_gpu_stage_meta<<<1, 256, 0, stream>>>(
+        reinterpret_cast<const int32_t*>(job_n_ptr),
+        reinterpret_cast<const int32_t*>(job_slot),
+        reinterpret_cast<const float*>(job_glob),
+        reinterpret_cast<const int32_t*>(job_tok),
+        reinterpret_cast<const int32_t*>(job_pair),
+        reinterpret_cast<int32_t*>(stage_meta),
+        reinterpret_cast<float*>(stage_glob),
+        reinterpret_cast<int64_t*>(stage_blk_row),
+        reinterpret_cast<int32_t*>(stage_blk_tok),
+        reinterpret_cast<int64_t*>(stage_blk_pair),
+        blocks, job_offset
+    );
+    int chunks = expert_bytes >= 65536 ? 16 : 4;
+    dim3 grid(blocks, chunks);
+    k_hs_gpu_stage_copy<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const int32_t*>(stage_meta),
+        reinterpret_cast<const uint8_t*>(pool_base),
+        reinterpret_cast<uint8_t*>(stage_buf),
+        job_offset, pool_stride, expert_bytes
+    );
+    return (int)cudaGetLastError();
+}
+
 __global__ void k_hs_copy_sys(
     const int16_t* __restrict__ resp_ptr, const int32_t* __restrict__ mask_ptr,
     int16_t* __restrict__ pairs_ptr, int H

@@ -108,7 +108,9 @@ class HandshakeConfig(ctypes.Structure):
                 ("layers", ctypes.c_int32), ("H", ctypes.c_int32), ("I", ctypes.c_int32), ("maxr", ctypes.c_int32),
                 ("gpu_of", ctypes.c_void_p), ("fd_of", ctypes.c_void_p), ("foff", ctypes.c_void_p), ("pool", ctypes.c_void_p),
                 ("loaded", ctypes.c_void_p), ("loaded_n", ctypes.c_void_p), ("expert_bytes", ctypes.c_int64),
-                ("npool", ctypes.c_int32), ("flags", ctypes.c_int32), ("hint", ctypes.c_void_p), ("map_of", ctypes.c_void_p)]
+                ("npool", ctypes.c_int32), ("flags", ctypes.c_int32), ("hint", ctypes.c_void_p), ("map_of", ctypes.c_void_p),
+                ("gpu_job_n", ctypes.c_void_p), ("gpu_job_slot", ctypes.c_void_p), ("gpu_job_glob", ctypes.c_void_p),
+                ("gpu_job_tok", ctypes.c_void_p), ("gpu_job_pair", ctypes.c_void_p)]
 
 
 def build(out: Path | None = None, *, cc: str | None = None, arch: str | None = None) -> Path:

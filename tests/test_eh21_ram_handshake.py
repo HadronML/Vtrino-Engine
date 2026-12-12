@@ -421,3 +421,148 @@ def test_prefetch_rule_reads_only_what_the_load_rule_could_read(moe: native.Nati
         assert got == {(1, 5), (1, 9), (1, 2)}  # 行 0 は 5・9（3 は常駐、11 は閾値未満）、行 1 は 5・2（cap 2。7 は入らない）
     finally:
         hs.close()
+
+
+def test_gpu_loads_requires_cuda_and_pool(moe: native.NativeMoE) -> None:
+    """HS_FLAG_GPU_LOADS は CUDA・動的ロード・非 mmap pool を要求する。"""
+    hidden, inter, experts = 64, 32, 16
+    _, _, bank = _case(7, 2, hidden, inter, experts)
+    _, offsets, _ = _pack(bank)
+    layout = native.ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
+    with pytest.raises(BlockError, match="gpu_loads needs CUDA"):
+        RamHandshake(torch.device("cpu"), layers=LAYERS, layout=layout, max_rows=8, moe=moe, gpu_loads=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gpu_loads_cuda_graph_bit_exact_and_coherent(moe: native.NativeMoE, tmp_path: Path) -> None:
+    """HS_FLAG_GPU_LOADS: 動的ロード・RAM 段 expert を pinned UVA 経由で GPU dp4a 計算し、
+    CPU MoE 計算 0・直接 GPU dp4a と bit 一致・CUDA Graph 捕捉/再生・複数 block 跨ぎの pool 再利用整合性を確認する。"""
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import fused_pairs_int8_cuda
+    from vtrino_engine.backends.torch_device.fused_routed_triton import DEFAULT_TILING
+    from vtrino_engine.backends.torch_device.routed_fused import Layout, Proj, plan_routed
+
+    hidden, inter, experts, n, layers = 256, 128, 16, 4, 2
+    _, _, bank = _case(5, n, hidden, inter, experts)
+    buf, offsets, _ = _pack(bank)
+    elay = native.ExpertLayout.from_offsets(offsets, hidden=hidden, inter=inter)
+    ebytes = int(buf.shape[1])
+    o = elay.offsets
+    lay = Layout(
+        hidden=hidden, inter=inter, nbytes=ebytes,
+        gate=Proj(int(o[0]), int(o[1]), int(o[2]), inter, hidden),
+        up=Proj(int(o[3]), int(o[4]), int(o[5]), inter, hidden),
+        down=Proj(int(o[6]), int(o[7]), int(o[8]), hidden, inter),
+    )
+    bufs = [np.ascontiguousarray(buf[e]) for e in range(experts)]
+    device = torch.device("cuda:0")
+    src = _FileSource(tmp_path / "experts.bin", bufs, layers)
+    ram_set, gpu_set = {0, 1, 2}, {3, 4}
+    bases = {
+        layer: np.array([bufs[(layer * 7 + e) % experts].ctypes.data for e in range(experts)], np.uint64)
+        for layer in range(layers)
+    }
+
+    def dp4a_ref(x_dev: torch.Tensor, ids_arr: np.ndarray, layer: int) -> torch.Tensor:
+        plan = plan_routed(ids_arr.tolist(), [[1.0] * 10 for _ in range(len(ids_arr))])
+        exps = list(plan.experts)
+        rows_np = np.stack([bufs[(layer * 7 + e) % experts] for e in exps], axis=0)
+        globs_np = np.zeros((len(exps), 3), dtype=np.float32)
+        for i, e in enumerate(exps):
+            b = bufs[(layer * 7 + e) % experts]
+            globs_np[i, 0] = np.frombuffer(b, dtype=np.float32, count=1, offset=int(o[2]))[0]
+            globs_np[i, 1] = np.frombuffer(b, dtype=np.float32, count=1, offset=int(o[5]))[0]
+            globs_np[i, 2] = np.frombuffer(b, dtype=np.float32, count=1, offset=int(o[8]))[0]
+        return fused_pairs_int8_cuda(
+            x_dev, plan, lay, torch.from_numpy(rows_np).to(device),
+            torch.from_numpy(globs_np).to(device), tiling=DEFAULT_TILING,
+        )
+
+    hs = RamHandshake(
+        device, layers=layers, layout=elay, max_rows=n, moe=moe, source=src,
+        pool_size=64, expert_bytes=src.size, gpu_loads=True,
+    )
+    try:
+        for layer in range(layers):
+            addr = np.zeros(512, np.uint64)
+            gmask = np.zeros(512, np.uint8)
+            for e in ram_set:
+                addr[e] = bases[layer][e]
+            for e in gpu_set:
+                gmask[e] = 1
+            hs.set_layer_addresses(layer, addr)
+            hs.set_layer_gpu(layer, gmask)
+
+        stage_buf = torch.empty((n * 10, ebytes), dtype=torch.uint8, device=device)
+        x_cpu, route, _ = _case(101, n, hidden, inter, experts)
+        ids_np = route.ids.numpy().copy()
+        x_gpu = x_cpu.to(device)
+        ids_gpu = torch.from_numpy(ids_np).to(dtype=torch.int64, device=device)
+        _, mask0 = _expected(moe, x_cpu, ids_np, bases[0], set(range(experts)) - gpu_set, elay)
+        _, mask1 = _expected(moe, x_cpu, ids_np, bases[1], set(range(experts)) - gpu_set, elay)
+
+        c0 = hs.stats()["compute_s"]
+        hs.begin_block()
+        p0 = torch.full((n * 10, hidden), 7.0, dtype=torch.bfloat16, device=device)
+        p1 = torch.full((n * 10, hidden), 7.0, dtype=torch.bfloat16, device=device)
+        hs.publish(0, ids_gpu, x_gpu)
+        hs.collect(p0, x=x_gpu, layout=lay, stage_buf=stage_buf, pairs_fn=fused_pairs_int8_cuda, tiling=DEFAULT_TILING)
+        hs.publish(1, ids_gpu, x_gpu)
+        hs.collect(p1, x=x_gpu, layout=lay, stage_buf=stage_buf, pairs_fn=fused_pairs_int8_cuda, tiling=DEFAULT_TILING)
+        torch.cuda.synchronize()
+        loaded = hs.take_loaded()
+        assert hs.stats()["compute_s"] == c0
+        m0_t, m1_t = torch.from_numpy(mask0).to(device), torch.from_numpy(mask1).to(device)
+        assert torch.equal(p0[m0_t], dp4a_ref(x_gpu, ids_np, 0)[m0_t])
+        assert torch.equal(p1[m1_t], dp4a_ref(x_gpu, ids_np, 1)[m1_t])
+        assert torch.all(p0[~m0_t] == 7.0) and torch.all(p1[~m1_t] == 7.0)
+        used = {int(e) for e in ids_np.reshape(-1)} - ram_set - gpu_set
+        assert {k for k, _ in loaded} == {(0, e) for e in used} | {(1, e) for e in used}
+
+        x_s, ids_s = x_gpu.clone(), ids_gpu.clone()
+        p0_s = torch.full((n * 10, hidden), 7.0, dtype=torch.bfloat16, device=device)
+        p1_s = torch.full((n * 10, hidden), 7.0, dtype=torch.bfloat16, device=device)
+        s_cap = torch.cuda.Stream()
+        s_cap.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(s_cap):
+            hs.begin_block()
+            hs.publish(0, ids_s, x_s)
+            hs.collect(p0_s, x=x_s, layout=lay, stage_buf=stage_buf, pairs_fn=fused_pairs_int8_cuda, tiling=DEFAULT_TILING)
+            hs.publish(1, ids_s, x_s)
+            hs.collect(p1_s, x=x_s, layout=lay, stage_buf=stage_buf, pairs_fn=fused_pairs_int8_cuda, tiling=DEFAULT_TILING)
+        torch.cuda.current_stream().wait_stream(s_cap)
+        torch.cuda.synchronize()
+        _ = hs.take_loaded()
+
+        hs.begin_block()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            p0_s.fill_(7.0)
+            hs.publish(0, ids_s, x_s)
+            hs.collect(p0_s, x=x_s, layout=lay, stage_buf=stage_buf, pairs_fn=fused_pairs_int8_cuda, tiling=DEFAULT_TILING)
+            p1_s.fill_(7.0)
+            hs.publish(1, ids_s, x_s)
+            hs.collect(p1_s, x=x_s, layout=lay, stage_buf=stage_buf, pairs_fn=fused_pairs_int8_cuda, tiling=DEFAULT_TILING)
+
+        hs.begin_block()
+        graph.replay()
+        torch.cuda.synchronize()
+        _ = hs.take_loaded()
+        assert torch.equal(p0_s, p0) and torch.equal(p1_s, p1)
+
+        for seed in (202, 303):
+            x_new, r_new, _ = _case(seed, n, hidden, inter, experts)
+            ids_new = r_new.ids.numpy().copy()
+            x_s.copy_(x_new.to(device))
+            ids_s.copy_(torch.from_numpy(ids_new).to(dtype=torch.int64, device=device))
+            hs.begin_block()
+            graph.replay()
+            torch.cuda.synchronize()
+            _ = hs.take_loaded()
+            _, m0 = _expected(moe, x_new, ids_new, bases[0], set(range(experts)) - gpu_set, elay)
+            _, m1 = _expected(moe, x_new, ids_new, bases[1], set(range(experts)) - gpu_set, elay)
+            m0_t, m1_t = torch.from_numpy(m0).to(device), torch.from_numpy(m1).to(device)
+            assert torch.equal(p0_s[m0_t], dp4a_ref(x_s, ids_new, 0)[m0_t])
+            assert torch.equal(p1_s[m1_t], dp4a_ref(x_s, ids_new, 1)[m1_t])
+            assert torch.all(p0_s[~m0_t] == 7.0) and torch.all(p1_s[~m1_t] == 7.0)
+    finally:
+        hs.close()

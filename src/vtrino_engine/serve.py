@@ -379,6 +379,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             if ram_handshake_loads:
                 print("vtrino serve: ram_handshake_loads=on (experimental E-H21 stage 2: the worker also reads missing experts, no "
                       "per-layer host sync in the routing; values unchanged)", file=sys.stderr)
+                if routed_int8 and str(device).startswith("cuda") and (gpu_slots or 0) >= 3000:
+                    chosen.hs_gpu_loads = True
+                    print("vtrino serve: hs_gpu_loads=on (dynamic loads & RAM-tier experts staged via pinned UVA and computed on GPU "
+                          "dp4a; zero CPU MoE compute)", file=sys.stderr)
             if gpu_tier_adaptive:
                 print(f"vtrino serve: gpu_tier_adaptive=on {tier_cfg} policy={gpu_tier_policy} (experimental E-H20/E-H24 A: swap "
                       "GPU-tier experts by use within a turn; values may change by rounding)", file=sys.stderr)

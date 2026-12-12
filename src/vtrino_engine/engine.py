@@ -581,11 +581,12 @@ class Engine:
             # RequestFlow が prefill の観測から PromptRouter-D1 で決めた pool をそのまま使う。
             if flow.decode_pool is None:
                 raise BlockError("BLOCK RequestFlow's decode pool is not decided before decode")
+            allowed_pool = _allowed(flow.decode_pool)
             if self.dynamic is not None:
                 utility = d1_utility(flow.prefill_mass, flow.effort, self.params)
                 self.residency.set_order(utility)
-                self._begin_gpu_turn(utility)
-            return _allowed(flow.decode_pool)
+                self._begin_gpu_turn(_mask_utility_to_pool(utility, allowed_pool))
+            return allowed_pool
 
         if self.dynamic is not None:
             self.residency.set_order(p1s_utility(prompt[-flow.p1s_input_tokens:], flow.effort, self.params))
@@ -1076,11 +1077,12 @@ class Engine:
             def decide(_mass: np.ndarray, flow: RequestFlow = flow) -> tuple[tuple[int, ...], ...]:
                 if flow.decode_pool is None:
                     raise BlockError("BLOCK history decode pool is not decided")
+                allowed_pool = _allowed(flow.decode_pool)
                 if self.dynamic is not None:
                     utility = d1_utility(flow.prefill_mass, flow.effort, self.params)
                     self.residency.set_order(utility)
-                    self._begin_gpu_turn(utility)
-                return _allowed(flow.decode_pool)
+                    self._begin_gpu_turn(_mask_utility_to_pool(utility, allowed_pool))
+                return allowed_pool
 
             if self.dynamic is not None:
                 self.residency.set_order(p1s_utility(prompt[:end][-flow.p1s_input_tokens:], effort, self.params))
@@ -1440,6 +1442,20 @@ def _p2t_effort(kwargs: dict[str, Any]) -> str:
 def _allowed(rows: np.ndarray) -> tuple[tuple[int, ...], ...]:
     """P2T の層×expert の pool（bool）を、層ごとの許可 expert ID の tuple にする。"""
     return tuple(tuple(int(e) for e in np.flatnonzero(row)) for row in rows)
+
+
+def _mask_utility_to_pool(utility: np.ndarray, allowed: tuple[tuple[int, ...], ...]) -> np.ndarray:
+    """decode_pool に実際に含まれる expert を必ず GPU 段へ優先配置するための utility 変換。
+    pool 外 key で GPU slot を空費し、常駐 pool 内 key が RAM 段へ押し出される現象を防ぐ。"""
+    u = np.asarray(utility, dtype=np.float64)
+    in_pool = np.zeros(u.shape, dtype=np.bool_)
+    for layer_i, exps in enumerate(allowed):
+        if exps:
+            in_pool[layer_i, list(exps)] = True
+    u_min = float(np.min(u))
+    span = float(np.max(u)) - u_min
+    scale = 1.0 / (span + 1.0)
+    return np.where(in_pool, u, (u_min - 2.0) + (u - u_min) * scale)
 
 
 def output_limit(prompt_len: int, max_tokens: int | None, *, max_total_tokens: int, max_output_tokens: int, verify_block: int) -> int:

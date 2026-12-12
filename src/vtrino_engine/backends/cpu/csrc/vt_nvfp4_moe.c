@@ -1274,8 +1274,15 @@ typedef struct {
      * layer が L+1 の予測の expert（非常駐・GPU 段でない）を pool へ先に読む。値は変えない（読む bytes は同じ） */
     volatile int32_t *hint;
     const uint64_t *map_of;  /* [layers*512]（flags の bit 0 の時だけ）: expert の bytes の mmap の先頭（0 は使えない） */
+    /* flags の bit 1（HS_FLAG_GPU_LOADS）: 動的読込・RAM 段 expert を CPU で計算せず、pinned pool の番号と job 表を GPU へ渡す */
+    int32_t *gpu_job_n;      /* [1]: この層で GPU へ渡す expert 数 */
+    int32_t *gpu_job_slot;   /* [maxr * 10]: pinned pool_tensor の行番号（0..npool+maxr*10-1） */
+    float   *gpu_job_glob;   /* [maxr * 10 * 3]: (gate, up, down) の global scale */
+    int32_t *gpu_job_tok;    /* [maxr * 10 * 16]: expert ごとの token 番号列（空きは -1） */
+    int32_t *gpu_job_pair;   /* [maxr * 10 * 16]: expert ごとの pair 番号列（空きは 0） */
 } vt_hs_cfg;
 #define HS_FLAG_MAP 1
+#define HS_FLAG_GPU_LOADS 2
 
 #define HS_TOPK 10
 #define HS_EXPERTS 512
@@ -1338,6 +1345,10 @@ static int hs_populate(uint64_t addr, int64_t len) {
 static int hs_read_slot(int idx) {
     long key = (long)HS.loaded[3 * idx] * HS_EXPERTS + HS.loaded[3 * idx + 1];
     if (HS.flags & HS_FLAG_MAP) return HS.map_of[key] ? hs_populate(HS.map_of[key], HS.expert_bytes) : -1;
+    if ((HS.flags & HS_FLAG_GPU_LOADS) && HS.map_of && HS.map_of[key]) {
+        memcpy((void *)(uintptr_t)HS.pool[idx], (const void *)(uintptr_t)HS.map_of[key], (size_t)HS.expert_bytes);
+        return 0;
+    }
     int fd = HS.fd_of[key];
     uint8_t *dst = (uint8_t *)(uintptr_t)HS.pool[idx];
     int64_t done = 0;
@@ -1565,7 +1576,10 @@ static int hs_process(int layer, int rows) {
     }
     /* E-H35a: GPU が直後に出した L+1 / L+2 の hint が届いていれば、hs_compute 前に IO thread へ提出して並行読込みさせる */
     hs_drain_hint(layer);
-    if (na == 0) return 0;
+    if (na == 0) {
+        if ((HS.flags & HS_FLAG_GPU_LOADS) && HS.gpu_job_n) *HS.gpu_job_n = 0;
+        return 0;
+    }
     /* expert ID 昇順、同じ expert の中は pair 番号の昇順（挿入整列、na ≤ 640） */
     for (int i = 1; i < na; i++) {
         int e = ex_of[i], t = tok_of[i], p = pair_of[i], sl = slot_of[i], j = i - 1;
@@ -1588,6 +1602,58 @@ static int hs_process(int layer, int rows) {
             later[a] = atomic_load(&HS_IO_STATE[slot_of[a]]) == 1 ? 0 : 1;
             waiting += later[a];
         }
+    }
+    if (HS.flags & HS_FLAG_GPU_LOADS) {
+        if (waiting) {
+            int64_t t0 = hs_now_ns();
+            for (int a = 0; a < na; a++) {
+                if (later[a] && (a == 0 || ex_of[a] != ex_of[a - 1])) {
+                    if (hs_io_wait(slot_of[a]) != 0) return -15;
+                    HS_N_LATE++;
+                }
+            }
+            HS_NS_READ += hs_now_ns() - t0;
+        }
+        int k = 0;
+        int tmp_idx = 0;
+        int max_jobs = HS.maxr * HS_TOPK;
+        int a = 0;
+        while (a < na) {
+            int a1 = a + 1;
+            while (a1 < na && ex_of[a1] == ex_of[a]) a1++;
+            if (k >= max_jobs) return -16;
+            int src_slot = slot_of[a];
+            if (src_slot < 0) {
+                if (tmp_idx >= max_jobs) return -16;
+                src_slot = HS.npool + tmp_idx++;
+                memcpy((void *)(uintptr_t)HS.pool[src_slot], (const void *)(uintptr_t)base_of[a], (size_t)HS.expert_bytes);
+            }
+            const uint8_t *ebuf = (const uint8_t *)(uintptr_t)HS.pool[src_slot];
+            float g_gate = 0.0f, g_up = 0.0f, g_down = 0.0f;
+            memcpy(&g_gate, ebuf + HS.off[2], sizeof(float));
+            memcpy(&g_up, ebuf + HS.off[5], sizeof(float));
+            memcpy(&g_down, ebuf + HS.off[8], sizeof(float));
+            HS.gpu_job_slot[k] = src_slot;
+            HS.gpu_job_glob[k * 3 + 0] = g_gate;
+            HS.gpu_job_glob[k * 3 + 1] = g_up;
+            HS.gpu_job_glob[k * 3 + 2] = g_down;
+            int cnt = a1 - a;
+            if (cnt > 16) return -17;
+            for (int m = 0; m < cnt; m++) {
+                HS.gpu_job_tok[k * 16 + m] = tok_of[a + m];
+                HS.gpu_job_pair[k * 16 + m] = pair_of[a + m];
+            }
+            for (int m = cnt; m < 16; m++) {
+                HS.gpu_job_tok[k * 16 + m] = -1;
+                HS.gpu_job_pair[k * 16 + m] = -1;
+            }
+            k++;
+            a = a1;
+        }
+        HS_N_PAIRS_CPU += na;
+        HS_N_EXPERTS_CPU += k;
+        *HS.gpu_job_n = k;
+        return 0;
     }
     int rc = hs_compute(rows, na, ex_of, tok_of, pair_of, base_of, later, 0);
     if (rc != 0) return rc;
@@ -1647,6 +1713,9 @@ VT_API int vt_hs_start(const vt_hs_cfg *cfg) {
     if (HS_STARTED) return -2;
     if (cfg->maxr < 1 || cfg->maxr > 64 || cfg->H % 16 || cfg->I % 16) return -3;
     if ((cfg->flags & HS_FLAG_MAP) && (!cfg->gpu_of || !cfg->map_of)) return -3;
+    if ((cfg->flags & HS_FLAG_GPU_LOADS) && ((cfg->flags & HS_FLAG_MAP) || !cfg->gpu_of || !cfg->gpu_job_n ||
+                                             !cfg->gpu_job_slot || !cfg->gpu_job_glob || !cfg->gpu_job_tok || !cfg->gpu_job_pair))
+        return -3;
     if (cfg->gpu_of && (!cfg->fd_of || !cfg->foff || !cfg->pool || !cfg->loaded || !cfg->loaded_n || cfg->npool < 1 ||
                         cfg->expert_bytes < 1)) return -6;
     HS = *cfg;

@@ -116,6 +116,9 @@ class DeviceSlotMirror:
         self.rows = rows
         self._row_of: dict[int, int] = {}  # GPU 段の slot → device の row
         self._key_of: dict[int, Key] = {}  # 置いた slot → (層, expert)
+        self._evicted_gpu_keys: set[Key] = set()  # GPU 段から追い出された非常駐 key（gpu_slots > budget 時の空き再利用用）
+        self._adopt_promote_keys: set[Key] | None = None  # commit_block 中の即時 GPU 昇格対象（採用 token 分のみ）
+        self._adopt_pinned_ptrs: dict[Key, int] | None = None  # HS_FLAG_GPU_LOADS の固定 pinned pool アドレス（ゼロコピー H2D DMA 用）
         self._free_rows: list[int] = list(range(rows)) if segment is not None else []
         self._pending: dict[int, Any] = {}  # row → 完了 event（未完了の発行）
         self._issued: set[int] = set()  # 発行済みの row（未発行の row の読みを BLOCK するため）
@@ -219,10 +222,23 @@ class DeviceSlotMirror:
         `place` hook から呼ばれる（slot は置き場が決めた番号。対応表への登録はその後）。row の guard（直前の計算の完了）は
         発行時に渡す。release_host なら発行の後に host の bytes を手放す（staging の行へ写し終えているので copy は化けない）。
         """
-        del key
         row = self._row_of[slot]
         after = self._global_guard if self._global_guard is not None else self._guards.get(row)
-        event = self.stage.ring.submit(row, self._payload(slot), after=after)
+        src_ptr = self._adopt_pinned_ptrs.get(key) if self._adopt_pinned_ptrs is not None else None
+        event: Any = None
+        if src_ptr is not None and getattr(self.stage.lane, "is_async", False):
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import h2d_copy_async_cuda
+
+            stream = getattr(self.stage.lane, "stream")  # noqa: B009
+            if after is not None:
+                stream.wait_event(after)
+            dst_ptr = int(self.buffer[row].data_ptr())
+            if h2d_copy_async_cuda(dst_ptr, src_ptr, int(self.resident.expert_bytes), int(stream.cuda_stream), self.buffer.device):
+                ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
+                ev.record(stream)
+                event = ev
+        if event is None:
+            event = self.stage.ring.submit(row, self._payload(slot), after=after)
         self._pending[row] = event
         self._issued.add(row)
         self.issued += 1
@@ -235,6 +251,32 @@ class DeviceSlotMirror:
         """置き場が expert を slot に入れた時の hook（発行のみ。完了は await_all）。RAM 段は発行しない（host の bytes を CPU が読む）。"""
         key = (layer, expert)
         self._key_of[slot] = key
+        self._evicted_gpu_keys.discard(key)
+        if self._tier(slot, key) != "gpu":
+            # GPU 段容量が常駐予算を超える構成（例: 24GB GPU で gpu_slots=5600 > budget=5500）では、
+            # turn 中に採用された新規常駐 expert を空き GPU row へ即時昇格させ、RAM 滞留を防ぐ
+            # （不採用 token 分は直後に LRU 先頭から追い出されるため PCIe 転送を省略する）
+            seg = self.segment
+            want_promote = self._adopt_promote_keys is None or key in self._adopt_promote_keys
+            if want_promote and seg is not None and seg.capacity > self.resident.capacity and seg.in_turn and self._free_rows:
+                if len(seg.gpu_keys) < seg.capacity:
+                    seg.adjust(frozenset((key,)), frozenset())
+                else:
+                    dead: Key | None = None
+                    lru_map = self.resident._lru
+                    res_map = self.resident._reserve
+                    while self._evicted_gpu_keys:
+                        cand = self._evicted_gpu_keys.pop()
+                        if cand in seg.gpu_keys and cand not in lru_map and cand not in res_map:
+                            dead = cand
+                            break
+                    if dead is None:
+                        for cand in seg.gpu_keys:
+                            if cand not in lru_map and cand not in res_map:
+                                dead = cand
+                                break
+                    if dead is not None:
+                        seg.adjust(frozenset((key,)), frozenset((dead,)))
         if self._tier(slot, key) != "gpu":
             return
         self._set_row(slot, self._take_row(slot))
@@ -242,9 +284,9 @@ class DeviceSlotMirror:
 
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
         """追い出しの hook。未完了の copy が残る row は先に完了を待ち、row を空きへ戻す。RAM 段の slot は何もしない。"""
-        del layer, expert
         self._key_of.pop(slot, None)
-        self._release_row(slot)
+        if self._release_row(slot) is not None and self.segment is not None and self.segment.capacity > self.resident.capacity:
+            self._evicted_gpu_keys.add((layer, expert))
 
     def mark_guard(self, slot: int) -> None:
         """slot の row を計算（読む側）の stream で読んだ後の印。次にこの row へ copy する時の guard にする。"""
@@ -346,6 +388,7 @@ class DeviceSlotMirror:
         if self.resident.reserve_open():
             raise BlockError("BLOCK the GPU segment cannot be re-chosen while a verify block is open")
         self.settle_retier()
+        self._evicted_gpu_keys.clear()
         occupied = sorted(self.resident.occupied_slots())
         demote = [s for s in occupied if s in self._row_of and segment.tier_of(self._key_of[s]) != "gpu"]
         promote = [s for s in occupied if s not in self._row_of and segment.tier_of(self._key_of[s]) == "gpu"]
@@ -411,8 +454,11 @@ class DeviceSlotMirror:
                 value = resident._values[slot]
                 if not isinstance(value, np.ndarray):
                     raise BlockError(f"BLOCK device slot payload missing on the host for slot {slot}")
-                # 1 次元連続ならそのまま使う（reshape(-1) は view を作り buf.base is not None になって _spare へ戻らない）
-                arr = value if value.ndim == 1 and value.flags.c_contiguous else np.ascontiguousarray(value.reshape(-1))
+                # 1 次元連続かつ書込み可能ならそのまま使う（read-only mmap view は cudaHostRegister が失敗するため写す）
+                if value.ndim == 1 and value.flags.c_contiguous and value.flags.writeable:
+                    arr = value
+                else:
+                    arr = np.array(value.reshape(-1), dtype=np.uint8, copy=True, order="C")
                 registry.ensure([arr])
                 p_rows.append(row)
                 p_bufs.append(arr)
