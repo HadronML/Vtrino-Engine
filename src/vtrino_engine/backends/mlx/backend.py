@@ -1278,14 +1278,14 @@ class MLXBackend:
         blocks_list = pool.blocks  # 層ごとに 1 回だけ flush 検査・参照する
         contribs: list[mx.array] = []
         pair_index: list[np.ndarray] = []
-        use_nk = (self.routed_kernel and pool.block == 1 and n <= nk.MAX_TOKENS)
+        use_nk = (self.routed_kernel and pool.block == 1)
         if use_nk:
             first_blk = blocks_list[int(blocks[0])]
             if first_blk is None:
                 raise BlockError("BLOCK resident block is empty (pool miss)")
             inter_dim = int(first_blk.w["gate"].shape[1])
             hidden_dim = int(first_blk.w["down"].shape[1])
-            use_nk = nk.supported(n, hidden_dim, inter_dim)
+            use_nk = nk.supported(1, hidden_dim, inter_dim)
         if use_nk:
             order_s = np.argsort(slots, kind="stable")
             slots_s = slots[order_s]
@@ -1294,14 +1294,20 @@ class MLXBackend:
             a_contig = mx.contiguous(a)
             tok_np = (order_s // 10).astype(np.uint32)
             rw_np = weights_flat[order_s].astype(np.float32)
-            # m=1 は 5 本単位で最軽量 x5、端数 (2..4 本) と m>=2 は m 昇順に最大 5 本ずつ可変長 batch カーネルで並列起動
+            # decode/verify（n<=8）は m<=8、prefill（n>8）は m<=4 を並列融合カーネルで処理し、
+            # prefill の人気 expert（m>4）は BF16 復元＋matmul（AMX/SIMD GEMM）で処理して gather_qmm 個別起動を排除する
+            max_k_m = nk.MAX_TOKENS if n <= nk.MAX_TOKENS else 4
             singles: list[int] = []
             multi: list[tuple[int, int]] = []
+            big_spans: list[tuple[int, int]] = []
             for s0, s1 in zip(starts.tolist(), ends.tolist(), strict=True):
-                if s1 - s0 == 1:
+                m_e = s1 - s0
+                if m_e == 1:
                     singles.append(s0)
-                else:
+                elif m_e <= max_k_m:
                     multi.append((s0, s1))
+                else:
+                    big_spans.append((s0, s1))
             out_order_parts: list[np.ndarray] = []
             n_x5 = len(singles) // nk.MULTI_EXP
             for g_idx in range(n_x5):
@@ -1355,11 +1361,28 @@ class MLXBackend:
                         max_m=max_m,
                     ))
                     n_var += 1
+            for s0, s1 in big_spans:
+                blk = blocks_list[int(slots_s[s0])]
+                if blk is None:
+                    raise BlockError("BLOCK resident block is empty (pool miss)")
+                xr = mx.take(a_contig, mx.array(tok_np[s0:s1].astype(np.int64)), axis=0)
+                wg = mx.dequantize(blk.w["gate"][0], blk.s["gate"][0], None, group_size=q.GROUP_FP4, bits=4,
+                                   mode="nvfp4", global_scale=blk.g["gate"][0], dtype=BF)
+                wu = mx.dequantize(blk.w["up"][0], blk.s["up"][0], None, group_size=q.GROUP_FP4, bits=4,
+                                   mode="nvfp4", global_scale=blk.g["up"][0], dtype=BF)
+                wd = mx.dequantize(blk.w["down"][0], blk.s["down"][0], None, group_size=q.GROUP_FP4, bits=4,
+                                   mode="nvfp4", global_scale=blk.g["down"][0], dtype=BF)
+                mixed = _shared_swiglu_c(_bf(mx.matmul(xr, wg.T)), _bf(mx.matmul(xr, wu.T)))
+                down = _bf(mx.matmul(mixed, wd.T))
+                contribs.append(_f(down) * mx.array(rw_np[s0:s1])[:, None])
+                out_order_parts.append(order_s[s0:s1])
             self.route_counts["nvfp4_routed_kernel"] = self.route_counts.get("nvfp4_routed_kernel", 0) + len(starts)
             if n_x5:
                 self.route_counts["nvfp4_routed_kernel_x5"] = self.route_counts.get("nvfp4_routed_kernel_x5", 0) + n_x5
             if n_var:
                 self.route_counts["nvfp4_routed_kernel_var"] = self.route_counts.get("nvfp4_routed_kernel_var", 0) + n_var
+            if big_spans:
+                self.route_counts["nvfp4_routed_deq_mm"] = self.route_counts.get("nvfp4_routed_deq_mm", 0) + len(big_spans)
             cat = mx.concatenate(contribs, axis=0)
             if n == 1:
                 return _bf(mx.sum(cat, axis=0, keepdims=True))

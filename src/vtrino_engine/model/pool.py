@@ -126,7 +126,11 @@ class TwoPhasePool:
         """mask 前の token 行 mass を現在 phase の層へ加算する（行の tuple か numpy の 2 次元配列。どちらも FP64 で行を足す）。"""
         arr = np.asarray(mass_rows, np.float64)
         if arr.ndim != 2 or arr.shape[1] != self.experts or not np.isfinite(arr).all():
-            raise ValueError("invalid observed mass shape or finiteness")
+            nonfin = int((~np.isfinite(arr)).sum()) if arr.size else 0
+            raise ValueError(
+                f"invalid observed mass shape or finiteness "
+                f"(phase={self.phase} layer={layer} shape={arr.shape} nonfinite={nonfin})"
+            )
         self.revision += 1
         self.mass[self.phase][layer] += arr.sum(axis=0)
 

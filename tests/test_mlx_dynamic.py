@@ -593,3 +593,54 @@ def test_mlx_serve_two_sequential_http_requests(tmp_path: Any) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+@metal_only
+def test_mlx_routed_moe_prefill_hybrid_matches_gather_qmm() -> None:
+    """prefill（n > MAX_TOKENS, block=1）のハイブリッド routed_moe（m=1 x5 / 2<=m<=4 var_batch / m>4 deq+matmul）が参照経路と一致する。"""
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicLayer, MLXDynamicStore
+
+    rng = np.random.default_rng(77)
+    h, inter, n_exp, n_tok = 64, 32, 32, 20
+    exps = [{
+        "gate": rng.integers(0, 256, (inter, h // 2), dtype=np.uint8),
+        "gate.scale": rng.integers(0x30, 0x38, (inter, h // 16), dtype=np.uint8),
+        "gate.global": np.array([0.4], dtype=np.float32),
+        "up": rng.integers(0, 256, (inter, h // 2), dtype=np.uint8),
+        "up.scale": rng.integers(0x30, 0x38, (inter, h // 16), dtype=np.uint8),
+        "up.global": np.array([0.4], dtype=np.float32),
+        "down": rng.integers(0, 256, (h, inter // 2), dtype=np.uint8),
+        "down.scale": rng.integers(0x30, 0x38, (h, inter // 16), dtype=np.uint8),
+        "down.global": np.array([0.4], dtype=np.float32),
+    } for _ in range(n_exp)]
+    store = MLXDynamicStore(capacity=n_exp, layers=4, experts=n_exp, get_expert=lambda _l, e: exps[e], block=1, read_workers=1)
+    store.resident.fill([(0, e) for e in range(n_exp)])
+    layer_view = MLXDynamicLayer(store, 0)
+    emap = {i: i for i in range(n_exp)}
+
+    # m=1（x5 経路）, 2<=m<=4（var_batch 経路）, m>4（deq+matmul 経路）の 3 系統をすべて踏む割当を作る
+    a = mx.array((rng.standard_normal((n_tok, h)) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+    eids_np = np.zeros((n_tok, 10), dtype=np.int64)
+    for t in range(n_tok):
+        # 0..6 は人気（m=20）、7..20 と 27..31 は中人気（m=2..3）、21..26 は t=0..5 のみ出現（m=1 を 6 件）
+        rare = 21 + t if t < 6 else 27 + (t % 5)
+        eids_np[t] = [0, 1, 2, 3, 4, 5, 6, 7 + (t % 7), 14 + (t % 7), rare]
+    rw_np = rng.uniform(0.05, 0.2, (n_tok, 10)).astype(np.float32)
+    mx.eval(a)
+
+    b_fast = MLXBackend(dynamic_block=1, routed_kernel=True)
+    b_ref = MLXBackend(dynamic_block=1, routed_kernel=False)
+    y_fast = b_fast._routed_moe_resident(a, eids_np, rw_np, layer_view, emap)
+    y_ref = b_ref._routed_moe_resident(a, eids_np, rw_np, layer_view, emap)
+    mx.eval(y_fast, y_ref)
+
+    yf = np.array(y_fast.astype(mx.float32))
+    yr = np.array(y_ref.astype(mx.float32))
+    assert np.isfinite(yf).all()
+    rel = float(np.linalg.norm(yf - yr) / max(np.linalg.norm(yr), 1e-8))
+    assert rel < 5e-3, f"rel_l2={rel}"
+    assert b_fast.route_counts.get("nvfp4_routed_kernel_x5", 0) >= 1
+    assert b_fast.route_counts.get("nvfp4_routed_kernel_var", 0) >= 1
+    assert b_fast.route_counts.get("nvfp4_routed_deq_mm", 0) >= 4
+
