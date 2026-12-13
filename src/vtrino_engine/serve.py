@@ -227,7 +227,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             qsa_triton_attention: bool = False, routed_prefill_bf16: bool = False,
                             prefill_observe_gpu: bool = False,
                             gpu_tier_adaptive: bool = False, ram_handshake: bool = False,
-                            ram_handshake_loads: bool = False, drafter_shared_head: bool = False,
+                            ram_handshake_loads: bool = False, direct_uva: bool | None = None,
+                            drafter_shared_head: bool = False,
                             verify_graph: bool | None = False,
                             gpu_tier_policy: str = "lfu", gpu_tier_swaps: int | None = None, pcie_share: float = 0.0,
                             gpu_standin: int | str | tuple[int, ...] = 0,
@@ -378,10 +379,15 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             if ram_handshake_loads:
                 print("vtrino serve: ram_handshake_loads=on (experimental E-H21 stage 2: the worker also reads missing experts, no "
                       "per-layer host sync in the routing; values unchanged)", file=sys.stderr)
-                if routed_int8 and str(device).startswith("cuda") and (gpu_slots or 0) >= 3000:
+                if routed_int8 and str(device).startswith("cuda") and ((gpu_slots or 0) >= 3000 or direct_uva is True):
                     chosen.hs_gpu_loads = True
+                    chosen.direct_uva = direct_uva
                     print("vtrino serve: hs_gpu_loads=on (dynamic loads & RAM-tier experts staged via pinned UVA and computed on GPU "
                           "dp4a; zero CPU MoE compute)", file=sys.stderr)
+                elif direct_uva is True:
+                    raise BlockError("BLOCK --direct-uva needs CUDA, --ram-handshake-loads and --routed-int8")
+            elif direct_uva is True:
+                raise BlockError("BLOCK --direct-uva needs --ram-handshake-loads")
             if gpu_tier_adaptive:
                 print(f"vtrino serve: gpu_tier_adaptive=on {tier_cfg} policy={gpu_tier_policy} (experimental E-H20/E-H24 A: swap "
                       "GPU-tier experts by use within a turn; values may change by rounding)", file=sys.stderr)

@@ -379,8 +379,10 @@ class Executor:
         """
         if not self.prefetch or self.dynamic is None or layer + 1 >= self.cfg.layers:
             return
-        predicted = self.backend.linear(mixed_m, self.weights, f"layers.{layer + 1}.mlp.gate.weight")
         handshake = getattr(self.dynamic, "defer_loads", None)
+        if getattr(handshake, "direct_uva", False):
+            return  # Direct-UVA は共有 pinned /dev/shm から GPU 直接読みするため先読み（gate GEMV・CPU 読込）不要
+        predicted = self.backend.linear(mixed_m, self.weights, f"layers.{layer + 1}.mlp.gate.weight")
         if handshake is not None and callable(getattr(handshake, "hint_next", None)):
             # E-H21 段 3 / B6: 読込みを worker に任せる構成では、予測を device のまま worker の先読みへ渡す（host へ読まない）
             lru = getattr(self.dynamic, "lru", None)

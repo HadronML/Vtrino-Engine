@@ -656,6 +656,292 @@ extern "C" int vt_hs_gpu_stage_sys_run(
     return (int)cudaGetLastError();
 }
 
+/* Direct-UVA: 段 1（1 CTA 固定）。C ワーカー・CPU memcpy・先読みを完全排除し、GPU 上の ids・slots_l・row_table から
+ * 非 GPU 常駐（RAM 段＋動的ロード）の expert だけを重複除去・昇順整列し、共有 pinned `/dev/shm` 表の key と
+ * VRAM ステージ行（動的ロードは vram_cache_slots にキャッシュして commit_block の D2D 昇格へ再利用）を計画する。 */
+__global__ void k_direct_uva_plan(
+    const int64_t* __restrict__ ids,
+    const int64_t* __restrict__ slots_l,
+    const int64_t* __restrict__ row_table,
+    const float* __restrict__ all_globals,
+    int32_t* __restrict__ d_loaded_n,
+    int32_t* __restrict__ h_loaded_n,
+    int32_t* __restrict__ h_loaded_meta,
+    int32_t* __restrict__ err_ptr,
+    int32_t* __restrict__ d_meta,
+    float* __restrict__ stage_glob,
+    int64_t* __restrict__ stage_blk_row,
+    int32_t* __restrict__ stage_blk_tok,
+    int64_t* __restrict__ stage_blk_pair,
+    int layer,
+    int rows,
+    int blocks,
+    int job_offset,
+    int vram_cache_slots,
+    int pool_size,
+    int record_loads
+) {
+    int tid = threadIdx.x;
+    for (int b = tid; b < blocks; b += blockDim.x) {
+        d_meta[1 + b] = -1;
+        d_meta[1 + blocks + b] = -1;
+        stage_blk_row[b] = -1;
+    }
+    int total16 = blocks * 16;
+    for (int idx = tid; idx < total16; idx += blockDim.x) {
+        stage_blk_tok[idx] = -1;
+        stage_blk_pair[idx] = -1;
+    }
+    __syncthreads();
+    __shared__ int ex_of[120];
+    __shared__ int tok_of[120];
+    __shared__ int pair_of[120];
+    __shared__ int nonres_of[120];
+    if (tid == 0) {
+        int na = 0;
+        int err = 0;
+        for (int t = 0; t < rows && !err; ++t) {
+            for (int l = 0; l < 10; ++l) {
+                int64_t e64 = ids[t * 10 + l];
+                if (e64 < 0 || e64 >= 512) {
+                    err = 1;
+                    break;
+                }
+                int e = (int)e64;
+                int dup = 0;
+                for (int q = 0; q < l; ++q) {
+                    dup |= ((int)ids[t * 10 + q] == e);
+                }
+                if (dup) continue;
+                int64_t slot = slots_l[e];
+                if (slot >= 0 && (row_table == nullptr || row_table[slot] >= 0)) {
+                    continue;
+                }
+                ex_of[na] = e;
+                tok_of[na] = t;
+                pair_of[na] = t * 10 + l;
+                nonres_of[na] = (slot < 0) ? 1 : 0;
+                na++;
+            }
+        }
+        if (err) {
+            d_meta[0] = 0;
+            if (err_ptr != nullptr) *err_ptr = 1;
+            return;
+        }
+        for (int i = 1; i < na; ++i) {
+            int e = ex_of[i], t = tok_of[i], p = pair_of[i], nr = nonres_of[i];
+            int k = i - 1;
+            while (k >= 0 && (ex_of[k] > e || (ex_of[k] == e && pair_of[k] > p))) {
+                ex_of[k + 1] = ex_of[k];
+                tok_of[k + 1] = tok_of[k];
+                pair_of[k + 1] = pair_of[k];
+                nonres_of[k + 1] = nonres_of[k];
+                k--;
+            }
+            ex_of[k + 1] = e;
+            tok_of[k + 1] = t;
+            pair_of[k + 1] = p;
+            nonres_of[k + 1] = nr;
+        }
+        int loaded_before = (d_loaded_n != nullptr) ? *d_loaded_n : 0;
+        int loaded_cur = loaded_before;
+        int j = 0;
+        int a = 0;
+        while (a < na) {
+            int a1 = a + 1;
+            while (a1 < na && ex_of[a1] == ex_of[a]) a1++;
+            int b = j - job_offset;
+            if (b >= 0 && b < blocks) {
+                int e = ex_of[a];
+                int key = layer * 512 + e;
+                int dst_row = vram_cache_slots + b;
+                if (nonres_of[a] && record_loads) {
+                    if (loaded_cur < pool_size) {
+                        int c_slot = loaded_cur++;
+                        if (h_loaded_meta != nullptr) {
+                            h_loaded_meta[c_slot * 3 + 0] = layer;
+                            h_loaded_meta[c_slot * 3 + 1] = e;
+                            h_loaded_meta[c_slot * 3 + 2] = 1;
+                        }
+                        if (c_slot < vram_cache_slots) {
+                            dst_row = c_slot;
+                        }
+                    } else {
+                        err = 1;
+                    }
+                }
+                d_meta[1 + b] = key;
+                d_meta[1 + blocks + b] = dst_row;
+                stage_blk_row[b] = (int64_t)dst_row;
+                stage_glob[dst_row * 3 + 0] = all_globals[key * 3 + 0];
+                stage_glob[dst_row * 3 + 1] = all_globals[key * 3 + 1];
+                stage_glob[dst_row * 3 + 2] = all_globals[key * 3 + 2];
+                int cnt = a1 - a;
+                if (cnt > 16) {
+                    err = 1;
+                    cnt = 16;
+                }
+                for (int m = 0; m < cnt; ++m) {
+                    stage_blk_tok[b * 16 + m] = tok_of[a + m];
+                    stage_blk_pair[b * 16 + m] = (int64_t)pair_of[a + m];
+                }
+            }
+            j++;
+            a = a1;
+        }
+        d_meta[0] = j;
+        if (loaded_cur != loaded_before && d_loaded_n != nullptr) {
+            *d_loaded_n = loaded_cur;
+            if (h_loaded_n != nullptr) {
+                __threadfence_system();
+                st_rel_sys_i32(h_loaded_n, loaded_cur);
+            }
+        }
+        if (err && err_ptr != nullptr) {
+            *err_ptr = 1;
+        }
+    }
+}
+
+/* Direct-UVA: 段 2。共有 pinned `/dev/shm` 表から 16B 整列 `uint4` の 4 重アンロール `ld.global.cv` で
+ * VRAM ステージ行へ直接コピーする（CPU memcpy ゼロ・DRAM トラフィック 1 倍・nj==0 は即時終了）。 */
+__global__ void k_direct_uva_copy(
+    const int32_t* __restrict__ d_meta,
+    const uint8_t* __restrict__ shm_base,
+    uint8_t* __restrict__ stage_buf,
+    int blocks,
+    int job_offset,
+    int64_t shm_stride,
+    int64_t stage_stride,
+    int64_t expert_bytes
+) {
+    int nj = d_meta[0];
+    int active = nj - job_offset;
+    if (active <= 0) return;
+    if (active > blocks) active = blocks;
+    int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    for (int b = 0; b < active; ++b) {
+        int key = d_meta[1 + b];
+        int dst_row = d_meta[1 + blocks + b];
+        if (key < 0 || dst_row < 0) continue;
+        const uint8_t* src = shm_base + (int64_t)key * shm_stride;
+        uint8_t* dst = stage_buf + (int64_t)dst_row * stage_stride;
+        if ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0) {
+            int64_t n16 = expert_bytes >> 4;
+            const uint4* s16 = reinterpret_cast<const uint4*>(src);
+            uint4* d16 = reinterpret_cast<uint4*>(dst);
+            int64_t i = tid;
+            for (; i + 3 * stride < n16; i += 4 * stride) {
+                uint4 v0 = ld_cv_v4_u32(s16 + i);
+                uint4 v1 = ld_cv_v4_u32(s16 + i + stride);
+                uint4 v2 = ld_cv_v4_u32(s16 + i + 2 * stride);
+                uint4 v3 = ld_cv_v4_u32(s16 + i + 3 * stride);
+                d16[i] = v0;
+                d16[i + stride] = v1;
+                d16[i + 2 * stride] = v2;
+                d16[i + 3 * stride] = v3;
+            }
+            for (; i < n16; i += stride) {
+                d16[i] = ld_cv_v4_u32(s16 + i);
+            }
+            int64_t tail = n16 << 4;
+            for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
+                dst[k] = ld_cv_u8(src + k);
+            }
+        } else if (((uintptr_t)src & 15) == 0 && ((uintptr_t)dst & 3) == 0) {
+            int64_t n16 = expert_bytes >> 4;
+            const uint4* s16 = reinterpret_cast<const uint4*>(src);
+            uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+            int64_t i = tid;
+            for (; i + 3 * stride < n16; i += 4 * stride) {
+                uint4 v0 = ld_cv_v4_u32(s16 + i);
+                uint4 v1 = ld_cv_v4_u32(s16 + i + stride);
+                uint4 v2 = ld_cv_v4_u32(s16 + i + 2 * stride);
+                uint4 v3 = ld_cv_v4_u32(s16 + i + 3 * stride);
+                int64_t o0 = i << 2, o1 = (i + stride) << 2, o2 = (i + 2 * stride) << 2, o3 = (i + 3 * stride) << 2;
+                d4[o0] = v0.x; d4[o0 + 1] = v0.y; d4[o0 + 2] = v0.z; d4[o0 + 3] = v0.w;
+                d4[o1] = v1.x; d4[o1 + 1] = v1.y; d4[o1 + 2] = v1.z; d4[o1 + 3] = v1.w;
+                d4[o2] = v2.x; d4[o2 + 1] = v2.y; d4[o2 + 2] = v2.z; d4[o2 + 3] = v2.w;
+                d4[o3] = v3.x; d4[o3 + 1] = v3.y; d4[o3 + 2] = v3.z; d4[o3 + 3] = v3.w;
+            }
+            for (; i < n16; i += stride) {
+                uint4 v = ld_cv_v4_u32(s16 + i);
+                int64_t o = i << 2;
+                d4[o] = v.x; d4[o + 1] = v.y; d4[o + 2] = v.z; d4[o + 3] = v.w;
+            }
+            int64_t tail = n16 << 4;
+            for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
+                dst[k] = ld_cv_u8(src + k);
+            }
+        } else if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
+            int64_t n4 = expert_bytes >> 2;
+            const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
+            uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+            int64_t i = tid;
+            for (; i + 3 * stride < n4; i += 4 * stride) {
+                uint32_t v0 = ld_cv_u32(s4 + i);
+                uint32_t v1 = ld_cv_u32(s4 + i + stride);
+                uint32_t v2 = ld_cv_u32(s4 + i + 2 * stride);
+                uint32_t v3 = ld_cv_u32(s4 + i + 3 * stride);
+                d4[i] = v0;
+                d4[i + stride] = v1;
+                d4[i + 2 * stride] = v2;
+                d4[i + 3 * stride] = v3;
+            }
+            for (; i < n4; i += stride) {
+                d4[i] = ld_cv_u32(s4 + i);
+            }
+            int64_t tail = n4 << 2;
+            for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
+                dst[k] = ld_cv_u8(src + k);
+            }
+        } else {
+            for (int64_t i = tid; i < expert_bytes; i += stride) {
+                dst[i] = ld_cv_u8(src + i);
+            }
+        }
+    }
+}
+
+extern "C" int vt_direct_uva_stage_run(
+    const void* ids, const void* slots_l, const void* row_table, const void* all_globals,
+    const void* shm_base, void* d_loaded_n, void* h_loaded_n, void* h_loaded_meta, void* err_ptr,
+    void* stage_meta, void* stage_buf, void* stage_glob, void* stage_blk_row,
+    void* stage_blk_tok, void* stage_blk_pair,
+    int layer, int rows, int blocks, int job_offset, int vram_cache_slots, int pool_size, int record_loads,
+    int64_t shm_stride, int64_t stage_stride, int64_t expert_bytes, void* stream_ptr
+) {
+    if (blocks <= 0 || expert_bytes <= 0) return 0;
+    if (rows < 1 || rows > 12) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    k_direct_uva_plan<<<1, 128, 0, stream>>>(
+        reinterpret_cast<const int64_t*>(ids),
+        reinterpret_cast<const int64_t*>(slots_l),
+        reinterpret_cast<const int64_t*>(row_table),
+        reinterpret_cast<const float*>(all_globals),
+        reinterpret_cast<int32_t*>(d_loaded_n),
+        reinterpret_cast<int32_t*>(h_loaded_n),
+        reinterpret_cast<int32_t*>(h_loaded_meta),
+        reinterpret_cast<int32_t*>(err_ptr),
+        reinterpret_cast<int32_t*>(stage_meta),
+        reinterpret_cast<float*>(stage_glob),
+        reinterpret_cast<int64_t*>(stage_blk_row),
+        reinterpret_cast<int32_t*>(stage_blk_tok),
+        reinterpret_cast<int64_t*>(stage_blk_pair),
+        layer, rows, blocks, job_offset, vram_cache_slots, pool_size, record_loads
+    );
+    int grid = expert_bytes >= 65536 ? 16 : 4;
+    k_direct_uva_copy<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const int32_t*>(stage_meta),
+        reinterpret_cast<const uint8_t*>(shm_base),
+        reinterpret_cast<uint8_t*>(stage_buf),
+        blocks, job_offset, shm_stride, stage_stride, expert_bytes
+    );
+    return (int)cudaGetLastError();
+}
+
 __global__ void k_hs_copy_sys(
     const int16_t* __restrict__ resp_ptr, const int32_t* __restrict__ mask_ptr,
     int16_t* __restrict__ pairs_ptr, int H

@@ -110,6 +110,8 @@ def _cuda_hint_kernel() -> Any:
 class RamHandshake:
     """GPU（または host）と C の worker の間の要求・応答の表。process に 1 つ（C の worker は 1 本）。"""
 
+    direct_uva: bool = False
+
     def __init__(self, device: torch.device, *, layers: int, layout: ExpertLayout, max_rows: int = 8,
                  moe: NativeMoE | None = None, source: Any = None, pool_size: int = 0, expert_bytes: int = 0,
                  expert_mmap: bool = False, gpu_loads: bool = False) -> None:

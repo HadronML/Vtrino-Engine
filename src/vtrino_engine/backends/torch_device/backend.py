@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import math
+import sys
 import time
 import weakref
 from collections.abc import Callable, Iterator, Mapping
@@ -49,6 +50,7 @@ from vtrino_engine.backends.torch_device.hooks import KernelHooks
 from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_route
 from vtrino_engine.backends.torch_device.op_graphs import OpGraphs
 from vtrino_engine.backends.torch_device.qsa_resident import CAPACITY_STEP as QSA_CAPACITY_STEP
+from vtrino_engine.backends.torch_device.qsa_resident import KV_HOST_CAPACITY_STEP as QSA_KV_HOST_CAPACITY_STEP
 from vtrino_engine.backends.torch_device.qsa_resident import QSALight, ResidentQSA
 from vtrino_engine.backends.torch_device.routed_fused import (
     BM as PLAN_BM,
@@ -315,7 +317,7 @@ class TorchDeviceBackend(ReferenceBackend):
                  gdn_kernel: str | None = None, hc_kernel: str | None = None, cuda_graphs: bool | None = None,
                  gpu_slots: int | None = None, segment_policy: SegmentPolicy | None = None, ram_tier_kernel: str = "native",
                  ram_tier_cpu_max_tokens: int = RAM_TIER_CPU_MAX_TOKENS, device_routing: str | None = None,
-                 qsa_resident: bool | None = None, qsa_capacity_step: int = QSA_CAPACITY_STEP,
+                 qsa_resident: bool | None = None, qsa_capacity_step: int | None = None,
                  qsa_prefill_batched: bool = False, kv_host: bool = False, qsa_triton_attention: bool = False,
                  routed_prefill_bf16: bool = False, tier_adaptive: tuple[int, int, float] | None = None,
                  ram_handshake: bool = False, ram_handshake_loads: bool = False) -> None:
@@ -342,7 +344,7 @@ class TorchDeviceBackend(ReferenceBackend):
         `routing_choice`（receipt）に残す。
         qsa_resident（E-H14 P1）: QSA の KV・圧縮 key を層ごとの常駐 buffer に置き、indexer・選択・attention を device だけで行う
         （今の経路と bit 一致、forward の途中の host 同期なし）。None は既定（CUDA だけ on、CPU は明示の時だけ。親の決定 2026-11-21）。
-        qsa_capacity_step は KV の容量の単位（token、既定 8,192。検査用に小さくできる）。
+        qsa_capacity_step は KV の容量の単位（token、None は GPU KV 8,192・CUDA ram_pinned KV 32,768。検査用に小さくできる）。
         tier_adaptive（E-H20、実験・既定 None）: 2 段 cache の GPU 段を turn の途中でも使われ方で入れ替える (window, swaps, decay)。
         decode・検証 block（8 行以下）の routing で (層, expert) の使用回数を device で数え（forward ごとに decay 倍）、window 回の
         検証 block ごと（block を閉じた後）に、GPU 段の外で回数の多いものと中で少ないものを最大 swaps 個入れ替える（`retier`）。
@@ -444,7 +446,11 @@ class TorchDeviceBackend(ReferenceBackend):
         if type(qsa_prefill_batched) is not bool:
             raise BlockError("BLOCK qsa_prefill_batched must be a bool")
         self.qsa_prefill_batched = qsa_prefill_batched  # E-H17（実験、既定 off）: prefill の QSA indexer を行ごとでなく束ねて計算する
-        self._qsa: ResidentQSA | None = (ResidentQSA(self, capacity_step=qsa_capacity_step, batched_prefill=qsa_prefill_batched,
+        effective_qsa_step = (
+            (QSA_KV_HOST_CAPACITY_STEP if (kv_host and cuda) else QSA_CAPACITY_STEP)
+            if qsa_capacity_step is None else qsa_capacity_step
+        )
+        self._qsa: ResidentQSA | None = (ResidentQSA(self, capacity_step=effective_qsa_step, batched_prefill=qsa_prefill_batched,
                                                      kv_host=kv_host, triton_attention=qsa_triton_attention)
                                          if self.qsa_resident else None)
         if kv_host and self._qsa is None:
@@ -507,6 +513,8 @@ class TorchDeviceBackend(ReferenceBackend):
         self.ram_handshake_loads = ram_handshake_loads
         # 16GB/24GB+ GPU 向け高速化: 動的ロード・RAM 段 expert を CPU で計算せず pinned slab → VRAM staging 経由で GPU 計算する
         self.hs_gpu_loads = False
+        # Direct-UVA（None=auto, True=必須, False=無効）: `/dev/shm` 共有 pinned 表から GPU 直接計画＋UVA コピーし C ワーカーを排除
+        self.direct_uva: bool | None = None
         self._handshake: Any = None
         self._hs_stream: torch.cuda.Stream | None = None  # HS_FLAG_GPU_LOADS の wait+UVA stage 並列化用専用 CUDA stream
         self._hs_block: Any = None  # E-H21: address の表を書いた block（block ごとに 1 回）
@@ -2238,6 +2246,15 @@ class TorchDeviceBackend(ReferenceBackend):
         hs = self._handshake
         experts = int(self._dev_routing.lru.experts)
         block = self._dev_routing._block
+        if getattr(hs, "direct_uva", False):
+            # Direct-UVA は GPU 上の `lru.slot` + `row_table` を直接参照するため、24,576 件の CPU address 表を一切構築しない
+            if block is None:
+                self._hs_block = None
+                self._uva_active = False
+                self._dev_routing._push_if_changed()
+            elif self._hs_block is not block:
+                self._hs_block = block
+            return hs
         if block is None:
             # 検証 block の外（8 行以下の prefill の chunk）: 常駐は層ごとに変わり得るので、この層の表をフラット配列から一括生成
             self._hs_block = None
@@ -2295,11 +2312,12 @@ class TorchDeviceBackend(ReferenceBackend):
         return self._handshake_end(*self._handshake_begin(x, ids, rw, pre, layer=layer))
 
     def _handshake_begin(self, x: Tensor, ids: Tensor, rw: Tensor, pre: tuple[Tensor, ...] | None, *,
-                         layer: int, after_publish: Callable[[], None] | None = None) -> tuple[Tensor, Any, Tensor, Tensor, Any]:
-        """handshake の前半: worker へ要求を出し（publish）、GPU 段の融合 pair を計算する。戻りは (pair 表, index, 畳んだ重み, x, stage完了event)。
+                         layer: int, after_publish: Callable[[], None] | None = None) -> tuple[Tensor, Any, Tensor, Tensor, Any, Any]:
+        """handshake の前半: worker へ要求を出し（publish）、GPU 段の融合 pair を計算する。戻りは (pair 表, index, 畳んだ重み, x, stage完了event, direct_ctx)。
 
         HS_FLAG_GPU_LOADS 時は `hs.publish` 直後に専用 CUDA stream（`_hs_stream`）へ fork し、
         `k_hs_wait_sys` + `k_hs_gpu_stage_copy` を先読み hint・GPU 常駐 dp4a・shared_expert と並列実行する（CUDA Graph 対応）。
+        Direct-UVA 時は `hs.publish` / C ワーカー / 先読みを完全排除し、`_hs_stream` 上で `k_direct_uva_plan` + `k_direct_uva_copy` を並列実行する。
         """
         from vtrino_engine.backends.torch_device.device_plan import device_plan, gpu_only, slot_globals, tier_rows
 
@@ -2307,13 +2325,17 @@ class TorchDeviceBackend(ReferenceBackend):
         mirror, hs = self._transfers, self._handshake
         layout = self._fused_layout()
         n = int(x.shape[0])
-        hs.publish(layer, ids, x)
+        is_direct = bool(getattr(hs, "direct_uva", False))
         stage_ev: Any = None
-        if hs.gpu_loads and self.device.type == "cuda":
+        direct_ctx: Any = None
+        if is_direct:
+            hs.calls += 1
+            experts = int(self._dev_routing.lru.experts)
+            slots_l = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
+            record_loads = self._dev_routing._block is not None
             stage_buf = self._device_stage().buffer
             if hs.can_async_stage(n * TOP_K, stage_buf):
                 if self._hs_stream is None:
-                    # 最高優先度 CUDA stream にし、main stream の大規模 dp4a 波に遮られず wait+PCIe UVA ステージを先行実行する
                     lo_prio, hi_prio = torch.cuda.current_stream(self.device).priority_range()
                     del lo_prio
                     self._hs_stream = torch.cuda.Stream(device=self.device, priority=int(hi_prio))  # type: ignore[no-untyped-call]
@@ -2321,9 +2343,37 @@ class TorchDeviceBackend(ReferenceBackend):
                 ev_pub = torch.cuda.Event()  # type: ignore[no-untyped-call]
                 ev_pub.record(cur_stream)
                 self._hs_stream.wait_event(ev_pub)
-                hs.stage_async(n * TOP_K, stage_buf=stage_buf, stream=self._hs_stream)
+                hs.stage_async(
+                    n * TOP_K,
+                    ids=ids,
+                    slots_l=slots_l,
+                    row_table=mirror.row_table,
+                    layer=layer,
+                    record_loads=record_loads,
+                    stage_buf=stage_buf,
+                    stream=self._hs_stream,
+                )
                 stage_ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
                 stage_ev.record(self._hs_stream)
+            else:
+                direct_ctx = (ids, slots_l, mirror.row_table, layer, record_loads)
+        else:
+            hs.publish(layer, ids, x)
+            if hs.gpu_loads and self.device.type == "cuda":
+                stage_buf = self._device_stage().buffer
+                if hs.can_async_stage(n * TOP_K, stage_buf):
+                    if self._hs_stream is None:
+                        # 最高優先度 CUDA stream にし、main stream の大規模 dp4a 波に遮られず wait+PCIe UVA ステージを先行実行する
+                        lo_prio, hi_prio = torch.cuda.current_stream(self.device).priority_range()
+                        del lo_prio
+                        self._hs_stream = torch.cuda.Stream(device=self.device, priority=int(hi_prio))  # type: ignore[no-untyped-call]
+                    cur_stream = torch.cuda.current_stream(self.device)
+                    ev_pub = torch.cuda.Event()  # type: ignore[no-untyped-call]
+                    ev_pub.record(cur_stream)
+                    self._hs_stream.wait_event(ev_pub)
+                    hs.stage_async(n * TOP_K, stage_buf=stage_buf, stream=self._hs_stream)
+                    stage_ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
+                    stage_ev.record(self._hs_stream)
         if after_publish is not None:
             after_publish()
         pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
@@ -2337,7 +2387,7 @@ class TorchDeviceBackend(ReferenceBackend):
             self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
                              shape=(int(blk_row.shape[0]), n))
             self._uva_pairs(x, ids, rw, layer, pairs)
-            return pairs, gpu_index, folded, x, stage_ev
+            return pairs, gpu_index, folded, x, stage_ev, direct_ctx
         experts = int(self._dev_routing.lru.experts)
         slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
         table = mirror.row_table
@@ -2354,14 +2404,14 @@ class TorchDeviceBackend(ReferenceBackend):
                 self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
                                  shape=(int(blk_row.shape[0]), n))
                 self._uva_pairs(x, ids, rw, layer, pairs)
-                return pairs, gpu_index, folded, x, stage_ev
+                return pairs, gpu_index, folded, x, stage_ev, direct_ctx
         rows = slots if table is None else tier_rows(slots, table)
         plan = device_plan(ids, rw.float(), rows)
         globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_only(plan, rows), self._routed_tiling(n), out=pairs,
                          shape=(plan.blocks, n))
         self._uva_pairs(x, ids, rw, layer, pairs)
-        return pairs, plan.index, plan.weights, x, stage_ev
+        return pairs, plan.index, plan.weights, x, stage_ev, direct_ctx
 
     def _pairs_fn(self) -> Any:
         """B3: `routed_int8` が on なら整数積和 kernel、off なら従来の BF16 復元 kernel を返す。"""
@@ -2542,11 +2592,39 @@ class TorchDeviceBackend(ReferenceBackend):
         uva.dma_calls += 1
         uva.dma_experts += len(active)
 
-    def _handshake_end(self, pairs: Tensor, index: Any, folded: Tensor, x: Tensor, stage_ev: Any = None) -> Tensor:
+    def _handshake_end(self, pairs: Tensor, index: Any, folded: Tensor, x: Tensor, stage_ev: Any = None,
+                       direct_ctx: Any = None) -> Tensor:
         """handshake の後半: worker の応答を待って RAM 段・動的ロードの pair を反映し、expert ID 昇順で combine する。"""
         assert self._handshake is not None
         hs = self._handshake
-        if hs.gpu_loads:
+        if getattr(hs, "direct_uva", False):
+            if stage_ev is not None:
+                torch.cuda.current_stream(self.device).wait_event(stage_ev)
+                hs.compute_staged(
+                    pairs,
+                    x=x,
+                    layout=self._fused_layout(),
+                    stage_buf=self._device_stage().buffer,
+                    pairs_fn=self._pairs_fn(),
+                    tiling=self._routed_tiling(int(x.shape[0])),
+                )
+            else:
+                assert direct_ctx is not None
+                ids_d, slots_d, rt_d, layer_d, rec_d = direct_ctx
+                hs.collect(
+                    pairs,
+                    ids=ids_d,
+                    slots_l=slots_d,
+                    row_table=rt_d,
+                    layer=layer_d,
+                    record_loads=rec_d,
+                    x=x,
+                    layout=self._fused_layout(),
+                    stage_buf=self._device_stage().buffer,
+                    pairs_fn=self._pairs_fn(),
+                    tiling=self._routed_tiling(int(x.shape[0])),
+                )
+        elif hs.gpu_loads:
             if stage_ev is not None:
                 torch.cuda.current_stream(self.device).wait_event(stage_ev)
                 hs.compute_staged(
@@ -2571,7 +2649,7 @@ class TorchDeviceBackend(ReferenceBackend):
         out = combine_cuda(pairs, None, index, folded)
         flag = hs.error_flag()
         if self._guard is not None and flag is not None:
-            self._guard.check_flags(flag, "ram handshake")
+            self._guard.check_flags(flag, "direct uva" if getattr(hs, "direct_uva", False) else "ram handshake")
         return out
 
     def _handshake_account(self, planned: bool, *, mark_guard: bool = True) -> None:
@@ -2609,7 +2687,8 @@ class TorchDeviceBackend(ReferenceBackend):
         hs = self._handshake_prepare(layer)
         guard = self._guard
         p = f"layers.{layer}."
-        hint = bool(prefetch) and layer + 1 < cfg.layers and bool(hs.loads_enabled)
+        is_direct_uva = bool(getattr(hs, "direct_uva", False))
+        hint = bool(prefetch) and layer + 1 < cfg.layers and bool(hs.loads_enabled) and not is_direct_uva
         tiered = bool(route_key[-1])
         # 先読みを読込みの規則と同じ形で選ぶ時（`RamHandshake.prefetch_rule`）に使う、次の層の常駐の印（device）と規則の値
         lru_resident = self._dev_routing.lru.resident
@@ -2667,7 +2746,7 @@ class TorchDeviceBackend(ReferenceBackend):
 
         return body, (route_key, hint, self.routed_gemv_max_tokens, bool(hs.prefetch_rule), float(hs.prefetch_scale),
                       int(hs.prefetch_top_k), int(hs.prefetch_max_rows), float(self.pcie_share), bool(self.routed_int8),
-                      tier, self.tier_policy), done
+                      tier, self.tier_policy, is_direct_uva), done
 
     def _region_run(self, key: tuple[Any, ...], body: Callable[..., Any], inputs: tuple[Tensor, ...], *,
                     alias: tuple[int, ...] = (0,)) -> tuple[Any, bool]:
@@ -3009,17 +3088,42 @@ class TorchDeviceBackend(ReferenceBackend):
         if use_gpu_loads:
             # CUDA Graph capture 前に VRAM staging バッファを確保しておく
             self._device_stage()
-        self._handshake = RamHandshake(self.device, layers=self._segment.shape[0], layout=native_layout(layout), max_rows=8,
-                                       moe=self._cpu_moe, source=resident.source if loads else None,
-                                       pool_size=resident.reserve_slots if loads else 0,
-                                       expert_bytes=resident.expert_bytes if loads else 0,
-                                       expert_mmap=bool(loads and self.expert_mmap),
-                                       gpu_loads=use_gpu_loads)
-        self._handshake.prefetch_rule = bool(self.prefetch_rule)
-        self._handshake.prefetch_top_k = int(self.prefetch_top_k)
-        self._handshake.prefetch_max_rows = int(self.prefetch_max_rows)
-        self._handshake.prefetch_scale = float(self.prefetch_scale)
-        self._handshake.moe.set_int8(bool(self.routed_int8))
+        if self.direct_uva is True:
+            if not use_gpu_loads:
+                raise BlockError("BLOCK --direct-uva needs CUDA, --ram-handshake-loads, --routed-int8 and hs_gpu_loads")
+            if self.pcie_share > 0.0:
+                raise BlockError("BLOCK --direct-uva cannot be combined with --pcie-share")
+        want_direct = (self.direct_uva is True) or (self.direct_uva is None and use_gpu_loads and self.pcie_share == 0.0)
+        if want_direct:
+            from vtrino_engine.backends.torch_device.direct_uva import DirectUvaHandshake, DirectUvaUnavailable
+
+            try:
+                self._handshake = DirectUvaHandshake.open(
+                    self.device,
+                    layers=self._segment.shape[0],
+                    layout=layout,
+                    source=resident.source,
+                    pool_size=resident.reserve_slots,
+                    expert_bytes=resident.expert_bytes,
+                    max_rows=8,
+                )
+            except DirectUvaUnavailable as exc:
+                if self.direct_uva is True:
+                    raise BlockError(f"BLOCK direct_uva unavailable: {exc}") from exc
+                print(f"vtrino serve: direct_uva unavailable ({exc}); falling back to RamHandshake", file=sys.stderr)
+                self._handshake = None
+        if self._handshake is None:
+            self._handshake = RamHandshake(self.device, layers=self._segment.shape[0], layout=native_layout(layout), max_rows=8,
+                                           moe=self._cpu_moe, source=resident.source if loads else None,
+                                           pool_size=resident.reserve_slots if loads else 0,
+                                           expert_bytes=resident.expert_bytes if loads else 0,
+                                           expert_mmap=bool(loads and self.expert_mmap),
+                                           gpu_loads=use_gpu_loads)
+            self._handshake.prefetch_rule = bool(self.prefetch_rule)
+            self._handshake.prefetch_top_k = int(self.prefetch_top_k)
+            self._handshake.prefetch_max_rows = int(self.prefetch_max_rows)
+            self._handshake.prefetch_scale = float(self.prefetch_scale)
+            self._handshake.moe.set_int8(bool(self.routed_int8))
         if loads:
             self._dev_routing.defer_loads = self._handshake
 
@@ -3291,6 +3395,16 @@ class TorchDeviceBackend(ReferenceBackend):
                 raise BlockError(f"BLOCK expert is outside the resident pool (layer={layer} expert={expert}). The device path also does not read from a file")
         self.read_counts["host_staged_reads"] += 1
         direct_fn = getattr(stage.lane, "enqueue_direct_h2d", None)
+        if direct_fn is not None and getattr(self._handshake, "direct_uva", False):
+            ev = direct_fn(
+                src_ptr=self._handshake.shared.host_ptr(layer, expert),
+                nbytes=int(self._handshake.expert_bytes),
+                dst_slot=slot,
+                after=self._guards[slot],
+            )
+            if ev is not None:
+                self.direct_h2d_copies += 1
+                return ev
         if direct_fn is not None and isinstance(raw, np.ndarray) and self._ensure_stage_pinned(raw):
             ev = direct_fn(src_ptr=int(raw.ctypes.data), nbytes=int(raw.nbytes), dst_slot=slot, after=self._guards[slot])
             if ev is not None:

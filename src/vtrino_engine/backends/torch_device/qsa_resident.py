@@ -56,6 +56,7 @@ from vtrino_engine.errors import BlockError
 
 RING = 12  # 未完の group の ring の容量（4＋検証 block の上限 8。学生 engine の QSA の ring と同じ容量）
 CAPACITY_STEP = 8192  # KV の容量の単位（token、親の決定 2026-11-21）
+KV_HOST_CAPACITY_STEP = 32768  # CUDA ram_pinned KV の既定容量単位（32k で 317MB pinned RAM＋25MB VRAM、8k/16k/24k での graph 再 capture を排除）
 BATCHED_MIN_ROWS = 9  # E-H17: 束ねた indexer を使う最小の行数（decode 1・検証 block ≤ 8 は従来の行ごとの計算のまま）
 BATCHED_ATTN_ROWS = 32  # 束ねた attention の 1 回の行数（[32, 2,052, 2, 256] の FP32 の K・V で各 134MB）
 BATCHED_SCORE_ROWS = 64  # 束ねた score の 1 回の行数（[G, 64×heads] の FP32 の一時領域を抑える。G=65,536 で 64MiB）

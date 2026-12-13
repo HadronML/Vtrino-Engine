@@ -101,6 +101,9 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--ram-handshake-loads", action=argparse.BooleanOptionalAction, default=None,
                         help="read missing experts in the C worker without per-layer host sync (CUDA default: on with --ram-handshake; "
                              "use --no-ram-handshake-loads to disable)")
+    parser.add_argument("--direct-uva", action=argparse.BooleanOptionalAction, default=None,
+                        help="stage non-GPU experts directly from a shared pinned /dev/shm table via CUDA UVA without a C worker "
+                             "(CUDA default: auto when hs_gpu_loads is on; use --no-direct-uva to disable)")
     parser.add_argument("--verify-graph", action=argparse.BooleanOptionalAction, default=None,
                         help="capture the verify forward and drafter as CUDA graphs (CUDA default: on when kv_placement=ram_pinned and "
                              "prerequisites are enabled; use --no-verify-graph to disable)")
@@ -206,6 +209,9 @@ def _serve(arguments: list[str]) -> int:
     if args.routed_int8 is True and args.backend != "torch":
         print("BLOCK --routed-int8 can only be specified with --backend torch.", file=sys.stderr)
         return 2
+    if args.direct_uva is True and args.backend != "torch":
+        print("BLOCK --direct-uva can only be specified with --backend torch.", file=sys.stderr)
+        return 2
     # CUDA 実機実行時の既定高速経路（明示 --no-... で個別に無効化可能。reference / mlx / torch-cpu では既定 off）
     prefill_fast_default = is_cuda if args.prefill_fast is None else args.prefill_fast
     qsa_prefill_batched = prefill_fast_default if args.qsa_prefill_batched is None else args.qsa_prefill_batched
@@ -307,6 +313,7 @@ def _serve(arguments: list[str]) -> int:
                                        prefetch_scale=args.prefetch_scale,
                                        ram_handshake=ram_handshake,
                                        ram_handshake_loads=ram_handshake_loads,
+                                       direct_uva=args.direct_uva,
                                        verify_graph=verify_graph_opt,
                                        drafter_shared_head=drafter_shared_head,
                                        mlx_fp8_kernel=args.mlx_fp8_kernel != "off",
