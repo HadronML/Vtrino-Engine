@@ -847,6 +847,7 @@ class SourceDynamicResident(DynamicResident):
         self._spare: list[np.ndarray] = []
         self.recycled = 0
         self._injected: dict[Key, np.ndarray] = {}  # E-H21 段 2: worker が読んだ bytes（次の読みで file の代わりに使う）
+        self._direct_view_fn: Callable[[int, int], np.ndarray] | None = None  # Direct-UVA 共有 `/dev/shm` 0 コピー view
 
     SPARE_MAX = 4096  # E-H30 / E-H38c: pool 切替・prefill 間で cudaHostRegister 済み buffer を手放さず使い回す上限
 
@@ -881,6 +882,10 @@ class SourceDynamicResident(DynamicResident):
         injected = self._injected
         if injected and all(k in injected for k in keys):
             vals = [injected.pop(k) for k in keys]
+            return (lambda: vals), (lambda: None)
+        direct = self._direct_view_fn
+        if direct is not None:
+            vals = [direct(lay, exp) for lay, exp in keys]
             return (lambda: vals), (lambda: None)
         pool = self._read_pool
         if pool is None or len(keys) < 2:
@@ -919,6 +924,9 @@ class SourceDynamicResident(DynamicResident):
         injected = self._injected
         if injected and all(k in injected for k in keys):
             return [injected.pop(k) for k in keys]
+        direct = self._direct_view_fn
+        if direct is not None:
+            return [direct(lay, exp) for lay, exp in keys]
         if self._in_bulk_pool and not injected and hasattr(self.source, "mmap_view"):
             views = [self.source.mmap_view(lay, exp) for lay, exp in keys]
             if all(v is not None for v in views):
@@ -949,6 +957,9 @@ class SourceDynamicResident(DynamicResident):
         injected = self._injected.pop((layer, expert), None)
         if injected is not None:
             return injected
+        direct = self._direct_view_fn
+        if direct is not None:
+            return direct(layer, expert)
         prefetcher = self.prefetcher
         if prefetcher is not None:
             got = prefetcher.take(layer, expert)

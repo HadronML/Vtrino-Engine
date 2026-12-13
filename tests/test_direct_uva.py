@@ -14,11 +14,14 @@ from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
 from vtrino_engine.backends.torch_device.direct_uva import (
     EXPERTS,
     SharedPinnedExperts,
+    _drop_routed_page_cache,
     align16,
     direct_uva_plan_cpu,
 )
 from vtrino_engine.backends.torch_device.qsa_resident import CAPACITY_STEP, KV_HOST_CAPACITY_STEP
 from vtrino_engine.backends.torch_device.routed_fused import Layout, Proj
+from vtrino_engine.routed.dynamic import SourceDynamicResident
+from vtrino_engine.routed.shared_slot import SharedStore
 
 
 @dataclass(frozen=True)
@@ -141,6 +144,51 @@ def test_shared_pinned_experts_build_and_reuse(tmp_path: Path) -> None:
     finally:
         second.close()
     assert first.data_path.is_file()
+
+
+def test_direct_view_hook_bypasses_file_reads(tmp_path: Path) -> None:
+    layout = _toy_layout(44)
+    src = _FakeExpertSource(layers=2, experts=16, expert_bytes=44, layout=layout)
+    shared = SharedPinnedExperts(
+        device=torch.device("cpu"),
+        layers=2,
+        experts=16,
+        expert_bytes=44,
+        layout=layout,
+        source=src,
+        shm_dir=tmp_path,
+        pin_cuda=False,
+        workers=2,
+    )
+    try:
+        store = SharedStore(slots=20, layers=2, experts=16, min_k=4, reserve=4)
+        res = SourceDynamicResident(src, store, read_workers=2)  # type: ignore[arg-type]
+        res._direct_view_fn = shared.view
+        reads_before = src.read_calls
+
+        v_single = res._read(1, 7)
+        assert np.array_equal(v_single, src.make_bytes(1, 7))
+        assert not v_single.flags.writeable
+
+        vals = res._read_values([(0, 1), (1, 14)])
+        assert np.array_equal(vals[0], src.make_bytes(0, 1))
+        assert np.array_equal(vals[1], src.make_bytes(1, 14))
+
+        wait_fn, cancel_fn = res._begin_read_values_async([(0, 3), (1, 5)])
+        vals_async = wait_fn()
+        cancel_fn()
+        assert np.array_equal(vals_async[0], src.make_bytes(0, 3))
+        assert np.array_equal(vals_async[1], src.make_bytes(1, 5))
+        assert src.read_calls == reads_before
+
+        # ページキャッシュ解放ヘルパーは _root が無い/ファイル欠如の source でも安全に無動作
+        _drop_routed_page_cache(src, 2)
+        src._root = tmp_path  # type: ignore[attr-defined]
+        (tmp_path / "routed").mkdir(exist_ok=True)
+        (tmp_path / "routed" / "layer-000.safetensors").write_bytes(b"0" * 64)
+        _drop_routed_page_cache(src, 2)
+    finally:
+        shared.close()
 
 
 def test_direct_uva_plan_cpu_dedup_sort_and_tiers() -> None:

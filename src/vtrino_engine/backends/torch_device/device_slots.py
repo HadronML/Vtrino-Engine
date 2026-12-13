@@ -21,6 +21,7 @@ CPU の代用（`CpuLane`）と偽 lane（テスト）は同じ規則で動く�
 from __future__ import annotations
 
 import heapq
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -114,6 +115,10 @@ class DeviceSlotMirror:
         self.segment = segment
         self.release_host = release_host
         self.buffer: torch.Tensor = stage.buffer
+        self._buf_base_ptr = int(self.buffer.data_ptr())
+        self._buf_row_stride = int(self.buffer.stride(0)) * self.buffer.element_size()
+        self._expert_bytes = int(resident.expert_bytes)
+        self._direct_ptr_fn: Callable[[int, int], int] | None = None  # Direct-UVA: `/dev/shm` pinned UVA アドレス直接参照（pool_loader/retier 高速化）
         self.rows = rows
         self._row_of: dict[int, int] = {}  # GPU 段の slot → device の row
         self._key_of: dict[int, Key] = {}  # 置いた slot → (層, expert)
@@ -306,6 +311,8 @@ class DeviceSlotMirror:
         row = self._row_of[slot]
         after = self._global_guard if self._global_guard is not None else self._guards.get(row)
         src_ptr = self._adopt_pinned_ptrs.get(key) if self._adopt_pinned_ptrs is not None else None
+        if src_ptr is None and self._direct_ptr_fn is not None:
+            src_ptr = self._direct_ptr_fn(key[0], key[1])
         event: Any = None
         if src_ptr is not None and getattr(self.stage.lane, "is_async", False):
             from vtrino_engine.backends.torch_device.fused_routed_int8 import h2d_copy_async_cuda
@@ -314,8 +321,8 @@ class DeviceSlotMirror:
             if after is not None and after is not self._last_wait_guard:
                 stream.wait_event(after)
                 self._last_wait_guard = after
-            dst_ptr = int(self.buffer[row].data_ptr())
-            if h2d_copy_async_cuda(dst_ptr, src_ptr, int(self.resident.expert_bytes), int(stream.cuda_stream), self.buffer.device):
+            dst_ptr = self._buf_base_ptr + row * self._buf_row_stride
+            if h2d_copy_async_cuda(dst_ptr, src_ptr, self._expert_bytes, int(stream.cuda_stream), self.buffer.device):
                 if self._table_batch:
                     self._batch_h2d_rows.append(row)
                     self._issued.add(row)
@@ -572,8 +579,9 @@ class DeviceSlotMirror:
         if uva is not None and getattr(self.stage.lane, "is_async", False):
             return self._retier_uva(demote, promote, uva)
         self._table_batch = True
+        direct_view_fn = getattr(self.resident, "_direct_view_fn", None)
         src_obj = getattr(self.resident, "source", None)
-        mmap_view_fn = getattr(src_obj, "mmap_view", None)
+        mmap_view_fn = direct_view_fn if callable(direct_view_fn) else getattr(src_obj, "mmap_view", None)
         try:
             for slot in demote:
                 row = self._row_of[slot]

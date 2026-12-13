@@ -664,8 +664,9 @@ extern "C" int vt_hs_gpu_stage_sys_run(
 }
 
 /* Direct-UVA: 段 1（1 CTA 固定）。C ワーカー・CPU memcpy・先読みを完全排除し、GPU 上の ids・slots_l・row_table から
- * 非 GPU 常駐（RAM 段＋動的ロード）の expert だけを重複除去・昇順整列し、共有 pinned `/dev/shm` 表の key と
- * VRAM ステージ行（動的ロードは vram_cache_slots にキャッシュして commit_block の D2D 昇格へ再利用）を計画する。 */
+ * 非 GPU 常駐（RAM 段＋動的ロード）の expert だけを warp 並列取得→重複除去・昇順整列し、共有 pinned `/dev/shm` 表の
+ * key と VRAM ステージ行を計画する。host 向け `__threadfence_system` + `st_rel_sys_i32` は最終層（`flush_host!=0`）の
+ * 1 回だけ発行し、47 回分の PCIe システムフェンス待ち（~4.7 ms/block）を削減する。 */
 __global__ void k_direct_uva_plan(
     const int64_t* __restrict__ ids,
     const int64_t* __restrict__ slots_l,
@@ -686,7 +687,8 @@ __global__ void k_direct_uva_plan(
     int job_offset,
     int vram_cache_slots,
     int pool_size,
-    int record_loads
+    int record_loads,
+    int flush_host
 ) {
     int tid = threadIdx.x;
     for (int b = tid; b < blocks; b += blockDim.x) {
@@ -699,35 +701,54 @@ __global__ void k_direct_uva_plan(
         stage_blk_tok[idx] = -1;
         stage_blk_pair[idx] = -1;
     }
-    __syncthreads();
+    __shared__ int s_e[120];
+    __shared__ int s_nonres[120];
+    __shared__ int s_ongpu[120];
+    __shared__ int s_bad[120];
     __shared__ int ex_of[120];
     __shared__ int tok_of[120];
     __shared__ int pair_of[120];
     __shared__ int nonres_of[120];
+    int npair = rows * 10;
+    if (tid < npair) {
+        int64_t e64 = ids[tid];
+        if (e64 < 0 || e64 >= 512) {
+            s_e[tid] = -1;
+            s_nonres[tid] = 0;
+            s_ongpu[tid] = 0;
+            s_bad[tid] = 1;
+        } else {
+            int e = (int)e64;
+            int64_t slot = slots_l[e];
+            int on_gpu = (slot >= 0 && (row_table == nullptr || row_table[slot] >= 0)) ? 1 : 0;
+            s_e[tid] = e;
+            s_nonres[tid] = (slot < 0) ? 1 : 0;
+            s_ongpu[tid] = on_gpu;
+            s_bad[tid] = 0;
+        }
+    }
+    __syncthreads();
     if (tid == 0) {
         int na = 0;
         int err = 0;
         for (int t = 0; t < rows && !err; ++t) {
+            int base = t * 10;
             for (int l = 0; l < 10; ++l) {
-                int64_t e64 = ids[t * 10 + l];
-                if (e64 < 0 || e64 >= 512) {
+                int idx = base + l;
+                if (s_bad[idx]) {
                     err = 1;
                     break;
                 }
-                int e = (int)e64;
+                int e = s_e[idx];
                 int dup = 0;
                 for (int q = 0; q < l; ++q) {
-                    dup |= ((int)ids[t * 10 + q] == e);
+                    dup |= (s_e[base + q] == e);
                 }
-                if (dup) continue;
-                int64_t slot = slots_l[e];
-                if (slot >= 0 && (row_table == nullptr || row_table[slot] >= 0)) {
-                    continue;
-                }
+                if (dup || s_ongpu[idx]) continue;
                 ex_of[na] = e;
                 tok_of[na] = t;
-                pair_of[na] = t * 10 + l;
-                nonres_of[na] = (slot < 0) ? 1 : 0;
+                pair_of[na] = idx;
+                nonres_of[na] = s_nonres[idx];
                 na++;
             }
         }
@@ -800,10 +821,10 @@ __global__ void k_direct_uva_plan(
         d_meta[0] = j;
         if (loaded_cur != loaded_before && d_loaded_n != nullptr) {
             *d_loaded_n = loaded_cur;
-            if (h_loaded_n != nullptr) {
-                __threadfence_system();
-                st_rel_sys_i32(h_loaded_n, loaded_cur);
-            }
+        }
+        if (flush_host && loaded_cur > 0 && h_loaded_n != nullptr) {
+            __threadfence_system();
+            st_rel_sys_i32(h_loaded_n, loaded_cur);
         }
         if (err && err_ptr != nullptr) {
             *err_ptr = 1;
@@ -927,7 +948,7 @@ extern "C" int vt_direct_uva_stage_run(
     const void* shm_base, void* d_loaded_n, void* h_loaded_n, void* h_loaded_meta, void* err_ptr,
     void* stage_meta, void* stage_buf, void* stage_glob, void* stage_blk_row,
     void* stage_blk_tok, void* stage_blk_pair,
-    int layer, int rows, int blocks, int job_offset, int vram_cache_slots, int pool_size, int record_loads,
+    int layer, int rows, int blocks, int job_offset, int vram_cache_slots, int pool_size, int record_loads, int flush_host,
     int64_t shm_stride, int64_t stage_stride, int64_t expert_bytes, void* stream_ptr
 ) {
     if (blocks <= 0 || expert_bytes <= 0) return 0;
@@ -947,7 +968,7 @@ extern "C" int vt_direct_uva_stage_run(
         reinterpret_cast<int64_t*>(stage_blk_row),
         reinterpret_cast<int32_t*>(stage_blk_tok),
         reinterpret_cast<int64_t*>(stage_blk_pair),
-        layer, rows, blocks, job_offset, vram_cache_slots, pool_size, record_loads
+        layer, rows, blocks, job_offset, vram_cache_slots, pool_size, record_loads, flush_host
     );
     k_direct_uva_copy<<<4, 128, 0, stream>>>(
         reinterpret_cast<const int32_t*>(stage_meta),

@@ -51,7 +51,7 @@ from vtrino_engine.backends.torch_device.hybrid import HybridPolicy, select_rout
 from vtrino_engine.backends.torch_device.op_graphs import OpGraphs
 from vtrino_engine.backends.torch_device.qsa_resident import CAPACITY_STEP as QSA_CAPACITY_STEP
 from vtrino_engine.backends.torch_device.qsa_resident import KV_HOST_CAPACITY_STEP as QSA_KV_HOST_CAPACITY_STEP
-from vtrino_engine.backends.torch_device.qsa_resident import QSALight, ResidentQSA
+from vtrino_engine.backends.torch_device.qsa_resident import QSALight, QSAView, ResidentQSA
 from vtrino_engine.backends.torch_device.routed_fused import (
     BM as PLAN_BM,
 )
@@ -439,7 +439,10 @@ class TorchDeviceBackend(ReferenceBackend):
         self._slot_globals_ver: tuple[int, int, int] = (-1, -1, -1)
         self._dummy_tiers: Tensor | None = None
         self._gdn_cap_bufs: dict[int, tuple[Tensor, Tensor]] = {}
+        self._gdn_cap_rows: dict[tuple[int, int], list[dict[str, object]]] = {}
+        self._gdn_cap_ver = 0
         self._gdn_cap_storages: set[int] = set()
+        self._whole_replay_cache: dict[tuple[Any, ...], tuple[Any, ...]] = {}
         if qsa_resident is not None and type(qsa_resident) is not bool:
             raise BlockError("BLOCK qsa_resident must be a bool or None")
         self.qsa_resident = cuda if qsa_resident is None else qsa_resident
@@ -1252,8 +1255,21 @@ class TorchDeviceBackend(ReferenceBackend):
             self._gdn_cap_bufs[layer] = (ctx_buf, s_buf)
             self._gdn_cap_storages.add(int(ctx_buf.untyped_storage().data_ptr()))
             self._gdn_cap_storages.add(int(s_buf.untyped_storage().data_ptr()))
+            for k in [key for key in self._gdn_cap_rows if key[0] == layer]:
+                del self._gdn_cap_rows[k]
+            self._gdn_cap_ver += 1
             buf = (ctx_buf, s_buf)
         return buf[0][:n], buf[1][:n]
+
+    def _gdn_cap_row_views(self, layer: int, n: int, ctx_buf: Tensor, s_buf: Tensor) -> list[dict[str, object]]:
+        """E-H39a: GDN zero-copy 出力の行ごとの dict ビューを `(layer, n)` 単位でキャッシュして毎ステップ再確保を省く。"""
+        key = (layer, n)
+        rows = self._gdn_cap_rows.get(key)
+        if rows is None:
+            ctx_key, s_key = f"gdn.{layer}.ctx", f"gdn.{layer}.S"
+            rows = [{ctx_key: ctx_buf[j], s_key: s_buf[j]} for j in range(n)]
+            self._gdn_cap_rows[key] = rows
+        return rows
 
     def _dense(self, weights: Mapping[str, TensorHandle], name: str) -> Tensor:
         """E-H19: CUDA は `dense_matrix`（FP8 の行列全体の復元・BF16 厳密性の検査・有限検査、毎回 host と同期）を重みごとに
@@ -2796,8 +2812,13 @@ class TorchDeviceBackend(ReferenceBackend):
         st = check_state(state)
         channels = 2 * cfg.key_heads * cfg.key_dim + cfg.value_heads * cfg.value_dim
         ctx_key, s_key = f"gdn.{layer}.ctx", f"gdn.{layer}.S"
-        conv_ctx = gdn_fla._state_value(self, st, ctx_key, (channels, cfg.conv_width - 1), BF)
-        recur = gdn_fla._state_value(self, st, s_key, (cfg.value_heads, cfg.key_dim, cfg.value_dim), torch.float32)
+        cap_ptrs = self._gdn_cap_storages
+        ctx_cur = st.data.get(ctx_key)
+        s_cur = st.data.get(s_key)
+        skip_ctx = ahead and isinstance(ctx_cur, Tensor) and int(ctx_cur.untyped_storage().data_ptr()) in cap_ptrs
+        skip_s = ahead and isinstance(s_cur, Tensor) and int(s_cur.untyped_storage().data_ptr()) in cap_ptrs
+        conv_ctx = gdn_fla._state_value(self, st, ctx_key, (channels, cfg.conv_width - 1), BF, skip_finite=skip_ctx)
+        recur = gdn_fla._state_value(self, st, s_key, (cfg.value_heads, cfg.key_dim, cfg.value_dim), torch.float32, skip_finite=skip_s)
         p = f"layers.{layer}."
         zero_copy = (ahead and self.device.type == "cuda" and cfg.key_dim == 128
                      and cfg.value_dim % 32 == 0 and 1 <= n <= 16)
@@ -2805,6 +2826,7 @@ class TorchDeviceBackend(ReferenceBackend):
             ctx_buf, s_buf = self._gdn_cap_buffer(
                 layer, n, channels, cfg.conv_width, cfg.value_heads, cfg.key_dim, cfg.value_dim
             )
+            cap_rows = self._gdn_cap_row_views(layer, n, ctx_buf, s_buf)
             key = (*key, int(ctx_buf.data_ptr()), int(s_buf.data_ptr()))
 
             def body(a: Tensor, c: Tensor, r: Tensor) -> tuple[Tensor, ...]:
@@ -2822,7 +2844,7 @@ class TorchDeviceBackend(ReferenceBackend):
                 st.data[ctx_key] = ctx_buf[-1]
                 st.data[s_key] = s_buf[-1]
                 st.conversation_writes += 1
-                return [{ctx_key: ctx_buf[j], s_key: s_buf[j]} for j in range(n)]
+                return cap_rows
 
             setattr(finish, "_zero_copy", True)  # noqa: B010
         else:
@@ -2912,6 +2934,207 @@ class TorchDeviceBackend(ReferenceBackend):
             self.verify_whole_misses += 1
         return got
 
+    def _whole_replay_meta(self, n: int, last_only: bool, tap_set: tuple[int, ...], prefetch: bool,
+                           weights: Mapping[str, TensorHandle], cfg: Geometry, storages: tuple[int, ...],
+                           k_scales: Mapping[int, float]) -> tuple[Any, ...] | None:
+        """Direct-UVA 時の `verify_whole` 高速再生キャッシュの照合キーを O(1) で組み立てる。"""
+        hs = self._handshake
+        routing = self._dev_routing
+        transfers = self._transfers
+        if (hs is None or not getattr(hs, "direct_uva", False) or routing is None or transfers is None
+                or routing._block is None or routing._dblock is None or not self.ram_handshake
+                or self._segment is None or self.route_trace is not None):
+            return None
+        db = routing._dblock
+        standin_ptr = int(routing._gpu_standin_layers.data_ptr()) if routing._gpu_standin_layers is not None else 0
+        route_key = (
+            db.size, db.semantics, db.count_forced_in_used, routing._tiers,
+            routing._gpu_standin_rank, standin_ptr,
+        )
+        tier = self.tier_adaptive is not None and self._segment is not None
+        qsa_scales = tuple(k_scales[lay] for lay in range(cfg.layers) if cfg.is_qsa(lay) and lay in k_scales)
+        return (
+            n, last_only, tap_set, bool(prefetch), id(weights), id(hs), id(transfers), cfg, route_key,
+            self.routed_gemv_max_tokens, bool(hs.prefetch_rule), float(hs.prefetch_scale),
+            int(hs.prefetch_top_k), int(hs.prefetch_max_rows), float(self.pcie_share), bool(self.routed_int8),
+            tier, self.tier_policy, self._gdn_cap_ver, storages, qsa_scales,
+        )
+
+    def _try_verify_whole_fast(self, h0: Tensor, tokens: tuple[int, ...], positions: tuple[int, ...],
+                               weights: Mapping[str, TensorHandle], st: RefState, cfg: Geometry, *,
+                               prefetch: bool, tap_set: tuple[int, ...], last_only: bool,
+                               k_scales: Mapping[int, float]) -> WholeVerify | None:
+        """Direct-UVA ＋ capture 済み `verify_whole` の高速再生経路。
+
+        48 層分の `_ffn_parts` / `region_step` / `_gdn_parts` / `qsa.region_plan` のクロージャ生成と
+        重複検査（`settle_retier`・`_refresh_slot_globals`・`kernels.check`・`_region_ctx`）を
+        block あたり 1 回へ集約し、約 12〜14 ms/step の CPU 準備時間を削減する（未一致時は通常経路へフォールバック）。
+        """
+        graphs = self._graphs
+        qsa = self._qsa
+        routing = self._dev_routing
+        transfers = self._transfers
+        hs = self._handshake
+        kernels = self._gdn_kernels
+        n = len(tokens)
+        if (graphs is None or qsa is None or routing is None or transfers is None or hs is None or kernels is None
+                or not getattr(hs, "direct_uva", False) or graphs._capturing or graphs.suspended
+                or not self.ram_handshake or self._segment is None or self.route_trace is not None
+                or not self.gdn_rows_batched or self.hooks.resolve("gdn_fla") != "registered"
+                or cfg.eps != kernels.eps or qsa.batched_decode or n > min(8, graphs.max_tokens, self.ram_tier_cpu_max_tokens)
+                or cfg.key_dim != 128 or cfg.value_dim % 32 != 0 or not 1 <= n <= 16):
+            return None
+        block, db = routing._block, routing._dblock
+        if (block is None or db is None or routing.defer_loads is None or routing._plan_fn is None
+                or routing.optimistic_now or routing._pending or block.layers_done != 0):
+            return None
+        start = positions[0]
+        c = st.cfg
+        if positions != tuple(range(start, start + n)) or start + n > c.max_tokens:
+            return None
+        if any(type(t) is not int or not 0 <= t < cfg.vocab for t in tokens):
+            raise ValueError("invalid PLE token")
+
+        transfers.settle_retier()
+        if transfers.row_table is not None:
+            self._refresh_slot_globals()
+        if self._hs_block is not block:
+            self._hs_block = block
+
+        qsa_info: list[tuple[int, Any, Any, float]] = []
+        storages_list: list[int] = []
+        for layer in range(cfg.layers):
+            if not cfg.is_qsa(layer):
+                continue
+            ks = k_scales.get(layer)
+            if ks is None:
+                return None
+            view = qsa.view(st, layer, c)
+            if view.kv_len != start or view.idx_len != start or view.scale != ks:
+                return None
+            bufs = qsa._ensure(layer, c, start + n, view)
+            if int(bufs.groups.shape[0]) - 1 < cfg.block_budget:
+                return None
+            qsa_info.append((layer, view, bufs, ks))
+            storages_list.append(bufs.storage)
+        storages = tuple(storages_list)
+        if self._whole_storage != storages:
+            return None
+
+        meta_sig = self._whole_replay_meta(n, last_only, tap_set, prefetch, weights, cfg, storages, k_scales)
+        if meta_sig is None:
+            return None
+        graph_key = self._whole_replay_cache.get(meta_sig)
+        if graph_key is None:
+            return None
+
+        span = (cfg.ple_conv - 1) * cfg.ngram_size
+        channels = 2 * cfg.key_heads * cfg.key_dim + cfg.value_heads * cfg.value_dim
+        ctx_shape = (channels, cfg.conv_width - 1)
+        s_shape = (cfg.value_heads, cfg.key_dim, cfg.value_dim)
+        ple_shape = (span, cfg.streams * cfg.hidden)
+        dev = self.device
+        cap_ptrs = self._gdn_cap_storages
+        inputs: list[Tensor] = [h0]
+        ple_records: list[tuple[int, list[list[int]], str, str]] = []
+        gdn_layers: list[int] = []
+        for layer in range(cfg.layers):
+            if layer in cfg.ple_layers:
+                table = weights[f"layers.{layer}.ple.table"]
+                hist_key, conv_key = f"ngram.{layer}.history", f"ple.{layer}.conv"
+                history = list(cast(list[int], st.data.get(hist_key, [cfg.eos] * (cfg.ngram_size - 1))))
+                ids_rows: list[list[int]] = []
+                hists: list[list[int]] = []
+                for t in tokens:
+                    rows_t, history = ngram_row_ids(cfg, (t,), history)
+                    ids_rows.extend(rows_t)
+                    hists.append(list(history))
+                rows_dev = self.host_rows(table, torch.tensor(ids_rows, dtype=torch.int64).reshape(-1), "ple table")
+                ctx = self._state(st, conv_key, ple_shape, BF)
+                inputs.extend((rows_dev, ctx))
+                ple_records.append((layer, hists, hist_key, conv_key))
+            if not cfg.is_qsa(layer):
+                ctx_key, s_key = f"gdn.{layer}.ctx", f"gdn.{layer}.S"
+                c_val = st.data.get(ctx_key)
+                r_val = st.data.get(s_key)
+                if (not isinstance(c_val, Tensor) or not isinstance(r_val, Tensor)
+                        or tuple(c_val.shape) != ctx_shape or c_val.dtype != BF or c_val.device != dev
+                        or tuple(r_val.shape) != s_shape or r_val.dtype != torch.float32 or r_val.device != dev
+                        or layer not in self._gdn_cap_bufs):
+                    return None
+                if int(c_val.untyped_storage().data_ptr()) not in cap_ptrs:
+                    c_val = self._finite(c_val, ctx_key)
+                if int(r_val.untyped_storage().data_ptr()) not in cap_ptrs:
+                    r_val = self._finite(r_val, s_key)
+                inputs.extend((c_val, r_val))
+                gdn_layers.append(layer)
+
+        ins = tuple(inputs)
+        if not graphs.captured(graph_key, ins):
+            self._whole_replay_cache.pop(meta_sig, None)
+            return None
+
+        qsa._region_ctx(positions, cfg.block_budget)
+        kernels.check()
+
+        def _unexpected(*_args: Tensor) -> tuple[Tensor, ...]:
+            raise BlockError("BLOCK verify_whole fast replay unexpectedly invoked capture body")
+
+        got = graphs.run(graph_key, _unexpected, ins, alias=(0,), share=("verify_whole", n, last_only, tap_set))
+        self.verify_whole_calls += 1
+
+        logits_final = got[0].clone()
+        at = 1
+        tap_map: dict[int, Tensor] = {}
+        for layer in tap_set:
+            tap_map[layer] = got[at].clone()
+            at += 1
+        layer_out = got[at:at + 2 * cfg.layers]
+        extra = got[at + 2 * cfg.layers:]
+
+        captures: dict[tuple[str, int], list[dict[str, object]]] = {}
+        ei = 0
+        for layer, hists, hist_key, conv_key in ple_records:
+            ctxs = extra[ei:ei + n]
+            ei += n
+            st.data[hist_key] = list(hists[-1])
+            st.data[conv_key] = ctxs[-1].clone()
+            st.conversation_writes += 2
+            captures[("ple", layer)] = [{conv_key: ct, hist_key: list(hh)} for ct, hh in zip(ctxs, hists, strict=True)]
+
+        for layer, view, bufs, ks in qsa_info:
+            bufs.record("kv", start, start + n)
+            bufs.record("idx", start, start + n)
+            st.data[f"qsa.{layer}"] = QSAView(bufs, view.epoch, start + n, start + n, ks, True, True)
+
+        for layer in gdn_layers:
+            ctx_buf, s_buf = self._gdn_cap_bufs[layer]
+            st.data[f"gdn.{layer}.ctx"] = ctx_buf[n - 1]
+            st.data[f"gdn.{layer}.S"] = s_buf[n - 1]
+            st.conversation_writes += 1
+            captures[("gdn", layer)] = self._gdn_cap_row_views(layer, n, ctx_buf[:n], s_buf[:n])
+
+        observe = [(layer, layer_out[2 * layer + 1], layer_out[2 * layer]) for layer in range(cfg.layers)]
+
+        n_layers = cfg.layers
+        hs.calls += n_layers
+        block.layers_done += n_layers
+        routing._plan = None
+        routing.layer_tiers = None
+        routing.route_steps["graph"] += n_layers
+        db.host_loads = True
+        self.graph_planned_calls += n_layers
+        self.handshake_calls += n_layers
+        self.route_counts["two_tier"] += n_layers
+        bucket = self.tier_by_rows["1" if n == 1 else "2-8"]
+        bucket["calls"] += n_layers
+        bucket["positions"] += n * n_layers
+        self.two_tier_plans["handshake"] = self.two_tier_plans.get("handshake", 0) + n_layers
+        self.region_calls += n_layers
+        self.region_calls_fast = getattr(self, "region_calls_fast", 0) + 1
+        transfers.mark_guard_all()
+        return WholeVerify(logits=logits_final, taps=tap_map, observe=observe, captures=captures)
+
     def _verify_whole(self, h0: TensorHandle, tokens: tuple[int, ...], positions: tuple[int, ...], weights: Mapping[str, TensorHandle],
                       state: StateHandle, cfg: Geometry, *, prefetch: bool, taps: tuple[int, ...], last_only: bool,
                       k_scales: Mapping[int, float]) -> WholeVerify | None:
@@ -2923,8 +3146,6 @@ class TorchDeviceBackend(ReferenceBackend):
         h0 は HC の展開まで済んだ入力（embedding は host の token を引くので graph の外）。戻りの観測・状態は層の順。
         条件が合わなければ None（何も記帳していない。executor は今の経路を使う）。
         """
-        from vtrino_engine.backends.ngram_math import ngram_row_ids
-
         graphs = self._graphs
         n = len(tokens)
         if (not self.verify_graph or graphs is None or not isinstance(h0, Tensor) or self.device.type != "cuda"
@@ -2934,6 +3155,14 @@ class TorchDeviceBackend(ReferenceBackend):
         if qsa is None or self.hooks.resolve("qsa_triton") == "registered":
             return None
         st = check_state(state)
+        tap_set = tuple(sorted(taps))
+        if self._whole_replay_cache:
+            fast = self._try_verify_whole_fast(
+                h0, tokens, positions, weights, st, cfg,
+                prefetch=prefetch, tap_set=tap_set, last_only=last_only, k_scales=k_scales,
+            )
+            if fast is not None:
+                return fast
         span = (cfg.ple_conv - 1) * cfg.ngram_size
         steps: list[tuple[str, int, Any]] = []
         inputs: list[Tensor] = [h0]
@@ -2981,8 +3210,8 @@ class TorchDeviceBackend(ReferenceBackend):
         # KV の容量を伸ばした（buffer の address が変わった）時は、古い address を焼き込んだ graph を捨てる
         if self._whole_storage != tuple(storages):
             graphs.drop(lambda k: isinstance(k, tuple) and len(k) > 0 and k[0] == "verify_whole")
+            self._whole_replay_cache.clear()
             self._whole_storage = tuple(storages)
-        tap_set = tuple(sorted(taps))
 
         def body(*xs: Tensor) -> tuple[Tensor, ...]:
             h = self._finite(xs[0], "verify_whole input")
@@ -3030,6 +3259,11 @@ class TorchDeviceBackend(ReferenceBackend):
         replayed = graphs.captured(key, ins)
         got = graphs.run(key, body, ins, alias=(0,), share=("verify_whole", n, last_only, tap_set))
         self.verify_whole_calls += 1
+        if (graphs.captured(key, ins)
+                and all(getattr(info[0][3], "_zero_copy", False) for kind, _l, info in steps if kind == "gdn")):
+            meta_sig = self._whole_replay_meta(n, last_only, tap_set, prefetch, weights, cfg, tuple(storages), k_scales)
+            if meta_sig is not None:
+                self._whole_replay_cache[meta_sig] = key
         # --- 3. 記帳（層の順）。出力は同じ share の次の再生で上書きされるので、状態は写す（install_state も clone する）
         # logits と tap は forward の後も使われうる（SpecRound・草案）ので、同じ share の次の再生で上書きされないよう写す（約 2MB）
         logits_final = got[0].clone()
@@ -3107,6 +3341,9 @@ class TorchDeviceBackend(ReferenceBackend):
                     expert_bytes=resident.expert_bytes,
                     max_rows=8,
                 )
+                if self._transfers is not None:
+                    self._transfers._direct_ptr_fn = self._handshake.shared.host_ptr
+                resident._direct_view_fn = self._handshake.shared.view
             except DirectUvaUnavailable as exc:
                 if self.direct_uva is True:
                     raise BlockError(f"BLOCK direct_uva unavailable: {exc}") from exc

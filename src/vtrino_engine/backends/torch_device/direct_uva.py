@@ -88,6 +88,38 @@ def _read_expert_into(source: Any, layer: int, expert: int, dst: np.ndarray) -> 
     np.copyto(dst, raw)
 
 
+def _drop_routed_page_cache(source: Any, layers: int) -> None:
+    """`/dev/shm` 表へ配置済みの `routed/layer-*.safetensors` の OS ページキャッシュを解放する。
+
+    起動時の SHA-256 検証や `/dev/shm` 構築で 68 GB の routed ファイルがページキャッシュに残り、
+    50 GB の PLE N-gram 表を RAM から追い出すのを防ぐ（Linux のみ、失敗しても無視）。
+    """
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    root = getattr(source, "_root", None)
+    if not callable(fadvise) or dontneed is None or not isinstance(root, Path):
+        return
+    seen: set[str] = set()
+    for layer in range(layers):
+        try:
+            rel = source.record(layer, 0).file
+        except (OSError, BlockError, AttributeError):
+            continue
+        if rel in seen:
+            continue
+        seen.add(rel)
+        fd = -1
+        try:
+            fd = os.open(root / rel, os.O_RDONLY)
+            fadvise(fd, 0, 0, dontneed)
+        except OSError:
+            pass
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+
 def _close_weak(ref: weakref.ref[SharedPinnedExperts]) -> None:
     obj = ref()
     if obj is not None:
@@ -142,6 +174,7 @@ class SharedPinnedExperts:
         t0 = time.perf_counter()
         self.reused = self._ensure_file(source, workers=workers)
         self._map_file()
+        _drop_routed_page_cache(source, self.layers)
         self._extract_globals(layout)
         if pin_cuda and device.type == "cuda":
             try:
@@ -662,6 +695,7 @@ class DirectUvaHandshake:
                 record_loads=record_loads,
                 shm_stride=self.shared.shm_stride,
                 expert_bytes=self.expert_bytes,
+                flush_host=(layer == self.layers - 1),
             )
         if not ok:
             raise BlockError("BLOCK vt_direct_uva_stage_run is unavailable")
@@ -747,6 +781,7 @@ class DirectUvaHandshake:
                 record_loads=record_loads,
                 shm_stride=self.shared.shm_stride,
                 expert_bytes=self.expert_bytes,
+                flush_host=(layer == self.layers - 1 and off + cnt >= n),
             )
             if not ok:
                 raise BlockError("BLOCK vt_direct_uva_stage_run is unavailable")

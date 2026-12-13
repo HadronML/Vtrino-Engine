@@ -256,14 +256,17 @@ class FLAKernels:
         return o, ht
 
 
-def _state_value(backend: Any, st: Any, key: str, shape: tuple[int, ...], dtype: torch.dtype) -> Tensor:
+def _state_value(backend: Any, st: Any, key: str, shape: tuple[int, ...], dtype: torch.dtype, *, skip_finite: bool = False) -> Tensor:
     """state の値（未作成は数学的ゼロ）。形・dtype は即時に検査し、有限検査は backend の `_finite`（CUDA は forward 末）。"""
     value = st.data.get(key)
     if value is None:
         return torch.zeros(shape, dtype=dtype, device=backend.device)
     if not isinstance(value, Tensor) or tuple(value.shape) != shape or value.dtype != dtype:
         raise ValueError(f"{key}: state shape/dtype mismatch")
-    out: Tensor = backend._finite(check_handle(value, key, backend.device), key)
+    checked = check_handle(value, key, backend.device)
+    if skip_finite:
+        return checked
+    out: Tensor = backend._finite(checked, key)
     return out
 
 

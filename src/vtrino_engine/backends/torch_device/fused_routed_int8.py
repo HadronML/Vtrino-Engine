@@ -160,7 +160,7 @@ def _load_dp4a_lib(device: torch.device) -> Any:
     if duva is not None:
         duva.argtypes = (
             [ctypes.c_void_p] * 15
-            + [ctypes.c_int] * 7
+            + [ctypes.c_int] * 8
             + [ctypes.c_int64] * 3
             + [ctypes.c_void_p]
         )
@@ -449,6 +449,7 @@ def direct_uva_stage_cuda(
     record_loads: bool,
     shm_stride: int,
     expert_bytes: int,
+    flush_host: bool = True,
 ) -> bool:
     """Direct-UVA: GPU 上で非 GPU 常駐 expert を計画し、共有 pinned `/dev/shm` 表から VRAM へ直接ステージコピーする。"""
     dev = stage_buf.device
@@ -487,6 +488,7 @@ def direct_uva_stage_cuda(
         int(vram_cache_slots),
         int(pool_size),
         1 if record_loads else 0,
+        1 if flush_host else 0,
         int(shm_stride),
         int(stage_stride),
         int(expert_bytes),
@@ -499,11 +501,13 @@ def direct_uva_stage_cuda(
 
 def h2d_copy_async_cuda(dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int, device: torch.device) -> bool:
     """E-H30: cudaHostRegister 済みの host バッファから device へ CPU memcpy なしで非同期 H2D DMA する。"""
-    _load_dp4a_lib(device)
     fn = _DP4A_H2D_FN
     if fn is None:
-        return False
-    rc = int(fn(ctypes.c_void_p(dst_ptr), ctypes.c_void_p(src_ptr), int(nbytes), ctypes.c_void_p(stream_ptr)))
+        _load_dp4a_lib(device)
+        fn = _DP4A_H2D_FN
+        if fn is None:
+            return False
+    rc = int(fn(dst_ptr, src_ptr, int(nbytes), stream_ptr))
     if rc != 0:
         raise BlockError(f"BLOCK vt_h2d_copy_async failed (cudaError={rc})")
     return True
