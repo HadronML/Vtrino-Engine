@@ -157,6 +157,87 @@ def decide_round_greedy_ids(top_ids: Sequence[int], vocab: int, drafts: tuple[in
     return RoundDecision(accepted=len(drafts), tokens=tuple(tokens))
 
 
+def _topk_row_distribution(row_vals: np.ndarray, row_idxs: np.ndarray, policy: Sampling) -> tuple[np.ndarray, np.ndarray]:
+    """top-k 抽出済みの 1 行から、target_distribution と同一規則（FP64・同点は ID 昇順）の疎分布を返す。"""
+    scaled = row_vals / policy.temperature
+    order = np.lexsort((row_idxs, -scaled))
+    ids = row_idxs[order]
+    s = scaled[order]
+    shifted = s - s[0]
+    probs = np.exp(shifted)
+    probs = probs / probs.sum()
+    keep = probs >= probs[0] * policy.min_p
+    ids, probs = ids[keep], probs[keep]
+    cum = np.cumsum(probs)
+    keep_top_p = (cum - probs) < policy.top_p
+    ids, probs = ids[keep_top_p], probs[keep_top_p]
+    probs = probs / probs.sum()
+    return ids, probs
+
+
+def _sample_sparse_dist(ids: np.ndarray, probs: np.ndarray, uniform: float) -> int:
+    """疎分布 (ids, probs) から sample_dense と同じ順序（確率降順・同点は ID 昇順）で 1 token を引く。"""
+    if not 0.0 <= uniform < 1.0:
+        raise BlockError("BLOCK uniform must be in [0, 1)")
+    order = np.lexsort((ids, -probs))
+    ids_s = ids[order]
+    probs_s = probs[order]
+    pos = probs_s > 0.0
+    ids_s = ids_s[pos]
+    probs_s = probs_s[pos]
+    cum = np.cumsum(probs_s)
+    index = int(np.searchsorted(cum, uniform, side="right"))
+    return int(ids_s[min(index, len(ids_s) - 1)])
+
+
+def decide_round_topk_rows(values: Any, indices: Any, vocab: int, drafts: tuple[int, ...], *, policy: Sampling,
+                           histories: list[tuple[int, ...]], rng: Any) -> RoundDecision:
+    """device 上で抽出した上位 top-k（[B, K]）の (logits, token_id) から FP64 で点質量 speculative sampling を行う。
+
+    `draft_q is None` かつ `temperature > 0` かつ `top_k > 0` の経路で、全語彙 [B, V] の D2H 転送と CPU argsort を省きつつ
+    `decide_round` と同値の FP64 分布変換・採否・残差抽選を実行する。
+    """
+    vals = np.asarray(values, np.float64)
+    idxs = np.asarray(indices, np.int64)
+    n = len(drafts) + 1
+    if vals.ndim != 2 or idxs.shape != vals.shape or vals.shape[0] != n or vals.shape[1] < 1 or len(histories) != n:
+        raise BlockError("BLOCK verify rows must be one more than the drafts, with one history per row")
+    if any(type(t) is not int for t in drafts):
+        raise BlockError("BLOCK draft tokens must be integers")
+    if vocab < 1:
+        raise BlockError("BLOCK distribution needs a 1-D logits row")
+    if policy.temperature <= 0 or not 0 < policy.top_p <= 1 or not 0 <= policy.min_p <= 1 or policy.repetition <= 0:
+        raise BlockError("BLOCK invalid sampling policy")
+    if type(policy.top_k) is not int or policy.top_k < 1:
+        raise BlockError("BLOCK top_k must be a positive integer")
+    tokens: list[int] = []
+    for i, d in enumerate(drafts):
+        if any(type(t) is not int or not 0 <= t < vocab for t in histories[i]):
+            raise BlockError("BLOCK history token ID out of range")
+        if not 0 <= d < vocab:
+            raise BlockError("BLOCK draft token ID out of range")
+        ids_i, probs_i = _topk_row_distribution(vals[i], idxs[i], policy)
+        matches = np.flatnonzero(ids_i == d)
+        p_d = float(probs_i[matches[0]]) if len(matches) else 0.0
+        alpha = min(1.0, p_d)
+        if float(rng.random()) < alpha:
+            tokens.append(d)
+            continue
+        res = probs_i.copy()
+        if len(matches):
+            res[matches[0]] = 0.0
+        mass = float(res.sum())
+        if mass <= 0.0:
+            raise BlockError("BLOCK residual distribution is empty (p equals q on a rejected draft)")
+        tokens.append(_sample_sparse_dist(ids_i, res / mass, float(rng.random())))
+        return RoundDecision(accepted=i, tokens=tuple(tokens))
+    if any(type(t) is not int or not 0 <= t < vocab for t in histories[n - 1]):
+        raise BlockError("BLOCK history token ID out of range")
+    ids_b, probs_b = _topk_row_distribution(vals[n - 1], idxs[n - 1], policy)
+    tokens.append(_sample_sparse_dist(ids_b, probs_b, float(rng.random())))
+    return RoundDecision(accepted=len(drafts), tokens=tuple(tokens))
+
+
 def decide_round(rows: Any, drafts: tuple[int, ...], *, policy: Sampling, histories: list[tuple[int, ...]], rng: Any,
                  draft_q: list[np.ndarray] | None = None) -> RoundDecision:
     """1 round の採否（上の式）。rows は検証 block の logits（B 行、行 i は草案 d_{i+1} の予測）、drafts は B-1 個。
@@ -282,6 +363,7 @@ __all__ = [
     "SpeculativeConfig",
     "decide_round",
     "decide_round_greedy_ids",
+    "decide_round_topk_rows",
     "sample_dense",
     "stop_index",
     "stop_text_hits",

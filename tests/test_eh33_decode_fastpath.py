@@ -9,8 +9,8 @@ import torch
 from vtrino_engine.backends.base import Sampling
 from vtrino_engine.backends.reference.state import FiniteGuard
 from vtrino_engine.errors import BlockError
-from vtrino_engine.model.executor import _greedy_argmax_rows
-from vtrino_engine.speculative import decide_round, decide_round_greedy_ids
+from vtrino_engine.model.executor import _decide_round_cuda, _greedy_argmax_rows
+from vtrino_engine.speculative import decide_round, decide_round_greedy_ids, decide_round_topk_rows
 
 
 def test_greedy_ids_matches_decide_round_including_ties() -> None:
@@ -123,3 +123,50 @@ def test_cuda_argmax_tiebreak_and_fp8_w16_u2_accuracy() -> None:
             assert err_f32 < 3e-3, f"(N={n},K={k}) M={m} err_f32={err_f32}"
             assert err_bf16 <= 0.125, f"(N={n},K={k}) M={m} err_bf16={err_bf16}"
             assert np.isfinite(err_f32)
+
+
+def test_decide_round_topk_rows_matches_decide_round() -> None:
+    """`decide_round_topk_rows` が同点・top_p・min_p・全採用・途中棄却で `decide_round` と完全一致する。"""
+    rng_data = np.random.default_rng(12345)
+    rows = rng_data.normal(size=(4, 64))
+    # 明示的に同点を作る（行 0 の上位 2 つが同値）
+    rows[0, 5] = 4.5
+    rows[0, 12] = 4.5
+    policy = Sampling(temperature=0.9, top_p=0.92, top_k=12, min_p=0.02, presence=0.0, frequency=0.0, repetition=1.0)
+    histories: list[tuple[int, ...]] = [(1,), (1, 5), (1, 5, 2), (1, 5, 2, 3)]
+    vals = np.empty((4, policy.top_k), dtype=np.float64)
+    idxs = np.empty((4, policy.top_k), dtype=np.int64)
+    for i in range(4):
+        order = np.argsort(-rows[i], kind="stable")[: policy.top_k]
+        vals[i] = rows[i, order]
+        idxs[i] = order
+    for seed in range(25):
+        drafts = (int(idxs[0, 0]), int(idxs[1, 0]), int(idxs[2, 1]))
+        ref = decide_round(rows, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
+        fast = decide_round_topk_rows(vals, idxs, 64, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
+        assert fast == ref
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_decide_round_cuda_matches_cpu_reference() -> None:
+    """CUDA の `_decide_round_cuda` が top_k=20（既定）・境界同点・top_k=0・penalty 付きで CPU 参照と一致する。"""
+    gen = torch.Generator(device="cuda").manual_seed(77)
+    logits = torch.randn((4, 4096), generator=gen, device="cuda", dtype=torch.bfloat16)
+    # 境界同点テスト用に行 1 に多数の同値を入れる
+    logits_tie = logits.clone()
+    logits_tie[1, 100:130] = 3.5
+    histories: list[tuple[int, ...]] = [(3, 3, 7), (3, 3, 7, 10), (3, 3, 7, 10, 20), (3, 3, 7, 10, 20, 30)]
+    top0 = logits.argmax(dim=-1).cpu().tolist()
+    drafts = (int(top0[0]), int(top0[1]), int(top0[2]))
+
+    for mat, policy in (
+        (logits, Sampling(temperature=1.0, top_p=0.95, top_k=20, min_p=0.0)),
+        (logits_tie, Sampling(temperature=0.8, top_p=0.9, top_k=16, min_p=0.01)),
+        (logits, Sampling(temperature=1.0, top_p=0.95, top_k=0, min_p=0.02)),
+        (logits, Sampling(temperature=0.9, top_p=0.95, top_k=20, min_p=0.0, presence=0.3, frequency=0.1, repetition=1.1)),
+    ):
+        rows_cpu = mat.double().cpu().numpy()
+        for seed in range(10):
+            ref = decide_round(rows_cpu, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
+            got = _decide_round_cuda(mat, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
+            assert got == ref, (policy, seed, got, ref)
