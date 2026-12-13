@@ -427,8 +427,16 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         backend, f"torch backend (device={device})")
     print(f"vtrino serve: {label}: loaded the distribution.", file=sys.stderr)
     print(f"vtrino serve: {routing_log_line(engine.routing_receipt)}", file=sys.stderr)  # E-H12d: 選ばれた routing の経路
+    import gc
+
+    from vtrino_engine import runtime_malloc
     from vtrino_engine.diag.memory import memory_report
 
+    # 起動時の重み読込み・検証で生じた一時ヒープ（glibc arena 空き約 4 GiB/プロセス）を OS へ返却し、PLE ページキャッシュ枠を確保する
+    gc.collect()
+    trim_info = runtime_malloc.trim()
+    if trim_info.get("applied"):
+        print(f"vtrino serve: startup malloc_trim {json.dumps(trim_info)}", file=sys.stderr)
     # E-H16a: 読込み後・request 前の host の memory（census なし。内訳は GET /v1/vtrino/memory）
     print(f"vtrino serve: memory {json.dumps(memory_report(engine, census=False), ensure_ascii=False)}", file=sys.stderr)
     server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout,
