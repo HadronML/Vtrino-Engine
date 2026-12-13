@@ -15,7 +15,7 @@ prefill と decode は同じ手順（token 数だけが違う）。投機的デ�
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
@@ -28,7 +28,14 @@ from vtrino_engine.errors import BlockError
 from vtrino_engine.model.pool import Phase, TwoPhasePool
 from vtrino_engine.p2t import LAYERS
 from vtrino_engine.routed.dynamic import Key
-from vtrino_engine.speculative import RoundDecision, decide_round, decide_round_greedy_ids, decide_round_topk_rows
+from vtrino_engine.speculative import (
+    RoundDecision,
+    SparseDist,
+    _check_sparse_dist,
+    decide_round,
+    decide_round_greedy_ids,
+    decide_round_topk_rows,
+)
 
 SPEC_TAP_LAYERS: tuple[int, ...] = (5, 15, 25, 35, 45)
 
@@ -104,11 +111,12 @@ def _is_cuda_tensor(logits: TensorHandle) -> bool:
 
 
 def _decide_round_cuda(logits: TensorHandle, drafts: tuple[int, ...], *, policy: Sampling,
-                       histories: list[tuple[int, ...]], rng: Any) -> RoundDecision:
-    """CUDA 上で temperature>0 の点質量 speculative sampling を行い、全語彙 D2H と CPU argsort を省く。
+                       histories: list[tuple[int, ...]], rng: Any,
+                       draft_q: Sequence[SparseDist] | None = None) -> RoundDecision:
+    """CUDA 上で temperature>0 の speculative sampling を行い、全語彙 D2H と CPU argsort を省く。
 
     - `0 < top_k <= 4096`: GPU 上で top-k だけを抽出（境界同点が無ければ [B, K] のみ D2H して FP64 の
-      `decide_round_topk_rows` で exact に採否・残差抽選する）。
+      `decide_round_topk_rows` で exact に採否・残差抽選する）。`draft_q`（点質量 None または `SparseDist` 列）対応。
     - `top_k == 0` / 大 K: GPU 上で batched `torch.sort`・softmax・min_p/top_p・残差 `searchsorted` を実行し、
       scalar だけを host へ返す。
     """
@@ -130,6 +138,8 @@ def _decide_round_cuda(logits: TensorHandle, drafts: tuple[int, ...], *, policy:
         raise BlockError("BLOCK invalid sampling policy")
     if type(policy.top_k) is not int or policy.top_k < 0:
         raise BlockError("BLOCK top_k must be an integer ≥ 0")
+    if draft_q is not None and len(draft_q) != len(drafts):
+        raise BlockError("BLOCK draft_q length must match drafts")
 
     a = t.detach().float()
     has_penalty = policy.repetition != 1.0 or policy.presence != 0.0 or policy.frequency != 0.0
@@ -159,7 +169,7 @@ def _decide_round_cuda(logits: TensorHandle, drafts: tuple[int, ...], *, policy:
         if not has_tie:
             return decide_round_topk_rows(
                 vals_k.double().cpu().numpy(), idx_k.cpu().numpy(), vocab, drafts,
-                policy=policy, histories=histories, rng=rng,
+                policy=policy, histories=histories, rng=rng, draft_q=draft_q,
             )
 
     # Fast Path B: top_k == 0 / 大 K / 境界同点 — GPU 上で batched sort + softmax + searchsorted
@@ -171,7 +181,7 @@ def _decide_round_cuda(logits: TensorHandle, drafts: tuple[int, ...], *, policy:
             vals_k = a.gather(1, idx_k)
             return decide_round_topk_rows(
                 vals_k.double().cpu().numpy(), idx_k.cpu().numpy(), vocab, drafts,
-                policy=policy, histories=histories, rng=rng,
+                policy=policy, histories=histories, rng=rng, draft_q=draft_q,
             )
         vals = vals[:, :k]
         idx = idx[:, :k]
@@ -207,11 +217,30 @@ def _decide_round_cuda(logits: TensorHandle, drafts: tuple[int, ...], *, policy:
             raise BlockError("BLOCK draft token ID out of range")
         mask_d = idx[i] == d
         p_d = float(probs[i][mask_d].sum().item())
-        alpha = min(1.0, p_d)
-        if float(rng.random()) < alpha:
-            tokens.append(d)
-            continue
-        res = torch.where(mask_d, zero, probs[i])
+        if draft_q is None:
+            alpha = min(1.0, p_d)
+            if float(rng.random()) < alpha:
+                tokens.append(d)
+                continue
+            res = torch.where(mask_d, zero, probs[i])
+        else:
+            qi = draft_q[i]
+            _check_sparse_dist(qi, vocab)
+            q_ids = np.asarray(qi.ids, np.int64)
+            q_probs = np.asarray(qi.probs, np.float64)
+            q_matches = np.flatnonzero(q_ids == d)
+            q_d = float(q_probs[q_matches[0]]) if len(q_matches) else 0.0
+            if q_d <= 0.0:
+                raise BlockError("BLOCK draft token has zero proposal probability")
+            alpha = min(1.0, p_d / q_d)
+            if float(rng.random()) < alpha:
+                tokens.append(d)
+                continue
+            q_dense = torch.zeros(vocab, dtype=probs.dtype, device=probs.device)
+            q_dense[torch.tensor(q_ids, dtype=torch.int64, device=probs.device)] = torch.tensor(
+                q_probs, dtype=probs.dtype, device=probs.device
+            )
+            res = torch.clamp(probs[i] - q_dense.gather(0, idx[i]), min=0.0)
         mass = float(res.sum().item())
         if mass <= 0.0:
             raise BlockError("BLOCK residual distribution is empty (p equals q on a rejected draft)")
@@ -696,8 +725,9 @@ class Executor:
         if greedy_ids is not None:
             vocab, top_ids = greedy_ids
             decision = decide_round_greedy_ids(top_ids, vocab, drafts, policy=policy, histories=histories)
-        elif draft_q is None and policy.temperature > 0 and _is_cuda_tensor(verify.logits):
-            decision = _decide_round_cuda(verify.logits, drafts, policy=policy, histories=histories, rng=rng)
+        elif (policy.temperature > 0 and _is_cuda_tensor(verify.logits)
+              and (draft_q is None or all(isinstance(q, SparseDist) for q in draft_q))):
+            decision = _decide_round_cuda(verify.logits, drafts, policy=policy, histories=histories, rng=rng, draft_q=draft_q)
         else:
             rows = _host_rows(verify.logits)  # 採否の入力（FP64 の numpy、[B, V]）。CPU 参照（torch）と MLX の経路
             decision = decide_round(rows, drafts, policy=policy, histories=histories, rng=rng, draft_q=draft_q)

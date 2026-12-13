@@ -66,6 +66,24 @@ class RoundDecision:
     tokens: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class SparseDist:
+    """疎な確率分布（token ID の 1-D int64 配列と確率の 1-D float64 配列、重複なし・総和 1）。"""
+
+    ids: np.ndarray
+    probs: np.ndarray
+
+
+def _check_sparse_dist(q: SparseDist, vocab: int) -> None:
+    """疎な草案分布の検査（1-D・範囲内・重複なし・有限非負・総和 1）。外れは BLOCK。"""
+    ids = np.asarray(q.ids, np.int64)
+    probs = np.asarray(q.probs, np.float64)
+    if (ids.ndim != 1 or probs.ndim != 1 or ids.shape != probs.shape or ids.size < 1
+            or np.any(ids < 0) or np.any(ids >= vocab) or np.unique(ids).size != ids.size
+            or not np.all(np.isfinite(probs)) or np.any(probs < 0) or abs(float(probs.sum()) - 1.0) > 1e-9):
+        raise BlockError("BLOCK draft distribution must be a finite non-negative vector summing to 1")
+
+
 def _check_dist(q: np.ndarray, vocab: int) -> None:
     """草案の分布の検査（有限・非負・総和 1・語彙長）。外れは BLOCK。"""
     if q.shape != (vocab,) or not np.all(np.isfinite(q)) or np.any(q < 0) or abs(float(q.sum()) - 1.0) > 1e-9:
@@ -161,6 +179,8 @@ def _topk_row_distribution(row_vals: np.ndarray, row_idxs: np.ndarray, policy: S
     """top-k 抽出済みの 1 行から、target_distribution と同一規則（FP64・同点は ID 昇順）の疎分布を返す。"""
     scaled = row_vals / policy.temperature
     order = np.lexsort((row_idxs, -scaled))
+    if policy.top_k and len(order) > policy.top_k:
+        order = order[: policy.top_k]
     ids = row_idxs[order]
     s = scaled[order]
     shifted = s - s[0]
@@ -191,11 +211,12 @@ def _sample_sparse_dist(ids: np.ndarray, probs: np.ndarray, uniform: float) -> i
 
 
 def decide_round_topk_rows(values: Any, indices: Any, vocab: int, drafts: tuple[int, ...], *, policy: Sampling,
-                           histories: list[tuple[int, ...]], rng: Any) -> RoundDecision:
-    """device 上で抽出した上位 top-k（[B, K]）の (logits, token_id) から FP64 で点質量 speculative sampling を行う。
+                           histories: list[tuple[int, ...]], rng: Any,
+                           draft_q: Sequence[SparseDist] | None = None) -> RoundDecision:
+    """device 上で抽出した上位 top-k（[B, K]）の (logits, token_id) から FP64 で speculative sampling を行う。
 
-    `draft_q is None` かつ `temperature > 0` かつ `top_k > 0` の経路で、全語彙 [B, V] の D2H 転送と CPU argsort を省きつつ
-    `decide_round` と同値の FP64 分布変換・採否・残差抽選を実行する。
+    `temperature > 0` かつ `top_k > 0` の経路で、全語彙 [B, V] の D2H 転送と CPU argsort を省きつつ
+    `decide_round` と同値の FP64 分布変換・採否・残差抽選を実行する。`draft_q` は点質量（None）または `SparseDist` の列。
     """
     vals = np.asarray(values, np.float64)
     idxs = np.asarray(indices, np.int64)
@@ -210,6 +231,8 @@ def decide_round_topk_rows(values: Any, indices: Any, vocab: int, drafts: tuple[
         raise BlockError("BLOCK invalid sampling policy")
     if type(policy.top_k) is not int or policy.top_k < 1:
         raise BlockError("BLOCK top_k must be a positive integer")
+    if draft_q is not None and len(draft_q) != len(drafts):
+        raise BlockError("BLOCK draft_q length must match drafts")
     tokens: list[int] = []
     for i, d in enumerate(drafts):
         if any(type(t) is not int or not 0 <= t < vocab for t in histories[i]):
@@ -219,13 +242,30 @@ def decide_round_topk_rows(values: Any, indices: Any, vocab: int, drafts: tuple[
         ids_i, probs_i = _topk_row_distribution(vals[i], idxs[i], policy)
         matches = np.flatnonzero(ids_i == d)
         p_d = float(probs_i[matches[0]]) if len(matches) else 0.0
-        alpha = min(1.0, p_d)
-        if float(rng.random()) < alpha:
-            tokens.append(d)
-            continue
-        res = probs_i.copy()
-        if len(matches):
-            res[matches[0]] = 0.0
+        if draft_q is None:
+            alpha = min(1.0, p_d)
+            if float(rng.random()) < alpha:
+                tokens.append(d)
+                continue
+            res = probs_i.copy()
+            if len(matches):
+                res[matches[0]] = 0.0
+        else:
+            qi = draft_q[i]
+            _check_sparse_dist(qi, vocab)
+            q_ids = np.asarray(qi.ids, np.int64)
+            q_probs = np.asarray(qi.probs, np.float64)
+            q_matches = np.flatnonzero(q_ids == d)
+            q_d = float(q_probs[q_matches[0]]) if len(q_matches) else 0.0
+            if q_d <= 0.0:
+                raise BlockError("BLOCK draft token has zero proposal probability")
+            alpha = min(1.0, p_d / q_d)
+            if float(rng.random()) < alpha:
+                tokens.append(d)
+                continue
+            q_map = dict(zip(q_ids.tolist(), q_probs.tolist(), strict=True))
+            q_on_p = np.array([q_map.get(int(t), 0.0) for t in ids_i.tolist()], dtype=np.float64)
+            res = np.maximum(probs_i - q_on_p, 0.0)
         mass = float(res.sum())
         if mass <= 0.0:
             raise BlockError("BLOCK residual distribution is empty (p equals q on a rejected draft)")
@@ -239,7 +279,7 @@ def decide_round_topk_rows(values: Any, indices: Any, vocab: int, drafts: tuple[
 
 
 def decide_round(rows: Any, drafts: tuple[int, ...], *, policy: Sampling, histories: list[tuple[int, ...]], rng: Any,
-                 draft_q: list[np.ndarray] | None = None) -> RoundDecision:
+                 draft_q: Sequence[np.ndarray | SparseDist] | None = None) -> RoundDecision:
     """1 round の採否（上の式）。rows は検証 block の logits（B 行、行 i は草案 d_{i+1} の予測）、drafts は B-1 個。
 
     histories[i] は行 i の penalty の履歴（確定済み＋草案の先頭 i 個）。rng は `random()` を持つ（sampling だけが使う）。
@@ -268,8 +308,14 @@ def decide_round(rows: Any, drafts: tuple[int, ...], *, policy: Sampling, histor
             q = np.zeros(vocab)
             q[d] = 1.0
         else:
-            q = np.asarray(draft_q[i], np.float64)
-            _check_dist(q, vocab)
+            qi = draft_q[i]
+            if isinstance(qi, SparseDist):
+                _check_sparse_dist(qi, vocab)
+                q = np.zeros(vocab)
+                q[np.asarray(qi.ids, np.int64)] = np.asarray(qi.probs, np.float64)
+            else:
+                q = np.asarray(qi, np.float64)
+                _check_dist(q, vocab)
         if q[d] <= 0.0:
             raise BlockError("BLOCK draft token has zero proposal probability")
         alpha = min(1.0, float(p[d] / q[d]))
@@ -359,6 +405,7 @@ __all__ = [
     "SPEC_BLOCKS",
     "DraftSource",
     "RoundDecision",
+    "SparseDist",
     "SpecStats",
     "SpeculativeConfig",
     "decide_round",

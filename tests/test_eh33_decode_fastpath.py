@@ -10,7 +10,7 @@ from vtrino_engine.backends.base import Sampling
 from vtrino_engine.backends.reference.state import FiniteGuard
 from vtrino_engine.errors import BlockError
 from vtrino_engine.model.executor import _decide_round_cuda, _greedy_argmax_rows
-from vtrino_engine.speculative import decide_round, decide_round_greedy_ids, decide_round_topk_rows
+from vtrino_engine.speculative import SparseDist, decide_round, decide_round_greedy_ids, decide_round_topk_rows
 
 
 def test_greedy_ids_matches_decide_round_including_ties() -> None:
@@ -170,3 +170,38 @@ def test_decide_round_cuda_matches_cpu_reference() -> None:
             ref = decide_round(rows_cpu, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
             got = _decide_round_cuda(mat, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
             assert got == ref, (policy, seed, got, ref)
+
+
+def test_decide_round_topk_rows_soft_draft_q_exact_marginal_and_parity() -> None:
+    """疎なソフト提案分布 `SparseDist` が `decide_round` と完全一致し、部分重複支持でも厳密に target 周辺分布 p に一致する。"""
+    p = np.array([0.40, 0.25, 0.15, 0.12, 0.08], dtype=np.float64)
+    # 提案分布 q は語彙 5..7（p=0 の語彙）にも確率を持ち、p と部分重複する
+    q_ids = np.array([0, 2, 4, 6], dtype=np.int64)
+    q_probs = np.array([0.30, 0.30, 0.20, 0.20], dtype=np.float64)
+    q_sparse = SparseDist(ids=q_ids, probs=q_probs)
+    q_dense = np.zeros(8, dtype=np.float64)
+    q_dense[q_ids] = q_probs
+    row0 = np.full(8, -1e9, dtype=np.float64)
+    row0[:5] = np.log(p)
+    rows = np.stack([row0, row0])
+    policy = Sampling(temperature=1.0, top_p=1.0, top_k=5, min_p=0.0)
+    vals = np.stack([row0[:5], row0[:5]])
+    idxs = np.stack([np.arange(5, dtype=np.int64), np.arange(5, dtype=np.int64)])
+
+    # 1. decide_round (dense q) と完全一致
+    for seed in range(20):
+        for d in q_ids.tolist():
+            ref = decide_round(rows, (d,), policy=policy, histories=[(), ()], rng=np.random.default_rng(seed), draft_q=[q_dense])
+            got = decide_round_topk_rows(vals, idxs, 8, (d,), policy=policy, histories=[(), ()], rng=np.random.default_rng(seed), draft_q=[q_sparse])
+            assert got == ref
+
+    # 2. χ² 検定（20,000 試行、df=4、α=0.001 臨界値 18.467）で周辺分布が厳密に p に一致する
+    rng = np.random.default_rng(20261213)
+    trials = 20000
+    counts = np.zeros(5, dtype=np.float64)
+    for _ in range(trials):
+        d = int(rng.choice(q_ids, p=q_probs))
+        out = decide_round_topk_rows(vals, idxs, 8, (d,), policy=policy, histories=[(), ()], rng=rng, draft_q=[q_sparse])
+        counts[out.tokens[0]] += 1
+    chi2 = float(np.sum((counts - p * trials) ** 2 / (p * trials)))
+    assert chi2 < 18.467, f"chi2={chi2}"

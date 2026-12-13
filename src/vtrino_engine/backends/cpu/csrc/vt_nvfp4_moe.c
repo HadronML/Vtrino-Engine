@@ -1909,6 +1909,11 @@ VT_API int vt_hs_start(const vt_hs_cfg *cfg) {
         atomic_store(&HS_IO_RUN, 1);
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
         int io_want = (ncpu >= 24) ? HS_IO_MAX : ((ncpu >= 12) ? 8 : 4);
+        const char *env_io = getenv("VTRINO_HS_IO_THREADS");
+        if (env_io && env_io[0]) {
+            int req_io = atoi(env_io);
+            if (req_io >= 1 && req_io <= HS_IO_MAX) io_want = req_io;
+        }
         if (io_want > HS_IO_MAX) io_want = HS_IO_MAX;
         for (int i = 0; i < io_want; i++) {
             if (pthread_create(&HS_IO_TH[i], NULL, hs_io_loop, NULL) != 0) break;

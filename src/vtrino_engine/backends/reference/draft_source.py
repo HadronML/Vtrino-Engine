@@ -19,13 +19,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import torch
 from torch import Tensor
 
+from vtrino_engine.backends.base import Sampling
 from vtrino_engine.backends.reference.drafter import (
     BLOCK_CHOICES,
     DrafterShape,
     DrafterWeights,
+    _selector_scores,
     block_input_ids,
     context_kv,
     draft_block,
@@ -35,6 +38,7 @@ from vtrino_engine.backends.reference.drafter import (
     select_draft_path,
 )
 from vtrino_engine.errors import BlockError
+from vtrino_engine.speculative import SparseDist, _sample_sparse_dist, _topk_row_distribution
 
 
 @dataclass(frozen=True)
@@ -154,6 +158,172 @@ class DFlashDraftSource:
         out = draft_block(self.weights, self.shape, context=context, anchor_id=anchor, embed=self.embed,
                           lm_head=self.lm_head, block=block, context_start=lo, head_fn=self.head_fn)
         return out.draft_tokens
+
+    def draft_sample(self, anchor: int, block: int, position: int, *, policy: Sampling,
+                     history: tuple[int, ...], rng: Any) -> tuple[tuple[int, ...], list[SparseDist]]:
+        """temperature>0 用のソフト提案分布 q（SparseDist 列）と、そこから自己回帰サンプリングした草案を返す。
+
+        `_selector_scores`（各スロットの前トークン条件付き候補スコア）に target と同じ温度・top_k・min_p・top_p 変換を掛けて
+        提案分布 q_i を作り、`d_i ~ q_i` を引く。標準の speculative sampling（受理確率 min(1, p/q)）により、
+        出力分布は target 分布 p と数学的に完全一致しつつ採択率を引き上げる。
+        """
+        if block not in BLOCK_CHOICES:
+            raise ValueError("BLOCK drafter block must be 4 or 8")
+        if not 0 <= anchor < self.shape.vocab:
+            raise ValueError("BLOCK drafter anchor id outside vocabulary")
+        if not 1 <= position <= self.observed:
+            raise BlockError("BLOCK drafter position must be ≥1 and no later than the observed inputs")
+        lo = max(0, position + 1 - self.shape.window)
+        first = self.observed - len(self._tail)
+        if lo < first:
+            raise BlockError("BLOCK drafter context rows before the window were not retained")
+        rows = list(self._tail)[lo - first: position - first]
+        device = self.lm_head.device
+        pred_table = self.weights.raw("candidate_selector.predecessor_codebook")
+        succ_table = self.weights.raw("candidate_selector.successor_codebook")
+        cand_dev: Tensor
+        unary_dev: Tensor
+        rank_dev: Tensor
+        graphs = self.graphs_of() if callable(self.graphs_of) else None
+        if self.context_cache and rows and graphs is not None and device.type == "cuda":
+            self._update_kv_cache(rows, lo, graphs=graphs)
+            if self._kv_cache is not None and self._kv_cache[0].device == device:
+                cand_dev, unary_dev, rank_dev = self._draft_candidates_graph(graphs, anchor, block, lo, len(rows))
+            else:
+                cand_dev, unary_dev, rank_dev = self._draft_candidates_eager(rows, anchor, block, lo)
+        else:
+            cand_dev, unary_dev, rank_dev = self._draft_candidates_eager(rows, anchor, block, lo)
+
+        if pred_table.device.type == "cpu" and cand_dev.device.type == "cuda":
+            cb_pin = self._pin_cb_out
+            if (cb_pin is None or cb_pin[0].shape != cand_dev.shape or cb_pin[1].shape != unary_dev.shape
+                    or cb_pin[2].shape != rank_dev.shape):
+                cb_pin = (
+                    torch.empty(cand_dev.shape, dtype=cand_dev.dtype, pin_memory=True),
+                    torch.empty(unary_dev.shape, dtype=unary_dev.dtype, pin_memory=True),
+                    torch.empty(rank_dev.shape, dtype=rank_dev.dtype, pin_memory=True),
+                )
+                self._pin_cb_out = cb_pin
+            cand_t, unary_t, rank_t = cb_pin
+            cand_t.copy_(cand_dev, non_blocking=True)
+            unary_t.copy_(unary_dev, non_blocking=True)
+            rank_t.copy_(rank_dev, non_blocking=True)
+            torch.cuda.current_stream(device).synchronize()
+        else:
+            cand_t = cand_dev.to(pred_table.device)
+            unary_t = unary_dev.to(pred_table.device)
+            rank_t = rank_dev.to(pred_table.device)
+        anchor_t = torch.tensor([anchor], dtype=torch.long, device=pred_table.device)
+        scores = _selector_scores(anchor_t, cand_t[None], unary_t[None], rank_t[None], pred_table, succ_table)[0]
+        cand_np = cand_t.detach().cpu().numpy().astype(np.int64)
+        scores_np = scores.detach().double().cpu().numpy()
+
+        has_penalty = policy.repetition != 1.0 or policy.presence != 0.0 or policy.frequency != 0.0
+        hist_counts: dict[int, int] = {}
+        if has_penalty:
+            for t in history:
+                hist_counts[t] = hist_counts.get(t, 0) + 1
+
+        drafts: list[int] = []
+        draft_q: list[SparseDist] = []
+        prev_idx = 0
+        for slot in range(block - 1):
+            row_ids = cand_np[slot]
+            row_scores = scores_np[slot, prev_idx].copy()
+            if has_penalty:
+                for j, tok_id in enumerate(row_ids.tolist()):
+                    cnt = hist_counts.get(tok_id, 0)
+                    if cnt > 0:
+                        if policy.repetition != 1.0:
+                            row_scores[j] = row_scores[j] / policy.repetition if row_scores[j] > 0 else row_scores[j] * policy.repetition
+                        row_scores[j] = row_scores[j] - policy.presence - policy.frequency * cnt
+            q_ids, q_probs = _topk_row_distribution(row_scores, row_ids, policy)
+            tok = _sample_sparse_dist(q_ids, q_probs, float(rng.random()))
+            drafts.append(tok)
+            draft_q.append(SparseDist(ids=q_ids, probs=q_probs))
+            prev_idx = int(np.flatnonzero(row_ids == tok)[0])
+            if has_penalty:
+                hist_counts[tok] = hist_counts.get(tok, 0) + 1
+        return tuple(drafts), draft_q
+
+    def _draft_candidates_eager(self, rows: Sequence[dict[int, Tensor]], anchor: int, block: int, lo: int) -> tuple[Tensor, Tensor, Tensor]:
+        """eager 経路で `(cand, unary, rank_hidden)` を計算する（`draft_sample` 用のフォールバック）。"""
+        device = self.lm_head.device
+        ids = torch.tensor(block_input_ids(anchor, self.shape.mask_id, block), dtype=torch.long, device=device)
+        block_embeds = self.embed[ids.to(self.embed.device)].to(device=device, dtype=torch.float32)
+        if self.context_cache and rows:
+            ctx_kv = self._context_kv_cached(rows, lo)
+            positions = torch.arange(lo, lo + len(rows) + block, dtype=torch.long, device=device)
+            cand, unary, rank_hidden, _logits, _hidden = draft_core_candidates(
+                self.weights, self.shape, context=None, block_embeds=block_embeds,
+                positions=positions, lm_head=self.lm_head, head_fn=self.head_fn, ctx_kv=ctx_kv,
+            )
+            return cand, unary, rank_hidden
+        stacked = {k: torch.stack([row[k] for row in rows], dim=0) for k in self.shape.layer_ids}
+        context = project_context(self.weights, self.shape, stacked, anchor_pos=len(rows) - 1)
+        positions = torch.arange(lo, lo + len(rows) + block, dtype=torch.long, device=device)
+        cand, unary, rank_hidden, _logits, _hidden = draft_core_candidates(
+            self.weights, self.shape, context=context, block_embeds=block_embeds,
+            positions=positions, lm_head=self.lm_head, head_fn=self.head_fn,
+        )
+        return cand, unary, rank_hidden
+
+    def _draft_candidates_graph(self, graphs: Any, anchor: int, block: int, lo: int, n_rows: int) -> tuple[Tensor, Tensor, Tensor]:
+        """常駐 KV リングバッファを CUDA Graph で再生し、`(cand, unary, rank_hidden)` を返す。"""
+        assert self._kv_cache is not None
+        keys, values = self._kv_cache
+        device = self.lm_head.device
+        window = self.shape.window
+        ids_tuple = block_input_ids(anchor, self.shape.mask_id, block)
+        if self.embed.device.type == "cpu":
+            if (self._pin_embeds is None or self._dev_embeds is None
+                    or int(self._pin_embeds.shape[0]) != block or self._dev_embeds.device != device):
+                self._pin_embeds = torch.empty((block, self.shape.hidden), dtype=torch.float32, pin_memory=True)
+                self._dev_embeds = torch.empty((block, self.shape.hidden), dtype=torch.float32, device=device)
+                mask_vec = self.embed[self.shape.mask_id].float()
+                for row_i in range(1, block):
+                    self._pin_embeds[row_i].copy_(mask_vec)
+            self._pin_embeds[0].copy_(self.embed[anchor].float())
+            self._dev_embeds.copy_(self._pin_embeds, non_blocking=True)
+            block_embeds = self._dev_embeds
+        else:
+            ids_dev_emb = torch.tensor(ids_tuple, dtype=torch.long, device=self.embed.device)
+            block_embeds = self.embed[ids_dev_emb].to(device=device, dtype=torch.float32)
+        if self._pin_meta is None or self._dev_meta is None or self._dev_meta.device != device:
+            self._pin_meta = torch.empty((2,), dtype=torch.long, pin_memory=True)
+            self._dev_meta = torch.empty((2,), dtype=torch.long, device=device)
+        self._pin_meta[0] = lo
+        self._pin_meta[1] = n_rows
+        self._dev_meta.copy_(self._pin_meta, non_blocking=True)
+        lo_t = self._dev_meta[0:1]
+        n_rows_t = self._dev_meta[1:2]
+        weights, shape, lm_head, head_fn = self.weights, self.shape, self.lm_head, self.head_fn
+        ctx_kv = [(keys[layer], values[layer]) for layer in range(shape.layers)]
+        use_ring_fused = False
+        if device.type == "cuda" and 32 <= shape.head_dim <= 256 and shape.head_dim % 32 == 0:
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import has_drafter_gqa_attn_cuda
+
+            use_ring_fused = has_drafter_gqa_attn_cuda(device)
+
+        def fn_host_cb(embeds: Tensor, lo_in: Tensor, n_in: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+            blk_pos = torch.arange(block, dtype=torch.long, device=device) + (lo_in + n_in)
+            if use_ring_fused:
+                cand, unary, rank_hidden, _logits, _hidden = draft_core_candidates(
+                    weights, shape, context=None, block_embeds=embeds, positions=blk_pos,
+                    lm_head=lm_head, head_fn=head_fn, ctx_kv=ctx_kv, ring_ctx=(lo_in, n_in),
+                )
+            else:
+                slot_idx = torch.arange(window, dtype=torch.long, device=device)
+                ctx_mask = ((slot_idx - lo_in) % window) < n_in
+                cand, unary, rank_hidden, _logits, _hidden = draft_core_candidates(
+                    weights, shape, context=None, block_embeds=embeds, positions=blk_pos,
+                    lm_head=lm_head, head_fn=head_fn, ctx_kv=ctx_kv, ctx_mask=ctx_mask,
+                )
+            return cand, unary, rank_hidden
+
+        key_h = ("drafter_cached_host_cb", block, keys.data_ptr(), values.data_ptr(), use_ring_fused)
+        cand_out, unary_out, rank_out = graphs.run(key_h, fn_host_cb, (block_embeds, lo_t, n_rows_t))
+        return cand_out, unary_out, rank_out
 
     def _update_kv_cache(self, rows: Sequence[dict[int, Tensor]], lo: int, *, graphs: Any = None) -> tuple[Tensor, Tensor]:
         """E-H23b / E-H39e / E-H41b: 文脈の K/V リングバッファ `[layers, window, kv_heads, head_dim]` を更新し `(keys, values)` を返す。

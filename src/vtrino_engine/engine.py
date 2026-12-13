@@ -813,7 +813,14 @@ class Engine:
             anchor_pos = prompt_len + len(generated) - 1
             # B4: 草案生成（GPU 約 28ms）と重ねて anchor の PLE N-gram 行を背景で先読みする（値不変）
             executor.prefetch_ple((anchor,))
-            drafts: tuple[int, ...] = self.draft_source.draft(anchor, spec.block, anchor_pos) if spec.block > 1 else ()
+            draft_q: list[Any] | None = None
+            draft_sample_fn = getattr(self.draft_source, "draft_sample", None)
+            if spec.block > 1 and sampling.temperature > 0 and callable(draft_sample_fn):
+                drafts, draft_q = draft_sample_fn(
+                    anchor, spec.block, anchor_pos, policy=sampling, history=tuple(generated), rng=rng,
+                )
+            else:
+                drafts = self.draft_source.draft(anchor, spec.block, anchor_pos) if spec.block > 1 else ()
             if len(drafts) != spec.block - 1:
                 raise BlockError("BLOCK draft source must return block-1 tokens")
             if drafts:
@@ -829,6 +836,7 @@ class Engine:
 
             out = executor.speculate_round(
                 anchor, drafts=drafts, policy=sampling, histories=histories, rng=rng,
+                draft_q=draft_q,
                 stop_after=stop_at,
                 on_verify_begin=lambda block: forward_flow.begin_verify(block),
                 on_verify_end=lambda: forward_flow.end(),

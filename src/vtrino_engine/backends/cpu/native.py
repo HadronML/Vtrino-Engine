@@ -180,7 +180,11 @@ class NativeMoE:
         self.lib.vt_scratch_bytes.restype = ctypes.c_long
         self.lib.vt_dot_rows.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_float,
                                          ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-        count = threads or physical_cores()
+        env_threads = os.environ.get("VTRINO_CPU_THREADS", "").strip()
+        if threads is None and env_threads.isdigit() and int(env_threads) >= 1:
+            count = int(env_threads)
+        else:
+            count = threads or physical_cores()
         chosen = self.lib.vt_init(int(count))
         if chosen < 0:
             raise BlockError(f"BLOCK CPU kernel initialization failed ({chosen})")
