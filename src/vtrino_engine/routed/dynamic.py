@@ -708,6 +708,71 @@ class DynamicResident:
             self.mutations += hits
         return installed
 
+    def commit_host_block_sparse(
+        self,
+        used_acc: list[list[list[int]]],
+        loads_sparse: dict[tuple[int, int], list[int]],
+        size: int,
+        accepted: int,
+    ) -> int:
+        """検証 block 末の LRU 反映（`commit_host_block` と完全同一順序・疎 loads 表現で不要リスト生成を排除）。"""
+        self._fresh()
+        lru = self._lru
+        move = lru.move_to_end
+        stamps_mv = self._flat_stamp_mv
+        key_tbl = self._key_table
+        experts = self.experts
+        layers = self.layers
+        hi = self._stamp_hi
+        hits = 0
+        installed = 0
+        for j in range(accepted):
+            for layer in range(layers):
+                base = layer * experts
+                for e in used_acc[layer][j]:
+                    if e < 0:
+                        continue
+                    idx = base + e
+                    key = key_tbl[idx]
+                    if key in lru:
+                        move(key)
+                        hi += 1
+                        stamps_mv[idx] = hi
+                        hits += 1
+                es = loads_sparse.get((j, layer))
+                if es is not None:
+                    if hits:
+                        self._stamp_hi = hi
+                        self.hits += hits
+                        self.mutations += hits
+                        hits = 0
+                    for e in es:
+                        key = key_tbl[base + e]
+                        if key in lru:
+                            continue
+                        self.install_reserved(key, at_head=False)
+                        hi = self._stamp_hi
+                        installed += 1
+        if hits:
+            self._stamp_hi = hi
+            self.hits += hits
+            self.mutations += hits
+            hits = 0
+        if loads_sparse and accepted < size:
+            for j in range(accepted, size):
+                for layer in range(layers):
+                    es = loads_sparse.get((j, layer))
+                    if es is None:
+                        continue
+                    base = layer * experts
+                    for e in es:
+                        key = key_tbl[base + e]
+                        if key in lru:
+                            continue
+                        self.install_reserved(key, at_head=True)
+                        installed += 1
+        return installed
+
     def set_order(self, utility: np.ndarray) -> None:
         """初期化の効用（層×expert、有限）を与える。次の pool_loader で常駐の並びを効用の低い順にする。"""
         u = np.asarray(utility, dtype=np.float64)

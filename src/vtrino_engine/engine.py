@@ -805,16 +805,18 @@ class Engine:
         held = self._emit(held + decoder.push(anchor), stop, parser, acc, final=False)
         if len(generated) >= limit:
             return "length", None
+        begin_async = getattr(self.draft_source, "begin_draft_async", None) if spec.block > 1 else None
+        draft_sample_fn = getattr(self.draft_source, "draft_sample", None)
         while True:
             if check is not None:
                 check()
             # anchor は確定済み（生成に入れ済み・KV には未入力）。草案は drafter が確定済みの文脈から作る。
             # 草案の位置は anchor の絶対位置（prompt 長＋生成上の index）。上流の推論の block の RoPE の起点（E-F3d）。
             anchor_pos = prompt_len + len(generated) - 1
-            # B4: 草案生成（GPU 約 28ms）と重ねて anchor の PLE N-gram 行を背景で先読みする（値不変）
-            executor.prefetch_ple((anchor,))
+            # B4: B=1 のときのみ anchor の PLE 先読みを行う（B>1 では verify_whole が block 全体を要求するため無駄）
+            if spec.block <= 1:
+                executor.prefetch_ple((anchor,))
             draft_q: list[Any] | None = None
-            draft_sample_fn = getattr(self.draft_source, "draft_sample", None)
             if spec.block > 1 and sampling.temperature > 0 and callable(draft_sample_fn):
                 drafts, draft_q = draft_sample_fn(
                     anchor, spec.block, anchor_pos, policy=sampling, history=tuple(generated), rng=rng,
@@ -823,8 +825,8 @@ class Engine:
                 drafts = self.draft_source.draft(anchor, spec.block, anchor_pos) if spec.block > 1 else ()
             if len(drafts) != spec.block - 1:
                 raise BlockError("BLOCK draft source must return block-1 tokens")
-            if drafts:
-                # B4: 草案が確定した直後に block 全体の PLE 行を背景で先読みする（verify_whole / _rowwise がそのまま再利用）
+            if drafts and not getattr(getattr(self.backend, "_handshake", None), "direct_uva", False):
+                # B4: SSD memmap 環境では草案確定直後に block 全体の PLE 行を背景先読みする
                 executor.prefetch_ple((anchor, *drafts))
             base = len(generated)  # anchor は既に generated に入っている（確定列の i 番目の生成長は base+i+1）
             histories = [tuple(generated) + tuple(drafts[:i]) for i in range(len(drafts) + 1)]
@@ -834,6 +836,20 @@ class Engine:
                 return stop_index(confirmed, base=base, limit=limit, eos=frozenset(EOS_TOKENS),
                                   text_of=lambda ids: self.tokenizer.decode([*generated, *ids]), stops=stop)
 
+            observed_early = False
+
+            def before_commit(confirmed: tuple[int, ...], accepted_taps: tuple[dict[int, Any], ...]) -> None:
+                nonlocal observed_early
+                if (not callable(begin_async) or not confirmed
+                        or len(generated) + len(confirmed) >= limit
+                        or any(t in EOS_TOKENS for t in confirmed)):
+                    return
+                self.draft_source.observe_inputs(tuple(accepted_taps))
+                observed_early = True
+                next_anchor = confirmed[-1]
+                next_pos = prompt_len + len(generated) + len(confirmed) - 1
+                begin_async(next_anchor, spec.block, next_pos)
+
             out = executor.speculate_round(
                 anchor, drafts=drafts, policy=sampling, histories=histories, rng=rng,
                 draft_q=draft_q,
@@ -841,11 +857,13 @@ class Engine:
                 on_verify_begin=lambda block: forward_flow.begin_verify(block),
                 on_verify_end=lambda: forward_flow.end(),
                 on_accept=lambda k: forward_flow.accept(k),
+                on_before_commit=before_commit if callable(begin_async) else None,
             )
             self._spec_stats.record_round(emitted=len(out.tokens), accepted_drafts=out.accepted, replayed=out.replayed,
                                           installed=out.installed, reserve_peak=out.inputs)
             # 採用された入力（anchor と採用草案）の tap を drafter へ。次の round の文脈は、この観測の末までの行。
-            self.draft_source.observe_inputs(tuple(out.taps))
+            if not observed_early:
+                self.draft_source.observe_inputs(tuple(out.taps))
             for index, token in enumerate(out.tokens):
                 if token in EOS_TOKENS:
                     return "stop", token

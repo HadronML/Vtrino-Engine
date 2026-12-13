@@ -690,6 +690,7 @@ class Executor:
                         on_verify_begin: Callable[[tuple[int, ...]], None] | None = None,
                         on_verify_end: Callable[[], None] | None = None,
                         on_accept: Callable[[int], None] | None = None,
+                        on_before_commit: Callable[[tuple[int, ...], tuple[dict[int, Any], ...]], None] | None = None,
                         ) -> SpecRound:
         """投機の 1 round: 検証 forward（[anchor]＋草案）→ 採否 → 巻戻し（採用 k<B）→ commit_verify(k)。
 
@@ -770,6 +771,11 @@ class Executor:
                     taps = self._replay_fixed(block[:k], routes)
                     replayed = k
         self._capture = None
+        if on_before_commit is not None and k > 0:
+            prefetch_ch = getattr(self.dynamic, "prefetch_commit_host", None)
+            if callable(prefetch_ch):
+                prefetch_ch()
+            on_before_commit(tokens, taps)
         installed = self.commit_verify(k)
         return SpecRound(tokens=tokens, accepted=min(decision.accepted, len(tokens) - 1), logits=verify.logits,
                          replayed=replayed, installed=installed, rejected_loads=rejected, inputs=k, taps=taps)

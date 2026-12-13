@@ -86,6 +86,8 @@ class DFlashDraftSource:
     _pin_ids: Tensor | None = field(default=None, init=False)
     _dev_ids: Tensor | None = field(default=None, init=False)
     _pin_cb_out: tuple[Tensor, Tensor, Tensor] | None = field(default=None, init=False)
+    _async_draft_ev: Any = field(default=None, init=False)
+    _pending_draft: tuple[int, int, int, Tensor, Tensor, Tensor] | None = field(default=None, init=False)
     kv_cache_stats: dict[str, int] = field(default_factory=lambda: {"drafts": 0, "rows_projected": 0}, init=False)
 
     def __post_init__(self) -> None:
@@ -94,6 +96,7 @@ class DFlashDraftSource:
 
     def observe_inputs(self, taps: Sequence[Mapping[int, Tensor]]) -> None:
         """入力の tap を位置の順に追加する（prefill の全位置、続いて採用された入力）。各行は層 → [H]（[1, H] も可）。"""
+        self._pending_draft = None
         self._conversation_revision += 1
         for row in taps:
             if set(row) != set(self.shape.layer_ids):
@@ -115,11 +118,13 @@ class DFlashDraftSource:
         """
         if type(count) is not int or count < 0:
             raise BlockError("BLOCK skipped drafter observations must be a non-negative integer")
+        self._pending_draft = None
         self._conversation_revision += 1
         self.observed += count
 
     def reset(self) -> None:
         """観測を空にする（新しい会話・KV を再利用しない request の最初）。"""
+        self._pending_draft = None
         self._conversation_revision += 1
         self.observed = 0
         self._tail.clear()
@@ -135,14 +140,77 @@ class DFlashDraftSource:
             raise BlockError("BLOCK drafter context rows before the window were not retained (cannot restore the tap state)")
         if any(set(row) != set(self.shape.layer_ids) for row in state.tail):
             raise BlockError("BLOCK drafter tap set must match the configured tap layers")
+        self._pending_draft = None
         self._conversation_revision += 1
         self.observed = state.observed
         self._tail = deque(state.tail, maxlen=self.shape.window)
+
+    def begin_draft_async(self, anchor: int, block: int, position: int) -> bool:
+        """次 round の Drafter CUDA Graph＋非同期 D2H を `commit_block` CPU の裏で先行投入する（値・乱数は完全一致）。"""
+        self._pending_draft = None
+        device = self.lm_head.device
+        graphs = self.graphs_of() if callable(self.graphs_of) else None
+        if (not self.context_cache or graphs is None or device.type != "cuda"
+                or block not in BLOCK_CHOICES or not 0 <= anchor < self.shape.vocab
+                or not 1 <= position <= self.observed):
+            return False
+        pred_table = self.weights.raw("candidate_selector.predecessor_codebook")
+        if pred_table.device.type != "cpu":
+            return False
+        lo = max(0, position + 1 - self.shape.window)
+        first = self.observed - len(self._tail)
+        if lo < first:
+            return False
+        rows = list(self._tail)[lo - first: position - first]
+        if not rows:
+            return False
+        self._update_kv_cache(rows, lo, graphs=graphs)
+        if self._kv_cache is None or self._kv_cache[0].device != device:
+            return False
+        cand_dev, unary_dev, rank_dev = self._draft_candidates_graph(graphs, anchor, block, lo, len(rows))
+        cb_pin = self._pin_cb_out
+        if (cb_pin is None or cb_pin[0].shape != cand_dev.shape or cb_pin[1].shape != unary_dev.shape
+                or cb_pin[2].shape != rank_dev.shape):
+            cb_pin = (
+                torch.empty(cand_dev.shape, dtype=cand_dev.dtype, pin_memory=True),
+                torch.empty(unary_dev.shape, dtype=unary_dev.dtype, pin_memory=True),
+                torch.empty(rank_dev.shape, dtype=rank_dev.dtype, pin_memory=True),
+            )
+            self._pin_cb_out = cb_pin
+        cand_t, unary_t, rank_t = cb_pin
+        cand_t.copy_(cand_dev, non_blocking=True)
+        unary_t.copy_(unary_dev, non_blocking=True)
+        rank_t.copy_(rank_dev, non_blocking=True)
+        ev = self._async_draft_ev
+        if ev is None:
+            ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
+            self._async_draft_ev = ev
+        ev.record(torch.cuda.current_stream(device))
+        self._pending_draft = (anchor, block, position, cand_t, unary_t, rank_t)
+        return True
+
+    def _consume_pending_draft(self, anchor: int, block: int, position: int) -> tuple[Tensor, Tensor, Tensor] | None:
+        """`begin_draft_async` が先行投入した結果が一致すれば event 完了だけを待って返す。"""
+        pend = self._pending_draft
+        self._pending_draft = None
+        if pend is None or pend[0] != anchor or pend[1] != block or pend[2] != position:
+            return None
+        if self._async_draft_ev is not None:
+            self._async_draft_ev.synchronize()
+        return pend[3], pend[4], pend[5]
 
     def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
         """anchor（絶対位置 position）の後ろに続く block-1 個の草案。文脈は [lo, position) の tap（上流と同じ窓）。"""
         if not 1 <= position <= self.observed:
             raise BlockError("BLOCK drafter position must be ≥1 and no later than the observed inputs")
+        pending = self._consume_pending_draft(anchor, block, position)
+        if pending is not None:
+            cand_cpu, unary_cpu, rank_cpu = pending
+            pred_table = self.weights.raw("candidate_selector.predecessor_codebook")
+            succ_table = self.weights.raw("candidate_selector.successor_codebook")
+            anchor_cpu = torch.tensor([anchor], dtype=torch.long, device=pred_table.device)
+            idx = select_draft_path(anchor_cpu, cand_cpu, unary_cpu, rank_cpu, pred_table, succ_table)
+            return tuple(int(t) for t in cand_cpu.gather(1, idx[:, None])[:, 0].tolist())
         lo = max(0, position + 1 - self.shape.window)
         first = self.observed - len(self._tail)
         if lo < first:
@@ -181,38 +249,42 @@ class DFlashDraftSource:
         device = self.lm_head.device
         pred_table = self.weights.raw("candidate_selector.predecessor_codebook")
         succ_table = self.weights.raw("candidate_selector.successor_codebook")
-        cand_dev: Tensor
-        unary_dev: Tensor
-        rank_dev: Tensor
-        graphs = self.graphs_of() if callable(self.graphs_of) else None
-        if self.context_cache and rows and graphs is not None and device.type == "cuda":
-            self._update_kv_cache(rows, lo, graphs=graphs)
-            if self._kv_cache is not None and self._kv_cache[0].device == device:
-                cand_dev, unary_dev, rank_dev = self._draft_candidates_graph(graphs, anchor, block, lo, len(rows))
+        pending = self._consume_pending_draft(anchor, block, position)
+        if pending is not None:
+            cand_t, unary_t, rank_t = pending
+        else:
+            cand_dev: Tensor
+            unary_dev: Tensor
+            rank_dev: Tensor
+            graphs = self.graphs_of() if callable(self.graphs_of) else None
+            if self.context_cache and rows and graphs is not None and device.type == "cuda":
+                self._update_kv_cache(rows, lo, graphs=graphs)
+                if self._kv_cache is not None and self._kv_cache[0].device == device:
+                    cand_dev, unary_dev, rank_dev = self._draft_candidates_graph(graphs, anchor, block, lo, len(rows))
+                else:
+                    cand_dev, unary_dev, rank_dev = self._draft_candidates_eager(rows, anchor, block, lo)
             else:
                 cand_dev, unary_dev, rank_dev = self._draft_candidates_eager(rows, anchor, block, lo)
-        else:
-            cand_dev, unary_dev, rank_dev = self._draft_candidates_eager(rows, anchor, block, lo)
 
-        if pred_table.device.type == "cpu" and cand_dev.device.type == "cuda":
-            cb_pin = self._pin_cb_out
-            if (cb_pin is None or cb_pin[0].shape != cand_dev.shape or cb_pin[1].shape != unary_dev.shape
-                    or cb_pin[2].shape != rank_dev.shape):
-                cb_pin = (
-                    torch.empty(cand_dev.shape, dtype=cand_dev.dtype, pin_memory=True),
-                    torch.empty(unary_dev.shape, dtype=unary_dev.dtype, pin_memory=True),
-                    torch.empty(rank_dev.shape, dtype=rank_dev.dtype, pin_memory=True),
-                )
-                self._pin_cb_out = cb_pin
-            cand_t, unary_t, rank_t = cb_pin
-            cand_t.copy_(cand_dev, non_blocking=True)
-            unary_t.copy_(unary_dev, non_blocking=True)
-            rank_t.copy_(rank_dev, non_blocking=True)
-            torch.cuda.current_stream(device).synchronize()
-        else:
-            cand_t = cand_dev.to(pred_table.device)
-            unary_t = unary_dev.to(pred_table.device)
-            rank_t = rank_dev.to(pred_table.device)
+            if pred_table.device.type == "cpu" and cand_dev.device.type == "cuda":
+                cb_pin = self._pin_cb_out
+                if (cb_pin is None or cb_pin[0].shape != cand_dev.shape or cb_pin[1].shape != unary_dev.shape
+                        or cb_pin[2].shape != rank_dev.shape):
+                    cb_pin = (
+                        torch.empty(cand_dev.shape, dtype=cand_dev.dtype, pin_memory=True),
+                        torch.empty(unary_dev.shape, dtype=unary_dev.dtype, pin_memory=True),
+                        torch.empty(rank_dev.shape, dtype=rank_dev.dtype, pin_memory=True),
+                    )
+                    self._pin_cb_out = cb_pin
+                cand_t, unary_t, rank_t = cb_pin
+                cand_t.copy_(cand_dev, non_blocking=True)
+                unary_t.copy_(unary_dev, non_blocking=True)
+                rank_t.copy_(rank_dev, non_blocking=True)
+                torch.cuda.current_stream(device).synchronize()
+            else:
+                cand_t = cand_dev.to(pred_table.device)
+                unary_t = unary_dev.to(pred_table.device)
+                rank_t = rank_dev.to(pred_table.device)
         anchor_t = torch.tensor([anchor], dtype=torch.long, device=pred_table.device)
         scores = _selector_scores(anchor_t, cand_t[None], unary_t[None], rank_t[None], pred_table, succ_table)[0]
         cand_np = cand_t.detach().cpu().numpy().astype(np.int64)

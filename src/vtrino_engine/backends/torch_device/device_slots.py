@@ -152,6 +152,11 @@ class DeviceSlotMirror:
         self._table_batch = False  # retier / pool_loader / commit_block の最中は 1 件ずつ書かず、最後に一括で書く
         self._table_dirty = False
         self._batch_h2d_rows: list[int] = []
+        self._batch_copy_pairs: list[tuple[int, int]] = []
+        self._batch_copy_pin: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._batch_copy_dev: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._batch_copy_ev: Any = None
+        self._batch_copy_inflight = False
         self._last_wait_guard: Any = None
         self._bulk_queue: list[tuple[int, np.ndarray, Any]] | None = None  # pool_loader の並列 memcpy+DMA 一括キュー
         # E-H24 A: 非同期の入替え（`retier(uva=...)`）の完了 event と、copy が読み終わるまで生かす host の buffer
@@ -220,6 +225,50 @@ class DeviceSlotMirror:
         if not self._batch_h2d_rows:
             return
         stream = getattr(self.stage.lane, "stream")  # noqa: B009
+        pairs = self._batch_copy_pairs
+        if pairs:
+            n_p = len(pairs)
+            used_kernel = False
+            if 2 <= n_p <= 256 and self.buffer.device.type == "cuda":
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import batch_copy_ptrs_cuda
+
+                if self._batch_copy_inflight and self._batch_copy_ev is not None:
+                    self._batch_copy_ev.synchronize()
+                    self._batch_copy_inflight = False
+                if self._batch_copy_pin is None or int(self._batch_copy_pin[0].shape[0]) < n_p:
+                    cap = max(n_p, 256)
+                    self._batch_copy_pin = (
+                        torch.empty((cap,), dtype=torch.int64, pin_memory=True),
+                        torch.empty((cap,), dtype=torch.int64, pin_memory=True),
+                    )
+                    self._batch_copy_dev = (
+                        torch.empty((cap,), dtype=torch.int64, device=self.buffer.device),
+                        torch.empty((cap,), dtype=torch.int64, device=self.buffer.device),
+                    )
+                assert self._batch_copy_dev is not None
+                p_dst, p_src = self._batch_copy_pin
+                d_dst, d_src = self._batch_copy_dev
+                p_dst_np = p_dst[:n_p].numpy()
+                p_src_np = p_src[:n_p].numpy()
+                for idx_p, (dp, sp) in enumerate(pairs):
+                    p_dst_np[idx_p] = dp
+                    p_src_np[idx_p] = sp
+                with torch.cuda.stream(stream):
+                    d_dst[:n_p].copy_(p_dst[:n_p], non_blocking=True)
+                    d_src[:n_p].copy_(p_src[:n_p], non_blocking=True)
+                if batch_copy_ptrs_cuda(d_dst, d_src, n_p, self._expert_bytes, int(stream.cuda_stream), self.buffer.device):
+                    if self._batch_copy_ev is None:
+                        self._batch_copy_ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
+                    self._batch_copy_ev.record(stream)
+                    self._batch_copy_inflight = True
+                    used_kernel = True
+            if not used_kernel:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import h2d_copy_async_cuda
+
+                s_ptr = int(stream.cuda_stream)
+                for dp, sp in pairs:
+                    h2d_copy_async_cuda(dp, sp, self._expert_bytes, s_ptr, self.buffer.device)
+            pairs.clear()
         ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
         ev.record(stream)
         for r in self._batch_h2d_rows:
@@ -315,22 +364,23 @@ class DeviceSlotMirror:
             src_ptr = self._direct_ptr_fn(key[0], key[1])
         event: Any = None
         if src_ptr is not None and getattr(self.stage.lane, "is_async", False):
-            from vtrino_engine.backends.torch_device.fused_routed_int8 import h2d_copy_async_cuda
-
             stream = getattr(self.stage.lane, "stream")  # noqa: B009
             if after is not None and after is not self._last_wait_guard:
                 stream.wait_event(after)
                 self._last_wait_guard = after
             dst_ptr = self._buf_base_ptr + row * self._buf_row_stride
+            if self._table_batch and self.buffer.device.type == "cuda":
+                self._batch_copy_pairs.append((dst_ptr, src_ptr))
+                self._batch_h2d_rows.append(row)
+                self._issued.add(row)
+                self.issued += 1
+                self.issued_async += 1
+                if self.release_host:
+                    self.resident._values[slot] = OnDevice(row)
+                return
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import h2d_copy_async_cuda
+
             if h2d_copy_async_cuda(dst_ptr, src_ptr, self._expert_bytes, int(stream.cuda_stream), self.buffer.device):
-                if self._table_batch:
-                    self._batch_h2d_rows.append(row)
-                    self._issued.add(row)
-                    self.issued += 1
-                    self.issued_async += 1
-                    if self.release_host:
-                        self.resident._values[slot] = OnDevice(row)
-                    return
                 ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
                 ev.record(stream)
                 event = ev

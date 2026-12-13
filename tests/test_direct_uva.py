@@ -413,3 +413,71 @@ def test_cuda_direct_uva_stage_parity(tmp_path: Path) -> None:
         if shm_dir == DEFAULT_SHM_DIR:
             for p in (shared.data_path, shared.ready_path, shared.lock_path):
                 p.unlink(missing_ok=True)
+
+
+def test_commit_host_block_sparse_matches_dense() -> None:
+    from vtrino_engine.routed.dynamic import DynamicResident
+
+    rng = np.random.default_rng(123)
+    layers, experts, cap, reserve = 4, 32, 24, 16
+    r1 = DynamicResident(cap, layers, experts, reserve_slots=reserve)
+    r2 = DynamicResident(cap, layers, experts, reserve_slots=reserve)
+    init_keys = [(lay, e) for lay in range(layers) for e in range(6)]
+    r1.fill(init_keys)
+    r2.fill(init_keys)
+
+    # 検証 block 4 token 分の used / loads を合成（採用 2、不採用 2）
+    size, accepted = 4, 2
+    used_np = rng.integers(0, experts, size=(layers, size, 4), dtype=np.int64)
+    loads_np = np.full((layers, size, 2), -1, dtype=np.int64)
+    load_keys: list[tuple[int, int]] = []
+    for lay in range(layers):
+        for j in range(size):
+            e = 10 + j * 3 + lay
+            if e < experts and (lay, e) not in init_keys:
+                loads_np[lay, j, 0] = e
+                load_keys.append((lay, e))
+
+    r1.begin_reserve(reserve)
+    r2.begin_reserve(reserve)
+    r1.reserve_keys(load_keys)
+    r2.reserve_keys(load_keys)
+
+    used_list = used_np.tolist()
+    loads_list = loads_np.tolist()
+    has_load = (loads_np >= 0).any(axis=2).tolist()
+    inst1 = r1.commit_host_block(used_list, loads_list, has_load, size, accepted)
+
+    used_acc = used_np[:, :accepted, :].tolist()
+    nz_l, nz_j, nz_k = (loads_np >= 0).nonzero()
+    loads_sparse: dict[tuple[int, int], list[int]] = {}
+    for lv, jv, ev in zip(nz_l.tolist(), nz_j.tolist(), loads_np[nz_l, nz_j, nz_k].tolist(), strict=True):
+        loads_sparse.setdefault((jv, lv), []).append(ev)
+    inst2 = r2.commit_host_block_sparse(used_acc, loads_sparse, size, accepted)
+
+    r1.end_reserve()
+    r2.end_reserve()
+    assert inst1 == inst2
+    assert list(r1._lru.keys()) == list(r2._lru.keys())
+    assert np.array_equal(r1._flat_stamp, r2._flat_stamp)
+    assert np.array_equal(r1._flat_slot, r2._flat_slot)
+    assert r1.hits == r2.hits
+    assert r1.mutations == r2.mutations
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_batch_copy_ptrs_parity() -> None:
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import batch_copy_ptrs_cuda
+
+    dev = torch.device("cuda:0")
+    nbytes = 4096 + 12  # 非 16B 整列（4B 整列）
+    for count in (4, 40):
+        src = torch.randint(0, 256, (count, nbytes), dtype=torch.uint8, device=dev)
+        dst = torch.zeros((count, nbytes), dtype=torch.uint8, device=dev)
+        dst_ptrs = torch.tensor([int(dst[i].data_ptr()) for i in range(count)], dtype=torch.int64, device=dev)
+        src_ptrs = torch.tensor([int(src[i].data_ptr()) for i in range(count)], dtype=torch.int64, device=dev)
+        stream = int(torch.cuda.current_stream(dev).cuda_stream)
+        ok = batch_copy_ptrs_cuda(dst_ptrs, src_ptrs, count, nbytes, stream, dev)
+        assert ok is True
+        torch.cuda.synchronize(dev)
+        assert torch.equal(dst, src)

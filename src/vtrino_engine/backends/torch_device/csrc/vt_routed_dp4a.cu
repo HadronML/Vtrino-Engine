@@ -2420,6 +2420,78 @@ extern "C" int vt_h2d_copy_async(void* dst, const void* src, int64_t nbytes, voi
     return (int)cudaMemcpyAsync(dst, src, (size_t)nbytes, cudaMemcpyDefault, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
+/* バッチ D2D/UVA コピー: commit_block での 50〜60 件の個別 cudaMemcpyAsync を 1 回のカーネル起動へ集約する。 */
+__global__ void k_batch_copy_ptrs(
+    const uint64_t* __restrict__ dst_ptrs,
+    const uint64_t* __restrict__ src_ptrs,
+    int count,
+    int cta_per_item,
+    int64_t nbytes
+) {
+    int n_groups = gridDim.x / cta_per_item;
+    int item0 = blockIdx.x / cta_per_item;
+    int sub = blockIdx.x % cta_per_item;
+    int64_t bstep = (int64_t)blockDim.x;
+    for (int item = item0; item < count; item += n_groups) {
+        uint8_t* dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(dst_ptrs[item]));
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(src_ptrs[item]));
+        if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
+            int64_t n4 = nbytes >> 2;
+            int64_t chunk = (n4 + cta_per_item - 1) / cta_per_item;
+            int64_t lo = (int64_t)sub * chunk;
+            int64_t hi = lo + chunk;
+            if (hi > n4) hi = n4;
+            const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
+            uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+            int64_t i = lo + (int64_t)threadIdx.x;
+            for (; i + 3 * bstep < hi; i += 4 * bstep) {
+                uint32_t v0 = s4[i];
+                uint32_t v1 = s4[i + bstep];
+                uint32_t v2 = s4[i + 2 * bstep];
+                uint32_t v3 = s4[i + 3 * bstep];
+                d4[i] = v0;
+                d4[i + bstep] = v1;
+                d4[i + 2 * bstep] = v2;
+                d4[i + 3 * bstep] = v3;
+            }
+            for (; i < hi; i += bstep) {
+                d4[i] = s4[i];
+            }
+            if (sub == cta_per_item - 1) {
+                int64_t tail = n4 << 2;
+                for (int64_t k = tail + threadIdx.x; k < nbytes; k += blockDim.x) {
+                    dst[k] = src[k];
+                }
+            }
+        } else {
+            int64_t chunk = (nbytes + cta_per_item - 1) / cta_per_item;
+            int64_t lo = (int64_t)sub * chunk;
+            int64_t hi = lo + chunk;
+            if (hi > nbytes) hi = nbytes;
+            for (int64_t k = lo + threadIdx.x; k < hi; k += blockDim.x) {
+                dst[k] = src[k];
+            }
+        }
+    }
+}
+
+extern "C" int vt_batch_copy_ptrs_run(
+    const void* dst_ptrs, const void* src_ptrs, int count, int64_t nbytes, void* stream_ptr
+) {
+    if (count <= 0 || nbytes <= 0) return 0;
+    int cta_per_item = count <= 32 ? 2 : 1;
+    int grid = cta_per_item > 1 ? (count * cta_per_item) : (count < 64 ? count : 64);
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    k_batch_copy_ptrs<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint64_t*>(dst_ptrs),
+        reinterpret_cast<const uint64_t*>(src_ptrs),
+        count,
+        cta_per_item,
+        nbytes
+    );
+    return (int)cudaGetLastError();
+}
+
 /* ---------- E-H32: device_block_route + stacks 書込みを単一ブロックカーネルへ融合（~8,880 → 48 launches） ---------- */
 
 __device__ __forceinline__ void warp_argmax_f32(float& v, int& idx) {

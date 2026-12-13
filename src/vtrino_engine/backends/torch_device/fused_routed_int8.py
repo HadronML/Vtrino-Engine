@@ -56,6 +56,7 @@ _DP4A_MUL_SIG_FN: Any = None
 _DP4A_RMS_W1_FN: Any = None
 _DP4A_DEQ_EXP_FN: Any = None
 _DP4A_H2D_FN: Any = None
+_DP4A_BATCH_COPY_FN: Any = None
 _DP4A_BLK_ROUTE_FN: Any = None
 _DP4A_GDN_CONV_FN: Any = None
 _DP4A_GDN_GB_FN: Any = None
@@ -101,7 +102,7 @@ def has_drafter_gqa_attn_cuda(device: torch.device) -> bool:
 def _load_dp4a_lib(device: torch.device) -> Any:
     """B3: CUDA C の `__dp4a` kernel（`csrc/vt_routed_dp4a.cu`）を nvcc で 1 回だけ build して読み込む。"""
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
-    global _DP4A_DEV_PLAN_FN, _DP4A_DEV_PLAN_V2_FN, _DP4A_DRAFTER_ATTN_FN, _DP4A_OBS_MASS_FN, _DP4A_TOP10_E512_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
+    global _DP4A_DEV_PLAN_FN, _DP4A_DEV_PLAN_V2_FN, _DP4A_DRAFTER_ATTN_FN, _DP4A_OBS_MASS_FN, _DP4A_TOP10_E512_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BATCH_COPY_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
     global _DP4A_GDN_CONV_FN, _DP4A_GDN_GB_FN, _DP4A_GDN_NG_FN, _DP4A_FP8_GUS_FN, _DP4A_BF16_GEMV_FN, _DP4A_HS_HINT_SEL_FN
     global _DP4A_QSA_POST_FN, _DP4A_QSA_SCORE_FN, _DP4A_PREFILL_TILE_FN, _DP4A_HS_GPU_STAGE_FN, _DP4A_DIRECT_UVA_STAGE_FN
     if _DP4A_LIB is not False:
@@ -236,6 +237,11 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         h2d.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p]
         h2d.restype = ctypes.c_int
         _DP4A_H2D_FN = h2d
+    bcopy = getattr(lib, "vt_batch_copy_ptrs_run", None)
+    if bcopy is not None:
+        bcopy.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_void_p]
+        bcopy.restype = ctypes.c_int
+        _DP4A_BATCH_COPY_FN = bcopy
     broute = getattr(lib, "vt_device_block_route_run", None)
     if broute is not None:
         broute.argtypes = [ctypes.c_void_p] * 27 + [ctypes.c_int, ctypes.c_int, ctypes.c_float] + [ctypes.c_int] * 5 + [ctypes.c_void_p]
@@ -510,6 +516,23 @@ def h2d_copy_async_cuda(dst_ptr: int, src_ptr: int, nbytes: int, stream_ptr: int
     rc = int(fn(dst_ptr, src_ptr, int(nbytes), stream_ptr))
     if rc != 0:
         raise BlockError(f"BLOCK vt_h2d_copy_async failed (cudaError={rc})")
+    return True
+
+
+def batch_copy_ptrs_cuda(dst_ptrs_dev: Tensor, src_ptrs_dev: Tensor, count: int, nbytes: int, stream_ptr: int,
+                         device: torch.device) -> bool:
+    """複数の `(dst_ptr, src_ptr)` を 1 回の CUDA カーネル起動で一括コピーする（VRAM D2D / pinned UVA 両対応）。"""
+    if count <= 0:
+        return True
+    fn = _DP4A_BATCH_COPY_FN
+    if fn is None:
+        _load_dp4a_lib(device)
+        fn = _DP4A_BATCH_COPY_FN
+        if fn is None:
+            return False
+    rc = int(fn(int(dst_ptrs_dev.data_ptr()), int(src_ptrs_dev.data_ptr()), int(count), int(nbytes), stream_ptr))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_batch_copy_ptrs_run failed (cudaError={rc})")
     return True
 
 

@@ -285,16 +285,17 @@ def _advise_random(table: Tensor) -> bool:
         return False
 
 
-def _gather_rows(table: Tensor, ids: Tensor) -> Tensor:
+def _gather_rows(table: Tensor, ids: Tensor, *, split_small: bool = True) -> Tensor:
     """host の表（N-gram の memmap 等）から行を引く。thread で区間に分けて引く（値と順序は `table[ids]` と同じ）。
 
     E-H18 実機: prefill の 1 chunk で N-gram の表（48GB、SSD の memmap）の行を引くのに 465ms。行ごとの page fault が
     1 本ずつ SSD を読むため。区間に分けて並行に引くと、SSD の並行読み（4 本以上で約 1.8GB/s）が使える。
     E-H22 実機（3060）: decode・検証 block の PLE も、1 token（約 32 行）を 1 本ずつの page fault で引いて 1 回 4.6ms、
     検証 forward 1 回で約 23ms を forward の先頭（GPU が待つ区間）で使っていた。大きい表は 8 行から分ける。
+    Direct-UVA（大容量 RAM 常駐）では `split_small=False` で 128 行以下の 16 スレッド分割の競合を省く。
     """
     n = int(ids.numel())
-    big = table.numel() * table.element_size() >= _GATHER_SMALL_TABLE_BYTES
+    big = split_small and (table.numel() * table.element_size() >= _GATHER_SMALL_TABLE_BYTES)
     if ids.ndim != 1 or n < (_GATHER_SMALL_MIN_ROWS if big else _GATHER_PARALLEL_MIN_ROWS):
         return table[ids]
     out = torch.empty((n, *table.shape[1:]), dtype=table.dtype)
@@ -1303,18 +1304,27 @@ class TorchDeviceBackend(ReferenceBackend):
             raise ValueError(f"{key}: state shape/dtype mismatch")
         return self._finite(check_handle(value, key, self.device), key)
 
+    def embedding(self, tokens: tuple[int, ...], weight: TensorHandle) -> Tensor:
+        """CUDA で配置時に有限検査済みの CPU embedding 表は余分な `.clone()` を省く（`host_rows` が独立 GPU テンソルを返す）。"""
+        if (self.device.type == "cuda" and isinstance(weight, Tensor) and weight.device.type == "cpu"
+                and self._host_checked.get(id(weight)) is weight):
+            if weight.dtype != BF or weight.ndim != 2 or not tokens or any(type(t) is not int or not 0 <= t < weight.shape[0] for t in tokens):
+                raise ValueError("invalid embedding token/dtype/shape")
+            return self.host_rows(weight, torch.tensor(tokens, dtype=torch.int64), "embedding")
+        return super().embedding(tokens, weight)
+
     def host_rows(self, table: TensorHandle, ids: Tensor, name: str) -> Tensor:
         """host 常駐の表なら CPU で行を引いてから device へ送る（値は同じ）。device にある表は参照と同じ。
 
-        配置時に検査済みの表（`place_weights` の host 常駐）は表全体の有限検査をやり直さず、引いた行だけを検査する。
-        配置を通らない表は従来どおり lookup のたびに表全体を検査する。
+        配置時に検査済みの表（`place_weights` の host 常駐）は不変かつ全要素有限検証済みのため、
+        引いた行の再走査を省く。配置を通らない表は従来どおり lookup のたびに表全体を検査する。
         """
         if isinstance(table, Tensor) and table.device.type == "cpu":
             if self._host_checked.get(id(table)) is table:
-                host_ids = ids.to("cpu")
+                host_ids = ids if ids.device.type == "cpu" else ids.to("cpu")
                 prefetched = self._take_ple_prefetch(table, host_ids) if name == "ple table" and self._ple_prefetch else None
-                raw = prefetched if prefetched is not None else _gather_rows(check_handle(table, name, torch.device("cpu")), host_ids)
-                rows = check_tensor(raw, name, torch.device("cpu"))
+                split_small = not bool(getattr(self._handshake, "direct_uva", False))
+                rows = prefetched if prefetched is not None else _gather_rows(table, host_ids, split_small=split_small)
             elif self.device.type != "cpu":
                 rows = check_tensor(table, name, torch.device("cpu"))[ids.to("cpu")]
             else:
@@ -1325,29 +1335,28 @@ class TorchDeviceBackend(ReferenceBackend):
             # E-H21: 呼出しごとに caching host allocator の pinned を使う（copy の完了まで block を再利用しない）。以前は 1 つの常駐
             # buffer を使い回し、host の書込み（CPU で即時）が前の非同期の転送より先に走ると前の行を上書きした。層ごとの同期が
             # あった間は表に出ず、--ram-handshake-loads（同期なし）で生成が非決定的になった（3060、2026-12-07）
-            # E-H41c: 小さい lookup（embed / PLE 8 層 = 計 9 回/block、≤512KB）は event 保護付き 16-slot pinned リングで
-            # cudaHostAlloc/Free と verify_whole 入口での ev_prev.synchronize() ストールを完全排除する
+            # E-H41c: 小さい lookup（embed / PLE 8 層 = 計 9 回/block、≤512KB）は再利用 event 保護付き 32-slot pinned リングで
+            # cudaHostAlloc/Free・Event 再生成・verify_whole 入口での同期ストールを完全排除する
             nbytes = int(rows.numel()) * int(rows.element_size())
             if self.device.type == "cuda" and 0 < nbytes <= 524_288:
-                hring: tuple[list[Tensor], list[Any], int] | None = getattr(self, "_host_rows_ring", None)
+                hring: tuple[list[Tensor], list[Any], list[bool], int] | None = getattr(self, "_host_rows_ring", None)
                 if hring is None:
                     hring = (
-                        [torch.empty((524_288,), dtype=torch.uint8, pin_memory=True) for _ in range(16)],
-                        [None] * 16,
+                        [torch.empty((524_288,), dtype=torch.uint8, pin_memory=True) for _ in range(32)],
+                        [torch.cuda.Event() for _ in range(32)],  # type: ignore[no-untyped-call]
+                        [False] * 32,
                         0,
                     )
                     self._host_rows_ring = hring
-                bufs, evs, idx_r = hring
-                ev_prev = evs[idx_r]
-                if ev_prev is not None:
-                    ev_prev.synchronize()
+                bufs, evs, armed, idx_r = hring
+                if armed[idx_r] and not evs[idx_r].query():
+                    evs[idx_r].synchronize()
                 pin_t = bufs[idx_r][:nbytes].view(rows.dtype).view(rows.shape)
                 pin_t.copy_(rows)
                 out_dev = pin_t.to(self.device, non_blocking=True)
-                ev_cur: Any = torch.cuda.Event()  # type: ignore[no-untyped-call]
-                ev_cur.record(torch.cuda.current_stream(self.device))
-                evs[idx_r] = ev_cur
-                self._host_rows_ring = (bufs, evs, (idx_r + 1) & 15)
+                evs[idx_r].record(torch.cuda.current_stream(self.device))
+                armed[idx_r] = True
+                self._host_rows_ring = (bufs, evs, armed, (idx_r + 1) & 31)
                 return out_dev
             return rows.pin_memory().to(self.device, non_blocking=True)
         return super().host_rows(table, ids, name)

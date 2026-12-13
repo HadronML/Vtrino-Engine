@@ -89,28 +89,37 @@ def _read_expert_into(source: Any, layer: int, expert: int, dst: np.ndarray) -> 
 
 
 def _drop_routed_page_cache(source: Any, layers: int) -> None:
-    """`/dev/shm` 表へ配置済みの `routed/layer-*.safetensors` の OS ページキャッシュを解放する。
+    """`/dev/shm` 表へ配置済みの `routed/*.safetensors` および VRAM 常駐済みの `non-routed`/`drafter` の OS ページキャッシュを解放する。
 
-    起動時の SHA-256 検証や `/dev/shm` 構築で 68 GB の routed ファイルがページキャッシュに残り、
-    50 GB の PLE N-gram 表を RAM から追い出すのを防ぐ（Linux のみ、失敗しても無視）。
+    起動時の SHA-256 検証や `/dev/shm` 構築で 74 GB のファイルがページキャッシュに残り、
+    47.7 GB の PLE N-gram 表を RAM から追い出すのを防ぐ（Linux のみ、失敗しても無視）。
     """
     fadvise = getattr(os, "posix_fadvise", None)
     dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
     root = getattr(source, "_root", None)
     if not callable(fadvise) or dontneed is None or not isinstance(root, Path):
         return
+    targets: list[Path] = []
     seen: set[str] = set()
     for layer in range(layers):
         try:
             rel = source.record(layer, 0).file
         except (OSError, BlockError, AttributeError):
             continue
-        if rel in seen:
-            continue
-        seen.add(rel)
+        if rel not in seen:
+            seen.add(rel)
+            targets.append(root / rel)
+    for sub in ("non-routed", "drafter"):
+        subdir = root / sub
+        if subdir.is_dir():
+            try:
+                targets.extend(p for p in subdir.iterdir() if p.is_file() and p.suffix == ".safetensors")
+            except OSError:
+                pass
+    for path in targets:
         fd = -1
         try:
-            fd = os.open(root / rel, os.O_RDONLY)
+            fd = os.open(path, os.O_RDONLY)
             fadvise(fd, 0, 0, dontneed)
         except OSError:
             pass

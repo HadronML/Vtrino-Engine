@@ -664,6 +664,17 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         db.commit_host = (used_np, loads_np)
         return used_np, loads_np
 
+    def prefetch_commit_host(self) -> None:
+        """`begin_draft_async` が main_stream へ drafter を積む前に 24 KB の `commit_host` D2H を済ませて並列化する。"""
+        if self._block is None or self._dblock is None or not self._dblock.host_loads:
+            return
+        has_fn = getattr(self.defer_loads, "has_loaded", None) if self.defer_loads is not None else None
+        if self.defer_loads is not None and callable(has_fn) and not has_fn():
+            return
+        if self._dblock.commit_host is None:
+            self._fetch_commit_host(self._block, self._dblock)
+            self._read("commit_routes")
+
     def commit_block(self, accepted: int, *, touch_order: str = "lane", load_order: str = "lane") -> int:
         """block 末の反映。読込みの無い block は device の touch、読込みのある block は host の正本（core）で反映する。"""
         block, db = self._open()
@@ -695,9 +706,13 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 used_np, loads_np = self._fetch_commit_host(block, db)
                 if fresh:
                     self._read("commit_routes")
-                used_list = used_np.tolist()
-                loads_list = loads_np.tolist()
-                has_load = (loads_np >= 0).any(axis=2).tolist()
+                used_acc = used_np[:, :accepted, :].tolist() if accepted > 0 else []
+                nz_l, nz_j, nz_k = (loads_np >= 0).nonzero()
+                loads_sparse: dict[tuple[int, int], list[int]] = {}
+                if len(nz_l):
+                    nz_e = loads_np[nz_l, nz_j, nz_k].tolist()
+                    for lv, jv, ev in zip(nz_l.tolist(), nz_j.tolist(), nz_e, strict=True):
+                        loads_sparse.setdefault((jv, lv), []).append(ev)
                 deferred_dma = False
                 adopted_keys: list[Key] = []
                 adopted_pinned: dict[Key, int] | None = None
@@ -714,12 +729,11 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                         promote_all = bool(seg is not None and seg.capacity >= self.resident.capacity)
                         if not promote_all:
                             accepted_keys: set[Key] = set()
-                            if accepted > 0:
-                                acc_slice = loads_np[:, :accepted, :]
-                                ls_i, _, _ = (acc_slice >= 0).nonzero()
-                                if len(ls_i):
-                                    es_i = acc_slice[acc_slice >= 0]
-                                    accepted_keys = {(int(l_v), int(e_v)) for l_v, e_v in zip(ls_i.tolist(), es_i.tolist(), strict=True)}
+                            if accepted > 0 and loads_sparse:
+                                for (jv, lv), es in loads_sparse.items():
+                                    if jv < accepted:
+                                        for ev in es:
+                                            accepted_keys.add((lv, ev))
                             promote_keys = accepted_keys
                         deferred_dma, adopted_keys, adopted_pinned = self._adopt_worker_loads(
                             update_lru=False, promote_keys=promote_keys, defer_await=True,
@@ -727,7 +741,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                     if self.transfers is not None and not deferred_dma:
                         self.transfers.await_all(host=True)
                     self._pending = []
-                    installed = self.resident.commit_host_block(used_list, loads_list, has_load, block.size, accepted)
+                    installed = self.resident.commit_host_block_sparse(used_acc, loads_sparse, block.size, accepted)
                     if self.transfers is not None and adopted_keys and hasattr(self.transfers, "promote_free_rows"):
                         cand_keys = adopted_keys if promote_all else [k for k in adopted_keys if promote_keys is None or k in promote_keys]
                         if cand_keys:
