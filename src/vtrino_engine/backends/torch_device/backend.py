@@ -1301,14 +1301,15 @@ class TorchDeviceBackend(ReferenceBackend):
             # E-H21: 呼出しごとに caching host allocator の pinned を使う（copy の完了まで block を再利用しない）。以前は 1 つの常駐
             # buffer を使い回し、host の書込み（CPU で即時）が前の非同期の転送より先に走ると前の行を上書きした。層ごとの同期が
             # あった間は表に出ず、--ram-handshake-loads（同期なし）で生成が非決定的になった（3060、2026-12-07）
-            # E-H41c: 小さい lookup（embed / PLE 等 ≤512KB）は event 保護付き 4-slot pinned リングで cudaHostAlloc/Free を省く
+            # E-H41c: 小さい lookup（embed / PLE 8 層 = 計 9 回/block、≤512KB）は event 保護付き 16-slot pinned リングで
+            # cudaHostAlloc/Free と verify_whole 入口での ev_prev.synchronize() ストールを完全排除する
             nbytes = int(rows.numel()) * int(rows.element_size())
             if self.device.type == "cuda" and 0 < nbytes <= 524_288:
                 hring: tuple[list[Tensor], list[Any], int] | None = getattr(self, "_host_rows_ring", None)
                 if hring is None:
                     hring = (
-                        [torch.empty((524_288,), dtype=torch.uint8, pin_memory=True) for _ in range(4)],
-                        [None, None, None, None],
+                        [torch.empty((524_288,), dtype=torch.uint8, pin_memory=True) for _ in range(16)],
+                        [None] * 16,
                         0,
                     )
                     self._host_rows_ring = hring
@@ -1322,7 +1323,7 @@ class TorchDeviceBackend(ReferenceBackend):
                 ev_cur: Any = torch.cuda.Event()  # type: ignore[no-untyped-call]
                 ev_cur.record(torch.cuda.current_stream(self.device))
                 evs[idx_r] = ev_cur
-                self._host_rows_ring = (bufs, evs, (idx_r + 1) & 3)
+                self._host_rows_ring = (bufs, evs, (idx_r + 1) & 15)
                 return out_dev
             return rows.pin_memory().to(self.device, non_blocking=True)
         return super().host_rows(table, ids, name)
@@ -2260,10 +2261,7 @@ class TorchDeviceBackend(ReferenceBackend):
             self._hs_block = block
             total_k = hs.layers * experts
             slots_all = resident._flat_slot[:total_k]
-            on_gpu = np.zeros(len(resident._values), dtype=np.bool_)
-            rows_gpu = mirror.gpu_slots_host()
-            if len(rows_gpu):
-                on_gpu[rows_gpu] = True
+            on_gpu = mirror.on_gpu_mask(len(resident._values))
             present = slots_all >= 0
             safe_slots = np.where(present, slots_all, 0)
             is_gpu_all = present & on_gpu[safe_slots]
@@ -2315,7 +2313,10 @@ class TorchDeviceBackend(ReferenceBackend):
             stage_buf = self._device_stage().buffer
             if hs.can_async_stage(n * TOP_K, stage_buf):
                 if self._hs_stream is None:
-                    self._hs_stream = torch.cuda.Stream(device=self.device)  # type: ignore[no-untyped-call]
+                    # 最高優先度 CUDA stream にし、main stream の大規模 dp4a 波に遮られず wait+PCIe UVA ステージを先行実行する
+                    lo_prio, hi_prio = torch.cuda.current_stream(self.device).priority_range()
+                    del lo_prio
+                    self._hs_stream = torch.cuda.Stream(device=self.device, priority=int(hi_prio))  # type: ignore[no-untyped-call]
                 cur_stream = torch.cuda.current_stream(self.device)
                 ev_pub = torch.cuda.Event()  # type: ignore[no-untyped-call]
                 ev_pub.record(cur_stream)
@@ -2573,10 +2574,11 @@ class TorchDeviceBackend(ReferenceBackend):
             self._guard.check_flags(flag, "ram handshake")
         return out
 
-    def _handshake_account(self, planned: bool) -> None:
+    def _handshake_account(self, planned: bool, *, mark_guard: bool = True) -> None:
         """handshake の host の記帳（slot の guard の印・回数）。graph の再生の回も wrapper から呼ぶ。"""
         assert self._transfers is not None
-        self._transfers.mark_guard_all()
+        if mark_guard:
+            self._transfers.mark_guard_all()
         if planned:
             self.graph_planned_calls += 1
         self.handshake_calls += 1
@@ -2626,7 +2628,6 @@ class TorchDeviceBackend(ReferenceBackend):
         def body(a: Tensor) -> tuple[Tensor, Tensor, Tensor]:
             mixed_m, inj_m = self.hc_mix(a, weights, cfg, p + "mlp_hc.")
             logits = self.linear(mixed_m, weights, p + "mlp.gate.weight")
-            mass = self.observe_mass(logits)
             out = fn_route(logits, layer_t)
             ids, rw = out[0], out[1]
             if tier:
@@ -2636,7 +2637,7 @@ class TorchDeviceBackend(ReferenceBackend):
                 guard.check(mixed_m, "routed input")
                 guard.check(rw, "route weights")
             # worker への要求を先に出し、専用 stream での wait+UVA 転送と並行して
-            # 先読み hint（L+1/L+2）・GPU 常駐 dp4a・shared expert を進める
+            # 先読み hint（L+1/L+2）・GPU 常駐 dp4a・observe_mass・shared expert を進める
             def _emit_hint() -> None:
                 if hint:
                     extra_h = ([(layer + 2, self.linear(mixed_m, weights, f"layers.{layer + 2}.mlp.gate.weight"),
@@ -2645,6 +2646,7 @@ class TorchDeviceBackend(ReferenceBackend):
                                  resident=lru_resident[layer + 1], threshold=pf_threshold, cap=pf_cap, extra=extra_h)
 
             begun = self._handshake_begin(mixed_m, ids, rw, plan[:8], layer=layer, after_publish=_emit_hint if hint else None)
+            mass = self.observe_mass(logits)
             shared = self.shared_expert(mixed_m, weights, p + "mlp.")
             moe = self.add(self._handshake_end(*begun), shared)
             return self.hc_combine(a, moe, inj_m, cfg), logits, mass
@@ -2655,7 +2657,7 @@ class TorchDeviceBackend(ReferenceBackend):
                 if hint:
                     hs.hints += 1
             routing.region_done(layer)
-            self._handshake_account(True)
+            self._handshake_account(True, mark_guard=not ahead)
             self.route_counts["two_tier"] += 1
             bucket = self.tier_by_rows["1" if n == 1 else "2-8"]
             bucket["calls"] += 1
@@ -2988,6 +2990,8 @@ class TorchDeviceBackend(ReferenceBackend):
                     ei += 2 * n
                 captures[("gdn", layer)] = rows
             observe.append((layer, mass, logits))
+        if self._transfers is not None:
+            self._transfers.mark_guard_all()
         return WholeVerify(logits=logits_final, taps=tap_map, observe=observe, captures=captures)
 
     def attach_handshake(self) -> None:

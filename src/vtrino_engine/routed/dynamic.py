@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import heapq
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -188,8 +189,7 @@ class DynamicResident:
         """最も小さい空き物理 slot を取る。無ければ None。"""
         if not self._free:
             return None
-        self._free.sort()
-        return self._free.pop(0)
+        return heapq.heappop(self._free)
 
     def _take_required(self) -> int:
         """空きの物理 slot を必ず取る。無ければ BLOCK（呼出側が容量を先に確かめている前提の検査）。"""
@@ -235,7 +235,7 @@ class DynamicResident:
         if self._vacate is not None:
             self._vacate(slot, key[0], key[1])
         self._values[slot] = None
-        self._free.append(slot)
+        heapq.heappush(self._free, slot)
 
     def _release(self, key: Key) -> int:
         """常駐から key を外し、物理 slot を空けて返す（追い出しとして統計に数える）。"""
@@ -574,7 +574,7 @@ class DynamicResident:
             try:
                 self._write(key, slot, value)
             except BaseException:
-                self._free.append(slot)  # 置けなかった slot は空きへ戻す（対応表には入れない）
+                heapq.heappush(self._free, slot)  # 置けなかった slot は空きへ戻す（対応表には入れない）
                 raise
             self._reserve[key] = slot
             self.loads += 1

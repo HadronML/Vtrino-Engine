@@ -702,35 +702,42 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 adopted_keys: list[Key] = []
                 adopted_pinned: dict[Key, int] | None = None
                 promote_all = False
-                if self.defer_loads is not None:
-                    # gpu_slots >= budget かつ固定 pinned pool 非同期 DMA 経路時は、不採用分の常駐 key も
-                    # ドラフター裏の非同期 DMA で GPU へ昇格させ、RAM 段滞留（単一スレッド memcpy + 再 UVA 転送）を 0 にする
-                    seg = getattr(self.transfers, "segment", None) if self.transfers is not None else None
-                    promote_all = bool(seg is not None and seg.capacity >= self.resident.capacity)
-                    promote_keys: set[Key] | None = None
-                    if not promote_all:
-                        accepted_keys: set[Key] = set()
-                        if accepted > 0:
-                            acc_slice = loads_np[:, :accepted, :]
-                            ls_i, _, _ = (acc_slice >= 0).nonzero()
-                            if len(ls_i):
-                                es_i = acc_slice[acc_slice >= 0]
-                                accepted_keys = {(int(l_v), int(e_v)) for l_v, e_v in zip(ls_i.tolist(), es_i.tolist(), strict=True)}
-                        promote_keys = accepted_keys
-                    deferred_dma, adopted_keys, adopted_pinned = self._adopt_worker_loads(
-                        update_lru=False, promote_keys=promote_keys, defer_await=True,
-                    )
-                if self.transfers is not None and not deferred_dma:
-                    self.transfers.await_all(host=True)
-                self._pending = []
-                installed = self.resident.commit_host_block(used_list, loads_list, has_load, block.size, accepted)
-                if self.transfers is not None and adopted_keys and hasattr(self.transfers, "promote_free_rows"):
-                    cand_keys = adopted_keys if promote_all else [k for k in adopted_keys if promote_keys is None or k in promote_keys]
-                    if cand_keys:
-                        self.transfers.promote_free_rows(cand_keys, pinned_ptrs=adopted_pinned)
-                        if not deferred_dma:
-                            self.transfers.await_all(host=True)
-                self.resident.end_reserve()
+                promote_keys: set[Key] | None = None
+                set_batch = getattr(self.transfers, "set_table_batch", None) if self.transfers is not None else None
+                if callable(set_batch):
+                    set_batch(True, bulk_copy=False)
+                try:
+                    if self.defer_loads is not None:
+                        # gpu_slots >= budget かつ固定 pinned pool 非同期 DMA 経路時は、不採用分の常駐 key も
+                        # ドラフター裏の非同期 DMA で GPU へ昇格させ、RAM 段滞留（単一スレッド memcpy + 再 UVA 転送）を 0 にする
+                        seg = getattr(self.transfers, "segment", None) if self.transfers is not None else None
+                        promote_all = bool(seg is not None and seg.capacity >= self.resident.capacity)
+                        if not promote_all:
+                            accepted_keys: set[Key] = set()
+                            if accepted > 0:
+                                acc_slice = loads_np[:, :accepted, :]
+                                ls_i, _, _ = (acc_slice >= 0).nonzero()
+                                if len(ls_i):
+                                    es_i = acc_slice[acc_slice >= 0]
+                                    accepted_keys = {(int(l_v), int(e_v)) for l_v, e_v in zip(ls_i.tolist(), es_i.tolist(), strict=True)}
+                            promote_keys = accepted_keys
+                        deferred_dma, adopted_keys, adopted_pinned = self._adopt_worker_loads(
+                            update_lru=False, promote_keys=promote_keys, defer_await=True,
+                        )
+                    if self.transfers is not None and not deferred_dma:
+                        self.transfers.await_all(host=True)
+                    self._pending = []
+                    installed = self.resident.commit_host_block(used_list, loads_list, has_load, block.size, accepted)
+                    if self.transfers is not None and adopted_keys and hasattr(self.transfers, "promote_free_rows"):
+                        cand_keys = adopted_keys if promote_all else [k for k in adopted_keys if promote_keys is None or k in promote_keys]
+                        if cand_keys:
+                            self.transfers.promote_free_rows(cand_keys, pinned_ptrs=adopted_pinned)
+                            if not deferred_dma:
+                                self.transfers.await_all(host=True)
+                    self.resident.end_reserve()
+                finally:
+                    if callable(set_batch):
+                        set_batch(False)
                 self._block = None
                 self.lru.push(self.resident)
                 self._synced = self.resident.mutations

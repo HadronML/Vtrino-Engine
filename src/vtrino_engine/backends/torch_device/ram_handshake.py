@@ -362,8 +362,10 @@ class RamHandshake:
             ops = hs_cuda_ops(self.device)
             if ops is not None:
                 stream = int(torch.cuda.current_stream(self.device).cuda_stream)
+                # HS_FLAG_GPU_LOADS では CPU ワーカーが xb を一切読まないため、PCIe D2H の xb コピー（20KB/層）を省略する
+                copy_h = 0 if self.gpu_loads else int(self.hidden)
                 rc = int(ops[0](ids64.data_ptr(), x16.data_ptr(), self.ids.data_ptr(), self.xb.data_ptr(),
-                                self.req.data_ptr(), self.seq_dev.data_ptr(), int(layer), int(rows), int(self.hidden), stream))
+                                self.req.data_ptr(), self.seq_dev.data_ptr(), int(layer), int(rows), copy_h, stream))
                 if rc != 0:
                     raise BlockError(f"BLOCK vt_hs_publish_sys_run failed (cudaError={rc})")
                 return

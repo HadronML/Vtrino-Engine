@@ -769,6 +769,14 @@ static void run_items(void) {
     }
 }
 
+static inline void vt_cpu_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
 static void *worker(void *arg) {
     (void)arg;
     unsigned seen = 0;
@@ -776,6 +784,7 @@ static void *worker(void *arg) {
         unsigned g;
         int spins = 0;
         while ((g = atomic_load(&POOL.gen)) == seen && !atomic_load(&POOL.stop)) {
+            vt_cpu_pause();
             if (++spins > 200000) { /* 長く空けば眠る（Dekker パターンで起床漏れなし） */
                 atomic_fetch_add(&POOL.sleeping, 1);
                 pthread_mutex_lock(&POOL.mu);
@@ -807,7 +816,7 @@ static void parallel_for(vt_task fn, void *ctx, int items, int chunk) {
         pthread_mutex_unlock(&POOL.mu);
     }
     run_items();
-    while (atomic_load(&POOL.done) < POOL.n) { /* 全 worker の終了を待つ（item は配り終えている） */ }
+    while (atomic_load(&POOL.done) < POOL.n) { vt_cpu_pause(); }
 }
 
 /* ---- MoE 1 層 --------------------------------------------------------------------------------------- */
@@ -1316,13 +1325,116 @@ static int HS_NEW_FROM;  /* この要求（か先読み）で新しく割り当�
  * 番号は block の中で増えるだけ。block の始まり（呼出し側が loaded_n を 0 に戻す）に、前の block の読みが全て終わるのを待って
  * 列を空にする（先読みして使わなかった buffer への読みが、次の block の読みと重ならないように）。
  */
-#define HS_IO_MAX 16
+#define HS_IO_MAX 12
 static pthread_t HS_IO_TH[HS_IO_MAX];
 static int HS_IO_N;
-static atomic_int HS_IO_RUN, HS_IO_NEXT, HS_IO_AVAIL, HS_IO_BUSY;
+static atomic_int HS_IO_RUN, HS_IO_NEXT, HS_IO_AVAIL, HS_IO_BUSY, HS_IO_SLEEPING;
 static atomic_int *HS_IO_STATE; /* [npool]: 0 は未読、2 は読み中、1 は読み終わり、-1 は失敗 */
 static pthread_mutex_t HS_IO_MU = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t HS_IO_CV = PTHREAD_COND_INITIALIZER;
+
+/* HS_FLAG_GPU_LOADS 向け: 既存 HS_IO スレッド群で 1 expert (2.76MB) を 8 チャンク並列 memcpy する
+ * wait-free work-stealing リング（31 スレッドの POOL を一切起こさず、CPU 過飽和ゼロで 340µs→70µs へ短縮）。 */
+#define HS_CP_CHUNKS 8
+typedef struct {
+    int slots[HS_TOPK * 64];
+    uint8_t *raw_dst;
+    const uint8_t *raw_src;
+    size_t raw_len;
+    int total;
+    atomic_int next;
+    atomic_int done;
+} hs_dem_batch_t;
+static hs_dem_batch_t HS_DEM_RING[4];
+static atomic_uint HS_DEM_GEN; /* 奇数=実行中（slot=(gen>>1)&3）、偶数=idle */
+
+static inline void hs_cpu_pause(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+static void hs_run_demand_batch(hs_dem_batch_t *b) {
+    int total = b->total;
+    if (b->raw_dst != NULL) {
+        size_t len = b->raw_len;
+        size_t step = (len / HS_CP_CHUNKS) & ~(size_t)63;
+        for (;;) {
+            int c_i = atomic_fetch_add(&b->next, 1);
+            if (c_i >= total) break;
+            size_t a = (size_t)c_i * step;
+            size_t end = (c_i == HS_CP_CHUNKS - 1) ? len : (a + step);
+            memcpy(b->raw_dst + a, b->raw_src + a, end - a);
+            atomic_fetch_add(&b->done, 1);
+        }
+        return;
+    }
+    size_t len = (size_t)HS.expert_bytes;
+    size_t step = (len / HS_CP_CHUNKS) & ~(size_t)63;
+    for (;;) {
+        int item = atomic_fetch_add(&b->next, 1);
+        if (item >= total) break;
+        int s_i = item / HS_CP_CHUNKS;
+        int c_i = item % HS_CP_CHUNKS;
+        int idx = b->slots[s_i];
+        long key = (long)HS.loaded[3 * idx] * HS_EXPERTS + HS.loaded[3 * idx + 1];
+        const uint8_t *src = (const uint8_t *)(uintptr_t)HS.map_of[key];
+        uint8_t *dst = (uint8_t *)(uintptr_t)HS.pool[idx];
+        size_t a = (size_t)c_i * step;
+        size_t end = (c_i == HS_CP_CHUNKS - 1) ? len : (a + step);
+        memcpy(dst + a, src + a, end - a);
+        atomic_fetch_add(&b->done, 1);
+    }
+}
+
+static void hs_demand_copy_slots(const int *slots, int n_slots) {
+    unsigned g = atomic_load(&HS_DEM_GEN);
+    hs_dem_batch_t *b = &HS_DEM_RING[(g >> 1) & 3];
+    for (int i = 0; i < n_slots; i++) b->slots[i] = slots[i];
+    b->raw_dst = NULL;
+    b->raw_src = NULL;
+    b->raw_len = 0;
+    b->total = n_slots * HS_CP_CHUNKS;
+    atomic_store(&b->next, 0);
+    atomic_store(&b->done, 0);
+    atomic_store(&HS_DEM_GEN, g + 1);
+    if (atomic_load(&HS_IO_SLEEPING) > 0) {
+        atomic_fetch_add(&HS_IO_NEXT, 1);
+        pthread_mutex_lock(&HS_IO_MU);
+        pthread_cond_broadcast(&HS_IO_CV);
+        pthread_mutex_unlock(&HS_IO_MU);
+    }
+    hs_run_demand_batch(b);
+    while (atomic_load(&b->done) < b->total) hs_cpu_pause();
+    atomic_store(&HS_DEM_GEN, g + 2);
+}
+
+static void hs_demand_copy_raw(void *dst, const void *src, size_t len) {
+    if (HS_IO_N < 2 || len < 65536) {
+        memcpy(dst, src, len);
+        return;
+    }
+    unsigned g = atomic_load(&HS_DEM_GEN);
+    hs_dem_batch_t *b = &HS_DEM_RING[(g >> 1) & 3];
+    b->raw_dst = (uint8_t *)dst;
+    b->raw_src = (const uint8_t *)src;
+    b->raw_len = len;
+    b->total = HS_CP_CHUNKS;
+    atomic_store(&b->next, 0);
+    atomic_store(&b->done, 0);
+    atomic_store(&HS_DEM_GEN, g + 1);
+    if (atomic_load(&HS_IO_SLEEPING) > 0) {
+        atomic_fetch_add(&HS_IO_NEXT, 1);
+        pthread_mutex_lock(&HS_IO_MU);
+        pthread_cond_broadcast(&HS_IO_CV);
+        pthread_mutex_unlock(&HS_IO_MU);
+    }
+    hs_run_demand_batch(b);
+    while (atomic_load(&b->done) < b->total) hs_cpu_pause();
+    atomic_store(&HS_DEM_GEN, g + 2);
+}
 
 /* mmap の範囲 [addr, addr+len) の page を載せる（写さない）。cache に無い page は SSD から読まれる。 */
 static int hs_populate(uint64_t addr, int64_t len) {
@@ -1382,6 +1494,11 @@ static int hs_io_claim(void) {
 static void *hs_io_loop(void *arg) {
     (void)arg;
     for (;;) {
+        unsigned dg = atomic_load(&HS_DEM_GEN);
+        if (dg & 1u) {
+            hs_run_demand_batch(&HS_DEM_RING[(dg >> 1) & 3]);
+            continue;
+        }
         atomic_fetch_add(&HS_IO_BUSY, 1);
         int i = hs_io_claim();
         if (i >= 0) {
@@ -1393,29 +1510,30 @@ static void *hs_io_loop(void *arg) {
         if (!atomic_load(&HS_IO_RUN)) return NULL;
         int seen = atomic_load(&HS_IO_NEXT);
         int woke = 0;
-        for (int sp = 0; sp < 4000; sp++) {
-            if (atomic_load(&HS_IO_NEXT) != seen || !atomic_load(&HS_IO_RUN)) { woke = 1; break; }
-#if defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_pause();
-#elif defined(__aarch64__)
-            __asm__ __volatile__("yield" ::: "memory");
-#endif
+        /* 検証 block の層間（~0.6–1.0ms）で futex 睡眠・一斉起床を起こさないよう ~3–5ms は低消費 pause スピンする */
+        for (int sp = 0; sp < 200000; sp++) {
+            if ((atomic_load(&HS_DEM_GEN) & 1u) || atomic_load(&HS_IO_NEXT) != seen || !atomic_load(&HS_IO_RUN)) { woke = 1; break; }
+            hs_cpu_pause();
         }
         if (woke) continue;
+        atomic_fetch_add(&HS_IO_SLEEPING, 1);
         pthread_mutex_lock(&HS_IO_MU);
-        while (atomic_load(&HS_IO_NEXT) == seen && atomic_load(&HS_IO_RUN))
+        while (!(atomic_load(&HS_DEM_GEN) & 1u) && atomic_load(&HS_IO_NEXT) == seen && atomic_load(&HS_IO_RUN))
             pthread_cond_wait(&HS_IO_CV, &HS_IO_MU);
         pthread_mutex_unlock(&HS_IO_MU);
+        atomic_fetch_sub(&HS_IO_SLEEPING, 1);
     }
 }
 
-/* 割り当てた番号（loaded_n まで）を読込みの thread へ渡す（HS_IO_NEXT は提出の回数として使う）。 */
+/* 割り当てた番号（loaded_n まで）を読込みの thread へ渡す（Dekker パターンで起床済み時は mutex/futex ゼロ）。 */
 static void hs_io_submit(void) {
-    pthread_mutex_lock(&HS_IO_MU);
     atomic_store(&HS_IO_AVAIL, *HS.loaded_n);
     atomic_fetch_add(&HS_IO_NEXT, 1);
-    pthread_cond_broadcast(&HS_IO_CV);
-    pthread_mutex_unlock(&HS_IO_MU);
+    if (atomic_load(&HS_IO_SLEEPING) > 0) {
+        pthread_mutex_lock(&HS_IO_MU);
+        pthread_cond_broadcast(&HS_IO_CV);
+        pthread_mutex_unlock(&HS_IO_MU);
+    }
 }
 
 /* block の始まり（loaded_n が戻った）: 読み中の番号が無くなるのを待ち、印を空にする（読まなかった先読みは捨てる）。 */
@@ -1445,7 +1563,7 @@ static int hs_io_wait(int idx) {
         if (rc == 0) return 0;
     }
     int st;
-    while ((st = atomic_load(&HS_IO_STATE[idx])) == 2) { /* 読込みの thread が進める */ }
+    while ((st = atomic_load(&HS_IO_STATE[idx])) == 2) { hs_cpu_pause(); }
     if (st == 1) return 0;
     if (hs_read_slot(idx) != 0) return -1;
     atomic_store(&HS_IO_STATE[idx], 1);
@@ -1580,8 +1698,30 @@ static int hs_process(int layer, int rows) {
         }
     }
     int fresh = HS.loaded_n ? *HS.loaded_n - HS_NEW_FROM : 0;
+    int par_slots[HS_TOPK * 64];
+    int n_par = 0;
+    int use_par_cp = ((HS.flags & HS_FLAG_GPU_LOADS) && HS.map_of && HS_IO_N >= 2 && HS.expert_bytes >= 65536);
     if (fresh > 0) {
-        hs_io_submit();  /* この要求で新しく要る expert の読みを、読込みの thread へ（計算と重ねる） */
+        int io_needed = 0;
+        if (use_par_cp) {
+            int end = *HS.loaded_n;
+            for (int idx = HS_NEW_FROM; idx < end; idx++) {
+                long key = (long)HS.loaded[3 * idx] * HS_EXPERTS + HS.loaded[3 * idx + 1];
+                if (HS.map_of[key] && n_par < HS_TOPK * 64) {
+                    atomic_store(&HS_IO_STATE[idx], 2);
+                    par_slots[n_par++] = idx;
+                } else {
+                    io_needed = 1;
+                }
+            }
+            if (io_needed) {
+                hs_io_submit();
+            } else {
+                atomic_store(&HS_IO_AVAIL, end);
+            }
+        } else {
+            hs_io_submit();  /* この要求で新しく要る expert の読みを、読込みの thread へ（計算と重ねる） */
+        }
         HS_N_READ += fresh;
     }
     /* E-H35a: GPU が直後に出した L+1 / L+2 の hint が届いていれば、hs_compute 前に IO thread へ提出して並行読込みさせる */
@@ -1614,11 +1754,31 @@ static int hs_process(int layer, int rows) {
         }
     }
     if (HS.flags & HS_FLAG_GPU_LOADS) {
-        if (waiting) {
+        if (waiting || n_par > 0) {
             int64_t t0 = hs_now_ns();
+            if (use_par_cp) {
+                /* 未着手（state==0）の先読み済み待ち slot も回収して HS_IO 8チャンク並列 memcpy へ合流させる */
+                for (int a = 0; a < na; a++) {
+                    if (later[a] && (a == 0 || ex_of[a] != ex_of[a - 1])) {
+                        int idx = slot_of[a];
+                        long key = (long)HS.loaded[3 * idx] * HS_EXPERTS + HS.loaded[3 * idx + 1];
+                        int zero = 0;
+                        if (HS.map_of[key] && n_par < HS_TOPK * 64 &&
+                            atomic_compare_exchange_strong(&HS_IO_STATE[idx], &zero, 2)) {
+                            par_slots[n_par++] = idx;
+                        }
+                    }
+                }
+                if (n_par > 0) {
+                    hs_demand_copy_slots(par_slots, n_par);
+                    for (int i = 0; i < n_par; i++) atomic_store(&HS_IO_STATE[par_slots[i]], 1);
+                }
+            }
             for (int a = 0; a < na; a++) {
                 if (later[a] && (a == 0 || ex_of[a] != ex_of[a - 1])) {
-                    if (hs_io_wait(slot_of[a]) != 0) return -15;
+                    if (atomic_load(&HS_IO_STATE[slot_of[a]]) != 1) {
+                        if (hs_io_wait(slot_of[a]) != 0) return -15;
+                    }
                     HS_N_LATE++;
                 }
             }
@@ -1636,7 +1796,7 @@ static int hs_process(int layer, int rows) {
             if (src_slot < 0) {
                 if (tmp_idx >= max_jobs) return -16;
                 src_slot = HS.npool + tmp_idx++;
-                memcpy((void *)(uintptr_t)HS.pool[src_slot], (const void *)(uintptr_t)base_of[a], (size_t)HS.expert_bytes);
+                hs_demand_copy_raw((void *)(uintptr_t)HS.pool[src_slot], (const void *)(uintptr_t)base_of[a], (size_t)HS.expert_bytes);
             }
             const uint8_t *ebuf = (const uint8_t *)(uintptr_t)HS.pool[src_slot];
             float g_gate = 0.0f, g_up = 0.0f, g_down = 0.0f;
@@ -1698,8 +1858,9 @@ static void *hs_loop(void *arg) {
             if (hs_drain_hint(last_layer)) continue;
         }
         if (seq == last || seq == 0) {
-            if (++idle > 200000) {
-                struct timespec ts = {0, 20000};  /* 長く要求が無い時は 20µs ずつ眠る（forward の間の CPU を空ける） */
+            hs_cpu_pause();
+            if (++idle > 600000) {
+                struct timespec ts = {0, 20000};  /* 10ms 以上要求が無い idle 時のみ 20µs ずつ眠る（層間では絶対に眠らない） */
                 nanosleep(&ts, NULL);
             }
             continue;
@@ -1743,9 +1904,11 @@ VT_API int vt_hs_start(const vt_hs_cfg *cfg) {
         atomic_store(&HS_CUR_LAYER, -1);
         atomic_store(&HS_IO_AVAIL, 0);
         atomic_store(&HS_IO_BUSY, 0);
+        atomic_store(&HS_IO_SLEEPING, 0);
+        atomic_store(&HS_DEM_GEN, 0);
         atomic_store(&HS_IO_RUN, 1);
         long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-        int io_want = (ncpu >= 24) ? HS_IO_MAX : ((ncpu >= 12) ? 12 : 8);
+        int io_want = (ncpu >= 24) ? HS_IO_MAX : ((ncpu >= 12) ? 8 : 4);
         if (io_want > HS_IO_MAX) io_want = HS_IO_MAX;
         for (int i = 0; i < io_want; i++) {
             if (pthread_create(&HS_IO_TH[i], NULL, hs_io_loop, NULL) != 0) break;

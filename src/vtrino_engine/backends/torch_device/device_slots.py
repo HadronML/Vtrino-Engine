@@ -20,6 +20,7 @@ CPU の代用（`CpuLane`）と偽 lane（テスト）は同じ規則で動く�
 
 from __future__ import annotations
 
+import heapq
 from typing import Any
 
 import numpy as np
@@ -132,10 +133,21 @@ class DeviceSlotMirror:
         # E-H13 (2): 2 段 cache の slot → row の device の表（GPU 段の外は −1）。層の routing の graph が計画の行を引く
         # （`device_plan.tier_rows`）ので、アドレスは固定（作り直さない）。更新は計算と同じ stream に積む（host 同期なし）。
         self.row_table: torch.Tensor | None = None
+        self._row_table_host: torch.Tensor | None = None
+        self._row_table_np: np.ndarray | None = None
+        self._row_table_ev: Any = None
+        self._row_table_inflight = False
         if segment is not None:
             self.row_table = torch.full((resident.physical_slots,), -1, dtype=torch.int64, device=stage.buffer.device)
-        self._table_batch = False  # retier / pool_loader の最中は 1 件ずつ書かず、最後に一括で書く
+            use_pin = stage.buffer.device.type == "cuda"
+            self._row_table_host = torch.full((resident.physical_slots,), -1, dtype=torch.int64, pin_memory=use_pin)
+            self._row_table_np = self._row_table_host.numpy()
+            if use_pin:
+                self._row_table_ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
+        self._table_batch = False  # retier / pool_loader / commit_block の最中は 1 件ずつ書かず、最後に一括で書く
         self._table_dirty = False
+        self._batch_h2d_rows: list[int] = []
+        self._last_wait_guard: Any = None
         self._bulk_queue: list[tuple[int, np.ndarray, Any]] | None = None  # pool_loader の並列 memcpy+DMA 一括キュー
         # E-H24 A: 非同期の入替え（`retier(uva=...)`）の完了 event と、copy が読み終わるまで生かす host の buffer
         self._retier_wait: tuple[Any, list[np.ndarray]] | None = None
@@ -161,6 +173,16 @@ class DeviceSlotMirror:
         """GPU 段の slot の番号（host の int64 の配列。順は不定）。"""
         return np.fromiter(self._row_of.keys(), dtype=np.int64, count=len(self._row_of))
 
+    def on_gpu_mask(self, size: int) -> np.ndarray:
+        """物理 slot が GPU 段にあるかの bool マスク（`row_table` の host 控えから O(1) 生成）。"""
+        if self._row_table_np is not None and len(self._row_table_np) >= size:
+            return np.asarray(self._row_table_np[:size] >= 0, dtype=np.bool_)
+        mask = np.zeros(size, dtype=np.bool_)
+        rows_gpu = self.gpu_slots_host()
+        if len(rows_gpu):
+            mask[rows_gpu] = True
+        return mask
+
     def _tier(self, slot: int, key: Key) -> str:
         """置く時の段（segment があれば (層, expert) の集合、無ければ slot の番号）。"""
         if self.segment is not None:
@@ -173,8 +195,7 @@ class DeviceSlotMirror:
             return slot
         if not self._free_rows:
             raise BlockError("BLOCK the GPU segment has no free device row (more GPU-tier experts than its capacity)")
-        self._free_rows.sort()
-        return self._free_rows.pop(0)
+        return heapq.heappop(self._free_rows)
 
     def _flush_bulk(self) -> None:
         """一括キューに溜めた H2D 転送を並列 memcpy＋二重バッファ DMA でまとめて発行する。"""
@@ -190,18 +211,34 @@ class DeviceSlotMirror:
             for row, payload, after in q:
                 self._pending[row] = self.stage.ring.submit(row, payload, after=after)
 
-    def set_table_batch(self, active: bool) -> None:
+    def _flush_batch_h2d(self) -> None:
+        if not self._batch_h2d_rows:
+            return
+        stream = getattr(self.stage.lane, "stream")  # noqa: B009
+        ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
+        ev.record(stream)
+        for r in self._batch_h2d_rows:
+            self._pending[r] = ev
+        self._batch_h2d_rows.clear()
+
+    def set_table_batch(self, active: bool, *, bulk_copy: bool = True) -> None:
         """大量入替え中の `row_table` 単発更新と H2D 転送をまとめ、終了時に一括反映する。"""
         if active:
             self._table_batch = True
-            if getattr(self.stage.lane, "is_async", False) and hasattr(self.stage.ring, "submit_bulk"):
+            if bulk_copy and getattr(self.stage.lane, "is_async", False) and hasattr(self.stage.ring, "submit_bulk"):
                 self._bulk_queue = []
             return
         self._flush_bulk()
+        self._flush_batch_h2d()
         self._table_batch = False
         if self._table_dirty:
             self._table_dirty = False
             self._write_table()
+
+    def _sync_row_table_host(self) -> None:
+        if self._row_table_inflight and self._row_table_ev is not None:
+            self._row_table_ev.synchronize()
+            self._row_table_inflight = False
 
     def _set_row(self, slot: int, row: int | None) -> None:
         """slot の row を host の対応（`_row_of`）と device の表（2 段 cache）の両方へ書く。None は外す。"""
@@ -209,6 +246,9 @@ class DeviceSlotMirror:
             self._row_of.pop(slot, None)
         else:
             self._row_of[slot] = row
+        if self._row_table_np is not None:
+            self._sync_row_table_host()
+            self._row_table_np[slot] = -1 if row is None else row
         if self.row_table is not None:
             if self._table_batch:
                 self._table_dirty = True
@@ -216,8 +256,14 @@ class DeviceSlotMirror:
                 self.row_table[slot] = -1 if row is None else row
 
     def _write_table(self) -> None:
-        """device の row の表を host の対応から一括で書く（retier の終わり。1 回の H2D）。"""
+        """device の row の表を常駐 pinned host 控えから 1 回の非同期 H2D で書く。"""
         if self.row_table is None:
+            return
+        if self._row_table_host is not None:
+            self.row_table.copy_(self._row_table_host, non_blocking=True)
+            if self._row_table_ev is not None:
+                self._row_table_ev.record()
+                self._row_table_inflight = True
             return
         table = torch.full((int(self.row_table.shape[0]),), -1, dtype=torch.int64)
         if self._row_of:
@@ -230,13 +276,15 @@ class DeviceSlotMirror:
         row = self._row_of.get(slot)
         if row is None:
             return None
+        if self._batch_h2d_rows:
+            self._flush_batch_h2d()
         self._set_row(slot, None)
         event = self._pending.pop(row, None)
         if event is not None:
             self.stage.lane.wait(event)
         self._issued.discard(row)
         if self.segment is not None:
-            self._free_rows.append(row)
+            heapq.heappush(self._free_rows, row)
         return row
 
     def _payload(self, slot: int) -> np.ndarray:
@@ -263,10 +311,19 @@ class DeviceSlotMirror:
             from vtrino_engine.backends.torch_device.fused_routed_int8 import h2d_copy_async_cuda
 
             stream = getattr(self.stage.lane, "stream")  # noqa: B009
-            if after is not None:
+            if after is not None and after is not self._last_wait_guard:
                 stream.wait_event(after)
+                self._last_wait_guard = after
             dst_ptr = int(self.buffer[row].data_ptr())
             if h2d_copy_async_cuda(dst_ptr, src_ptr, int(self.resident.expert_bytes), int(stream.cuda_stream), self.buffer.device):
+                if self._table_batch:
+                    self._batch_h2d_rows.append(row)
+                    self._issued.add(row)
+                    self.issued += 1
+                    self.issued_async += 1
+                    if self.release_host:
+                        self.resident._values[slot] = OnDevice(row)
+                    return
                 ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
                 ev.record(stream)
                 event = ev
@@ -350,7 +407,9 @@ class DeviceSlotMirror:
         if pinned_ptrs:
             self._adopt_pinned_ptrs = pinned_ptrs
         promoted = 0
-        self.set_table_batch(True)
+        was_batch = self._table_batch
+        if not was_batch:
+            self.set_table_batch(True, bulk_copy=False)
         try:
             for key in keys:
                 if not self._free_rows:
@@ -380,7 +439,8 @@ class DeviceSlotMirror:
                 self.issue(key, slot)
                 promoted += 1
         finally:
-            self.set_table_batch(False)
+            if not was_batch:
+                self.set_table_batch(False)
             self._adopt_pinned_ptrs = prev_ptrs
         return promoted
 
@@ -401,11 +461,16 @@ class DeviceSlotMirror:
 
     def await_all(self, *, host: bool) -> None:
         """未完了の copy を全て待つ。host=True は host が止まる（sync の経路）、False は計算 stream だけが待つ（overlap）。"""
+        self._flush_batch_h2d()
+        seen: set[int] = set()
         for row, event in list(self._pending.items()):
-            if host:
-                self.stage.lane.wait(event)
-            else:
-                self.stage.lane.wait_for_copy(event)
+            eid = id(event)
+            if eid not in seen:
+                seen.add(eid)
+                if host:
+                    self.stage.lane.wait(event)
+                else:
+                    self.stage.lane.wait_for_copy(event)
             del self._pending[row]
 
     def settle_retier(self) -> None:
@@ -435,6 +500,7 @@ class DeviceSlotMirror:
         入替えは計算より前に確定させる（入替え途中の row を計算に使わない）。route 中の読込みは await_loads が待つ。
         """
         self._flush_bulk()
+        self._flush_batch_h2d()
         self.settle_retier()
         for row, event in list(self._pending.items()):
             self.stage.lane.wait(event)
@@ -489,6 +555,18 @@ class DeviceSlotMirror:
             self.await_all(host=True)
         self._evicted_gpu_keys.clear()
         occupied = sorted(self.resident.occupied_slots())
+        if segment.capacity >= self.resident.capacity:
+            # 全常駐 expert が GPU 段に収まる構成（gpu_slots >= budget）では、turn 切替え時に
+            # 既に常駐している expert を RAM 段へ降格させない（2ターン目以降の RAM 滞留と速度劣化を防止）
+            seg_keys = segment._keys_set
+            keep_keys = [self._key_of[s] for s in occupied if self._key_of[s] not in seg_keys]
+            if keep_keys:
+                lru_map = self.resident._lru
+                res_map = self.resident._reserve
+                dead_cands = [k for k in seg_keys if k not in lru_map and k not in res_map]
+                need = min(len(keep_keys), len(dead_cands))
+                if need > 0:
+                    segment.adjust(frozenset(keep_keys[:need]), frozenset(dead_cands[:need]))
         demote = [s for s in occupied if s in self._row_of and segment.tier_of(self._key_of[s]) != "gpu"]
         promote = [s for s in occupied if s not in self._row_of and segment.tier_of(self._key_of[s]) == "gpu"]
         if uva is not None and getattr(self.stage.lane, "is_async", False):
