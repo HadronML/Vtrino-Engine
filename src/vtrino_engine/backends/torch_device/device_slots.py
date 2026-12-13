@@ -409,13 +409,13 @@ class DeviceSlotMirror:
         self._evicted_gpu_keys.discard(key)
         if self._tier(slot, key) != "gpu":
             # GPU 段に空き row がある時（常駐予算 > GPU 段容量で LRU 追い出しが起きた時、または
-            # gpu_slots > budget で空きがある時）は、turn 中に採用された新規常駐 expert を
+            # gpu_slots >= budget で空きがある時）は、turn 中に採用された新規常駐 expert を
             # 空き GPU row へ即時昇格させ、GPU スロットの空洞化と RAM 滞留を防ぐ
             # （不採用 token 分は直後に LRU 先頭から追い出されるため PCIe 転送を省略する）
             seg = self.segment
             want_promote = (
                 (self._adopt_promote_keys is not None and key in self._adopt_promote_keys)
-                or (self._adopt_promote_keys is None and seg is not None and seg.capacity > self.resident.capacity)
+                or (self._adopt_promote_keys is None and seg is not None and seg.capacity >= self.resident.capacity)
             )
             if want_promote and seg is not None and seg.in_turn and self._free_rows:
                 seg_keys = seg._keys_set
