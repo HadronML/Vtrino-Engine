@@ -171,6 +171,8 @@ class RamHandshake:
         self.gpu_job_tok: Tensor | None = None
         self.gpu_job_pair: Tensor | None = None
         self._gpu_stage_cap = 48
+        self._vram_cache_slots = 0
+        self._vram_stage_buf: Tensor | None = None
         self._gpu_stage_meta: Tensor | None = None
         self._gpu_stage_glob: Tensor | None = None
         self._gpu_stage_blk_row: Tensor | None = None
@@ -227,6 +229,20 @@ class RamHandshake:
                 self._gpu_stage_blk_tok = torch.full((cap, 16), -1, dtype=torch.int32, device=device)
                 self._gpu_stage_blk_pair = torch.full((cap * 16,), -1, dtype=torch.int64, device=device)
                 self._gpu_dummy_i64 = torch.zeros((1,), dtype=torch.int64, device=device)
+                # verify 中の PCIe 転送済み expert を block 末まで VRAM に保持し、commit_verify の 2 重 PCIe 転送を
+                # D2D（VRAM→VRAM）へ置換する（VRAM 空きが十分な時のみ確保し、12GB/16GB での OOM を防ぐ）
+                try:
+                    torch.cuda.empty_cache()
+                    free_b, _tot_b = torch.cuda.mem_get_info(device)
+                    headroom = 1024 * 1024 * 1024
+                    avail_slots = int((free_b - headroom) // self.expert_bytes) - cap
+                    cache_slots = min(pool_size, 256, max(0, avail_slots))
+                    if cache_slots >= 32:
+                        self._vram_stage_buf = torch.empty((cache_slots + cap, self.expert_bytes), dtype=torch.uint8, device=device)
+                        self._vram_cache_slots = cache_slots
+                except (RuntimeError, ValueError):
+                    self._vram_stage_buf = None
+                    self._vram_cache_slots = 0
                 # read-only mmap を張って pread のカーネルコピーを排除（Linux Page Cache 上で memcpy 3.4x 高速化＋take_loaded ゼロコピー）
                 if getattr(source, "_root", None) is not None:
                     from vtrino_engine.dist.io import safe_path
@@ -297,15 +313,21 @@ class RamHandshake:
         return False
 
     def pinned_ptrs(self) -> dict[tuple[int, int], int]:
-        """HS_FLAG_GPU_LOADS: この block で実際に使った worker 読込み key → 固定 pinned pool 内アドレスの写像。
-        次の `begin_block()` まで書き換わらないため、`commit_block` の GPU 昇格 H2D DMA にそのまま使える（CPU memcpy 0）。"""
+        """HS_FLAG_GPU_LOADS: この block で実際に使った worker 読込み key → 転送元アドレスの写像。
+
+        VRAM ステージキャッシュに保持済み（`i < _vram_cache_slots`）の expert は VRAM ポインタを返し、
+        `commit_block` の GPU 昇格を PCIe なしの D2D（VRAM→VRAM）コピーで行う。範囲外は従来どおり pinned RAM から H2D。"""
         if not self.gpu_loads or self._pool_tensor is None:
             return {}
         n = int(self.loaded_n[0])
+        vram_base = int(self._vram_stage_buf.data_ptr()) if self._vram_stage_buf is not None else 0
+        vram_cap = self._vram_cache_slots
+        ebytes = self.expert_bytes
         out: dict[tuple[int, int], int] = {}
         for i in range(n):
             if self.loaded[3 * i + 2]:
-                out[(int(self.loaded[3 * i]), int(self.loaded[3 * i + 1]))] = int(self.pool_addr[i])
+                src = (vram_base + i * ebytes) if (vram_base and i < vram_cap) else int(self.pool_addr[i])
+                out[(int(self.loaded[3 * i]), int(self.loaded[3 * i + 1]))] = src
         return out
 
     def take_loaded(self, spare: list[np.ndarray] | None = None) -> list[tuple[tuple[int, int], np.ndarray]]:
@@ -403,12 +425,14 @@ class RamHandshake:
         if rc1 != 0:
             raise BlockError(f"BLOCK vt_hs_wait_sys_run failed (cudaError={rc1})")
         with torch.cuda.stream(stream):
+            buf = self._vram_stage_buf if self._vram_stage_buf is not None else stage_buf[:n]
+            vcache = self._vram_cache_slots if self._vram_stage_buf is not None else 0
             ok = hs_gpu_stage_cuda(
                 self.gpu_job_n, self.gpu_job_slot, self.gpu_job_glob, self.gpu_job_tok, self.gpu_job_pair,
                 self._pool_tensor, self._gpu_stage_meta[:1 + n],
-                stage_buf[:n], self._gpu_stage_glob[:n],
+                buf, self._gpu_stage_glob[:n],
                 self._gpu_stage_blk_row[:n], self._gpu_stage_blk_tok[:n], self._gpu_stage_blk_pair[:n * 16],
-                blocks=n, job_offset=0, expert_bytes=self.expert_bytes,
+                blocks=n, job_offset=0, expert_bytes=self.expert_bytes, vram_cache_slots=vcache,
             )
         if not ok:
             raise BlockError("BLOCK vt_hs_gpu_stage_sys_run is unavailable")
@@ -430,7 +454,8 @@ class RamHandshake:
             pair_tok=self._gpu_dummy_i64,
             pair_row=self._gpu_dummy_i64,
         )
-        pairs_fn(x, None, layout, stage_buf[:n], self._gpu_stage_glob[:n], idx, tiling, out=pairs, shape=(n, n_tok))
+        buf = self._vram_stage_buf if self._vram_stage_buf is not None else stage_buf[:n]
+        pairs_fn(x, None, layout, buf, self._gpu_stage_glob[:n], idx, tiling, out=pairs, shape=(n, n_tok))
 
     def collect(self, pairs: Tensor, *, x: Tensor | None = None, layout: Any = None,
                 stage_buf: Tensor | None = None, pairs_fn: Any = None, tiling: Any = None) -> None:
@@ -461,12 +486,14 @@ class RamHandshake:
                 cap = min(int(stage_buf.shape[0]), self._gpu_stage_cap)
                 for off in range(0, n, cap):
                     cnt = min(cap, n - off)
+                    buf = self._vram_stage_buf if self._vram_stage_buf is not None else stage_buf[:cnt]
+                    vcache = self._vram_cache_slots if self._vram_stage_buf is not None else 0
                     ok = hs_gpu_stage_cuda(
                         self.gpu_job_n, self.gpu_job_slot, self.gpu_job_glob, self.gpu_job_tok, self.gpu_job_pair,
                         self._pool_tensor, self._gpu_stage_meta[:1 + cnt],
-                        stage_buf[:cnt], self._gpu_stage_glob[:cnt],
+                        buf, self._gpu_stage_glob[:cnt],
                         self._gpu_stage_blk_row[:cnt], self._gpu_stage_blk_tok[:cnt], self._gpu_stage_blk_pair[:cnt * 16],
-                        blocks=cnt, job_offset=off, expert_bytes=self.expert_bytes,
+                        blocks=cnt, job_offset=off, expert_bytes=self.expert_bytes, vram_cache_slots=vcache,
                     )
                     if not ok:
                         raise BlockError("BLOCK vt_hs_gpu_stage_sys_run is unavailable")
@@ -478,7 +505,7 @@ class RamHandshake:
                         pair_tok=self._gpu_dummy_i64,
                         pair_row=self._gpu_dummy_i64,
                     )
-                    pairs_fn(x, None, layout, stage_buf[:cnt], self._gpu_stage_glob[:cnt], idx, tiling, out=pairs, shape=(cnt, n_tok))
+                    pairs_fn(x, None, layout, buf, self._gpu_stage_glob[:cnt], idx, tiling, out=pairs, shape=(cnt, n_tok))
                 return
             if ops is not None:
                 stream = int(torch.cuda.current_stream(self.device).cuda_stream)

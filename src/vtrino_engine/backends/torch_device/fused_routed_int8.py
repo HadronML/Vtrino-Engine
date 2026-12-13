@@ -152,7 +152,7 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         _DP4A_HS_FNS = (hsp, hsw, hsc, hsh)
     hs_gs = getattr(lib, "vt_hs_gpu_stage_sys_run", None)
     if hs_gs is not None:
-        hs_gs.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+        hs_gs.argtypes = [ctypes.c_void_p] * 12 + [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
         hs_gs.restype = ctypes.c_int
         _DP4A_HS_GPU_STAGE_FN = hs_gs
     fp8 = getattr(lib, "vt_fp8_linear_run", None)
@@ -367,6 +367,7 @@ def hs_gpu_stage_cuda(
     blocks: int,
     job_offset: int,
     expert_bytes: int,
+    vram_cache_slots: int = 0,
 ) -> bool:
     """HS_FLAG_GPU_LOADS: pinned pool_tensor から VRAM stage_buf へ cache-volatile UVA コピーし dp4a 用 index を構築する。"""
     dev = stage_buf.device
@@ -393,6 +394,7 @@ def hs_gpu_stage_cuda(
         ctypes.c_void_p(int(stage_blk_pair.data_ptr())),
         int(blocks),
         int(job_offset),
+        int(vram_cache_slots),
         int(pool_stride),
         int(expert_bytes),
         ctypes.c_void_p(stream),

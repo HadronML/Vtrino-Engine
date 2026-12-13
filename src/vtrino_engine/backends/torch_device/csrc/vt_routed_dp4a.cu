@@ -482,7 +482,8 @@ __global__ void k_hs_gpu_stage_meta(
     int32_t* __restrict__ stage_blk_tok,
     int64_t* __restrict__ stage_blk_pair,
     int blocks,
-    int job_offset
+    int job_offset,
+    int vram_cache_slots
 ) {
     __shared__ int s_nj;
     if (threadIdx.x == 0) {
@@ -496,7 +497,7 @@ __global__ void k_hs_gpu_stage_meta(
         if (j < nj) {
             int slot = *(const volatile int32_t*)(job_slot + j);
             d_meta[1 + b] = slot;
-            stage_blk_row[b] = b;
+            stage_blk_row[b] = (slot >= 0 && slot < vram_cache_slots) ? slot : (vram_cache_slots + b);
             stage_glob[b * 3 + 0] = *(const volatile float*)(job_glob + j * 3 + 0);
             stage_glob[b * 3 + 1] = *(const volatile float*)(job_glob + j * 3 + 1);
             stage_glob[b * 3 + 2] = *(const volatile float*)(job_glob + j * 3 + 2);
@@ -529,6 +530,7 @@ __global__ void k_hs_gpu_stage_copy(
     uint8_t* __restrict__ stage_buf,
     int blocks,
     int job_offset,
+    int vram_cache_slots,
     int64_t pool_stride,
     int64_t expert_bytes
 ) {
@@ -542,7 +544,8 @@ __global__ void k_hs_gpu_stage_copy(
         int s_slot = d_meta[1 + b];
         if (s_slot < 0) continue;
         const uint8_t* src = pool_base + (int64_t)s_slot * pool_stride;
-        uint8_t* dst = stage_buf + (int64_t)b * expert_bytes;
+        int dst_row = (s_slot < vram_cache_slots) ? s_slot : (vram_cache_slots + b);
+        uint8_t* dst = stage_buf + (int64_t)dst_row * expert_bytes;
         if ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0) {
             int64_t n16 = expert_bytes >> 4;
             const uint4* s16 = reinterpret_cast<const uint4*>(src);
@@ -625,7 +628,7 @@ extern "C" int vt_hs_gpu_stage_sys_run(
     const void* job_tok, const void* job_pair, const void* pool_base,
     void* stage_meta, void* stage_buf, void* stage_glob, void* stage_blk_row,
     void* stage_blk_tok, void* stage_blk_pair,
-    int blocks, int job_offset, int64_t pool_stride, int64_t expert_bytes, void* stream_ptr
+    int blocks, int job_offset, int vram_cache_slots, int64_t pool_stride, int64_t expert_bytes, void* stream_ptr
 ) {
     if (blocks <= 0 || expert_bytes <= 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
@@ -640,14 +643,14 @@ extern "C" int vt_hs_gpu_stage_sys_run(
         reinterpret_cast<int64_t*>(stage_blk_row),
         reinterpret_cast<int32_t*>(stage_blk_tok),
         reinterpret_cast<int64_t*>(stage_blk_pair),
-        blocks, job_offset
+        blocks, job_offset, vram_cache_slots
     );
     int grid = expert_bytes >= 65536 ? 12 : 4;
     k_hs_gpu_stage_copy<<<grid, 256, 0, stream>>>(
         reinterpret_cast<const int32_t*>(stage_meta),
         reinterpret_cast<const uint8_t*>(pool_base),
         reinterpret_cast<uint8_t*>(stage_buf),
-        blocks, job_offset, pool_stride, expert_bytes
+        blocks, job_offset, vram_cache_slots, pool_stride, expert_bytes
     );
     return (int)cudaGetLastError();
 }
@@ -2090,7 +2093,7 @@ extern "C" int vt_prefill_routed_tile_run(
 
 extern "C" int vt_h2d_copy_async(void* dst, const void* src, int64_t nbytes, void* stream_ptr) {
     if (nbytes <= 0) return 0;
-    return (int)cudaMemcpyAsync(dst, src, (size_t)nbytes, cudaMemcpyHostToDevice, reinterpret_cast<cudaStream_t>(stream_ptr));
+    return (int)cudaMemcpyAsync(dst, src, (size_t)nbytes, cudaMemcpyDefault, reinterpret_cast<cudaStream_t>(stream_ptr));
 }
 
 /* ---------- E-H32: device_block_route + stacks 書込みを単一ブロックカーネルへ融合（~8,880 → 48 launches） ---------- */
