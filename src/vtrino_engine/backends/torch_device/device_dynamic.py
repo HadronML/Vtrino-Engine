@@ -86,17 +86,22 @@ class _Sink:
         del layer, out, loaded_bytes
 
 
-@dataclass(frozen=True)
-class _HostRow:
-    """document の再生で `DynamicStats.add` に渡す 1 層の値（host の tuple）。"""
+_MATERIALIZE_CHUNK_ELEMS = 262_144  # 終了時 D2H の 1 チャンク上限（int32 × 262,144 = 1 MiB）
 
-    loads: tuple[int, ...]
-    forced: tuple[bool, ...]
-    hits: tuple[int, ...]
-    misses: tuple[int, ...]
-    dropped: tuple[float, ...]
-    refilled: tuple[int, ...]
+
+@dataclass(frozen=True)
+class _HostBlock:
+    """document の再生で 1 検証 block を `DynamicStats` へ反映する host 値（`DynamicStats.add` の 48 層分と bit 一致）。"""
+
+    layers: int
+    size: int
+    layer_loads: tuple[int, ...]
+    forced: int
+    hits: int
+    misses: int
+    refilled: int
     added: tuple[int, ...]
+    dropped_rows: tuple[tuple[float, ...], ...]
 
 
 def _pack_record(route: DeviceBlockRoute) -> Tensor:
@@ -128,11 +133,11 @@ class _Stacks:
 
 
 @dataclass(frozen=True)
-class _PackedRow:
-    """観測の記録の 1 層（block の終わりに複製した詰めた行の積み場と、その層の番号・token 数）。"""
+class _CompactBlock:
+    """1 検証 block のコンパクト統計（device の int32 1D: 48 層×B=4 で 976 B。旧 205.8 KiB/block の 1/211）。"""
 
-    packed: Tensor
-    layer: int
+    data: Tensor
+    layers: int
     size: int
 
 
@@ -260,19 +265,24 @@ class DeviceDynamicRouting(_core.DynamicRouting):
 
     def _replay(self) -> _core.DynamicStats:
         """記録の再生（core の begin_token/begin_block・stats.add・end_forward と同じ手順）。"""
-        rows = self._materialize_rows()
+        blocks = self._materialize_blocks()
         stats = _core.DynamicStats()
         forward = _core.DynamicStats()
         for rec in self._records:
-            if rec[0] == "begin":
+            kind = rec[0]
+            if kind == "begin":
                 stats.per_token_loads = []
                 forward = _core.DynamicStats(tokens=rec[1])
                 stats.tokens += rec[1]
-            elif rec[0] == "add":
+            elif kind == "block":
+                _, size, compact = rec
+                stats.per_token_loads = []
+                forward = _core.DynamicStats(tokens=size)
+                stats.tokens += size
+                hb = blocks[id(compact)]
+                self._apply_host_block(stats, forward, hb)
+            elif kind == "add":
                 _, layer, out, loaded = rec
-                if isinstance(out, _PackedRow):
-                    out = rows[id(out)]
-                    loaded = len(out.loads) * self.expert_bytes
                 stats.add(layer, out, loaded_bytes=loaded)
                 forward.add(layer, out, loaded_bytes=loaded)
             else:
@@ -285,33 +295,83 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 stats.forwards.append(doc)
         return stats
 
-    def _materialize_rows(self) -> dict[int, _HostRow]:
-        """記録の device の値（block ごとの詰めた行の積み場）を 1 回の読出しで host の tuple にする。"""
-        rows_in = [rec[2] for rec in self._records if rec[0] == "add" and isinstance(rec[2], _PackedRow)]
-        if not rows_in:
+    def _apply_host_block(self, stats: _core.DynamicStats, forward: _core.DynamicStats, hb: _HostBlock) -> None:
+        """`_HostBlock` を `stats`・`forward` へ反映する（48 層ぶんの `DynamicStats.add` と bit 一致）。"""
+        if hb.layers <= 0:
+            return
+        total_loads = 0
+        for layer, nl in enumerate(hb.layer_loads):
+            total_loads += nl
+            stats.per_layer_loads[layer] += nl
+            forward.per_layer_loads[layer] += nl
+        loaded_bytes = total_loads * self.expert_bytes
+        stats.loads += total_loads
+        forward.loads += total_loads
+        stats.load_bytes += loaded_bytes
+        forward.load_bytes += loaded_bytes
+        stats.forced += hb.forced
+        forward.forced += hb.forced
+        stats.hits += hb.hits
+        forward.hits += hb.hits
+        stats.misses += hb.misses
+        forward.misses += hb.misses
+        stats.refilled += hb.refilled
+        forward.refilled += hb.refilled
+        for row in hb.dropped_rows:
+            s = sum(row)
+            stats.dropped_mass += s
+            forward.dropped_mass += s
+        added_list = list(hb.added)
+        stats.per_token_loads = added_list
+        forward.per_token_loads = list(added_list)
+
+    def _materialize_blocks(self) -> dict[int, _HostBlock]:
+        """コンパクト統計を 1 MiB 以下の小チャンクで host へ読み出し、`_HostBlock` に展開する。"""
+        blocks_in: list[_CompactBlock] = [
+            rec[2] for rec in self._records if rec[0] == "block" and isinstance(rec[2], _CompactBlock)
+        ]
+        if not blocks_in:
             return {}
-        packs: dict[int, tuple[int, Tensor]] = {}
-        at = 0
-        for r in rows_in:
-            if id(r.packed) not in packs:
-                packs[id(r.packed)] = (at, r.packed)
-                at += int(r.packed.numel())
-        flat = torch.cat([p.reshape(-1) for _, p in packs.values()]).to("cpu")
+        out: dict[int, _HostBlock] = {}
+        batch: list[_CompactBlock] = []
+        batch_elems = 0
+
+        def _flush(items: list[_CompactBlock]) -> None:
+            flat = torch.cat([b.data for b in items]).to("cpu")
+            at = 0
+            for b in items:
+                layers, n = b.layers, b.size
+                width = layers + 4 + n + layers * n
+                seg = flat[at:at + width]
+                at += width
+                header = seg[:layers + 4 + n].tolist()
+                layer_loads = tuple(int(v) for v in header[:layers])
+                forced = int(header[layers])
+                hits = int(header[layers + 1])
+                misses = int(header[layers + 2])
+                refilled = int(header[layers + 3])
+                added = tuple(int(v) for v in header[layers + 4:layers + 4 + n])
+                if layers > 0:
+                    dropped_raw = seg[layers + 4 + n:].view(torch.float32).reshape(layers, n).tolist()
+                    dropped_rows = tuple(tuple(float(x) for x in row) for row in dropped_raw)
+                else:
+                    dropped_rows = ()
+                out[id(b)] = _HostBlock(
+                    layers=layers, size=n, layer_loads=layer_loads, forced=forced,
+                    hits=hits, misses=misses, refilled=refilled, added=added, dropped_rows=dropped_rows,
+                )
+
+        for b in blocks_in:
+            elems = int(b.data.numel())
+            if batch and batch_elems + elems > _MATERIALIZE_CHUNK_ELEMS:
+                _flush(batch)
+                batch = []
+                batch_elems = 0
+            batch.append(b)
+            batch_elems += elems
+        if batch:
+            _flush(batch)
         self.host_reads["document"] += 1
-        out: dict[int, _HostRow] = {}
-        for r in rows_in:
-            n = r.size
-            width = EXPERTS + 6 * n
-            base = packs[id(r.packed)][0] + r.layer * width
-            v = flat[base:base + width]
-            seg = [v[EXPERTS + i * n: EXPERTS + (i + 1) * n] for i in range(6)]
-            dropped = seg[5].to(torch.int32).view(torch.float32)
-            out[id(r)] = _HostRow(
-                loads=tuple(int(e) for e in torch.nonzero(v[:EXPERTS]).flatten().tolist()),
-                forced=tuple(bool(x) for x in seg[0].tolist()), hits=tuple(int(x) for x in seg[1].tolist()),
-                misses=tuple(int(x) for x in seg[2].tolist()), refilled=tuple(int(x) for x in seg[3].tolist()),
-                added=tuple(int(x) for x in seg[4].tolist()), dropped=tuple(float(x) for x in dropped.tolist()),
-            )
         return out
 
     # --- device の写しの同期 ------------------------------------------------------------------
@@ -630,14 +690,22 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._pending = []
 
     def _record_block(self, db: _DeviceBlock, layers: int) -> None:
-        """block の観測を記録へ積む（core では route_block_layer の時点で積む。block の中に host の記録は挟まらない）。
+        """block の観測をコンパクト統計（int32 1D、B=4 で 976 B）へ圧縮して記録へ積む。
 
-        積み場は次の block で上書きされるので、詰めた行の積み場を 1 回だけ複製して持つ（graph の pool の外）。
+        旧実装は `stacks.record.clone()`（[48, 512+6B] int64 = 205.8 KiB/block）を全 block VRAM に保持し、
+        長文 reasoning 出力（約 8,000〜10,000 block）で 1.5〜2.0 GiB を占有した上で `document()` の
+        `torch.cat` が同量を二重確保して CUDA OOM を起こしていた。`DynamicStats` が実際に使う層別 load 件数・
+        4 合計カウンタ・token 別 added 合計・dropped の FP32 bit 列だけへ 1/211 に圧縮して保持する。
         """
-        packed = db.stacks.record.clone()
-        self._records.append(("begin", db.size))
-        for layer in range(layers):
-            self._records.append(("add", layer, _PackedRow(packed, layer, db.size), 0))
+        n = db.size
+        n_loads = db.stacks.fields["n_loads"][:layers].to(torch.int32)
+        tail = db.stacks.record[:layers, EXPERTS:]
+        forced_sum = tail[:, :n].ne(0).sum(dtype=torch.int32).reshape(1)
+        counts_sum = tail[:, n:4 * n].reshape(layers, 3, n).sum(dim=(0, 2), dtype=torch.int32)
+        added_sum = tail[:, 4 * n:5 * n].sum(dim=0, dtype=torch.int32)
+        dropped_bits = tail[:, 5 * n:6 * n].to(torch.int32).reshape(-1)
+        compact = torch.cat((n_loads, forced_sum, counts_sum, added_sum, dropped_bits))
+        self._records.append(("block", n, _CompactBlock(compact, layers, n)))
 
     def _fetch_commit_host(self, block: Any, db: _DeviceBlock) -> tuple[Any, Any]:
         """E-H41c: `used_ids` と `token_loads` を 1 回の pinned D2H で読み、`rejected_loads` と `commit_block` で共有する。"""

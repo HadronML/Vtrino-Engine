@@ -174,3 +174,40 @@ def test_optimistic_needs_one_resident_per_layer_and_unknown_modes_block() -> No
         DeviceDynamicRouting(_resident(96, 512, 1), policy, device="cpu", miss_mode="optimistic")
     with pytest.raises(BlockError, match="miss_mode"):
         DeviceDynamicRouting(_resident(96, 512, 1), policy, device="cpu", miss_mode="lazy")
+
+
+def test_compact_block_records_bound_memory_and_match_reference_across_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """1 検証 block の統計記録が 1 KiB 未満に圧縮され、複数チャンク D2H でも reference と bit 一致する。"""
+    import vtrino_engine.backends.torch_device.device_dynamic as dd
+
+    monkeypatch.setattr(dd, "_MATERIALIZE_CHUNK_ELEMS", 300)
+    policy = DynamicPolicy(selection="drop")  # dropped_mass > 0 を必ず含む経路で浮動小数点加算順を検証
+    reserve = (policy.token_cap + L) * 8
+    ref = DynamicRouting(_resident(1200, reserve, 3), policy, expert_bytes=7)
+    dev = DeviceDynamicRouting(_resident(1200, reserve, 3), policy, device="cpu", expert_bytes=7, miss_mode="check")
+    _run(ref, dev, steps=25, seed=99, optimistic=False)
+    block_recs = [rec[2] for rec in dev._records if rec[0] == "block"]
+    assert len(block_recs) > 10
+    for rec in block_recs:
+        # B=4 で 976 B、B=8 でも 1,760 B（旧 205.8 KiB の 1/100 以下）
+        assert rec.data.numel() * rec.data.element_size() <= 2048
+    # 同じ request に対して document() を複数回呼んでも同じ結果
+    assert ref.document() == dev.document()
+    assert dev.document() == ref.document()
+
+
+def test_compact_block_zero_layers_discard_matches_reference() -> None:
+    """0 層で discard_block された場合も reference と一致する。"""
+    policy = DynamicPolicy()
+    reserve = (policy.token_cap + L) * 4
+    ref = DynamicRouting(_resident(1200, reserve, 3), policy, expert_bytes=7)
+    dev = DeviceDynamicRouting(_resident(1200, reserve, 3), policy, device="cpu", expert_bytes=7, miss_mode="check")
+    ref.start_request()
+    dev.start_request()
+    ref.begin_block(4, semantics="union")
+    dev.begin_block(4, semantics="union")
+    ref.discard_block()
+    dev.discard_block()
+    ref.end_forward("decode")
+    dev.end_forward("decode")
+    assert ref.document() == dev.document()

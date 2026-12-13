@@ -107,7 +107,7 @@ def test_graph_buffers_keep_their_addresses_and_records_are_copied_once_per_bloc
             dev.end_forward("decode")
     eager, graphed = devs
     assert graphed.route_steps == {"graph": 6 * L, "eager": 0}
-    packed = {id(rec[2].packed) for rec in graphed._records if rec[0] == "add"}
+    packed = {id(rec[2].data) for rec in graphed._records if rec[0] == "block"}
     assert len(packed) == 6
     assert eager.document() == graphed.document()
     _same_cache(eager.resident, graphed.resident)
