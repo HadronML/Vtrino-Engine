@@ -496,11 +496,12 @@ __global__ void k_hs_gpu_stage_meta(
         int j = job_offset + b;
         if (j < nj) {
             int slot = *(const volatile int32_t*)(job_slot + j);
+            int dst_row = (slot >= 0 && slot < vram_cache_slots) ? slot : (vram_cache_slots + b);
             d_meta[1 + b] = slot;
-            stage_blk_row[b] = (slot >= 0 && slot < vram_cache_slots) ? slot : (vram_cache_slots + b);
-            stage_glob[b * 3 + 0] = *(const volatile float*)(job_glob + j * 3 + 0);
-            stage_glob[b * 3 + 1] = *(const volatile float*)(job_glob + j * 3 + 1);
-            stage_glob[b * 3 + 2] = *(const volatile float*)(job_glob + j * 3 + 2);
+            stage_blk_row[b] = dst_row;
+            stage_glob[dst_row * 3 + 0] = *(const volatile float*)(job_glob + j * 3 + 0);
+            stage_glob[dst_row * 3 + 1] = *(const volatile float*)(job_glob + j * 3 + 1);
+            stage_glob[dst_row * 3 + 2] = *(const volatile float*)(job_glob + j * 3 + 2);
         } else {
             d_meta[1 + b] = -1;
             stage_blk_row[b] = -1;

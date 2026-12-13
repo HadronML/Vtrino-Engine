@@ -239,6 +239,7 @@ class RamHandshake:
                     cache_slots = min(pool_size, 256, max(0, avail_slots))
                     if cache_slots >= 32:
                         self._vram_stage_buf = torch.empty((cache_slots + cap, self.expert_bytes), dtype=torch.uint8, device=device)
+                        self._gpu_stage_glob = torch.zeros((cache_slots + cap, 3), dtype=torch.float32, device=device)
                         self._vram_cache_slots = cache_slots
                 except (RuntimeError, ValueError):
                     self._vram_stage_buf = None
@@ -427,10 +428,11 @@ class RamHandshake:
         with torch.cuda.stream(stream):
             buf = self._vram_stage_buf if self._vram_stage_buf is not None else stage_buf[:n]
             vcache = self._vram_cache_slots if self._vram_stage_buf is not None else 0
+            gbuf = self._gpu_stage_glob if self._vram_stage_buf is not None else self._gpu_stage_glob[:n]
             ok = hs_gpu_stage_cuda(
                 self.gpu_job_n, self.gpu_job_slot, self.gpu_job_glob, self.gpu_job_tok, self.gpu_job_pair,
                 self._pool_tensor, self._gpu_stage_meta[:1 + n],
-                buf, self._gpu_stage_glob[:n],
+                buf, gbuf,
                 self._gpu_stage_blk_row[:n], self._gpu_stage_blk_tok[:n], self._gpu_stage_blk_pair[:n * 16],
                 blocks=n, job_offset=0, expert_bytes=self.expert_bytes, vram_cache_slots=vcache,
             )
@@ -455,7 +457,8 @@ class RamHandshake:
             pair_row=self._gpu_dummy_i64,
         )
         buf = self._vram_stage_buf if self._vram_stage_buf is not None else stage_buf[:n]
-        pairs_fn(x, None, layout, buf, self._gpu_stage_glob[:n], idx, tiling, out=pairs, shape=(n, n_tok))
+        gbuf = self._gpu_stage_glob if self._vram_stage_buf is not None else self._gpu_stage_glob[:n]
+        pairs_fn(x, None, layout, buf, gbuf, idx, tiling, out=pairs, shape=(n, n_tok))
 
     def collect(self, pairs: Tensor, *, x: Tensor | None = None, layout: Any = None,
                 stage_buf: Tensor | None = None, pairs_fn: Any = None, tiling: Any = None) -> None:
@@ -488,10 +491,11 @@ class RamHandshake:
                     cnt = min(cap, n - off)
                     buf = self._vram_stage_buf if self._vram_stage_buf is not None else stage_buf[:cnt]
                     vcache = self._vram_cache_slots if self._vram_stage_buf is not None else 0
+                    gbuf = self._gpu_stage_glob if self._vram_stage_buf is not None else self._gpu_stage_glob[:cnt]
                     ok = hs_gpu_stage_cuda(
                         self.gpu_job_n, self.gpu_job_slot, self.gpu_job_glob, self.gpu_job_tok, self.gpu_job_pair,
                         self._pool_tensor, self._gpu_stage_meta[:1 + cnt],
-                        buf, self._gpu_stage_glob[:cnt],
+                        buf, gbuf,
                         self._gpu_stage_blk_row[:cnt], self._gpu_stage_blk_tok[:cnt], self._gpu_stage_blk_pair[:cnt * 16],
                         blocks=cnt, job_offset=off, expert_bytes=self.expert_bytes, vram_cache_slots=vcache,
                     )
@@ -505,7 +509,7 @@ class RamHandshake:
                         pair_tok=self._gpu_dummy_i64,
                         pair_row=self._gpu_dummy_i64,
                     )
-                    pairs_fn(x, None, layout, buf, self._gpu_stage_glob[:cnt], idx, tiling, out=pairs, shape=(cnt, n_tok))
+                    pairs_fn(x, None, layout, buf, gbuf, idx, tiling, out=pairs, shape=(cnt, n_tok))
                 return
             if ops is not None:
                 stream = int(torch.cuda.current_stream(self.device).cuda_stream)
