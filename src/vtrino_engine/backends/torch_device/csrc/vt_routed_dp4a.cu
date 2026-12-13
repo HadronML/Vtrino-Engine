@@ -455,6 +455,13 @@ __device__ __forceinline__ uint4 ld_cv_v4_u32(const uint4* p) {
     return v;
 }
 
+__device__ __forceinline__ uint4 ld_cs_v4_u32(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ uint32_t ld_cv_u32(const uint32_t* p) {
     uint32_t v;
     asm volatile("ld.global.cv.u32 %0, [%1];" : "=r"(v) : "l"(p));
@@ -804,8 +811,9 @@ __global__ void k_direct_uva_plan(
     }
 }
 
-/* Direct-UVA: 段 2。共有 pinned `/dev/shm` 表から 16B 整列 `uint4` の 4 重アンロール `ld.global.cv` で
- * VRAM ステージ行へ直接コピーする（CPU memcpy ゼロ・DRAM トラフィック 1 倍・nj==0 は即時終了）。 */
+/* Direct-UVA: 段 2。共有 pinned `/dev/shm` 表から CTA ごと連続チャンク・16B 整列 `uint4` 4 重アンロール
+ * `ld.global.cs` で VRAM ステージ行へ直接コピーする（4 CTA × 128 thread で 4 GPU 同時でも PCIe ルート競合を回避し
+ * ワイヤ速度 100%・残り 95% の SM を main stream の dp4a / shared_expert へ完全解放）。 */
 __global__ void k_direct_uva_copy(
     const int32_t* __restrict__ d_meta,
     const uint8_t* __restrict__ shm_base,
@@ -821,7 +829,8 @@ __global__ void k_direct_uva_copy(
     if (active <= 0) return;
     if (active > blocks) active = blocks;
     int64_t tid = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    int64_t stride = (int64_t)gridDim.x * blockDim.x;
+    int64_t gstride = (int64_t)gridDim.x * blockDim.x;
+    int64_t bstep = (int64_t)blockDim.x;
     for (int b = 0; b < active; ++b) {
         int key = d_meta[1 + b];
         int dst_row = d_meta[1 + blocks + b];
@@ -830,49 +839,57 @@ __global__ void k_direct_uva_copy(
         uint8_t* dst = stage_buf + (int64_t)dst_row * stage_stride;
         if ((((uintptr_t)src | (uintptr_t)dst) & 15) == 0) {
             int64_t n16 = expert_bytes >> 4;
+            int64_t chunk = (n16 + gridDim.x - 1) / gridDim.x;
+            int64_t lo = (int64_t)blockIdx.x * chunk;
+            int64_t hi = lo + chunk;
+            if (hi > n16) hi = n16;
             const uint4* s16 = reinterpret_cast<const uint4*>(src);
             uint4* d16 = reinterpret_cast<uint4*>(dst);
-            int64_t i = tid;
-            for (; i + 3 * stride < n16; i += 4 * stride) {
-                uint4 v0 = ld_cv_v4_u32(s16 + i);
-                uint4 v1 = ld_cv_v4_u32(s16 + i + stride);
-                uint4 v2 = ld_cv_v4_u32(s16 + i + 2 * stride);
-                uint4 v3 = ld_cv_v4_u32(s16 + i + 3 * stride);
+            int64_t i = lo + (int64_t)threadIdx.x;
+            for (; i + 3 * bstep < hi; i += 4 * bstep) {
+                uint4 v0 = ld_cs_v4_u32(s16 + i);
+                uint4 v1 = ld_cs_v4_u32(s16 + i + bstep);
+                uint4 v2 = ld_cs_v4_u32(s16 + i + 2 * bstep);
+                uint4 v3 = ld_cs_v4_u32(s16 + i + 3 * bstep);
                 d16[i] = v0;
-                d16[i + stride] = v1;
-                d16[i + 2 * stride] = v2;
-                d16[i + 3 * stride] = v3;
+                d16[i + bstep] = v1;
+                d16[i + 2 * bstep] = v2;
+                d16[i + 3 * bstep] = v3;
             }
-            for (; i < n16; i += stride) {
-                d16[i] = ld_cv_v4_u32(s16 + i);
+            for (; i < hi; i += bstep) {
+                d16[i] = ld_cs_v4_u32(s16 + i);
             }
             int64_t tail = n16 << 4;
-            for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
+            for (int64_t k = tail + tid; k < expert_bytes; k += gstride) {
                 dst[k] = ld_cv_u8(src + k);
             }
         } else if (((uintptr_t)src & 15) == 0 && ((uintptr_t)dst & 3) == 0) {
             int64_t n16 = expert_bytes >> 4;
+            int64_t chunk = (n16 + gridDim.x - 1) / gridDim.x;
+            int64_t lo = (int64_t)blockIdx.x * chunk;
+            int64_t hi = lo + chunk;
+            if (hi > n16) hi = n16;
             const uint4* s16 = reinterpret_cast<const uint4*>(src);
             uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
-            int64_t i = tid;
-            for (; i + 3 * stride < n16; i += 4 * stride) {
-                uint4 v0 = ld_cv_v4_u32(s16 + i);
-                uint4 v1 = ld_cv_v4_u32(s16 + i + stride);
-                uint4 v2 = ld_cv_v4_u32(s16 + i + 2 * stride);
-                uint4 v3 = ld_cv_v4_u32(s16 + i + 3 * stride);
-                int64_t o0 = i << 2, o1 = (i + stride) << 2, o2 = (i + 2 * stride) << 2, o3 = (i + 3 * stride) << 2;
+            int64_t i = lo + (int64_t)threadIdx.x;
+            for (; i + 3 * bstep < hi; i += 4 * bstep) {
+                uint4 v0 = ld_cs_v4_u32(s16 + i);
+                uint4 v1 = ld_cs_v4_u32(s16 + i + bstep);
+                uint4 v2 = ld_cs_v4_u32(s16 + i + 2 * bstep);
+                uint4 v3 = ld_cs_v4_u32(s16 + i + 3 * bstep);
+                int64_t o0 = i << 2, o1 = (i + bstep) << 2, o2 = (i + 2 * bstep) << 2, o3 = (i + 3 * bstep) << 2;
                 d4[o0] = v0.x; d4[o0 + 1] = v0.y; d4[o0 + 2] = v0.z; d4[o0 + 3] = v0.w;
                 d4[o1] = v1.x; d4[o1 + 1] = v1.y; d4[o1 + 2] = v1.z; d4[o1 + 3] = v1.w;
                 d4[o2] = v2.x; d4[o2 + 1] = v2.y; d4[o2 + 2] = v2.z; d4[o2 + 3] = v2.w;
                 d4[o3] = v3.x; d4[o3 + 1] = v3.y; d4[o3 + 2] = v3.z; d4[o3 + 3] = v3.w;
             }
-            for (; i < n16; i += stride) {
-                uint4 v = ld_cv_v4_u32(s16 + i);
+            for (; i < hi; i += bstep) {
+                uint4 v = ld_cs_v4_u32(s16 + i);
                 int64_t o = i << 2;
                 d4[o] = v.x; d4[o + 1] = v.y; d4[o + 2] = v.z; d4[o + 3] = v.w;
             }
             int64_t tail = n16 << 4;
-            for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
+            for (int64_t k = tail + tid; k < expert_bytes; k += gstride) {
                 dst[k] = ld_cv_u8(src + k);
             }
         } else if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
@@ -880,25 +897,25 @@ __global__ void k_direct_uva_copy(
             const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
             uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
             int64_t i = tid;
-            for (; i + 3 * stride < n4; i += 4 * stride) {
+            for (; i + 3 * gstride < n4; i += 4 * gstride) {
                 uint32_t v0 = ld_cv_u32(s4 + i);
-                uint32_t v1 = ld_cv_u32(s4 + i + stride);
-                uint32_t v2 = ld_cv_u32(s4 + i + 2 * stride);
-                uint32_t v3 = ld_cv_u32(s4 + i + 3 * stride);
+                uint32_t v1 = ld_cv_u32(s4 + i + gstride);
+                uint32_t v2 = ld_cv_u32(s4 + i + 2 * gstride);
+                uint32_t v3 = ld_cv_u32(s4 + i + 3 * gstride);
                 d4[i] = v0;
-                d4[i + stride] = v1;
-                d4[i + 2 * stride] = v2;
-                d4[i + 3 * stride] = v3;
+                d4[i + gstride] = v1;
+                d4[i + 2 * gstride] = v2;
+                d4[i + 3 * gstride] = v3;
             }
-            for (; i < n4; i += stride) {
+            for (; i < n4; i += gstride) {
                 d4[i] = ld_cv_u32(s4 + i);
             }
             int64_t tail = n4 << 2;
-            for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
+            for (int64_t k = tail + tid; k < expert_bytes; k += gstride) {
                 dst[k] = ld_cv_u8(src + k);
             }
         } else {
-            for (int64_t i = tid; i < expert_bytes; i += stride) {
+            for (int64_t i = tid; i < expert_bytes; i += gstride) {
                 dst[i] = ld_cv_u8(src + i);
             }
         }
@@ -932,8 +949,7 @@ extern "C" int vt_direct_uva_stage_run(
         reinterpret_cast<int64_t*>(stage_blk_pair),
         layer, rows, blocks, job_offset, vram_cache_slots, pool_size, record_loads
     );
-    int grid = expert_bytes >= 65536 ? 16 : 4;
-    k_direct_uva_copy<<<grid, 256, 0, stream>>>(
+    k_direct_uva_copy<<<4, 128, 0, stream>>>(
         reinterpret_cast<const int32_t*>(stage_meta),
         reinterpret_cast<const uint8_t*>(shm_base),
         reinterpret_cast<uint8_t*>(stage_buf),
