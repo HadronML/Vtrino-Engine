@@ -377,6 +377,59 @@ class RamHandshake:
         if self.moe.lib.vt_hs_publish(self.seq, layer, rows) != 0:
             raise BlockError("BLOCK RAM handshake worker is not running")
 
+    def can_async_stage(self, n: int, stage_buf: Tensor | None) -> bool:
+        """CUDA `gpu_loads` 経路で `n <= stage_buf.shape[0]` の単一チャンク非同期ステージが可能か。"""
+        if not self.gpu_loads or self.device.type != "cuda" or stage_buf is None:
+            return False
+        cap = min(int(stage_buf.shape[0]), self._gpu_stage_cap)
+        return 0 < n <= cap
+
+    def stage_async(self, n: int, *, stage_buf: Tensor, stream: torch.cuda.Stream) -> None:
+        """専用 CUDA stream 上で `vt_hs_wait_sys` + `hs_gpu_stage_cuda` のみを実行する（CUDA Graph fork/join 対応）。"""
+        assert self.seq_dev is not None and self.err_dev is not None
+        from vtrino_engine.backends.torch_device.fused_routed_int8 import hs_cuda_ops, hs_gpu_stage_cuda
+
+        ops = hs_cuda_ops(self.device)
+        if (ops is None or self._pool_tensor is None or self.gpu_job_n is None or self.gpu_job_slot is None
+                or self.gpu_job_glob is None or self.gpu_job_tok is None or self.gpu_job_pair is None
+                or self._gpu_stage_meta is None or self._gpu_stage_glob is None
+                or self._gpu_stage_blk_row is None or self._gpu_stage_blk_tok is None
+                or self._gpu_stage_blk_pair is None):
+            raise BlockError("BLOCK hs gpu_loads async stage requires CUDA dp4a kernels and staging buffer")
+        s_ptr = int(stream.cuda_stream)
+        rc1 = int(ops[1](self.done.data_ptr(), self.seq_dev.data_ptr(), self.err_dev.data_ptr(), int(SPIN_LIMIT), s_ptr))
+        if rc1 != 0:
+            raise BlockError(f"BLOCK vt_hs_wait_sys_run failed (cudaError={rc1})")
+        with torch.cuda.stream(stream):
+            ok = hs_gpu_stage_cuda(
+                self.gpu_job_n, self.gpu_job_slot, self.gpu_job_glob, self.gpu_job_tok, self.gpu_job_pair,
+                self._pool_tensor, self._gpu_stage_meta[:1 + n],
+                stage_buf[:n], self._gpu_stage_glob[:n],
+                self._gpu_stage_blk_row[:n], self._gpu_stage_blk_tok[:n], self._gpu_stage_blk_pair[:n * 16],
+                blocks=n, job_offset=0, expert_bytes=self.expert_bytes,
+            )
+        if not ok:
+            raise BlockError("BLOCK vt_hs_gpu_stage_sys_run is unavailable")
+
+    def compute_staged(self, pairs: Tensor, *, x: Tensor, layout: Any, stage_buf: Tensor, pairs_fn: Any, tiling: Any) -> None:
+        """`stage_async` 完了後の `stage_buf` から `dp4a` を計算し `pairs` へ加算書込みする（main stream）。"""
+        from vtrino_engine.backends.torch_device.fused_routed_triton import DeviceIndex
+
+        n = int(pairs.shape[0])
+        n_tok = n // TOP_K
+        assert (self._gpu_stage_glob is not None and self._gpu_stage_blk_row is not None
+                and self._gpu_stage_blk_tok is not None and self._gpu_stage_blk_pair is not None
+                and self._gpu_dummy_i64 is not None)
+        idx = DeviceIndex(
+            blk_row=self._gpu_stage_blk_row[:n],
+            blk_tok=self._gpu_stage_blk_tok[:n],
+            blk_pair=self._gpu_stage_blk_pair[:n * 16],
+            slot_index=self._gpu_dummy_i64,
+            pair_tok=self._gpu_dummy_i64,
+            pair_row=self._gpu_dummy_i64,
+        )
+        pairs_fn(x, None, layout, stage_buf[:n], self._gpu_stage_glob[:n], idx, tiling, out=pairs, shape=(n, n_tok))
+
     def collect(self, pairs: Tensor, *, x: Tensor | None = None, layout: Any = None,
                 stage_buf: Tensor | None = None, pairs_fn: Any = None, tiling: Any = None) -> None:
         """worker の応答を待ち、RAM 段・動的ロードの pair を pairs（BF16 [rows*10, hidden]）へ書く。CUDA は待ちも copy も kernel。"""

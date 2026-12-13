@@ -699,19 +699,37 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 loads_list = loads_np.tolist()
                 has_load = (loads_np >= 0).any(axis=2).tolist()
                 deferred_dma = False
+                adopted_keys: list[Key] = []
+                adopted_pinned: dict[Key, int] | None = None
+                promote_all = False
                 if self.defer_loads is not None:
-                    accepted_keys: set[Key] = set()
-                    if accepted > 0:
-                        acc_slice = loads_np[:, :accepted, :]
-                        ls_i, _, _ = (acc_slice >= 0).nonzero()
-                        if len(ls_i):
-                            es_i = acc_slice[acc_slice >= 0]
-                            accepted_keys = {(int(l_v), int(e_v)) for l_v, e_v in zip(ls_i.tolist(), es_i.tolist(), strict=True)}
-                    deferred_dma = self._adopt_worker_loads(update_lru=False, promote_keys=accepted_keys, defer_await=True)
+                    # gpu_slots >= budget かつ固定 pinned pool 非同期 DMA 経路時は、不採用分の常駐 key も
+                    # ドラフター裏の非同期 DMA で GPU へ昇格させ、RAM 段滞留（単一スレッド memcpy + 再 UVA 転送）を 0 にする
+                    seg = getattr(self.transfers, "segment", None) if self.transfers is not None else None
+                    promote_all = bool(seg is not None and seg.capacity >= self.resident.capacity)
+                    promote_keys: set[Key] | None = None
+                    if not promote_all:
+                        accepted_keys: set[Key] = set()
+                        if accepted > 0:
+                            acc_slice = loads_np[:, :accepted, :]
+                            ls_i, _, _ = (acc_slice >= 0).nonzero()
+                            if len(ls_i):
+                                es_i = acc_slice[acc_slice >= 0]
+                                accepted_keys = {(int(l_v), int(e_v)) for l_v, e_v in zip(ls_i.tolist(), es_i.tolist(), strict=True)}
+                        promote_keys = accepted_keys
+                    deferred_dma, adopted_keys, adopted_pinned = self._adopt_worker_loads(
+                        update_lru=False, promote_keys=promote_keys, defer_await=True,
+                    )
                 if self.transfers is not None and not deferred_dma:
                     self.transfers.await_all(host=True)
                 self._pending = []
                 installed = self.resident.commit_host_block(used_list, loads_list, has_load, block.size, accepted)
+                if self.transfers is not None and adopted_keys and hasattr(self.transfers, "promote_free_rows"):
+                    cand_keys = adopted_keys if promote_all else [k for k in adopted_keys if promote_keys is None or k in promote_keys]
+                    if cand_keys:
+                        self.transfers.promote_free_rows(cand_keys, pinned_ptrs=adopted_pinned)
+                        if not deferred_dma:
+                            self.transfers.await_all(host=True)
                 self.resident.end_reserve()
                 self._block = None
                 self.lru.push(self.resident)
@@ -731,18 +749,18 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         return installed
 
     def _adopt_worker_loads(self, *, update_lru: bool = True, promote_keys: set[Key] | None = None,
-                            defer_await: bool = False) -> bool:
+                            defer_await: bool = False) -> tuple[bool, list[Key], dict[Key, int] | None]:
         """E-H21 段 2 / E-H41a: worker がこの block で読んだ expert を、常駐の予備へ入れる（file を読み直さない。値は同じ bytes）。
 
         commit_block 直前は直後に `self.lru.push(self.resident)` で全 slot 表を上書きするため、`update_lru=False` で余分な `set_slots` を省く。
         `defer_await=True` かつ固定 pinned pool からの非同期 DMA 経路時は `await_all` を次 block 開始（drafter 完了後）まで遅延して並列化する。
-        戻り値は非同期 DMA 待ちを遅延したか。
+        戻り値は (非同期 DMA 待ちを遅延したか, 取り込んだ key 列, pinned アドレス辞書)。
         """
         pinned_fn = getattr(self.defer_loads, "pinned_ptrs", None)
         pinned = pinned_fn() if callable(pinned_fn) else None
         loaded = self.defer_loads.take_loaded(spare=getattr(self.resident, "_spare", None))
         if not loaded:
-            return False
+            return False, [], None
         keys = [k for k, _ in loaded]
         inject = getattr(self.resident, "inject_values", None)
         if not callable(inject):
@@ -767,7 +785,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 transfers._adopt_promote_keys = None
                 transfers._adopt_pinned_ptrs = None
         self._pending = []
-        return can_defer
+        return can_defer, keys, pinned if pinned else None
 
     def discard_block(self) -> None:
         """block を捨てる（cache は変えない。観測は core と同じく残す）。"""

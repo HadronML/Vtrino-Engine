@@ -1,6 +1,8 @@
 """配布の外部pin・schema・全fileをpayload解釈より前に照合するCPU前段。"""
 from __future__ import annotations
 
+import concurrent.futures
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,16 +55,15 @@ def preflight(root: Path, *, manifest_sha256: str) -> VerifiedDistribution:
     if "drafter" in manifest:
         normalize_drafter_item(manifest["drafter"])
     materials = manifest["materials"]
-    if manifest["origin"] == "production":
-        if set(materials) != ROLES | ({"drafter"} if "drafter" in manifest else set()):
-            raise BlockError("BLOCK production distribution material role mismatch")
+    if manifest["origin"] == "production" and set(materials) != ROLES | ({"drafter"} if "drafter" in manifest else set()):
+        raise BlockError("BLOCK production distribution material role mismatch")
     for role, material in materials.items():
         if not isinstance(material, dict) or set(material) != {"repo_id", "revision", "files"}:
             raise BlockError("BLOCK distribution material schema mismatch")
         Material.model_validate({**material, "root": "/not-used"})
-        if manifest["origin"] == "production" and role in PINS:
-            if (material["repo_id"], material["revision"]) != pinned_identity(role):
-                raise BlockError("BLOCK production distribution material identity mismatch")
+        if (manifest["origin"] == "production" and role in PINS
+                and (material["repo_id"], material["revision"]) != pinned_identity(role)):
+            raise BlockError("BLOCK production distribution material identity mismatch")
     files = manifest["files"]
     if not isinstance(files, dict) or not files or len(files) > 4096 or "vtrino-manifest.json" in files:
         raise BlockError("BLOCK distribution file pin schema mismatch")
@@ -81,13 +82,27 @@ def preflight(root: Path, *, manifest_sha256: str) -> VerifiedDistribution:
             raise BlockError("BLOCK distribution contains special files")
     if actual != set(files) | {"vtrino-manifest.json"}:
         raise BlockError("BLOCK distribution tree has missing or extra files")
+    checks: list[tuple[str, Path, dict[str, Any]]] = []
     for name, pin in files.items():
         if (not isinstance(pin, dict) or set(pin) != {"size", "sha256"} or type(pin["size"]) is not int
                 or pin["size"] < 0 or not isinstance(pin["sha256"], str)
                 or re.fullmatch(r"[0-9a-f]{64}", pin["sha256"]) is None):
             raise BlockError(f"BLOCK distribution file pin schema mismatch: {name}")
-        if file_pin(safe_path(root, name)) != pin:
-            raise BlockError(f"BLOCK distribution file SHA/size mismatch: {name}")
+        checks.append((name, safe_path(root, name), pin))
+    workers = min(16, max(1, os.cpu_count() or 1), max(1, len(checks)))
+    if workers > 1 and len(checks) > 1:
+        def _verify_one(entry: tuple[str, Path, dict[str, Any]]) -> str | None:
+            fname, fpath, expected = entry
+            return None if file_pin(fpath) == expected else fname
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for bad in pool.map(_verify_one, checks):
+                if bad is not None:
+                    raise BlockError(f"BLOCK distribution file SHA/size mismatch: {bad}")
+    else:
+        for name, fpath, pin in checks:
+            if file_pin(fpath) != pin:
+                raise BlockError(f"BLOCK distribution file SHA/size mismatch: {name}")
     from vtrino_engine.dist.drafter_manifest import check_drafter_item
 
     check_drafter_item(root, manifest, files)

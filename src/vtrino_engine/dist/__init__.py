@@ -1,7 +1,7 @@
 """ローカルのrevision/SHA固定材料から、再開可能な配布物を作り検証する。"""
 from __future__ import annotations
 
-import hashlib
+import concurrent.futures
 import os
 import re
 import struct
@@ -531,6 +531,7 @@ def _produce_tokenizer_config(path: Path, *, source: Path, template: Path) -> No
 def _vtrino_config(plan: BuildPlan) -> dict[str, Any]:
     """vLLM configから独立した配布metadataを返す。実行設定とは混同しない。"""
     from dataclasses import asdict
+
     from vtrino_engine.routed.dynamic_types import DynamicPolicy
 
     policy_doc = asdict(DynamicPolicy())
@@ -649,7 +650,7 @@ def build(plan_path: Path, *, expected_sha256: str, output: Path, buffer_bytes: 
 
 def _file_names(root: Path) -> set[str]:
     """symlink/隠しfileを含む未知memberを黙って除外しない。"""
-    from vtrino_engine.dist.assets import is_unpinned_hub_file, is_unpinned_hub_dir
+    from vtrino_engine.dist.assets import is_unpinned_hub_dir, is_unpinned_hub_file
 
     out = set()
     for path in root.rglob("*"):
@@ -694,9 +695,21 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
     from vtrino_engine.dist.assets import check_tokenizer_config_template
 
     check_tokenizer_config_template(safe_path(root, "tokenizer_config.json"), template=safe_path(root, "chat_template.jinja"))
-    for name, pin in files.items():
-        if file_pin(safe_path(root, name)) != Pin.model_validate(pin).model_dump():
-            raise BlockError(f"distribution file SHA/size mismatch: {name}")
+    items = [(name, safe_path(root, name), Pin.model_validate(pin).model_dump()) for name, pin in files.items()]
+    workers = min(16, max(1, os.cpu_count() or 1), max(1, len(items)))
+    if workers > 1 and len(items) > 1:
+        def _check_pin(entry: tuple[str, Path, dict[str, Any]]) -> str | None:
+            fname, fpath, expected = entry
+            return None if file_pin(fpath) == expected else fname
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for bad in pool.map(_check_pin, items):
+                if bad is not None:
+                    raise BlockError(f"distribution file SHA/size mismatch: {bad}")
+    else:
+        for name, fpath, expected in items:
+            if file_pin(fpath) != expected:
+                raise BlockError(f"distribution file SHA/size mismatch: {name}")
     config = read_json(safe_path(root, "provenance/source-config.json"))
     require_runtime(config, comps)
     if manifest["precision_changes"] != precision_changes(config, comps):

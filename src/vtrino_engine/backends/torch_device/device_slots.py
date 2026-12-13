@@ -134,12 +134,15 @@ class DeviceSlotMirror:
         self.row_table: torch.Tensor | None = None
         if segment is not None:
             self.row_table = torch.full((resident.physical_slots,), -1, dtype=torch.int64, device=stage.buffer.device)
-        self._table_batch = False  # retier の最中は 1 件ずつ書かず、最後に一括で書く
+        self._table_batch = False  # retier / pool_loader の最中は 1 件ずつ書かず、最後に一括で書く
+        self._table_dirty = False
+        self._bulk_queue: list[tuple[int, np.ndarray, Any]] | None = None  # pool_loader の並列 memcpy+DMA 一括キュー
         # E-H24 A: 非同期の入替え（`retier(uva=...)`）の完了 event と、copy が読み終わるまで生かす host の buffer
         self._retier_wait: tuple[Any, list[np.ndarray]] | None = None
         resident._place = self._place  # 既存の口（DynamicResident の hook）
         resident._vacate = self._vacate
         resident._settle = self.settle  # 入替えの終わりに、置き場の copy を host で完了させる
+        resident._batch_table = self.set_table_batch  # pool_loader の一括更新で row_table への単発 H2D を抑止する
 
     @property
     def has_pending(self) -> bool:
@@ -173,14 +176,44 @@ class DeviceSlotMirror:
         self._free_rows.sort()
         return self._free_rows.pop(0)
 
+    def _flush_bulk(self) -> None:
+        """一括キューに溜めた H2D 転送を並列 memcpy＋二重バッファ DMA でまとめて発行する。"""
+        q = self._bulk_queue
+        self._bulk_queue = None
+        if not q:
+            return
+        submit_bulk = getattr(self.stage.ring, "submit_bulk", None)
+        if callable(submit_bulk):
+            for row, event in submit_bulk(q):
+                self._pending[row] = event
+        else:
+            for row, payload, after in q:
+                self._pending[row] = self.stage.ring.submit(row, payload, after=after)
+
+    def set_table_batch(self, active: bool) -> None:
+        """大量入替え中の `row_table` 単発更新と H2D 転送をまとめ、終了時に一括反映する。"""
+        if active:
+            self._table_batch = True
+            if getattr(self.stage.lane, "is_async", False) and hasattr(self.stage.ring, "submit_bulk"):
+                self._bulk_queue = []
+            return
+        self._flush_bulk()
+        self._table_batch = False
+        if self._table_dirty:
+            self._table_dirty = False
+            self._write_table()
+
     def _set_row(self, slot: int, row: int | None) -> None:
         """slot の row を host の対応（`_row_of`）と device の表（2 段 cache）の両方へ書く。None は外す。"""
         if row is None:
             self._row_of.pop(slot, None)
         else:
             self._row_of[slot] = row
-        if self.row_table is not None and not self._table_batch:
-            self.row_table[slot] = -1 if row is None else row
+        if self.row_table is not None:
+            if self._table_batch:
+                self._table_dirty = True
+            else:
+                self.row_table[slot] = -1 if row is None else row
 
     def _write_table(self) -> None:
         """device の row の表を host の対応から一括で書く（retier の終わり。1 回の H2D）。"""
@@ -238,6 +271,14 @@ class DeviceSlotMirror:
                 ev.record(stream)
                 event = ev
         if event is None:
+            if self._bulk_queue is not None:
+                self._bulk_queue.append((row, self._payload(slot), after))
+                self._issued.add(row)
+                self.issued += 1
+                self.issued_async += 1
+                if self.release_host:
+                    self.resident._values[slot] = OnDevice(row)
+                return
             event = self.stage.ring.submit(row, self._payload(slot), after=after)
         self._pending[row] = event
         self._issued.add(row)
@@ -253,13 +294,18 @@ class DeviceSlotMirror:
         self._key_of[slot] = key
         self._evicted_gpu_keys.discard(key)
         if self._tier(slot, key) != "gpu":
-            # GPU 段容量が常駐予算を超える構成（例: 24GB GPU で gpu_slots=5600 > budget=5500）では、
-            # turn 中に採用された新規常駐 expert を空き GPU row へ即時昇格させ、RAM 滞留を防ぐ
+            # GPU 段に空き row がある時（常駐予算 > GPU 段容量で LRU 追い出しが起きた時、または
+            # gpu_slots > budget で空きがある時）は、turn 中に採用された新規常駐 expert を
+            # 空き GPU row へ即時昇格させ、GPU スロットの空洞化と RAM 滞留を防ぐ
             # （不採用 token 分は直後に LRU 先頭から追い出されるため PCIe 転送を省略する）
             seg = self.segment
-            want_promote = self._adopt_promote_keys is None or key in self._adopt_promote_keys
-            if want_promote and seg is not None and seg.capacity > self.resident.capacity and seg.in_turn and self._free_rows:
-                if len(seg.gpu_keys) < seg.capacity:
+            want_promote = (
+                (self._adopt_promote_keys is not None and key in self._adopt_promote_keys)
+                or (self._adopt_promote_keys is None and seg is not None and seg.capacity > self.resident.capacity)
+            )
+            if want_promote and seg is not None and seg.in_turn and self._free_rows:
+                seg_keys = seg._keys_set
+                if len(seg_keys) < seg.capacity:
                     seg.adjust(frozenset((key,)), frozenset())
                 else:
                     dead: Key | None = None
@@ -267,11 +313,11 @@ class DeviceSlotMirror:
                     res_map = self.resident._reserve
                     while self._evicted_gpu_keys:
                         cand = self._evicted_gpu_keys.pop()
-                        if cand in seg.gpu_keys and cand not in lru_map and cand not in res_map:
+                        if cand in seg_keys and cand not in lru_map and cand not in res_map:
                             dead = cand
                             break
                     if dead is None:
-                        for cand in seg.gpu_keys:
+                        for cand in seg_keys:
                             if cand not in lru_map and cand not in res_map:
                                 dead = cand
                                 break
@@ -285,8 +331,58 @@ class DeviceSlotMirror:
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
         """追い出しの hook。未完了の copy が残る row は先に完了を待ち、row を空きへ戻す。RAM 段の slot は何もしない。"""
         self._key_of.pop(slot, None)
-        if self._release_row(slot) is not None and self.segment is not None and self.segment.capacity > self.resident.capacity:
+        if self._release_row(slot) is not None and self.segment is not None:
             self._evicted_gpu_keys.add((layer, expert))
+
+    def promote_free_rows(self, keys: list[Key], *, pinned_ptrs: dict[Key, int] | None = None) -> int:
+        """commit_host_block の追い出しで空いた GPU row へ、RAM 段に仮置きされた新規常駐 key を即時非同期昇格する。
+
+        reserve_keys 時点では旧 LRU の追い出し前で `_free_rows` が不足する（1 block で >50 expert 読込時）ため、
+        commit 完了直後に空き row を埋め切ることで RAM 段滞留（単一スレッド memcpy + 再 UVA 転送）を 0 に保つ。
+        """
+        seg = self.segment
+        if seg is None or not seg.in_turn or not self._free_rows or not keys:
+            return 0
+        seg_keys = seg._keys_set
+        lru_map = self.resident._lru
+        res_map = self.resident._reserve
+        prev_ptrs = self._adopt_pinned_ptrs
+        if pinned_ptrs:
+            self._adopt_pinned_ptrs = pinned_ptrs
+        promoted = 0
+        self.set_table_batch(True)
+        try:
+            for key in keys:
+                if not self._free_rows:
+                    break
+                slot = lru_map.get(key)
+                if slot is None or slot in self._row_of:
+                    continue
+                if key not in seg_keys:
+                    if len(seg_keys) < seg.capacity:
+                        seg.adjust(frozenset((key,)), frozenset())
+                    else:
+                        dead: Key | None = None
+                        while self._evicted_gpu_keys:
+                            cand = self._evicted_gpu_keys.pop()
+                            if cand in seg_keys and cand not in lru_map and cand not in res_map:
+                                dead = cand
+                                break
+                        if dead is None:
+                            for cand in seg_keys:
+                                if cand not in lru_map and cand not in res_map:
+                                    dead = cand
+                                    break
+                        if dead is None:
+                            break
+                        seg.adjust(frozenset((key,)), frozenset((dead,)))
+                self._set_row(slot, self._take_row(slot))
+                self.issue(key, slot)
+                promoted += 1
+        finally:
+            self.set_table_batch(False)
+            self._adopt_pinned_ptrs = prev_ptrs
+        return promoted
 
     def mark_guard(self, slot: int) -> None:
         """slot の row を計算（読む側）の stream で読んだ後の印。次にこの row へ copy する時の guard にする。"""
@@ -338,6 +434,7 @@ class DeviceSlotMirror:
 
         入替えは計算より前に確定させる（入替え途中の row を計算に使わない）。route 中の読込みは await_loads が待つ。
         """
+        self._flush_bulk()
         self.settle_retier()
         for row, event in list(self._pending.items()):
             self.stage.lane.wait(event)
@@ -397,6 +494,8 @@ class DeviceSlotMirror:
         if uva is not None and getattr(self.stage.lane, "is_async", False):
             return self._retier_uva(demote, promote, uva)
         self._table_batch = True
+        src_obj = getattr(self.resident, "source", None)
+        mmap_view_fn = getattr(src_obj, "mmap_view", None)
         try:
             for slot in demote:
                 row = self._row_of[slot]
@@ -404,13 +503,15 @@ class DeviceSlotMirror:
                 if event is not None:
                     self.stage.lane.wait(event)
                 if isinstance(self.resident._values[slot], OnDevice):
-                    self.resident._values[slot] = self._read_back(row)
+                    view = mmap_view_fn(*self._key_of[slot]) if callable(mmap_view_fn) else None
+                    self.resident._values[slot] = view if view is not None else self._read_back(row)
                 self._release_row(slot)
             for slot in promote:
                 self._set_row(slot, self._take_row(slot))
                 self.issue(self._key_of[slot], slot)
         finally:
             self._table_batch = False
+            self._table_dirty = False
             self._write_table()  # E-H13 (2): device の row の表を 1 回で書く
         self.settle()
         self.promoted += len(promote)

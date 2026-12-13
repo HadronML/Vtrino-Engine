@@ -50,13 +50,18 @@ class GpuSegment:
         self._experts = experts
         self._capacity = capacity
         self._policy = policy
-        self._keys: frozenset[Key] = frozenset()
+        self._keys_set: set[Key] = set()
+        self._keys_frozen: frozenset[Key] | None = frozenset()
         self._in_turn = False
 
     @property
     def gpu_keys(self) -> frozenset[Key]:
         """GPU 段の (層, expert) の集合（turn の始まりの選択）。"""
-        return self._keys
+        frozen = self._keys_frozen
+        if frozen is None:
+            frozen = frozenset(self._keys_set)
+            self._keys_frozen = frozen
+        return frozen
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -85,7 +90,8 @@ class GpuSegment:
         for layer, expert in chosen:
             if not (0 <= layer < self._layers and 0 <= expert < self._experts):
                 raise BlockError("BLOCK policy chose a key outside the layer/expert range")
-        self._keys = frozenset(chosen)
+        self._keys_set = set(chosen)
+        self._keys_frozen = frozenset(chosen)
         self._in_turn = True
 
     def adjust(self, add: frozenset[Key], remove: frozenset[Key]) -> None:
@@ -95,15 +101,17 @@ class GpuSegment:
         """
         if not self._in_turn:
             raise BlockError("BLOCK GPU segment adjust is only inside a turn")
-        if not remove <= self._keys or add & self._keys or add & remove:
+        ks = self._keys_set
+        if not remove.issubset(ks) or not add.isdisjoint(ks) or not add.isdisjoint(remove):
             raise BlockError("BLOCK GPU segment adjust: remove must be inside and add outside the segment")
         for layer, expert in add:
             if not (0 <= layer < self._layers and 0 <= expert < self._experts):
                 raise BlockError("BLOCK GPU segment adjust: key outside the layer/expert range")
-        keys = (self._keys - remove) | add
-        if len(keys) > self._capacity:
+        if len(ks) - len(remove) + len(add) > self._capacity:
             raise BlockError("BLOCK GPU segment adjust exceeds the capacity")
-        self._keys = frozenset(keys)
+        ks.difference_update(remove)
+        ks.update(add)
+        self._keys_frozen = None
 
     def end_turn(self) -> None:
         """turn の終わり。次の turn の始まりで再選択できるようにする。"""
@@ -111,7 +119,7 @@ class GpuSegment:
 
     def tier_of(self, key: Key) -> str:
         """(層, expert) の段。GPU 段なら "gpu"、それ以外は "ram"。"""
-        return "gpu" if key in self._keys else "ram"
+        return "gpu" if key in self._keys_set else "ram"
 
 
 __all__ = ["GpuSegment", "SegmentPolicy", "TopUtilityPolicy"]

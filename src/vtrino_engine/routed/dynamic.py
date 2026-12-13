@@ -103,6 +103,8 @@ class DynamicResident:
         self._bulk_batch_size = bulk_batch_size
         self._on_bulk_batch = on_bulk_batch
         self._settle: Callable[[], None] | None = None  # 入替えの終わりに呼ぶ（device slot の copy の完了待ち）
+        self._batch_table: Callable[[bool], None] | None = None  # 一括入替え中の row_table 単発書込み抑止 hook
+        self._in_bulk_pool = False
         self._lru: OrderedDict[Key, int] = OrderedDict()  # 常駐: key → 物理 slot（先頭ほど古い＝追い出し候補）
         # E-H39c: DeviceLRU.push / _handshake_prepare の 22,000 件 Python 走査を廃する O(1) フラット索引
         total_keys = layers * experts
@@ -736,10 +738,19 @@ class DynamicResident:
         utility = self._utility
         if utility is not None:
             to_load.sort(key=lambda k: (utility[k[0], k[1]], k))
-        self._make_room(len(to_load), protected=wanted)  # 先に追い出す（読み終えた値と追い出す値を同時に持たない: RAM の峰を増やさない）
-        if self._on_bulk_batch is not None:
-            self._on_bulk_batch()  # 追い出しで空になったブロックを新読込前に解放する（MLX 統一メモリのスパイク防止）
-        self._bulk_load(to_load)
+        batch_table = self._batch_table
+        self._in_bulk_pool = True
+        if batch_table is not None:
+            batch_table(True)
+        try:
+            self._make_room(len(to_load), protected=wanted)  # 先に追い出す（読み終えた値と追い出す値を同時に持たない: RAM の峰を増やさない）
+            if self._on_bulk_batch is not None:
+                self._on_bulk_batch()  # 追い出しで空になったブロックを新読込前に解放する（MLX 統一メモリのスパイク防止）
+            self._bulk_load(to_load)
+        finally:
+            self._in_bulk_pool = False
+            if batch_table is not None:
+                batch_table(False)
         if utility is not None:
             ordered = sorted(self._lru.keys(), key=lambda k: (utility[k[0], k[1]], k))
             self._reorder(ordered)
@@ -908,6 +919,10 @@ class SourceDynamicResident(DynamicResident):
         injected = self._injected
         if injected and all(k in injected for k in keys):
             return [injected.pop(k) for k in keys]
+        if self._in_bulk_pool and not injected and hasattr(self.source, "mmap_view"):
+            views = [self.source.mmap_view(lay, exp) for lay, exp in keys]
+            if all(v is not None for v in views):
+                return views
         pool = self._read_pool
         if pool is None or len(keys) < 2:
             return super()._read_values(keys)

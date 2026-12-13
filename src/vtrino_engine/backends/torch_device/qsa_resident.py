@@ -678,10 +678,12 @@ class ResidentQSA:
         if use_fused_static:
             qsa_post_ws = self._qsa_post_ws.get((n, kvh, group))
             if qsa_post_ws is None:
+                # GPU KV 配置時は HBM ランダム gather の並列度を上げるため split 数を 24 に拡大（384 CTA、作業領域 ~2.3MB）
+                split_k = 8 if self.kv_host else 24
                 qsa_post_ws = (
-                    torch.empty((n, kvh, 8, group), dtype=F32, device=self.device),
-                    torch.empty((n, kvh, 8, group), dtype=F32, device=self.device),
-                    torch.empty((n, kvh, 8, group, d), dtype=F32, device=self.device),
+                    torch.empty((n, kvh, split_k, group), dtype=F32, device=self.device),
+                    torch.empty((n, kvh, split_k, group), dtype=F32, device=self.device),
+                    torch.empty((n, kvh, split_k, group, d), dtype=F32, device=self.device),
                 )
                 self._qsa_post_ws[(n, kvh, group)] = qsa_post_ws
         b = self.b

@@ -28,7 +28,7 @@ from typing import Any
 from vtrino_engine.errors import BlockError
 
 SCHEMA = "vtrino.profile.v1"
-MODES = ("layers", "wall", "cprofile")
+MODES = ("layers", "wall", "cprofile", "cuda")
 _LOCK = threading.Lock()
 _ACTIVE: list[Session] = []
 
@@ -43,6 +43,7 @@ class Session:
     labels: dict[str, list[float]] = field(default_factory=dict)
     forwards: dict[str, list[float]] = field(default_factory=dict)
     profiles: list[cProfile.Profile] = field(default_factory=list)
+    cuda_kernels: list[dict[str, Any]] = field(default_factory=list)
     started: float = field(default_factory=time.perf_counter)
     counters: dict[str, Any] = field(default_factory=dict)  # 開始時の backend の観測の counter（E-H18 M2・M3）
     backend: Any = None
@@ -157,6 +158,39 @@ def _wrap_generate(session: Session, engine: Any) -> None:
     cls.generate = profiled
 
 
+def _wrap_generate_cuda(session: Session, engine: Any) -> None:
+    """Engine.generate を生成スレッド上で CUPTI CUDA profiler に包む（cuda mode）。"""
+    import torch
+
+    cls = type(engine)
+    real = cls.__dict__.get("generate")
+    if real is None:
+        raise BlockError("BLOCK engine class has no generate to profile")
+
+    def profiled(self: Any, *args: Any, **kwargs: Any) -> Any:
+        acts = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+        with torch.profiler.profile(activities=acts) as prof:
+            out = real(self, *args, **kwargs)
+            session.sync()
+        rows: list[dict[str, Any]] = []
+        for evt in prof.key_averages():
+            dev_us = float(getattr(evt, "self_device_time_total", 0.0) or getattr(evt, "self_cuda_time_total", 0.0))
+            if dev_us <= 0.0:
+                continue
+            rows.append({
+                "kernel": str(evt.key),
+                "calls": int(evt.count),
+                "device_ms": round(dev_us / 1000.0, 3),
+                "avg_us": round(dev_us / max(int(evt.count), 1), 2),
+            })
+        rows.sort(key=lambda r: -float(r["device_ms"]))
+        session.cuda_kernels = rows[:50]
+        return out
+
+    session.restore.append((cls, "generate", real))
+    cls.generate = profiled
+
+
 def _counters(backend: Any) -> dict[str, Any]:
     """backend の観測の counter の写し（2 段 cache の段ごとの expert 数・位置、RAM 段の C kernel の bytes と時間）。無ければ空。"""
     import copy
@@ -211,6 +245,9 @@ def start(engine: Any, *, mode: str) -> Session:
                 _wrap_forward(session, synced=True)
             elif mode == "wall":
                 _wrap_forward(session, synced=False)
+            elif mode == "cuda":
+                _wrap_forward(session, synced=False)
+                _wrap_generate_cuda(session, engine)
             else:
                 _wrap_forward(session, synced=False)
                 _wrap_generate(session, engine)
@@ -271,6 +308,8 @@ def stop(session: Session) -> dict[str, Any]:
     delta = _delta(_counters(session.backend), session.counters)
     report["backend_counters"] = delta
     report["tiers"] = _derived(delta)
+    if session.mode == "cuda":
+        report["cuda_kernels"] = session.cuda_kernels
     if session.mode == "cprofile":
         if not session.profiles:
             report["top_cumulative"] = []

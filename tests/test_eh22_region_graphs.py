@@ -100,7 +100,7 @@ def test_cuda_scatter_rows_uva_supports_same_device_kv_and_region_plan() -> None
     """`kv_placement=gpu`（`kv_host=False`）でも `scatter_rows_uva` と `ResidentQSA.region_plan(static=True)` が動作する。"""
     import dataclasses
 
-    from tests.test_qsa_resident import LAYER, qsa_weights
+    from tests.test_qsa_resident import LAYER, assert_same, drive, qsa_weights
     from vtrino_engine.backends.base import Geometry
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.kv_uva import scatter_rows_uva
@@ -117,23 +117,39 @@ def test_cuda_scatter_rows_uva_supports_same_device_kv_and_region_plan() -> None
 
     cfg = dataclasses.replace(Geometry(), hidden=256, block_budget=16)
     w = qsa_weights(cfg, LAYER, seed=53, device="cuda:0")
+    old = TorchDeviceBackend("cuda:0", gdn_kernel="reference", hc_kernel="torch", cuda_graphs=False, fused_routed=False,
+                             qsa_resident=True, kv_host=False)
     b = TorchDeviceBackend("cuda:0", gdn_kernel="reference", hc_kernel="torch", cuda_graphs=False, fused_routed=False,
                            qsa_resident=True, kv_host=False)
-    st = b.init_state(cfg, max_tokens=256)
+    so, st = old.new_state(cfg, "o"), b.new_state(cfg, "s")
+    drive(old, so, (70,), cfg, w, seed=52)
+    drive(b, st, (70,), cfg, w, seed=52)
     assert b._qsa is not None
-    x_pre = torch.randn(20, cfg.hidden, dtype=torch.bfloat16, device=dev)
-    _q, k, v, _gate = b.qsa_project(x_pre, w, LAYER, tuple(range(20)), cfg)
-    b.kv_append(k, v, st, LAYER, tuple(range(20)), cfg, k_scale=1.0)
-    b.qsa_index(x_pre, w, st, LAYER, tuple(range(20)), cfg)
-    plan = b._qsa.region_plan(st, LAYER, tuple(range(20, 24)), cfg, k_scale=1.0, static=True)
+    positions = (70, 71, 72, 73)
+    x_dec = (torch.randn(4, cfg.hidden, generator=torch.Generator().manual_seed(54)) * 0.5).to(torch.bfloat16).to(dev)
+    q_o, k_o, v_o, g_o = old.qsa_project(x_dec, w, LAYER, positions, cfg)
+    old.kv_append(so, LAYER, k_o, v_o, k_scale=0.0625)
+    sel_o = old.qsa_index(x_dec, w, so, LAYER, positions, cfg)
+    want = old.qsa_attention(q_o, g_o, sel_o, so, LAYER, positions, cfg)
+    plan = b._qsa.region_plan(st, LAYER, positions, cfg, k_scale=0.0625, static=False)
     assert plan is not None
-    x_dec = torch.randn(4, cfg.hidden, dtype=torch.bfloat16, device=dev)
     q_d, g_d, q32_d = plan.pre(x_dec, w)
-    order_d = plan.score(q32_d)
-    out_d = plan.post(q_d, g_d, order_d)
+    out_exact = plan.post(q_d, g_d, plan.score(q32_d))
     plan.done()
-    assert out_d.shape == (4, cfg.query_heads * cfg.head_dim)
-    assert torch.isfinite(out_d).all()
+    assert_same(want, out_exact, "gpu kv exact region")
+
+    b_s = TorchDeviceBackend("cuda:0", gdn_kernel="reference", hc_kernel="torch", cuda_graphs=False, fused_routed=False,
+                             qsa_resident=True, kv_host=False)
+    st_s = b_s.new_state(cfg, "s_static")
+    drive(b_s, st_s, (70,), cfg, w, seed=52)
+    assert b_s._qsa is not None
+    plan_s = b_s._qsa.region_plan(st_s, LAYER, positions, cfg, k_scale=0.0625, static=True)
+    assert plan_s is not None
+    q_s, g_s, q32_s = plan_s.pre(x_dec, w)
+    out_s = plan_s.post(q_s, g_s, plan_s.score(q32_s))
+    plan_s.done()
+    assert out_s.shape == (4, cfg.query_heads * cfg.head_dim)
+    assert torch.allclose(want.float(), out_s.float(), atol=2e-3, rtol=2e-2)
 
 
 def _qsa_backend(graphs: bool):  # type: ignore[no-untyped-def]
@@ -200,7 +216,7 @@ def test_cuda_qsa_region_equals_the_current_path_bit_for_bit(graphs: bool) -> No
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA が無い（GPU host で流す）")
 def test_cuda_qsa_region_is_refused_while_the_selection_count_depends_on_the_position() -> None:
-    """group 数が budget に満たない間（選択の数が位置で変わる）と、KV が device にある構成では None（今の経路を通る）。"""
+    """group 数が budget に満たない間（選択の数が位置で変わる）は None（KV が host / device のどちらでも同じ）。"""
     import dataclasses
 
     from tests.test_qsa_resident import LAYER, drive, qsa_weights
@@ -217,9 +233,12 @@ def test_cuda_qsa_region_is_refused_while_the_selection_count_depends_on_the_pos
     dev = TorchDeviceBackend("cuda:0", gdn_kernel="reference", hc_kernel="torch", cuda_graphs=False, fused_routed=False,
                              qsa_resident=True, kv_host=False)
     sd = dev.new_state(cfg, "d")
-    drive(dev, sd, (70,), cfg, w, seed=62)
+    drive(dev, sd, (40,), cfg, w, seed=62)
     assert dev._qsa is not None
-    assert dev._qsa.region_plan(sd, LAYER, (70, 71, 72, 73), cfg, k_scale=0.0625) is None
+    assert dev._qsa.region_plan(sd, LAYER, (40, 41, 42, 43), cfg, k_scale=0.0625) is None
+    sd2 = dev.new_state(cfg, "d2")
+    drive(dev, sd2, (70,), cfg, w, seed=63)
+    assert dev._qsa.region_plan(sd2, LAYER, (70, 71, 72, 73), cfg, k_scale=0.0625) is not None
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA が無い（GPU host で流す）")

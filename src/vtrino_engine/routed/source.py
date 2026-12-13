@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import contextlib
+import mmap
 import os
 import stat
 import threading
@@ -103,6 +104,7 @@ class ExpertSource:
         self._root = root
         self._table = table
         self._fds: dict[str, int] = {}
+        self._mmaps: dict[str, tuple[mmap.mmap, np.ndarray]] = {}
         self._lock = threading.Lock()
 
     def record(self, layer: int, expert: int) -> ExpertRecord:
@@ -154,6 +156,28 @@ class ExpertSource:
         if done != record.size:
             raise BlockError(f"BLOCK routed file is too short (table range {record.offset}+{record.size} is not satisfied): {record.file}")
 
+    def mmap_view(self, layer: int, expert: int) -> np.ndarray | None:
+        """(層, expert) の連続範囲を read-only mmap の 0 コピー view として返す（利用不可なら None）。"""
+        record = self.record(layer, expert)
+        pair = self._mmaps.get(record.file)
+        if pair is None:
+            fd = self._fd(record.file)
+            with self._lock:
+                pair = self._mmaps.get(record.file)
+                if pair is None:
+                    try:
+                        mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+                        arr = np.frombuffer(mm, dtype=np.uint8)
+                        arr.setflags(write=False)
+                        pair = (mm, arr)
+                        self._mmaps[record.file] = pair
+                    except (OSError, ValueError):
+                        return None
+        end = record.offset + record.size
+        if end > int(pair[1].shape[0]):
+            return None
+        return pair[1][record.offset:end]
+
     def read(self, layer: int, expert: int) -> bytes:
         """(層, expert) の連続 byte 列を返す（`read_into` と同じ fd・同じ検査）。file が短い・読めない場合は BLOCK。"""
         record = self.record(layer, expert)
@@ -162,9 +186,13 @@ class ExpertSource:
         return out.tobytes()
 
     def close(self) -> None:
-        """開いた fd を閉じる（以後の読みは再び検査して開く）。"""
+        """開いた mmap・fd を閉じる（以後の読みは再び検査して開く）。"""
         with self._lock:
+            mmaps, self._mmaps = self._mmaps, {}
             fds, self._fds = self._fds, {}
+        for mm, _arr in mmaps.values():
+            with contextlib.suppress(BufferError, OSError):
+                mm.close()
         for fd in fds.values():
             os.close(fd)
 

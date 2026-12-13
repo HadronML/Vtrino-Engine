@@ -517,6 +517,33 @@ __global__ void k_hs_gpu_stage_copy(
         for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
             dst[k] = ld_cv_u8(src + k);
         }
+    } else if (((uintptr_t)src & 15) == 0 && ((uintptr_t)dst & 3) == 0) {
+        /* expert_bytes が 16B 倍数でない場合（例: 2,764,812B）でも src は 16B 整列のため、
+         * PCIe UVA 読込は常に 16B uint4×4 アンロールを維持し、VRAM 書込のみ 4B×4 で行う。 */
+        int64_t n16 = expert_bytes >> 4;
+        const uint4* s16 = reinterpret_cast<const uint4*>(src);
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(dst);
+        int64_t i = tid;
+        for (; i + 3 * stride < n16; i += 4 * stride) {
+            uint4 v0 = ld_cv_v4_u32(s16 + i);
+            uint4 v1 = ld_cv_v4_u32(s16 + i + stride);
+            uint4 v2 = ld_cv_v4_u32(s16 + i + 2 * stride);
+            uint4 v3 = ld_cv_v4_u32(s16 + i + 3 * stride);
+            int64_t o0 = i << 2, o1 = (i + stride) << 2, o2 = (i + 2 * stride) << 2, o3 = (i + 3 * stride) << 2;
+            d4[o0] = v0.x; d4[o0 + 1] = v0.y; d4[o0 + 2] = v0.z; d4[o0 + 3] = v0.w;
+            d4[o1] = v1.x; d4[o1 + 1] = v1.y; d4[o1 + 2] = v1.z; d4[o1 + 3] = v1.w;
+            d4[o2] = v2.x; d4[o2 + 1] = v2.y; d4[o2 + 2] = v2.z; d4[o2 + 3] = v2.w;
+            d4[o3] = v3.x; d4[o3 + 1] = v3.y; d4[o3 + 2] = v3.z; d4[o3 + 3] = v3.w;
+        }
+        for (; i < n16; i += stride) {
+            uint4 v = ld_cv_v4_u32(s16 + i);
+            int64_t o = i << 2;
+            d4[o] = v.x; d4[o + 1] = v.y; d4[o + 2] = v.z; d4[o + 3] = v.w;
+        }
+        int64_t tail = n16 << 4;
+        for (int64_t k = tail + tid; k < expert_bytes; k += stride) {
+            dst[k] = ld_cv_u8(src + k);
+        }
     } else if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
         int64_t n4 = expert_bytes >> 2;
         const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src);
@@ -3426,6 +3453,65 @@ __global__ void k_qsa_score_active_d128(
     }
 }
 
+__device__ __forceinline__ void qsa_radix_pick_desc(
+    const uint32_t* s_hist, int nbins, int target,
+    uint32_t* s_wsum, int* s_win_w, int* s_w_acc,
+    uint32_t* out_bin, int* out_rem
+) {
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int per_t = nbins >> 8; /* nbins=2048 -> 8, nbins=1024 -> 4 */
+    int hi = nbins - 1 - tid * per_t;
+    uint32_t my = 0u;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        if (k < per_t) my += s_hist[hi - k];
+    }
+    uint32_t wsum = my;
+    for (int off = 16; off > 0; off >>= 1) wsum += __shfl_down_sync(0xFFFFFFFFu, wsum, off);
+    if (lane == 0) s_wsum[wid] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        int acc = 0, win = 7;
+        for (int w = 0; w < 8; ++w) {
+            int c = (int)s_wsum[w];
+            if (acc + c >= target) { win = w; break; }
+            acc += c;
+        }
+        *s_win_w = win;
+        *s_w_acc = acc;
+    }
+    __syncthreads();
+    if (wid == *s_win_w) {
+        uint32_t incl = my;
+        for (int off = 1; off < 32; off <<= 1) {
+            uint32_t prev = __shfl_up_sync(0xFFFFFFFFu, incl, off);
+            if (lane >= off) incl += prev;
+        }
+        int base_acc = *s_w_acc;
+        uint32_t hit = __ballot_sync(0xFFFFFFFFu, base_acc + (int)incl >= target);
+        int win_lane = hit ? (__ffs(hit) - 1) : 31;
+        if (lane == win_lane) {
+            int acc = base_acc + (int)(incl - my);
+            uint32_t chosen = (uint32_t)(hi - (per_t - 1));
+            int rem = target - acc;
+            for (int k = 0; k < per_t; ++k) {
+                int c = (int)s_hist[hi - k];
+                if (acc + c >= target) {
+                    chosen = (uint32_t)(hi - k);
+                    rem = target - acc;
+                    break;
+                }
+                acc += c;
+            }
+            *out_bin = chosen;
+            *out_rem = rem;
+        }
+    }
+    __syncthreads();
+}
+
 __global__ void k_qsa_select_top_budget(
     const float* __restrict__ sc,      /* [n, cap] (non-negative for valid g < g_row[r]) */
     const int64_t* __restrict__ g_row, /* [n] */
@@ -3434,6 +3520,8 @@ __global__ void k_qsa_select_top_budget(
 ) {
     int r = blockIdx.x;
     int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
     int g_r = (int)g_row[r];
     int64_t* dst = order_out + (int64_t)r * budget;
 
@@ -3444,6 +3532,8 @@ __global__ void k_qsa_select_top_budget(
 
     const float* srow = sc + (int64_t)r * cap;
     __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_wsum[8];
+    __shared__ int s_win_w, s_w_acc;
     __shared__ uint32_t s_p1, s_p2, s_p3;
     __shared__ int s_rem;
     __shared__ int s_pos;
@@ -3457,21 +3547,7 @@ __global__ void k_qsa_select_top_budget(
         atomicAdd(&s_hist[b >> 20], 1u);
     }
     __syncthreads();
-    if (tid == 0) {
-        int acc = 0;
-        uint32_t chosen = 0;
-        for (int bin = 2047; bin >= 0; --bin) {
-            int c = (int)s_hist[bin];
-            if (acc + c >= budget) {
-                chosen = (uint32_t)bin;
-                s_rem = budget - acc;
-                break;
-            }
-            acc += c;
-        }
-        s_p1 = chosen;
-    }
-    __syncthreads();
+    qsa_radix_pick_desc(s_hist, 2048, budget, s_wsum, &s_win_w, &s_w_acc, &s_p1, &s_rem);
 
     /* Pass 2: middle 10 bits [19..10] within s_p1 */
     for (int i = tid; i < 1024; i += blockDim.x) s_hist[i] = 0;
@@ -3483,21 +3559,7 @@ __global__ void k_qsa_select_top_budget(
         if ((b >> 20) == p1) atomicAdd(&s_hist[(b >> 10) & 0x3FFu], 1u);
     }
     __syncthreads();
-    if (tid == 0) {
-        int rem = s_rem, acc = 0;
-        uint32_t chosen = 0;
-        for (int bin = 1023; bin >= 0; --bin) {
-            int c = (int)s_hist[bin];
-            if (acc + c >= rem) {
-                chosen = (uint32_t)bin;
-                s_rem = rem - acc;
-                break;
-            }
-            acc += c;
-        }
-        s_p2 = chosen;
-    }
-    __syncthreads();
+    qsa_radix_pick_desc(s_hist, 1024, s_rem, s_wsum, &s_win_w, &s_w_acc, &s_p2, &s_rem);
 
     /* Pass 3: low 10 bits [9..0] within (s_p1, s_p2) */
     for (int i = tid; i < 1024; i += blockDim.x) s_hist[i] = 0;
@@ -3509,21 +3571,8 @@ __global__ void k_qsa_select_top_budget(
         if ((b >> 10) == p12) atomicAdd(&s_hist[b & 0x3FFu], 1u);
     }
     __syncthreads();
-    if (tid == 0) {
-        int rem = s_rem, acc = 0;
-        uint32_t chosen = 0;
-        for (int bin = 1023; bin >= 0; --bin) {
-            int c = (int)s_hist[bin];
-            if (acc + c >= rem) {
-                chosen = (uint32_t)bin;
-                s_rem = rem - acc;
-                break;
-            }
-            acc += c;
-        }
-        s_p3 = chosen;
-        s_pos = 0;
-    }
+    qsa_radix_pick_desc(s_hist, 1024, s_rem, s_wsum, &s_win_w, &s_w_acc, &s_p3, &s_rem);
+    if (tid == 0) s_pos = 0;
     __syncthreads();
 
     uint32_t thr = (p12 << 10) | s_p3;
@@ -3537,18 +3586,36 @@ __global__ void k_qsa_select_top_budget(
         }
     }
     __syncthreads();
-    /* Emit earliest s_rem ties equal to thr (ascending g -> stable=True) */
-    if (tid == 0) {
-        int pos = s_pos;
-        int need = budget - pos;
-        for (int g = 0; g < g_r && need > 0; ++g) {
+    /* Emit earliest ties equal to thr in ascending g order (256-way parallel, stable=True) */
+    for (int base = 0; base < g_r && s_pos < budget; base += 256) {
+        int g = base + tid;
+        int match = 0;
+        if (g < g_r) {
             float v = srow[g];
             uint32_t b = (v > 0.0f && isfinite(v)) ? __float_as_uint(v) : 0u;
-            if (b == thr) {
-                dst[pos++] = (int64_t)g;
-                --need;
-            }
+            match = (b == thr);
         }
+        uint32_t mask = __ballot_sync(0xFFFFFFFFu, match);
+        if (lane == 0) s_wsum[wid] = (uint32_t)__popc(mask);
+        __syncthreads();
+        int w_off = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < wid) w_off += (int)s_wsum[w];
+        }
+        if (match) {
+            int rank = w_off + __popc(mask & ((1u << lane) - 1u));
+            int p = s_pos + rank;
+            if (p < budget) dst[p] = (int64_t)g;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int tot = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += (int)s_wsum[w];
+            s_pos += tot;
+        }
+        __syncthreads();
     }
 }
 

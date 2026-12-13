@@ -13,6 +13,7 @@ CUDA（`CudaLane`）: 専用 stream で copy し、event で完了を判定す�
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -75,6 +76,55 @@ class StagingRing:
         self._next = 0
         self.submitted = 0
         self.reuse_waits = 0  # 行の再利用で、直前の copy の完了を待った回数（検査・観測用）
+        self._copy_pool: ThreadPoolExecutor | None = None
+
+    def _copy_rows(self, pairs: list[tuple[int, np.ndarray]]) -> None:
+        """複数 expert を pinned staging 行へ並列 memcpy する（GIL 解放される numpy.copyto で 40+ GB/s）。"""
+        if len(pairs) <= 2:
+            for r, src in pairs:
+                np.copyto(self._host[r], src)
+            return
+        pool = self._copy_pool
+        if pool is None:
+            pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="vtrino-stage")
+            self._copy_pool = pool
+        host = self._host
+
+        def _one(item: tuple[int, np.ndarray]) -> None:
+            np.copyto(host[item[0]], item[1])
+
+        list(pool.map(_one, pairs))
+
+    def submit_bulk(self, items: list[tuple[int, np.ndarray, Any]]) -> list[tuple[int, Any]]:
+        """大量転送を半リング（rows//2）単位の二重バッファで並列 memcpy＋非同期 H2D DMA パイプライン実行する。"""
+        if not items:
+            return []
+        half = max(1, self.rows // 2)
+        out: list[tuple[int, Any]] = []
+        for off in range(0, len(items), half):
+            chunk = items[off:off + half]
+            ring_rows: list[int] = []
+            copy_pairs: list[tuple[int, np.ndarray]] = []
+            for dst_slot, src, _after in chunk:
+                if not 0 <= dst_slot < self.slots:
+                    raise BlockError("BLOCK slot number out of range")
+                if not isinstance(src, np.ndarray) or src.dtype != np.uint8 or src.ndim != 1 or src.shape[0] != self.payload_bytes:
+                    raise BlockError("BLOCK payload must be a 1-D uint8 buffer matching payload_bytes")
+                row = self._next
+                self._next = (row + 1) % self.rows
+                prev = self._row_event[row]
+                if prev is not None and not self._lane.is_done(prev):
+                    self._lane.wait(prev)
+                    self.reuse_waits += 1
+                ring_rows.append(row)
+                copy_pairs.append((row, src))
+            self._copy_rows(copy_pairs)
+            for row, (dst_slot, _src, after) in zip(ring_rows, chunk, strict=True):
+                event = self._lane.enqueue_copy(src_row=row, dst_slot=dst_slot, after=after)
+                self._row_event[row] = event
+                self.submitted += 1
+                out.append((dst_slot, event))
+        return out
 
     def submit(self, dst_slot: int, payload: bytes | np.ndarray, *, after: Any = None) -> Any:
         """payload を空いた host 行へ詰め、device の dst_slot へ copy を発行する。完了 event を返す。

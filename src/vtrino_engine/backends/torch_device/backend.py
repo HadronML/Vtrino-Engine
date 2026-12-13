@@ -508,6 +508,7 @@ class TorchDeviceBackend(ReferenceBackend):
         # 16GB/24GB+ GPU 向け高速化: 動的ロード・RAM 段 expert を CPU で計算せず pinned slab → VRAM staging 経由で GPU 計算する
         self.hs_gpu_loads = False
         self._handshake: Any = None
+        self._hs_stream: torch.cuda.Stream | None = None  # HS_FLAG_GPU_LOADS の wait+UVA stage 並列化用専用 CUDA stream
         self._hs_block: Any = None  # E-H21: address の表を書いた block（block ごとに 1 回）
         self.handshake_calls = 0
         # E-H30: prefill の RAM 段 expert を cudaHostRegister でピン留めし、CPU memcpy なしの直接 H2D DMA で staging へ送る
@@ -2296,10 +2297,11 @@ class TorchDeviceBackend(ReferenceBackend):
         return self._handshake_end(*self._handshake_begin(x, ids, rw, pre, layer=layer))
 
     def _handshake_begin(self, x: Tensor, ids: Tensor, rw: Tensor, pre: tuple[Tensor, ...] | None, *,
-                         layer: int) -> tuple[Tensor, Any, Tensor, Tensor]:
-        """handshake の前半: worker へ要求を出し（publish）、GPU 段の融合 pair を計算する。戻りは (pair 表, index, 畳んだ重み, x)。
+                         layer: int, after_publish: Callable[[], None] | None = None) -> tuple[Tensor, Any, Tensor, Tensor, Any]:
+        """handshake の前半: worker へ要求を出し（publish）、GPU 段の融合 pair を計算する。戻りは (pair 表, index, 畳んだ重み, x, stage完了event)。
 
-        後半（`_handshake_end`）との間に、routed に依らない計算（shared expert など）を置くと、worker の計算と重なる（値は同じ）。
+        HS_FLAG_GPU_LOADS 時は `hs.publish` 直後に専用 CUDA stream（`_hs_stream`）へ fork し、
+        `k_hs_wait_sys` + `k_hs_gpu_stage_copy` を先読み hint・GPU 常駐 dp4a・shared_expert と並列実行する（CUDA Graph 対応）。
         """
         from vtrino_engine.backends.torch_device.device_plan import device_plan, gpu_only, slot_globals, tier_rows
 
@@ -2308,6 +2310,21 @@ class TorchDeviceBackend(ReferenceBackend):
         layout = self._fused_layout()
         n = int(x.shape[0])
         hs.publish(layer, ids, x)
+        stage_ev: Any = None
+        if hs.gpu_loads and self.device.type == "cuda":
+            stage_buf = self._device_stage().buffer
+            if hs.can_async_stage(n * TOP_K, stage_buf):
+                if self._hs_stream is None:
+                    self._hs_stream = torch.cuda.Stream(device=self.device)  # type: ignore[no-untyped-call]
+                cur_stream = torch.cuda.current_stream(self.device)
+                ev_pub = torch.cuda.Event()  # type: ignore[no-untyped-call]
+                ev_pub.record(cur_stream)
+                self._hs_stream.wait_event(ev_pub)
+                hs.stage_async(n * TOP_K, stage_buf=stage_buf, stream=self._hs_stream)
+                stage_ev = torch.cuda.Event()  # type: ignore[no-untyped-call]
+                stage_ev.record(self._hs_stream)
+        if after_publish is not None:
+            after_publish()
         pairs = torch.zeros((n * TOP_K, layout.hidden), dtype=BF, device=self.device)
         if pre is not None:
             # E-H21: 層の routing の graph が作った計画（RAM 段の block は無効にした index・畳んだ重み・global）をそのまま使う
@@ -2319,7 +2336,7 @@ class TorchDeviceBackend(ReferenceBackend):
             self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
                              shape=(int(blk_row.shape[0]), n))
             self._uva_pairs(x, ids, rw, layer, pairs)
-            return pairs, gpu_index, folded, x
+            return pairs, gpu_index, folded, x, stage_ev
         experts = int(self._dev_routing.lru.experts)
         slots = self._dev_routing.lru.slot[layer * experts:(layer + 1) * experts]
         table = mirror.row_table
@@ -2336,14 +2353,14 @@ class TorchDeviceBackend(ReferenceBackend):
                 self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_index, self._routed_tiling(n), out=pairs,
                                  shape=(int(blk_row.shape[0]), n))
                 self._uva_pairs(x, ids, rw, layer, pairs)
-                return pairs, gpu_index, folded, x
+                return pairs, gpu_index, folded, x, stage_ev
         rows = slots if table is None else tier_rows(slots, table)
         plan = device_plan(ids, rw.float(), rows)
         globals_ = slot_globals(mirror.buffer, (layout.gate.glob, layout.up.glob, layout.down.glob))
         self._pairs_fn()(x, None, layout, mirror.buffer, globals_, gpu_only(plan, rows), self._routed_tiling(n), out=pairs,
                          shape=(plan.blocks, n))
         self._uva_pairs(x, ids, rw, layer, pairs)
-        return pairs, plan.index, plan.weights, x
+        return pairs, plan.index, plan.weights, x, stage_ev
 
     def _pairs_fn(self) -> Any:
         """B3: `routed_int8` が on なら整数積和 kernel、off なら従来の BF16 復元 kernel を返す。"""
@@ -2524,19 +2541,30 @@ class TorchDeviceBackend(ReferenceBackend):
         uva.dma_calls += 1
         uva.dma_experts += len(active)
 
-    def _handshake_end(self, pairs: Tensor, index: Any, folded: Tensor, x: Tensor) -> Tensor:
+    def _handshake_end(self, pairs: Tensor, index: Any, folded: Tensor, x: Tensor, stage_ev: Any = None) -> Tensor:
         """handshake の後半: worker の応答を待って RAM 段・動的ロードの pair を反映し、expert ID 昇順で combine する。"""
         assert self._handshake is not None
         hs = self._handshake
         if hs.gpu_loads:
-            hs.collect(
-                pairs,
-                x=x,
-                layout=self._fused_layout(),
-                stage_buf=self._device_stage().buffer,
-                pairs_fn=self._pairs_fn(),
-                tiling=self._routed_tiling(int(x.shape[0])),
-            )
+            if stage_ev is not None:
+                torch.cuda.current_stream(self.device).wait_event(stage_ev)
+                hs.compute_staged(
+                    pairs,
+                    x=x,
+                    layout=self._fused_layout(),
+                    stage_buf=self._device_stage().buffer,
+                    pairs_fn=self._pairs_fn(),
+                    tiling=self._routed_tiling(int(x.shape[0])),
+                )
+            else:
+                hs.collect(
+                    pairs,
+                    x=x,
+                    layout=self._fused_layout(),
+                    stage_buf=self._device_stage().buffer,
+                    pairs_fn=self._pairs_fn(),
+                    tiling=self._routed_tiling(int(x.shape[0])),
+                )
         else:
             hs.collect(pairs)
         out = combine_cuda(pairs, None, index, folded)
@@ -2607,13 +2635,16 @@ class TorchDeviceBackend(ReferenceBackend):
             if guard is not None:
                 guard.check(mixed_m, "routed input")
                 guard.check(rw, "route weights")
-            # worker への要求を先に出し、その計算の間に GPU 段の融合 pair・次の層（＋2 層先）の先読みの予測・shared expert を進める
-            begun = self._handshake_begin(mixed_m, ids, rw, plan[:8], layer=layer)
-            if hint:
-                extra_h = ([(layer + 2, self.linear(mixed_m, weights, f"layers.{layer + 2}.mlp.gate.weight"),
-                             lru_resident[layer + 2], pf_threshold2)] if hint2 else None)
-                hs.hint_next(layer + 1, self.linear(mixed_m, weights, f"layers.{layer + 1}.mlp.gate.weight"),
-                             resident=lru_resident[layer + 1], threshold=pf_threshold, cap=pf_cap, extra=extra_h)
+            # worker への要求を先に出し、専用 stream での wait+UVA 転送と並行して
+            # 先読み hint（L+1/L+2）・GPU 常駐 dp4a・shared expert を進める
+            def _emit_hint() -> None:
+                if hint:
+                    extra_h = ([(layer + 2, self.linear(mixed_m, weights, f"layers.{layer + 2}.mlp.gate.weight"),
+                                 lru_resident[layer + 2], pf_threshold2)] if hint2 else None)
+                    hs.hint_next(layer + 1, self.linear(mixed_m, weights, f"layers.{layer + 1}.mlp.gate.weight"),
+                                 resident=lru_resident[layer + 1], threshold=pf_threshold, cap=pf_cap, extra=extra_h)
+
+            begun = self._handshake_begin(mixed_m, ids, rw, plan[:8], layer=layer, after_publish=_emit_hint if hint else None)
             shared = self.shared_expert(mixed_m, weights, p + "mlp.")
             moe = self.add(self._handshake_end(*begun), shared)
             return self.hc_combine(a, moe, inj_m, cfg), logits, mass

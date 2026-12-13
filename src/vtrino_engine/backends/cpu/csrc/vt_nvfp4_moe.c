@@ -1316,7 +1316,7 @@ static int HS_NEW_FROM;  /* この要求（か先読み）で新しく割り当�
  * 番号は block の中で増えるだけ。block の始まり（呼出し側が loaded_n を 0 に戻す）に、前の block の読みが全て終わるのを待って
  * 列を空にする（先読みして使わなかった buffer への読みが、次の block の読みと重ならないように）。
  */
-#define HS_IO_MAX 8
+#define HS_IO_MAX 16
 static pthread_t HS_IO_TH[HS_IO_MAX];
 static int HS_IO_N;
 static atomic_int HS_IO_RUN, HS_IO_NEXT, HS_IO_AVAIL, HS_IO_BUSY;
@@ -1391,8 +1391,18 @@ static void *hs_io_loop(void *arg) {
         }
         atomic_fetch_sub(&HS_IO_BUSY, 1);
         if (!atomic_load(&HS_IO_RUN)) return NULL;
+        int seen = atomic_load(&HS_IO_NEXT);
+        int woke = 0;
+        for (int sp = 0; sp < 4000; sp++) {
+            if (atomic_load(&HS_IO_NEXT) != seen || !atomic_load(&HS_IO_RUN)) { woke = 1; break; }
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__)
+            __asm__ __volatile__("yield" ::: "memory");
+#endif
+        }
+        if (woke) continue;
         pthread_mutex_lock(&HS_IO_MU);
-        int seen = atomic_load(&HS_IO_NEXT);  /* 提出の回数（増えたら新しい仕事がある） */
         while (atomic_load(&HS_IO_NEXT) == seen && atomic_load(&HS_IO_RUN))
             pthread_cond_wait(&HS_IO_CV, &HS_IO_MU);
         pthread_mutex_unlock(&HS_IO_MU);
@@ -1734,7 +1744,10 @@ VT_API int vt_hs_start(const vt_hs_cfg *cfg) {
         atomic_store(&HS_IO_AVAIL, 0);
         atomic_store(&HS_IO_BUSY, 0);
         atomic_store(&HS_IO_RUN, 1);
-        for (int i = 0; i < HS_IO_MAX; i++) {
+        long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        int io_want = (ncpu >= 24) ? HS_IO_MAX : ((ncpu >= 12) ? 12 : 8);
+        if (io_want > HS_IO_MAX) io_want = HS_IO_MAX;
+        for (int i = 0; i < io_want; i++) {
             if (pthread_create(&HS_IO_TH[i], NULL, hs_io_loop, NULL) != 0) break;
             HS_IO_N++;
         }
