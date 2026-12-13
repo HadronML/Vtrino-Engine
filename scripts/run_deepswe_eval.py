@@ -234,8 +234,9 @@ def parse_pier_result(episode_root: Path, job_name: str, task_id: str) -> dict[s
     if not trial_results:
         return {"status": "INVALID", "resolved": None, "validation_error": "no trial result.json found"}
     trial = json.loads(trial_results[0].read_text(encoding="utf-8"))
-    if trial.get("task_name") and trial["task_name"] != task_id:
-        return {"status": "INVALID", "resolved": None, "validation_error": f"task_name mismatch: {trial['task_name']}"}
+    trial_task_name = str(trial.get("task_name") or "")
+    if trial_task_name and trial_task_name.rsplit("/", 1)[-1] != task_id:
+        return {"status": "INVALID", "resolved": None, "validation_error": f"task_name mismatch: {trial_task_name}"}
     exc_info = trial.get("exception_info")
     verifier = trial.get("verifier_result")
     rewards = verifier.get("rewards") if isinstance(verifier, dict) else None
