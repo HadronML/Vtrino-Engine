@@ -260,11 +260,13 @@ def test_qsa_kv_host_capacity_step_default_and_override() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_cuda_direct_uva_stage_parity(tmp_path: Path) -> None:
+    from vtrino_engine.backends.torch_device.direct_uva import DEFAULT_SHM_DIR
     from vtrino_engine.backends.torch_device.fused_routed_int8 import direct_uva_stage_cuda
 
     dev = torch.device("cuda:0")
     layout = _toy_layout(44)
     src = _FakeExpertSource(layers=2, experts=EXPERTS, expert_bytes=44, layout=layout)
+    shm_dir = DEFAULT_SHM_DIR if DEFAULT_SHM_DIR.is_dir() else tmp_path
     shared = SharedPinnedExperts(
         device=dev,
         layers=2,
@@ -272,7 +274,7 @@ def test_cuda_direct_uva_stage_parity(tmp_path: Path) -> None:
         expert_bytes=44,
         layout=layout,
         source=src,
-        shm_dir=tmp_path,
+        shm_dir=shm_dir,
         pin_cuda=True,
         workers=2,
     )
@@ -360,3 +362,6 @@ def test_cuda_direct_uva_stage_parity(tmp_path: Path) -> None:
             assert np.array_equal(buf_cpu[dst_row, :44], shared.view(lay, exp))
     finally:
         shared.close()
+        if shm_dir == DEFAULT_SHM_DIR:
+            for p in (shared.data_path, shared.ready_path, shared.lock_path):
+                p.unlink(missing_ok=True)
