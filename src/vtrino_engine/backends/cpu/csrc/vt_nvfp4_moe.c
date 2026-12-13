@@ -1356,6 +1356,46 @@ static inline void hs_cpu_pause(void) {
 #endif
 }
 
+#ifdef VT_X86
+__attribute__((target("avx2")))
+static void hs_memcpy_nt_avx2(uint8_t *dst, const uint8_t *src, size_t len) {
+    size_t head = (32u - ((uintptr_t)dst & 31u)) & 31u;
+    if (head > len) head = len;
+    if (head) memcpy(dst, src, head);
+    dst += head;
+    src += head;
+    len -= head;
+    size_t i = 0;
+    for (; i + 128 <= len; i += 128) {
+        __m256i v0 = _mm256_loadu_si256((const __m256i *)(src + i));
+        __m256i v1 = _mm256_loadu_si256((const __m256i *)(src + i + 32));
+        __m256i v2 = _mm256_loadu_si256((const __m256i *)(src + i + 64));
+        __m256i v3 = _mm256_loadu_si256((const __m256i *)(src + i + 96));
+        _mm256_stream_si256((__m256i *)(dst + i), v0);
+        _mm256_stream_si256((__m256i *)(dst + i + 32), v1);
+        _mm256_stream_si256((__m256i *)(dst + i + 64), v2);
+        _mm256_stream_si256((__m256i *)(dst + i + 96), v3);
+    }
+    for (; i + 32 <= len; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+        _mm256_stream_si256((__m256i *)(dst + i), v);
+    }
+    if (i < len) memcpy(dst + i, src + i, len - i);
+    _mm_sfence();
+}
+#endif
+
+/* pinned UVA プール宛のコピー: AVX2 環境では非時間ストア（vmovntdq）で RFO DDR 読込みと L3 汚染・PCIe スヌープ待ちを排除する */
+static inline void hs_memcpy_to_pool(void *dst, const void *src, size_t len) {
+#ifdef VT_X86
+    if ((PATH == PATH_AVX2 || PATH == PATH_AVX512 || PATH == PATH_AVX2_INT8) && len >= 4096) {
+        hs_memcpy_nt_avx2((uint8_t *)dst, (const uint8_t *)src, len);
+        return;
+    }
+#endif
+    memcpy(dst, src, len);
+}
+
 static void hs_run_demand_batch(hs_dem_batch_t *b) {
     int total = b->total;
     if (b->raw_dst != NULL) {
@@ -1366,7 +1406,7 @@ static void hs_run_demand_batch(hs_dem_batch_t *b) {
             if (c_i >= total) break;
             size_t a = (size_t)c_i * step;
             size_t end = (c_i == HS_CP_CHUNKS - 1) ? len : (a + step);
-            memcpy(b->raw_dst + a, b->raw_src + a, end - a);
+            hs_memcpy_to_pool(b->raw_dst + a, b->raw_src + a, end - a);
             atomic_fetch_add(&b->done, 1);
         }
         return;
@@ -1384,7 +1424,7 @@ static void hs_run_demand_batch(hs_dem_batch_t *b) {
         uint8_t *dst = (uint8_t *)(uintptr_t)HS.pool[idx];
         size_t a = (size_t)c_i * step;
         size_t end = (c_i == HS_CP_CHUNKS - 1) ? len : (a + step);
-        memcpy(dst + a, src + a, end - a);
+        hs_memcpy_to_pool(dst + a, src + a, end - a);
         atomic_fetch_add(&b->done, 1);
     }
 }
@@ -1458,7 +1498,7 @@ static int hs_read_slot(int idx) {
     long key = (long)HS.loaded[3 * idx] * HS_EXPERTS + HS.loaded[3 * idx + 1];
     if (HS.flags & HS_FLAG_MAP) return HS.map_of[key] ? hs_populate(HS.map_of[key], HS.expert_bytes) : -1;
     if ((HS.flags & HS_FLAG_GPU_LOADS) && HS.map_of && HS.map_of[key]) {
-        memcpy((void *)(uintptr_t)HS.pool[idx], (const void *)(uintptr_t)HS.map_of[key], (size_t)HS.expert_bytes);
+        hs_memcpy_to_pool((void *)(uintptr_t)HS.pool[idx], (const void *)(uintptr_t)HS.map_of[key], (size_t)HS.expert_bytes);
         return 0;
     }
     int fd = HS.fd_of[key];

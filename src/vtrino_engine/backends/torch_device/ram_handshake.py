@@ -234,9 +234,9 @@ class RamHandshake:
                 try:
                     torch.cuda.empty_cache()
                     free_b, _tot_b = torch.cuda.mem_get_info(device)
-                    headroom = 1024 * 1024 * 1024
+                    headroom = 1792 * 1024 * 1024
                     avail_slots = int((free_b - headroom) // self.expert_bytes) - cap
-                    cache_slots = min(pool_size, 256, max(0, avail_slots))
+                    cache_slots = min(pool_size, 128, max(0, avail_slots))
                     if cache_slots >= 32:
                         self._vram_stage_buf = torch.empty((cache_slots + cap, self.expert_bytes), dtype=torch.uint8, device=device)
                         self._gpu_stage_glob = torch.zeros((cache_slots + cap, 3), dtype=torch.float32, device=device)
