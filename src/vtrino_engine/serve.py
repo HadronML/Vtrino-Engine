@@ -146,12 +146,14 @@ def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None,
     return plan
 
 
-def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: str, device: str | None,
-                                speculative: Any, settings_path: Path | None = None,
-                                overrides: dict[str, Any] | None = None, history_pool: str = "c",
-                                p2t_mode: str = "dynamic", speculative_explicit: bool = True,
-                                policy_experiment: bool = False) -> tuple[Any, EngineConfig]:
-    """配布pinを先に検査し、config/CLI/配布の値を共通planへ解決する。"""
+def _resolve_distribution_config_with_verified(
+    root: Path, *, manifest_sha256: str, backend: str, device: str | None,
+    speculative: Any, settings_path: Path | None = None,
+    overrides: dict[str, Any] | None = None, history_pool: str = "c",
+    p2t_mode: str = "dynamic", speculative_explicit: bool = True,
+    policy_experiment: bool = False,
+) -> tuple[Any, EngineConfig, Any]:
+    """配布pinを先に検査し、config/CLI/配布の値を共通planへ解決する（検証済み distribution も返す）。"""
     from dataclasses import asdict, replace
 
     from vtrino_engine.config import VtrinoSettings, _load_file, load_settings
@@ -211,6 +213,20 @@ def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: st
     config = EngineConfig.from_execution_plan(plan, allow_legacy_policy=settings.allow_legacy_policy,
                                                history_pool=history_pool, p2t_mode=p2t_mode,
                                                policy_experiment=settings.dynamic_policy != policy)
+    return settings, config, verified
+
+
+def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: str, device: str | None,
+                                speculative: Any, settings_path: Path | None = None,
+                                overrides: dict[str, Any] | None = None, history_pool: str = "c",
+                                p2t_mode: str = "dynamic", speculative_explicit: bool = True,
+                                policy_experiment: bool = False) -> tuple[Any, EngineConfig]:
+    """配布pinを先に検査し、config/CLI/配布の値を共通planへ解決する。"""
+    settings, config, _verified = _resolve_distribution_config_with_verified(
+        root, manifest_sha256=manifest_sha256, backend=backend, device=device, speculative=speculative,
+        settings_path=settings_path, overrides=overrides, history_pool=history_pool, p2t_mode=p2t_mode,
+        speculative_explicit=speculative_explicit, policy_experiment=policy_experiment,
+    )
     return settings, config
 
 
@@ -252,12 +268,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         # E-H16a: 読込み前に固定する（読込み中の解放で閾値が動的に上がる前に）
         print(f"vtrino serve: malloc fixed-trim {json.dumps(runtime_malloc.configure())}", file=sys.stderr)
     try:
-        settings, engine_config = resolve_distribution_config(Path(root), manifest_sha256=manifest_sha256,
-                                                              backend=backend, device=device, speculative=speculative,
-                                                              settings_path=settings_path, overrides=settings_overrides,
-                                                              history_pool=history_pool, p2t_mode=p2t_mode,
-                                                              speculative_explicit=speculative_explicit,
-                                                              policy_experiment=policy_experiment)
+        settings, engine_config, verified = _resolve_distribution_config_with_verified(
+            Path(root), manifest_sha256=manifest_sha256,
+            backend=backend, device=device, speculative=speculative,
+            settings_path=settings_path, overrides=settings_overrides,
+            history_pool=history_pool, p2t_mode=p2t_mode,
+            speculative_explicit=speculative_explicit,
+            policy_experiment=policy_experiment,
+        )
         if spec_state_capture:
             if backend not in ("torch", "mlx"):
                 raise BlockError("BLOCK --spec-state-capture needs backend=torch or backend=mlx")
@@ -419,7 +437,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                   file=sys.stderr)
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
                                           config=engine_config,
-                                          expert_cache_bytes=expert_cache_bytes, backend=chosen)
+                                          expert_cache_bytes=expert_cache_bytes, backend=chosen,
+                                          verified=verified)
     except (BlockError, OSError, ValueError) as exc:
         print(f"{exc}", file=sys.stderr)
         return 2

@@ -87,15 +87,26 @@ def identity(handle: BinaryIO) -> tuple[int, int, int, int, int]:
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
 
 
-def file_pin(path: Path) -> dict[str, Any]:
+def file_pin(path: Path, *, drop_cache: bool = False) -> dict[str, Any]:
     """上限付きbufferで全byteをSHA検査する。"""
     with _open(path) as f:
         before = identity(f)
-        digest = hashlib.sha256()
-        while raw := f.read(CHUNK):
-            digest.update(raw)
+        fadvise = getattr(os, "posix_fadvise", None)
+        fadv_seq = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
+        fadv_dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        if callable(fadvise) and fadv_seq is not None and before[2] >= 4 * 2**20:
+            try:
+                fadvise(f.fileno(), 0, 0, fadv_seq)
+            except OSError:
+                pass
+        digest = hashlib.file_digest(f, "sha256")  # type: ignore[arg-type]
         if identity(f) != before:
             raise BlockError("file changed during SHA check")
+        if drop_cache and callable(fadvise) and fadv_dontneed is not None and before[2] >= 64 * 2**20:
+            try:
+                fadvise(f.fileno(), 0, 0, fadv_dontneed)
+            except OSError:
+                pass
     return {"size": before[2], "sha256": digest.hexdigest()}
 
 

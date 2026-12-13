@@ -404,7 +404,7 @@ class Engine:
     @classmethod
     def from_distribution(cls, root: Path, *, manifest_sha256: str, config: EngineConfig,
                           expert_cache_bytes: int = 2**30, backend: Backend | None = None,
-                          procedural_routed: bool = False) -> Engine:
+                          procedural_routed: bool = False, verified: Any = None) -> Engine:
         """配布物から engine を作る。manifest の SHA は外部 pin で照合する。
 
         backend を省略すると CPU 参照（従来どおり）。TorchDeviceBackend を渡すと、その backend に常駐 pool を結び付ける
@@ -421,7 +421,9 @@ class Engine:
         from vtrino_engine.config.resolved import distribution_policy
         from vtrino_engine.dist.preflight import preflight
 
-        verified = preflight(root, manifest_sha256=manifest_sha256)
+        verified = preflight(root, manifest_sha256=manifest_sha256) if verified is None else verified
+        if verified.root != root or verified.manifest_sha256 != manifest_sha256:
+            raise BlockError("BLOCK verified distribution root/pin mismatch")
         _require_p2t_backend(chosen, config)
         declared_policy = distribution_policy(verified.manifest, allow_legacy=config.allow_legacy_policy)
         if verified.manifest["budget"] != config.p2t_budget_slots or (
