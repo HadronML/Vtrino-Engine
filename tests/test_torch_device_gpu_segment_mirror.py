@@ -177,3 +177,24 @@ def test_the_stage_must_hold_the_segment_capacity() -> None:
         DeviceSlotMirror(r, _Stage(2, NB), segment=seg, release_host=True)  # type: ignore[arg-type]
     with pytest.raises(BlockError, match="release"):
         DeviceSlotMirror(r, _Stage(r.physical_slots, NB), release_host=True)  # type: ignore[arg-type]
+
+
+def test_over_budget_segment_promotes_only_accepted_keys_and_recycles_evicted_rows() -> None:
+    """gpu_slots > budget の構成では、採用キーのみ空き GPU row へ即時昇格し、不採用キーは RAM に留まる。"""
+    u = np.arange(LAYERS * EXPERTS, dtype=np.float64).reshape(LAYERS, EXPERTS)
+    # cache=4, reserve=4, segment.capacity=5 (> cache=4); _setup が seg.begin_turn(u) 済み
+    r, mirror, _seg, _ = _setup(5, u, cache=4, reserve=4)
+    r.pool_loader(None, ((6, 7), (6, 7)))
+    mirror.retier()
+    assert mirror.rows_in_use() == 4
+    # (0, 0) は採用キー、(0, 1) は不採用キーとして予備ロード
+    r.begin_reserve(4)
+    mirror._adopt_promote_keys = {(0, 0)}
+    try:
+        r.reserve_keys([(0, 0), (0, 1)])
+    finally:
+        mirror._adopt_promote_keys = None
+    assert mirror.is_gpu(r.slot_of((0, 0)))
+    assert not mirror.is_gpu(r.slot_of((0, 1)))
+    mirror.await_all(host=True)
+    r.end_reserve()

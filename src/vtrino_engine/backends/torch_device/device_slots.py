@@ -388,6 +388,8 @@ class DeviceSlotMirror:
         if self.resident.reserve_open():
             raise BlockError("BLOCK the GPU segment cannot be re-chosen while a verify block is open")
         self.settle_retier()
+        if self._pending:
+            self.await_all(host=True)
         self._evicted_gpu_keys.clear()
         occupied = sorted(self.resident.occupied_slots())
         demote = [s for s in occupied if s in self._row_of and segment.tier_of(self._key_of[s]) != "gpu"]

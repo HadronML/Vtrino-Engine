@@ -166,6 +166,10 @@ def _counters(backend: Any) -> dict[str, Any]:
         value = getattr(backend, name, None)
         if isinstance(value, dict):
             out[name] = copy.deepcopy(value)
+    hs = getattr(backend, "_handshake", None)
+    stats_fn = getattr(hs, "stats", None) if hs is not None else None
+    if callable(stats_fn):
+        out["handshake"] = {k: float(v) for k, v in stats_fn().items()}
     return out
 
 

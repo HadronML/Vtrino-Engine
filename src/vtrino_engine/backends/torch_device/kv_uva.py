@@ -150,15 +150,16 @@ def kv_rows_fp32_uva(k: Tensor, v: Tensor, vs: Tensor, vg: Tensor, ids: Tensor, 
 
 
 def scatter_rows_uva(dst: Tensor, ids: Tensor, src: Tensor, bad: Tensor) -> None:
-    """E-H22: src（CUDA、[n, ...]）の行を、dst（pinned の CPU、連続、[C, ...]）の行 ids（CUDA の int64 [n]、重複なし）へ書く。
+    """E-H22: src（CUDA、[n, ...]）の行を、dst（pinned の CPU または同じ CUDA device、連続、[C, ...]）の行
+    ids（CUDA の int64 [n]、重複なし）へ書く。
 
     `dst[start:start + n].copy_(src, non_blocking=True)` と同じ bytes を、行の番号を device の値で受けて書く（CUDA graph の中で
     書き先を変えられる）。範囲外の ID は書かずに bad に印（呼出し側が FiniteGuard の check_flags で forward 末に BLOCK する）。
     """
-    if dst.device.type != "cpu" or not dst.is_pinned() or not dst.is_contiguous():
-        raise BlockError("BLOCK UVA scatter needs a pinned contiguous CPU destination")
     if ids.device.type != "cuda" or ids.dtype != torch.int64 or ids.dim() != 1:
         raise BlockError("BLOCK UVA scatter needs CUDA int64 ids [n]")
+    if not dst.is_contiguous() or not ((dst.device.type == "cpu" and dst.is_pinned()) or dst.device == ids.device):
+        raise BlockError("BLOCK UVA scatter needs a contiguous pinned-CPU or same-device destination")
     n = int(ids.numel())
     if src.device.type != "cuda" or src.dtype != dst.dtype or tuple(src.shape) != (n, *dst.shape[1:]):
         raise BlockError("BLOCK UVA scatter needs CUDA rows with the destination row layout")

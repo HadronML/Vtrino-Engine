@@ -632,8 +632,8 @@ class ResidentQSA:
 
         n = len(positions)
         budget = cfg.block_budget
-        if (not self.kv_host or self.device.type != "cuda" or self.batched_decode or not 1 <= n <= ATTN_ROWS
-                or (not static and (positions[0] + 1) // 4 < budget) or n * (4 * budget + 3) > UVA_MAX_IDS):
+        if (self.device.type != "cuda" or self.batched_decode or not 1 <= n <= ATTN_ROWS
+                or (not static and (positions[0] + 1) // 4 < budget) or (self.kv_host and n * (4 * budget + 3) > UVA_MAX_IDS)):
             return None
         st = check_state(state)
         c = st.cfg

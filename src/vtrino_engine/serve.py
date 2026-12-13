@@ -361,14 +361,13 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                       "GPU routed MoE; values change by rounding, judge by KL)", file=sys.stderr)
             verify_graph_effective = verify_graph
             if verify_graph_effective is None:
-                # CUDA 既定 (auto): 前提（ram_handshake・ram_handshake_loads・spec_state_capture・kv_host）が揃う構成のみ有効化
+                # CUDA 既定 (auto): 前提（ram_handshake・ram_handshake_loads・spec_state_capture）が揃う構成で有効化（KV は gpu / ram_pinned 両対応）
                 verify_graph_effective = bool(ram_handshake and ram_handshake_loads and spec_state_capture
-                                              and kv_host and str(device).startswith("cuda"))
+                                              and str(device).startswith("cuda"))
             if verify_graph_effective:
                 # E-H23: 明示指定時に前提が揃わない時は起動しない（検証ごとに黙って層ごとの経路へ戻さない）
-                if not (ram_handshake and ram_handshake_loads and spec_state_capture and kv_host and str(device).startswith("cuda")):
-                    raise BlockError("BLOCK --verify-graph needs CUDA, --ram-handshake --ram-handshake-loads, --spec-state-capture "
-                                     "and kv_placement=ram_pinned")
+                if not (ram_handshake and ram_handshake_loads and spec_state_capture and str(device).startswith("cuda")):
+                    raise BlockError("BLOCK --verify-graph needs CUDA, --ram-handshake --ram-handshake-loads and --spec-state-capture")
                 chosen.verify_graph = True
                 chosen.drafter_graph = True
                 print("vtrino serve: verify_graph=on (E-H23: the whole verify forward is one CUDA graph; QSA score/attention "

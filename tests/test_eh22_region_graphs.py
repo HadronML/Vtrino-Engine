@@ -95,6 +95,47 @@ def test_cuda_scatter_rows_uva_marks_out_of_range_rows_and_does_not_write() -> N
     assert int(dst[3].min()) == 7 and int(dst.sum()) == 7 * 32  # 範囲内の行だけ書かれる
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA が無い（GPU host で流す）")
+def test_cuda_scatter_rows_uva_supports_same_device_kv_and_region_plan() -> None:
+    """`kv_placement=gpu`（`kv_host=False`）でも `scatter_rows_uva` と `ResidentQSA.region_plan(static=True)` が動作する。"""
+    import dataclasses
+
+    from tests.test_qsa_resident import LAYER, qsa_weights
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+    from vtrino_engine.backends.torch_device.kv_uva import scatter_rows_uva
+
+    dev = torch.device("cuda:0")
+    dst = torch.zeros(16, 2, 16, dtype=torch.uint8, device=dev)
+    src = torch.full((3, 2, 16), 9, dtype=torch.uint8, device=dev)
+    bad = torch.zeros(1, dtype=torch.int32, device=dev)
+    ids = torch.tensor([2, 5, 11], dtype=torch.int64, device=dev)
+    scatter_rows_uva(dst, ids, src, bad)
+    torch.cuda.synchronize()
+    assert int(bad.item()) == 0
+    assert torch.equal(dst[ids], src)
+
+    cfg = dataclasses.replace(Geometry(), hidden=256, block_budget=16)
+    w = qsa_weights(cfg, LAYER, seed=53, device="cuda:0")
+    b = TorchDeviceBackend("cuda:0", gdn_kernel="reference", hc_kernel="torch", cuda_graphs=False, fused_routed=False,
+                           qsa_resident=True, kv_host=False)
+    st = b.init_state(cfg, max_tokens=256)
+    assert b._qsa is not None
+    x_pre = torch.randn(20, cfg.hidden, dtype=torch.bfloat16, device=dev)
+    _q, k, v, _gate = b.qsa_project(x_pre, w, LAYER, tuple(range(20)), cfg)
+    b.kv_append(k, v, st, LAYER, tuple(range(20)), cfg, k_scale=1.0)
+    b.qsa_index(x_pre, w, st, LAYER, tuple(range(20)), cfg)
+    plan = b._qsa.region_plan(st, LAYER, tuple(range(20, 24)), cfg, k_scale=1.0, static=True)
+    assert plan is not None
+    x_dec = torch.randn(4, cfg.hidden, dtype=torch.bfloat16, device=dev)
+    q_d, g_d, q32_d = plan.pre(x_dec, w)
+    order_d = plan.score(q32_d)
+    out_d = plan.post(q_d, g_d, order_d)
+    plan.done()
+    assert out_d.shape == (4, cfg.query_heads * cfg.head_dim)
+    assert torch.isfinite(out_d).all()
+
+
 def _qsa_backend(graphs: bool):  # type: ignore[no-untyped-def]
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
 

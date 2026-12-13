@@ -1558,6 +1558,8 @@ class TorchDeviceBackend(ReferenceBackend):
 
     def end_gpu_turn(self) -> None:
         """turn の終わり（次の turn の始まりの前）。次の begin_gpu_turn で選び直せるようにする。2 段 cache でなければ何もしない。"""
+        if self._transfers is not None and self._transfers.has_pending:
+            self._transfers.await_all(host=True)
         if self._segment is not None:
             self._segment.end_turn()
 
@@ -1674,6 +1676,9 @@ class TorchDeviceBackend(ReferenceBackend):
             check_tensor(xt, "routed input", self.device)
             check_tensor(rw, "route weights", self.device)
         if self._segment is not None:
+            # 遅延中の非同期 H2D DMA があれば、非 verify 経路の読出し前に完了を待つ
+            if self._transfers is not None and self._transfers.has_pending:
+                self._transfers.await_all(host=False)
             # 2 段 cache（E-H10）: 段の割当は GpuSegment。hybrid の policy は使わない（GPU 段の bytes は host に無い）。
             staged = int(xt.shape[0]) > self.ram_tier_cpu_max_tokens
             two: RoutedKind = "two_tier_staged" if staged else "two_tier"

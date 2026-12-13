@@ -351,6 +351,8 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             raise BlockError("BLOCK verify semantics must be union or causal")
         self._push_if_changed()
         self.resident.begin_reserve((self.policy.token_cap + LAYERS) * size)
+        if self.transfers is not None and self.transfers.has_pending:
+            self.transfers.await_all(host=True)  # 前 block の非同期 H2D DMA 完了を保証してから pinned pool を解放する
         if self.defer_loads is not None:
             self.defer_loads.begin_block()  # worker の読込みの記録を消す（前の block の受取りは commit・discard で済んでいる）
         self._block = _core._OpenBlock(size=size, semantics=semantics, used=(0,) * size, count_forced_in_used=count_forced_in_used)
@@ -696,6 +698,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                 used_list = used_np.tolist()
                 loads_list = loads_np.tolist()
                 has_load = (loads_np >= 0).any(axis=2).tolist()
+                deferred_dma = False
                 if self.defer_loads is not None:
                     accepted_keys: set[Key] = set()
                     if accepted > 0:
@@ -704,8 +707,8 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                         if len(ls_i):
                             es_i = acc_slice[acc_slice >= 0]
                             accepted_keys = {(int(l_v), int(e_v)) for l_v, e_v in zip(ls_i.tolist(), es_i.tolist(), strict=True)}
-                    self._adopt_worker_loads(update_lru=False, promote_keys=accepted_keys)
-                if self.transfers is not None:
+                    deferred_dma = self._adopt_worker_loads(update_lru=False, promote_keys=accepted_keys, defer_await=True)
+                if self.transfers is not None and not deferred_dma:
                     self.transfers.await_all(host=True)
                 self._pending = []
                 installed = self.resident.commit_host_block(used_list, loads_list, has_load, block.size, accepted)
@@ -727,22 +730,28 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         self._pending = []
         return installed
 
-    def _adopt_worker_loads(self, *, update_lru: bool = True, promote_keys: set[Key] | None = None) -> None:
+    def _adopt_worker_loads(self, *, update_lru: bool = True, promote_keys: set[Key] | None = None,
+                            defer_await: bool = False) -> bool:
         """E-H21 段 2 / E-H41a: worker がこの block で読んだ expert を、常駐の予備へ入れる（file を読み直さない。値は同じ bytes）。
 
         commit_block 直前は直後に `self.lru.push(self.resident)` で全 slot 表を上書きするため、`update_lru=False` で余分な `set_slots` を省く。
+        `defer_await=True` かつ固定 pinned pool からの非同期 DMA 経路時は `await_all` を次 block 開始（drafter 完了後）まで遅延して並列化する。
+        戻り値は非同期 DMA 待ちを遅延したか。
         """
         pinned_fn = getattr(self.defer_loads, "pinned_ptrs", None)
         pinned = pinned_fn() if callable(pinned_fn) else None
         loaded = self.defer_loads.take_loaded(spare=getattr(self.resident, "_spare", None))
         if not loaded:
-            return
+            return False
         keys = [k for k, _ in loaded]
         inject = getattr(self.resident, "inject_values", None)
         if not callable(inject):
             raise BlockError("BLOCK worker loads need the file-backed dynamic cache (SourceDynamicResident)")
         inject(dict(loaded))
         transfers = self.transfers
+        can_defer = bool(
+            defer_await and pinned and transfers is not None and getattr(transfers.stage.lane, "is_async", False)
+        )
         if transfers is not None and hasattr(transfers, "_adopt_promote_keys"):
             transfers._adopt_promote_keys = promote_keys
             transfers._adopt_pinned_ptrs = pinned if pinned else None
@@ -751,17 +760,20 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             if update_lru:
                 self.lru.set_slots([(k, self.resident.slot_of(k)) for k in keys])
             self._pending = list(keys)
-            if transfers is not None:
+            if transfers is not None and not can_defer:
                 transfers.await_all(host=True)  # GPU 段へ置く予備の copy を commit の前に終える
         finally:
             if transfers is not None and hasattr(transfers, "_adopt_promote_keys"):
                 transfers._adopt_promote_keys = None
                 transfers._adopt_pinned_ptrs = None
         self._pending = []
+        return can_defer
 
     def discard_block(self) -> None:
         """block を捨てる（cache は変えない。観測は core と同じく残す）。"""
         block, db = self._open()
+        if self.transfers is not None and self.transfers.has_pending:
+            self.transfers.await_all(host=True)
         if self.defer_loads is not None:
             spare = getattr(self.resident, "_spare", None)
             for _key, data in self.defer_loads.take_loaded(spare=spare):  # 読んだ bytes は使わない（使い回しへ戻す）
