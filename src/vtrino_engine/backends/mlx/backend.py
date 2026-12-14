@@ -238,12 +238,8 @@ def _gdn_scan(qf: mx.array, kf: mx.array, vf: mx.array, g: mx.array, beta: mx.ar
     kk = mx.matmul(kc, mx.swapaxes(kc, -1, -2))
     qk = mx.matmul(qc, mx.swapaxes(kc, -1, -2))
     lmat = (bc[..., :, None] * dec * kk) * strict  # L[t,s] = β_t γ_t/γ_s (k_t·k_s), s < t
-    eye = mx.array(np.eye(chunk, dtype=np.float32))
-    tinv = eye - lmat
-    power = lmat
-    for _ in range(int(np.log2(chunk)) - 1):
-        power = mx.matmul(power, power)
-        tinv = mx.matmul(tinv, eye + power)  # (I+L)^{-1} = (I−L)(I+L²)(I+L⁴)…
+    # 前進代入 Metal カーネルで (I+L)^{-1} を厳密計算する（Neumann 倍増 (I-L)(I+L^2)... は C=32 で L^16 が桁落ち・発散し NaN を起こす）
+    tinv = gk.gdn_solve_tril(lmat)
     mmat = (dec * qk) * incl  # out 用: (γ_t/γ_s)(q_t·k_s), s ≤ t
     a_term = mx.matmul(tinv, bc[..., None] * vc)  # 状態に依らない部分
     b_term = mx.matmul(tinv, (bc * gam)[..., None] * kc)  # δ = a_term − b_term S_c
@@ -794,7 +790,7 @@ class MLXBackend:
             for t in range(n):
                 ctx_t = mx.contiguous(hist_bf[:, t + 1:t + cfg.conv_width])
                 states.append({f"gdn.{layer}.ctx": ctx_t, f"gdn.{layer}.S": s_snaps[t]})
-            conv_ctx = mx.contiguous(hist_bf[:, n:n + cfg.conv_width - 1])
+            conv_ctx = ctx_t
             recur = s_snaps[-1]
             self.route_counts["gdn_kernel"] = self.route_counts.get("gdn_kernel", 0) + n
         else:
@@ -1279,13 +1275,25 @@ class MLXBackend:
         contribs: list[mx.array] = []
         pair_index: list[np.ndarray] = []
         use_nk = (self.routed_kernel and pool.block == 1)
+        has_blob = False
         if use_nk:
             first_blk = blocks_list[int(blocks[0])]
             if first_blk is None:
                 raise BlockError("BLOCK resident block is empty (pool miss)")
-            inter_dim = int(first_blk.w["gate"].shape[1])
-            hidden_dim = int(first_blk.w["down"].shape[1])
-            use_nk = nk.supported(1, hidden_dim, inter_dim)
+            if first_blk.blob is not None and first_blk.blob_layout is not None:
+                lay0 = first_blk.blob_layout
+                inter_dim = lay0.w_shapes["gate"][0]
+                hidden_dim = lay0.w_shapes["down"][0]
+                use_nk = (
+                    nk.supported(1, hidden_dim, inter_dim)
+                    and lay0.w_shapes["gate"][1] * 8 == hidden_dim
+                    and lay0.w_shapes["down"][1] * 8 == inter_dim
+                )
+                has_blob = use_nk
+            else:
+                inter_dim = int(first_blk.w["gate"].shape[1])
+                hidden_dim = int(first_blk.w["down"].shape[1])
+                use_nk = nk.supported(1, hidden_dim, inter_dim)
         if use_nk:
             order_s = np.argsort(slots, kind="stable")
             slots_s = slots[order_s]
@@ -1294,9 +1302,9 @@ class MLXBackend:
             a_contig = mx.contiguous(a)
             tok_np = (order_s // 10).astype(np.uint32)
             rw_np = weights_flat[order_s].astype(np.float32)
-            # decode/verify（n<=8）は m<=8、prefill（n>8）は m<=4 を並列融合カーネルで処理し、
-            # prefill の人気 expert（m>4）は BF16 復元＋matmul（AMX/SIMD GEMM）で処理して gather_qmm 個別起動を排除する
-            max_k_m = nk.MAX_TOKENS if n <= nk.MAX_TOKENS else 4
+            # 1〜MAX_TOKENS(=12) 行の expert は 1-blob 並列融合カーネルで処理し（M2 実測で m<=12 は deq+matmul より 1.8〜7.7x 高速）、
+            # prefill の人気 expert（m>12）のみ BF16 復元＋matmul（GEMM）へ回す
+            max_k_m = nk.MAX_TOKENS
             singles: list[int] = []
             multi: list[tuple[int, int]] = []
             big_spans: list[tuple[int, int]] = []
@@ -1309,58 +1317,107 @@ class MLXBackend:
                 else:
                     big_spans.append((s0, s1))
             out_order_parts: list[np.ndarray] = []
-            n_x5 = len(singles) // nk.MULTI_EXP
-            for g_idx in range(n_x5):
-                group = singles[g_idx * nk.MULTI_EXP:(g_idx + 1) * nk.MULTI_EXP]
-                blk_list = [blocks_list[int(slots_s[idx])] for idx in group]
-                if any(blk is None for blk in blk_list):
-                    raise BlockError("BLOCK resident block is empty (pool miss)")
-                blk5 = (blk_list[0], blk_list[1], blk_list[2], blk_list[3], blk_list[4])
-                g_arr = np.asarray(group, dtype=np.intp)
-                contribs.append(nk.expert_ffn_weighted_x5(
-                    a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]), blk5))
-                out_order_parts.append(order_s[g_arr])
-            rem_spans: list[tuple[int, int]] = [(idx, idx + 1) for idx in singles[n_x5 * nk.MULTI_EXP:]]
-            if multi:
-                multi.sort(key=lambda sp: sp[1] - sp[0])
-                rem_spans.extend(multi)
+            n_m1_batches = 0
             n_var = 0
-            for pos in range(0, len(rem_spans), nk.MULTI_EXP):
-                chunk = rem_spans[pos:pos + nk.MULTI_EXP]
-                if len(chunk) == 1:
-                    s0, s1 = chunk[0]
-                    blk = blocks_list[int(slots_s[s0])]
-                    if blk is None:
+            n_blob_batches = 0
+            if has_blob:
+                if len(singles) == 1 and multi:
+                    multi.append((singles[0], singles[0] + 1))
+                    singles = []
+                for pos in range(0, len(singles), nk.BLOB_MULTI_EXP):
+                    group = singles[pos:pos + nk.BLOB_MULTI_EXP]
+                    blk_list = [blocks_list[int(slots_s[idx])] for idx in group]
+                    if any(blk is None for blk in blk_list):
                         raise BlockError("BLOCK resident block is empty (pool miss)")
-                    contribs.append(nk.expert_ffn_weighted(
-                        a_contig, mx.array(tok_np[s0:s1]), mx.array(rw_np[s0:s1]), blk))
-                    out_order_parts.append(order_s[s0:s1])
-                else:
-                    blks_c: list[Any] = []
-                    offs_c: list[int] = [0]
-                    tok_parts: list[np.ndarray] = []
-                    rw_parts: list[np.ndarray] = []
-                    max_m = 1
-                    for s0, s1 in chunk:
+                    g_arr = np.asarray(group, dtype=np.intp)
+                    contribs.append(nk.expert_ffn_weighted_blob_m1(
+                        a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]), blk_list))
+                    out_order_parts.append(order_s[g_arr])
+                    n_m1_batches += 1
+                    n_blob_batches += 1
+                if multi:
+                    multi.sort(key=lambda sp: sp[1] - sp[0])
+                    for pos in range(0, len(multi), nk.BLOB_MULTI_EXP):
+                        chunk = multi[pos:pos + nk.BLOB_MULTI_EXP]
+                        blks_c: list[Any] = []
+                        offs_c: list[int] = [0]
+                        tok_parts: list[np.ndarray] = []
+                        rw_parts: list[np.ndarray] = []
+                        max_m = 1
+                        for s0, s1 in chunk:
+                            blk = blocks_list[int(slots_s[s0])]
+                            if blk is None:
+                                raise BlockError("BLOCK resident block is empty (pool miss)")
+                            blks_c.append(blk)
+                            m_e = s1 - s0
+                            max_m = max(max_m, m_e)
+                            offs_c.append(offs_c[-1] + m_e)
+                            tok_parts.append(tok_np[s0:s1])
+                            rw_parts.append(rw_np[s0:s1])
+                            out_order_parts.append(order_s[s0:s1])
+                        contribs.append(nk.expert_ffn_weighted_blob_batch(
+                            a_contig,
+                            mx.array(np.concatenate(tok_parts)),
+                            mx.array(np.concatenate(rw_parts)),
+                            mx.array(np.asarray(offs_c, dtype=np.uint32)),
+                            blks_c,
+                            max_m=max_m,
+                        ))
+                        n_var += 1
+                        n_blob_batches += 1
+            else:
+                n_x5 = len(singles) // nk.MULTI_EXP
+                for g_idx in range(n_x5):
+                    group = singles[g_idx * nk.MULTI_EXP:(g_idx + 1) * nk.MULTI_EXP]
+                    blk_list = [blocks_list[int(slots_s[idx])] for idx in group]
+                    if any(blk is None for blk in blk_list):
+                        raise BlockError("BLOCK resident block is empty (pool miss)")
+                    blk5 = (blk_list[0], blk_list[1], blk_list[2], blk_list[3], blk_list[4])
+                    g_arr = np.asarray(group, dtype=np.intp)
+                    contribs.append(nk.expert_ffn_weighted_x5(
+                        a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]), blk5))
+                    out_order_parts.append(order_s[g_arr])
+                n_m1_batches = n_x5
+                rem_spans: list[tuple[int, int]] = [(idx, idx + 1) for idx in singles[n_x5 * nk.MULTI_EXP:]]
+                if multi:
+                    multi.sort(key=lambda sp: sp[1] - sp[0])
+                    rem_spans.extend(multi)
+                for pos in range(0, len(rem_spans), nk.MULTI_EXP):
+                    chunk = rem_spans[pos:pos + nk.MULTI_EXP]
+                    if len(chunk) == 1:
+                        s0, s1 = chunk[0]
                         blk = blocks_list[int(slots_s[s0])]
                         if blk is None:
                             raise BlockError("BLOCK resident block is empty (pool miss)")
-                        blks_c.append(blk)
-                        m_e = s1 - s0
-                        max_m = max(max_m, m_e)
-                        offs_c.append(offs_c[-1] + m_e)
-                        tok_parts.append(tok_np[s0:s1])
-                        rw_parts.append(rw_np[s0:s1])
+                        contribs.append(nk.expert_ffn_weighted(
+                            a_contig, mx.array(tok_np[s0:s1]), mx.array(rw_np[s0:s1]), blk))
                         out_order_parts.append(order_s[s0:s1])
-                    contribs.append(nk.expert_ffn_weighted_batch(
-                        a_contig,
-                        mx.array(np.concatenate(tok_parts)),
-                        mx.array(np.concatenate(rw_parts)),
-                        mx.array(np.asarray(offs_c, dtype=np.uint32)),
-                        blks_c,
-                        max_m=max_m,
-                    ))
-                    n_var += 1
+                    else:
+                        blks_c = []
+                        offs_c = [0]
+                        tok_parts = []
+                        rw_parts = []
+                        max_m = 1
+                        for s0, s1 in chunk:
+                            blk = blocks_list[int(slots_s[s0])]
+                            if blk is None:
+                                raise BlockError("BLOCK resident block is empty (pool miss)")
+                            blks_c.append(blk)
+                            m_e = s1 - s0
+                            max_m = max(max_m, m_e)
+                            offs_c.append(offs_c[-1] + m_e)
+                            tok_parts.append(tok_np[s0:s1])
+                            rw_parts.append(rw_np[s0:s1])
+                            out_order_parts.append(order_s[s0:s1])
+                        contribs.append(nk.expert_ffn_weighted_batch(
+                            a_contig,
+                            mx.array(np.concatenate(tok_parts)),
+                            mx.array(np.concatenate(rw_parts)),
+                            mx.array(np.asarray(offs_c, dtype=np.uint32)),
+                            blks_c,
+                            max_m=max_m,
+                        ))
+                        n_var += 1
             for s0, s1 in big_spans:
                 blk = blocks_list[int(slots_s[s0])]
                 if blk is None:
@@ -1377,13 +1434,15 @@ class MLXBackend:
                 contribs.append(_f(down) * mx.array(rw_np[s0:s1])[:, None])
                 out_order_parts.append(order_s[s0:s1])
             self.route_counts["nvfp4_routed_kernel"] = self.route_counts.get("nvfp4_routed_kernel", 0) + len(starts)
-            if n_x5:
-                self.route_counts["nvfp4_routed_kernel_x5"] = self.route_counts.get("nvfp4_routed_kernel_x5", 0) + n_x5
+            if n_m1_batches:
+                self.route_counts["nvfp4_routed_kernel_x5"] = self.route_counts.get("nvfp4_routed_kernel_x5", 0) + n_m1_batches
             if n_var:
                 self.route_counts["nvfp4_routed_kernel_var"] = self.route_counts.get("nvfp4_routed_kernel_var", 0) + n_var
+            if n_blob_batches:
+                self.route_counts["nvfp4_routed_kernel_blob"] = self.route_counts.get("nvfp4_routed_kernel_blob", 0) + n_blob_batches
             if big_spans:
                 self.route_counts["nvfp4_routed_deq_mm"] = self.route_counts.get("nvfp4_routed_deq_mm", 0) + len(big_spans)
-            cat = mx.concatenate(contribs, axis=0)
+            cat = contribs[0] if len(contribs) == 1 else mx.concatenate(contribs, axis=0)
             if n == 1:
                 return _bf(mx.sum(cat, axis=0, keepdims=True))
             out_order = np.concatenate(out_order_parts)

@@ -101,3 +101,37 @@ def test_cli_rejects_the_flag_without_mlx(capsys: pytest.CaptureFixture[str]) ->
 
     assert main(["serve", "--toy", "--backend", "reference", "--mlx-gdn-kernel", "on"]) == 2
     assert "--mlx-gdn-kernel can only be specified with --backend mlx" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("chunk", [2, 16, 32, 64])
+def test_gdn_scan_solve_tril_is_stable_on_correlated_keys(chunk: int) -> None:
+    """相関の強い key 列（反復・符号反転）の 329 tok prefill でも `_gdn_scan` が発散・NaN せず 1 token 逐次参照と一致する。"""
+    from vtrino_engine.backends.mlx.backend import _gdn_scan
+
+    rng = np.random.default_rng(42)
+    n, vh, kd, vd = 329, 4, 128, 128
+    k_base = rng.standard_normal((1, vh, kd)).astype(np.float32)
+    k_base /= np.linalg.norm(k_base, axis=-1, keepdims=True)
+    kf_rep = np.repeat(k_base, n, axis=0)
+    signs = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)[:, None, None].astype(np.float32)
+    qf = kf_rep.copy() * (kd ** -0.5)
+    vf = rng.standard_normal((n, vh, vd)).astype(np.float32)
+    g = np.full((n, vh), -1e-4, dtype=np.float32)
+    beta = np.full((n, vh), 0.99, dtype=np.float32)
+    s0 = np.zeros((vh, kd, vd), dtype=np.float32)
+
+    for k_arr in (kf_rep, kf_rep * signs):
+        out, s = _gdn_scan(mx.array(qf), mx.array(k_arr), mx.array(vf), mx.array(g), mx.array(beta), mx.array(s0), chunk)
+        mx.eval(out, s)
+        o_np, s_np = np.array(out), np.array(s)
+        assert np.isfinite(o_np).all() and np.isfinite(s_np).all()
+        s_ref = s0.copy()
+        o_ref = np.zeros_like(o_np)
+        for t in range(n):
+            s_ref = np.exp(g[t])[:, None, None] * s_ref
+            pred = np.einsum("hk,hkv->hv", k_arr[t], s_ref)
+            delta = beta[t][:, None] * (vf[t] - pred)
+            s_ref = s_ref + np.einsum("hk,hv->hkv", k_arr[t], delta)
+            o_ref[t] = np.einsum("hk,hkv->hv", qf[t], s_ref)
+        assert np.max(np.abs(o_np - o_ref)) < 1e-5
+        assert np.max(np.abs(s_np - s_ref)) < 1e-4

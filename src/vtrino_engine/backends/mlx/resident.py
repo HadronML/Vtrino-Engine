@@ -37,6 +37,97 @@ def _np_of(value: Any) -> np.ndarray:
     raise BlockError(f"BLOCK routed tensor type cannot be placed in MLX: {type(value).__name__}")
 
 
+def _align16(n: int) -> int:
+    """Metal の uint2/uint4 ロード整合のため 16 byte 境界へ切り上げる。"""
+    return (n + 15) & ~15
+
+
+@dataclass(frozen=True)
+class ExpertBlobLayout:
+    """block=1 単一 Metal バッファ（1-blob-per-expert）の配置情報。"""
+
+    w_shapes: dict[str, tuple[int, int]]
+    s_shapes: dict[str, tuple[int, int]]
+    off_wg: int
+    off_sg: int
+    off_wu: int
+    off_su: int
+    off_wd: int
+    off_sd: int
+    off_g: int
+    total_bytes: int
+
+    def proj_offsets(self, proj: str) -> tuple[int, int, int]:
+        """proj（gate/up/down）の (w_offset, s_offset, g_index) を返す。"""
+        if proj == "gate":
+            return self.off_wg, self.off_sg, 0
+        if proj == "up":
+            return self.off_wu, self.off_su, 1
+        if proj == "down":
+            return self.off_wd, self.off_sd, 2
+        raise KeyError(proj)
+
+
+def pack_expert_blob(expert: Mapping[str, Any]) -> tuple[np.ndarray, ExpertBlobLayout, dict[str, float]]:
+    """1 expert（gate/up/down）を単一連続 `uint8` バッファ（16B 整合）＋ layout ＋ global_scale 辞書へ詰める（CPU 専用）。"""
+    parts: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
+    w_shapes: dict[str, tuple[int, int]] = {}
+    s_shapes: dict[str, tuple[int, int]] = {}
+    for proj in PROJS:
+        try:
+            data, block, gl = _np_of(expert[proj]), _np_of(expert[proj + ".scale"]), _np_of(expert[proj + ".global"])
+        except KeyError as exc:
+            raise BlockError(f"BLOCK routed expert is missing {exc.args[0]}") from exc
+        gl = gl.reshape(-1)
+        if gl.size != 1 or not float(gl[0]) > 0:
+            raise BlockError("BLOCK NVFP4 global must be a positive FP32 scalar")
+        if data.dtype != np.uint8 or block.dtype != np.uint8 or data.ndim != 2 or block.ndim != 2:
+            raise ValueError("routed data/block must be 2-D uint8")
+        out, half = int(data.shape[0]), int(data.shape[1])
+        if half % 4 != 0 or tuple(block.shape) != (out, half * 2 // q.GROUP_FP4):
+            raise ValueError("routed shape does not match U32 packing (I/2 a multiple of 4) and group16")
+        scale = float(np.float32(float(gl[0])) * np.float32(q.NVFP4_GLOBAL_DIVISOR))
+        parts[proj] = (np.ascontiguousarray(data), np.ascontiguousarray(block), scale)
+        w_shapes[proj] = (out, half // 4)
+        s_shapes[proj] = (out, int(block.shape[1]))
+
+    off_wg = 0
+    off_sg = _align16(off_wg + parts["gate"][0].nbytes)
+    off_wu = _align16(off_sg + parts["gate"][1].nbytes)
+    off_su = _align16(off_wu + parts["up"][0].nbytes)
+    off_wd = _align16(off_su + parts["up"][1].nbytes)
+    off_sd = _align16(off_wd + parts["down"][0].nbytes)
+    off_g = _align16(off_sd + parts["down"][1].nbytes)
+    total_bytes = _align16(off_g + 12)
+
+    buf = np.zeros(total_bytes, dtype=np.uint8)
+    g_f: dict[str, float] = {}
+    for proj, off_w, off_s, gi in (
+        ("gate", off_wg, off_sg, 0),
+        ("up", off_wu, off_su, 1),
+        ("down", off_wd, off_sd, 2),
+    ):
+        d_arr, s_arr, sc = parts[proj]
+        buf[off_w:off_w + d_arr.nbytes] = d_arr.reshape(-1)
+        buf[off_s:off_s + s_arr.nbytes] = s_arr.reshape(-1)
+        buf[off_g + gi * 4:off_g + (gi + 1) * 4].view(np.float32)[0] = np.float32(sc)
+        g_f[proj] = sc
+
+    layout = ExpertBlobLayout(
+        w_shapes=w_shapes,
+        s_shapes=s_shapes,
+        off_wg=off_wg,
+        off_sg=off_sg,
+        off_wu=off_wu,
+        off_su=off_su,
+        off_wd=off_wd,
+        off_sd=off_sd,
+        off_g=off_g,
+        total_bytes=total_bytes,
+    )
+    return buf, layout, g_f
+
+
 def expert_arrays(expert: Mapping[str, Any]) -> dict[str, tuple[mx.array, mx.array, mx.array]]:
     """1 expert（gate/up/down の data・scale・global）を nvfp4 の形（W U32・S U8・G FP32）へ並べる。値は配布の bit のまま。"""
     out: dict[str, tuple[mx.array, mx.array, mx.array]] = {}
@@ -53,14 +144,76 @@ def expert_arrays(expert: Mapping[str, Any]) -> dict[str, tuple[mx.array, mx.arr
     return out
 
 
-@dataclass
 class _Block:
-    """block 1 個（slot の連続 RESIDENT_BLOCK 個）の MLX 配列。proj ごとに W[rows,O,I/8]・S[rows,O,I/16]・G[rows]。"""
+    """block 1 個（slot の連続 RESIDENT_BLOCK 個）の MLX 配列。proj ごとに W[rows,O,I/8]・S[rows,O,I/16]・G[rows]。
 
-    w: dict[str, mx.array]
-    s: dict[str, mx.array]
-    g: dict[str, mx.array]
-    g_f: dict[str, float] | None = None  # block=1 用の global_scale スカラーキャッシュ（x5 融合カーネル向け）
+    block=1 の 1-blob-per-expert 経路では単一の Metal バッファ `blob` のみを確保し、
+    `.w`/`.s`/`.g` は参照された時だけゼロコピー view として生成する（余分な Metal 確保なし）。
+    """
+
+    __slots__ = ("_g", "_s", "_w", "blob", "blob_layout", "g_f")
+
+    def __init__(
+        self,
+        w: dict[str, mx.array] | None = None,
+        s: dict[str, mx.array] | None = None,
+        g: dict[str, mx.array] | None = None,
+        *,
+        g_f: dict[str, float] | None = None,
+        blob: mx.array | None = None,
+        blob_layout: ExpertBlobLayout | None = None,
+    ) -> None:
+        self._w = w
+        self._s = s
+        self._g = g
+        self.g_f = g_f
+        self.blob = blob
+        self.blob_layout = blob_layout
+
+    @classmethod
+    def from_blob(cls, blob: mx.array, layout: ExpertBlobLayout, g_f: dict[str, float]) -> _Block:
+        """評価済みの単一 `blob` から 1-expert `_Block` を作る（`.w`/`.s`/`.g` は遅延ゼロコピー view）。"""
+        return cls(None, None, None, g_f=g_f, blob=blob, blob_layout=layout)
+
+    def _materialize_views(self) -> None:
+        assert self.blob is not None and self.blob_layout is not None
+        blob = self.blob
+        lay = self.blob_layout
+        w: dict[str, mx.array] = {}
+        s: dict[str, mx.array] = {}
+        g: dict[str, mx.array] = {}
+        for proj in PROJS:
+            off_w, off_s, gi = lay.proj_offsets(proj)
+            ws = lay.w_shapes[proj]
+            ss = lay.s_shapes[proj]
+            wn = ws[0] * ws[1] * 4
+            sn = ss[0] * ss[1]
+            w[proj] = blob[off_w:off_w + wn].view(mx.uint32).reshape((1,) + ws)
+            s[proj] = blob[off_s:off_s + sn].reshape((1,) + ss)
+            g[proj] = blob[lay.off_g + gi * 4:lay.off_g + (gi + 1) * 4].view(mx.float32)
+        mx.eval(*w.values(), *s.values(), *g.values())
+        self._w, self._s, self._g = w, s, g
+
+    @property
+    def w(self) -> dict[str, mx.array]:
+        if self._w is None:
+            self._materialize_views()
+        assert self._w is not None
+        return self._w
+
+    @property
+    def s(self) -> dict[str, mx.array]:
+        if self._s is None:
+            self._materialize_views()
+        assert self._s is not None
+        return self._s
+
+    @property
+    def g(self) -> dict[str, mx.array]:
+        if self._g is None:
+            self._materialize_views()
+        assert self._g is not None
+        return self._g
 
 
 class MLXResidentPool:
@@ -182,4 +335,4 @@ class ResidentLayer(Mapping[int, Mapping[str, Any]]):
         raise BlockError("BLOCK resident expert values are held only by the MLX store (use routed_moe)")
 
 
-__all__ = ["RESIDENT_BLOCK", "MLXResidentPool", "ResidentLayer", "expert_arrays"]
+__all__ = ["RESIDENT_BLOCK", "ExpertBlobLayout", "MLXResidentPool", "ResidentLayer", "expert_arrays", "pack_expert_blob"]

@@ -429,6 +429,19 @@ def run_bench() -> dict[str, Any]:
 
     # 250 experts (~687.5 MB per iter)
     moe_res: dict[str, Any] = {"mix_max_abs_diff": round(nv_max_diff, 6)}
+    tidx24 = mx.array(np.arange(nk.BLOB_MULTI_EXP, dtype=np.uint32) % 4)
+    rw24 = mx.array(np.full((nk.BLOB_MULTI_EXP,), 0.1, dtype=np.float32))
+    mx.eval(tidx24, rw24)
+    t_blob24 = _bench_ms(
+        lambda: [nk.expert_ffn_weighted_blob_m1(
+            x4, tidx24, rw24, [blks1[(i * nk.BLOB_MULTI_EXP + j) % 32] for j in range(nk.BLOB_MULTI_EXP)],
+        ) for i in range(10)],
+        iters=4,
+    )
+    moe_res["blob24_LowReg_LUT"] = {
+        "ms_48Lx28": round(t_blob24 * (1344 / 240), 1),
+        "GBps": round((240 * 2.7648) / t_blob24, 1),
+    }
     t_cur_x5 = _bench_ms(
         lambda: [nk.expert_ffn_weighted_x5(x4, tidx5, rw5, tuple(blks1[(i * 5 + j) % 32] for j in range(5))) for i in range(50)],
         iters=4,

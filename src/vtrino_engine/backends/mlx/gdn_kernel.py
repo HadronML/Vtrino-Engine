@@ -153,9 +153,71 @@ def _build_stage1_source(capture_n: int) -> str:
 """
 
 
+_SOLVE_TRIL_SIMD_SRC = r"""
+    const uint b = threadgroup_position_in_grid.x;
+    const uint col = thread_position_in_threadgroup.x;
+    const device float* Lb = L + (ulong)b * (C * C);
+    device float* Tb = T + (ulong)b * (C * C);
+    threadgroup float Ts[C * C];
+
+    if (col < C) {
+        Ts[col] = (col == 0u) ? 1.0f : 0.0f;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 1u; r < C; ++r) {
+        if (col < C) {
+            float val = 0.0f;
+            if (col == r) {
+                val = 1.0f;
+            } else if (col < r) {
+                const device float* Lr = Lb + r * C;
+                for (uint j = col; j < r; ++j) {
+                    val = fma(-Lr[j], Ts[j * C + col], val);
+                }
+            }
+            Ts[r * C + col] = val;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (col < C) {
+        for (uint r = 0u; r < C; ++r) {
+            Tb[r * C + col] = Ts[r * C + col];
+        }
+    }
+"""
+
+_SOLVE_TRIL_TG_SRC = r"""
+    const uint b = threadgroup_position_in_grid.x;
+    const uint col = thread_position_in_threadgroup.x;
+    const device float* Lb = L + (ulong)b * (C * C);
+    device float* Tb = T + (ulong)b * (C * C);
+    threadgroup float Ts[C * C];
+
+    Ts[col] = (col == 0u) ? 1.0f : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = 1u; r < C; ++r) {
+        float val = 0.0f;
+        if (col == r) {
+            val = 1.0f;
+        } else if (col < r) {
+            const device float* Lr = Lb + r * C;
+            for (uint j = col; j < r; ++j) {
+                val = fma(-Lr[j], Ts[j * C + col], val);
+            }
+        }
+        Ts[r * C + col] = val;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r = 0u; r < C; ++r) {
+        Tb[r * C + col] = Ts[r * C + col];
+    }
+"""
+
 _stage1_nocap: Any = None
 _stage1_capture: dict[int, Any] = {}
 _stage2: Any = None
+_solve_tril_simd: Any = None
+_solve_tril_tg: Any = None
 _consts_cache: dict[float, mx.array] = {}
 
 
@@ -263,4 +325,61 @@ def gdn_fused_capture(proj: mx.array, ctx: mx.array, conv_w: mx.array, a_proj: m
     return y, outs[1:]
 
 
-__all__ = ["MAX_ROWS", "gdn_fused", "gdn_fused_capture", "supported"]
+def gdn_solve_tril(lmat: mx.array) -> mx.array:
+    """厳密下三角行列 `L`（shape `[..., C, C]`, FP32）に対する `(I + L)^{-1}` を前進代入 Metal カーネルで求める。
+
+    Neumann 倍増 `(I-L)(I+L^2)(I+L^4)...` は `C=32` で中間冪 `L^16` が `10^8` 規模に膨らみ FP32 桁落ち・
+    `NaN` を起こすため、数値安定な前進代入（`T[r, c] = -sum_{j=c}^{r-1} L[r, j] * T[j, c]`）で 1 launch 計算する。
+    M1〜M6 全世代共通（`C <= 32` は 1 SIMD group、`32 < C <= 64` は 1 threadgroup）。
+    """
+    global _solve_tril_simd, _solve_tril_tg
+    orig_shape = tuple(int(d) for d in lmat.shape)
+    if len(orig_shape) < 2 or orig_shape[-1] != orig_shape[-2]:
+        raise ValueError("gdn_solve_tril: input must have shape [..., C, C]")
+    c = orig_shape[-1]
+    if c < 1 or c > 64:
+        raise ValueError(f"gdn_solve_tril: unsupported chunk size {c} (expected 1..64)")
+    if c == 1:
+        return mx.ones(orig_shape, dtype=mx.float32)
+    b = 1
+    for d in orig_shape[:-2]:
+        b *= d
+    if b == 0:
+        return mx.zeros(orig_shape, dtype=mx.float32)
+    flat = mx.contiguous(lmat.astype(mx.float32).reshape(b, c, c))
+    if c <= 32:
+        if _solve_tril_simd is None:
+            _solve_tril_simd = mx.fast.metal_kernel(
+                name="vt_gdn_solve_tril_simd",
+                input_names=["L"],
+                output_names=["T"],
+                source=_SOLVE_TRIL_SIMD_SRC,
+            )
+        out: mx.array = _solve_tril_simd(
+            inputs=[flat],
+            template=[("C", c)],
+            grid=(b * 32, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(b, c, c)],
+            output_dtypes=[mx.float32],
+        )[0]
+    else:
+        if _solve_tril_tg is None:
+            _solve_tril_tg = mx.fast.metal_kernel(
+                name="vt_gdn_solve_tril_tg",
+                input_names=["L"],
+                output_names=["T"],
+                source=_SOLVE_TRIL_TG_SRC,
+            )
+        out = _solve_tril_tg(
+            inputs=[flat],
+            template=[("C", c)],
+            grid=(b * c, 1, 1),
+            threadgroup=(c, 1, 1),
+            output_shapes=[(b, c, c)],
+            output_dtypes=[mx.float32],
+        )[0]
+    return out.reshape(orig_shape)
+
+
+__all__ = ["MAX_ROWS", "gdn_fused", "gdn_fused_capture", "gdn_solve_tril", "supported"]

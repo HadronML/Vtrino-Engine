@@ -643,4 +643,98 @@ def test_mlx_routed_moe_prefill_hybrid_matches_gather_qmm() -> None:
     assert b_fast.route_counts.get("nvfp4_routed_kernel_x5", 0) >= 1
     assert b_fast.route_counts.get("nvfp4_routed_kernel_var", 0) >= 1
     assert b_fast.route_counts.get("nvfp4_routed_deq_mm", 0) >= 4
+    assert b_fast.route_counts.get("nvfp4_routed_kernel_blob", 0) >= 2
+
+
+@metal_only
+def test_mlx_block1_one_blob_zero_copy_views_and_blob24_kernels() -> None:
+    """block=1 の 1-blob-per-expert 格納はゼロコピー view で追加確保 0、24 本並列 m=1 / 可変 m(<=12) が bit・精度一致する。"""
+    import threading
+
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicLayer, MLXDynamicStore
+    from vtrino_engine.backends.mlx.nvfp4_moe_kernel import (
+        BLOB_MULTI_EXP,
+        MAX_TOKENS,
+        expert_ffn_weighted_blob_batch,
+        expert_ffn_weighted_blob_m1,
+    )
+
+    h, inter, n_exp = 2560, 640, 26
+    rng = np.random.default_rng(103)
+    exps = [{
+        "gate": rng.integers(0, 256, (inter, h // 2), dtype=np.uint8),
+        "gate.scale": rng.integers(0x30, 0x38, (inter, h // 16), dtype=np.uint8),
+        "gate.global": np.array([0.5], dtype=np.float32),
+        "up": rng.integers(0, 256, (inter, h // 2), dtype=np.uint8),
+        "up.scale": rng.integers(0x30, 0x38, (inter, h // 16), dtype=np.uint8),
+        "up.global": np.array([0.5], dtype=np.float32),
+        "down": rng.integers(0, 256, (h, inter // 2), dtype=np.uint8),
+        "down.scale": rng.integers(0x30, 0x38, (h, inter // 16), dtype=np.uint8),
+        "down.global": np.array([0.5], dtype=np.float32),
+    } for _ in range(n_exp)]
+
+    store = MLXDynamicStore(capacity=n_exp, layers=4, experts=n_exp, get_expert=lambda _l, e: exps[e], block=1, read_workers=4)
+    store.resident.fill([(0, e) for e in range(n_exp)])
+    blks = [store.blocks[i] for i in range(n_exp)]
+    assert all(b is not None and b.blob is not None and b.blob_layout is not None for b in blks)
+
+    # ゼロコピー view の遅延生成で Metal active memory が増えないこと & 別スレッドから安全に評価できること
+    mx.synchronize()
+    m_before = mx.get_active_memory()
+    _ = blks[0].w["gate"]  # type: ignore[union-attr]
+    _ = blks[0].s["down"]  # type: ignore[union-attr]
+    _ = blks[0].g["up"]  # type: ignore[union-attr]
+    mx.synchronize()
+    m_after = mx.get_active_memory()
+    assert m_after == m_before
+
+    err: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            b1 = blks[1]
+            assert b1 is not None
+            v = mx.dequantize(b1.w["gate"][0], b1.s["gate"][0], None, group_size=16, bits=4,
+                              mode="nvfp4", global_scale=b1.g["gate"][0], dtype=mx.bfloat16)
+            mx.eval(v)
+        except Exception as exc:  # noqa: BLE001
+            err.append(exc)
+
+    th = threading.Thread(target=_worker)
+    th.start()
+    th.join(timeout=15)
+    assert not err, err[0]
+
+    # 24 本同時 m=1 カーネルと可変 m カーネル（max_m=1）が bit 完全一致すること
+    x = mx.array((rng.standard_normal((MAX_TOKENS, h)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+    tidx24 = mx.array(np.arange(BLOB_MULTI_EXP, dtype=np.uint32) % MAX_TOKENS)
+    rw24 = mx.array(rng.uniform(0.05, 0.2, (BLOB_MULTI_EXP,)).astype(np.float32))
+    offs24 = mx.array(np.arange(BLOB_MULTI_EXP + 1, dtype=np.uint32))
+    mx.eval(x, tidx24, rw24, offs24)
+    y_m1 = expert_ffn_weighted_blob_m1(x, tidx24, rw24, blks[:BLOB_MULTI_EXP])
+    y_v1 = expert_ffn_weighted_blob_batch(x, tidx24, rw24, offs24, blks[:BLOB_MULTI_EXP], max_m=1)
+    mx.eval(y_m1, y_v1)
+    assert np.array_equal(np.array(y_m1), np.array(y_v1))
+
+    # m=5..12（旧実装で deq+matmul へ落ちていた prefill 帯）が blob_var で参照経路と一致すること
+    n_tok = 16
+    a = mx.array((rng.standard_normal((n_tok, h)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+    eids = np.zeros((n_tok, 10), dtype=np.int64)
+    for t in range(n_tok):
+        # 0..3 は m=16（>12 で deq+matmul）、4..15 は m=8（5..12 帯で blob_var）、16..25 は m=2..4（blob_var）
+        eids[t] = [0, 1, 2, 3, 4 + (t % 2) * 6, 5 + (t % 2) * 6, 6 + (t % 2) * 6,
+                   7 + (t % 2) * 6, 8 + (t % 2) * 6, 16 + (t % 10)]
+    rw_np = rng.uniform(0.05, 0.2, (n_tok, 10)).astype(np.float32)
+    mx.eval(a)
+    b_fast = MLXBackend(dynamic_block=1, routed_kernel=True)
+    b_ref = MLXBackend(dynamic_block=1, routed_kernel=False)
+    y_fast = b_fast._routed_moe_resident(a, eids, rw_np, MLXDynamicLayer(store, 0), {i: i for i in range(n_exp)})
+    y_ref = b_ref._routed_moe_resident(a, eids, rw_np, MLXDynamicLayer(store, 0), {i: i for i in range(n_exp)})
+    mx.eval(y_fast, y_ref)
+    yf, yr = np.array(y_fast.astype(mx.float32)), np.array(y_ref.astype(mx.float32))
+    rel = float(np.linalg.norm(yf - yr) / max(float(np.linalg.norm(yr)), 1e-8))
+    assert rel < 5e-3, f"rel_l2={rel}"
+    assert b_fast.route_counts.get("nvfp4_routed_deq_mm", 0) == 4  # 0..3 (m=16) のみ deq+matmul
+    assert b_fast.route_counts.get("nvfp4_routed_kernel_blob", 0) >= 1
 

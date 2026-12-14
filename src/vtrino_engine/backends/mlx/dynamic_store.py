@@ -18,12 +18,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
-from vtrino_engine.backends.mlx.resident import PROJS, RESIDENT_BLOCK, _Block, expert_arrays
+from vtrino_engine.backends.mlx.resident import (
+    PROJS,
+    RESIDENT_BLOCK,
+    ExpertBlobLayout,
+    _Block,
+    expert_arrays,
+    pack_expert_blob,
+)
 from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic import DynamicResident, Hook, Key, Loader
 from vtrino_engine.routed.prefetch import ExpertPrefetcher
@@ -31,6 +39,24 @@ from vtrino_engine.routed.prefetch import ExpertPrefetcher
 ExpertGetter = Callable[[int, int], Mapping[str, Any]]
 Arrays = dict[str, tuple[mx.array, mx.array, mx.array]]
 RecordKeyFn = Callable[[int, int], tuple[str, int]]
+
+
+@dataclass(slots=True)
+class _RawPackedBlob:
+    """ワーカースレッドで 1 expert を 1 本の連続 uint8 バッファへ詰めた中間表現（Metal 非接触）。"""
+
+    buf: np.ndarray
+    layout: ExpertBlobLayout
+    g_f: dict[str, float]
+
+
+@dataclass(slots=True)
+class _MLXPackedBlob:
+    """block=1 用の単一 Metal バッファ（1-blob-per-expert）と配置・global_scale。"""
+
+    blob: mx.array
+    layout: ExpertBlobLayout
+    g_f: dict[str, float]
 
 
 class _MLXDynamicResident(DynamicResident):
@@ -49,7 +75,7 @@ class _MLXDynamicResident(DynamicResident):
         experts: int,
         *,
         raw_getter: ExpertGetter,
-        to_arrays: Callable[[Mapping[str, Any]], Arrays],
+        to_arrays: Callable[[Any], Any],
         loader: Loader,
         place: Hook,
         vacate: Hook,
@@ -59,6 +85,7 @@ class _MLXDynamicResident(DynamicResident):
         on_bulk_batch: Callable[[], None] | None = None,
         read_workers: int = READ_WORKERS,
         record_key: RecordKeyFn | None = None,
+        pack_blobs: bool = False,
     ) -> None:
         super().__init__(
             capacity,
@@ -73,6 +100,7 @@ class _MLXDynamicResident(DynamicResident):
             on_bulk_batch=on_bulk_batch,
         )
         self._raw_getter = raw_getter
+        self._pack_blobs = pack_blobs
         self._to_arrays = to_arrays
         self._default_loader = loader
         self._record_key = record_key
@@ -80,21 +108,28 @@ class _MLXDynamicResident(DynamicResident):
         if read_workers > 1:
             self.set_parallel_reads(read_workers)
 
+    def _read_raw(self, layer: int, expert: int) -> Any:
+        raw = self._raw_getter(layer, expert)
+        if self._pack_blobs:
+            buf, layout, g_f = pack_expert_blob(raw)
+            return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f)
+        return raw
+
     def enable_prefetch(self, *, max_inflight: int = 32) -> ExpertPrefetcher:
         """先読み（E-H18 D2）を MLX 経路で有効化する。worker は numpy 読込のみ行い、Metal 配列は作らない（32 件 ≈ 88 MB 上限）。"""
         if self._read_pool is None:
             self.set_parallel_reads(self.READ_WORKERS)
         assert self._read_pool is not None
-        self.prefetcher = ExpertPrefetcher(self._raw_getter, self._read_pool, max_inflight=max_inflight)
+        self.prefetcher = ExpertPrefetcher(self._read_raw, self._read_pool, max_inflight=max_inflight)
         return self.prefetcher
 
-    def _take_or_read_raw(self, layer: int, expert: int) -> Mapping[str, Any]:
+    def _take_or_read_raw(self, layer: int, expert: int) -> Any:
         prefetcher = self.prefetcher
         if prefetcher is not None:
             got = prefetcher.take(layer, expert)
             if got is not None:
-                return got  # type: ignore[no-any-return]
-        return self._raw_getter(layer, expert)
+                return got
+        return self._read_raw(layer, expert)
 
     def _read_values(self, keys: list[Key]) -> list[Any]:
         if not keys:
@@ -105,8 +140,8 @@ class _MLXDynamicResident(DynamicResident):
         pool = self._read_pool
         if pool is None or len(keys) < 2:
             return [self._to_arrays(self._take_or_read_raw(layer, expert)) for layer, expert in keys]
-        # 先読み済みを先に回収し、未取得分だけ (file, offset) 昇順で並列 pread する
-        raw_out: list[Mapping[str, Any] | None] = [None] * len(keys)
+        # 先読み済みを先に回収し、未取得分だけ (file, offset) 昇順で並列 pread（block=1 は CPU パックも並列実行）
+        raw_out: list[Any] = [None] * len(keys)
         missing_idx: list[int] = []
         prefetcher = self.prefetcher
         for idx, (layer, expert) in enumerate(keys):
@@ -118,11 +153,11 @@ class _MLXDynamicResident(DynamicResident):
         if len(missing_idx) == 1:
             idx = missing_idx[0]
             layer, expert = keys[idx]
-            raw_out[idx] = self._raw_getter(layer, expert)
+            raw_out[idx] = self._read_raw(layer, expert)
         elif len(missing_idx) >= 2:
             rk = self._record_key
             order = sorted(missing_idx, key=lambda i: rk(keys[i][0], keys[i][1])) if rk is not None else missing_idx
-            futures = [(idx, pool.submit(self._raw_getter, keys[idx][0], keys[idx][1])) for idx in order]
+            futures = [(idx, pool.submit(self._read_raw, keys[idx][0], keys[idx][1])) for idx in order]
             try:
                 for idx, f in futures:
                     raw_out[idx] = f.result()
@@ -216,6 +251,7 @@ class MLXDynamicStore:
             on_bulk_batch=self._flush_bulk_batch,
             read_workers=read_workers,
             record_key=record_key,
+            pack_blobs=(block == 1),
         )
 
     def layer(self, layer: int) -> MLXDynamicLayer:
@@ -263,35 +299,39 @@ class MLXDynamicStore:
             return 0
         rebuilt = 0
         if self.block == 1:
-            # block=1 ゼロコピー高速経路: concatenate せず reshape のみ行い、バッチ全体で 1 回だけ mx.eval する
+            # block=1 単一 blob 高速経路: 1 expert = 1 Metal バッファで mx.eval を 1 回だけ行い、GPU→CPU 同期を省く
             if self._shapes is None:
                 raise BlockError("BLOCK dynamic store has no expert shape yet")
             to_eval: list[mx.array] = []
-            rebuilt_blks: list[_Block] = []
+            legacy_blks: list[_Block] = []
             for b in sorted(dirty):
                 if not self.resident.has_value(b):
                     self._blocks[b] = None
                     continue
                 val = self.resident.slot_value(b)
-                w: dict[str, mx.array] = {}
-                s: dict[str, mx.array] = {}
-                g: dict[str, mx.array] = {}
-                for proj in PROJS:
-                    wshape, sshape = self._shapes[proj]
-                    rw_, rs_, rg_ = val[proj]
-                    w[proj] = rw_.reshape((1,) + wshape)
-                    s[proj] = rs_.reshape((1,) + sshape)
-                    g[proj] = rg_.reshape(1)
-                    to_eval.extend((w[proj], s[proj], g[proj]))
-                blk = _Block(w, s, g)
+                if isinstance(val, _MLXPackedBlob):
+                    blk = _Block.from_blob(val.blob, val.layout, val.g_f)
+                    to_eval.append(val.blob)
+                else:
+                    w: dict[str, mx.array] = {}
+                    s: dict[str, mx.array] = {}
+                    g: dict[str, mx.array] = {}
+                    for proj in PROJS:
+                        wshape, sshape = self._shapes[proj]
+                        rw_, rs_, rg_ = val[proj]
+                        w[proj] = rw_.reshape((1,) + wshape)
+                        s[proj] = rs_.reshape((1,) + sshape)
+                        g[proj] = rg_.reshape(1)
+                        to_eval.extend((w[proj], s[proj], g[proj]))
+                    blk = _Block(w, s, g)
+                    legacy_blks.append(blk)
                 self._blocks[b] = blk
-                rebuilt_blks.append(blk)
                 self.block_rebuilds += 1
                 rebuilt += 1
                 self.resident.settle_value(b)
             if to_eval:
                 mx.eval(*to_eval)
-                for blk in rebuilt_blks:
+                for blk in legacy_blks:
                     blk.g_f = {proj: float(np.asarray(blk.g[proj]).reshape(-1)[0]) for proj in PROJS}
             return rebuilt
         for b in sorted(dirty):
@@ -313,8 +353,21 @@ class MLXDynamicStore:
         """block b の行数（最後の block は capacity までの端数）。"""
         return min(self.block, self.physical_slots - b * self.block)
 
-    def _convert_arrays(self, raw: Mapping[str, Any]) -> Arrays:
-        """numpy / tensor 辞書を MLX nvfp4 配列へ変換し、初回寸法との一致を検査する（メインスレッド専用）。"""
+    def _convert_arrays(self, raw: Any) -> Any:
+        """numpy / tensor 辞書（または CPU パック済み blob）を MLX nvfp4 へ変換し、初回寸法との一致を検査する（メインスレッド専用）。"""
+        if self.block == 1:
+            if isinstance(raw, _RawPackedBlob):
+                buf, layout, g_f = raw.buf, raw.layout, raw.g_f
+            else:
+                buf, layout, g_f = pack_expert_blob(raw)
+            shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
+                proj: (layout.w_shapes[proj], layout.s_shapes[proj]) for proj in PROJS
+            }
+            if self._shapes is None:
+                self._shapes = shapes
+            elif shapes != self._shapes:
+                raise BlockError("BLOCK dynamic expert shape differs from the store")
+            return _MLXPackedBlob(blob=mx.array(buf), layout=layout, g_f=g_f)
         arrays = expert_arrays(raw)
         shapes = {proj: (tuple(w.shape), tuple(s.shape)) for proj, (w, s, _g) in arrays.items()}
         if self._shapes is None:
@@ -323,7 +376,7 @@ class MLXDynamicStore:
             raise BlockError("BLOCK dynamic expert shape differs from the store")
         return arrays
 
-    def _read(self, layer: int, expert: int) -> Arrays:
+    def _read(self, layer: int, expert: int) -> Any:
         """配布の expert を nvfp4 の形で読む。寸法は最初の expert で決め、以後は一致を検査する。"""
         return self._convert_arrays(self.get_expert(layer, expert))
 

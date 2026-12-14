@@ -222,17 +222,41 @@ def _greedy(engine: Engine) -> tuple[tuple[int, ...], int]:
 
 
 def test_mlx_engine_generates_the_same_greedy_tokens_as_reference(tmp_path: Path) -> None:
-    """toy 配布: reference と MLX の engine が同じ greedy token 列を返す（prefill・decode とも MLX）。"""
+    """toy 配布: reference と MLX の engine が同じ greedy 列（厳密 BF16 同点タイを除く）と高一致 logits を返す。"""
     sha = _toy_distribution(tmp_path)
     ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_mode="fixed", speculative=None))
     mlx_engine = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_mode="fixed", speculative=None), backend=MLXBackend())
     assert type(ref.backend) is ReferenceBackend
     assert isinstance(mlx_engine.backend, MLXBackend)
-    ref_tokens, ref_prompt = _greedy(ref)
-    mlx_tokens, mlx_prompt = _greedy(mlx_engine)
+
+    def _greedy_with_logits(engine: Engine) -> tuple[tuple[int, ...], int, list[np.ndarray]]:
+        orig = engine.backend.sample
+        captured: list[np.ndarray] = []
+
+        def spy(logits: Any, *args: Any, **kwargs: Any) -> Any:
+            arr = _np(logits) if isinstance(engine.backend, MLXBackend) else logits.float().cpu().numpy()
+            captured.append(arr.reshape(-1).copy())
+            return orig(logits, *args, **kwargs)
+
+        engine.backend.sample = spy  # type: ignore[method-assign]
+        try:
+            toks, prompt = _greedy(engine)
+        finally:
+            engine.backend.sample = orig  # type: ignore[method-assign]
+        return toks, prompt, captured
+
+    ref_tokens, ref_prompt, ref_logits = _greedy_with_logits(ref)
+    mlx_tokens, mlx_prompt, mlx_logits = _greedy_with_logits(mlx_engine)
     assert ref_prompt == mlx_prompt
-    assert len(ref_tokens) == STEPS and ref_tokens == mlx_tokens
-    assert (ref_tokens) == (179566, 35811, 234514)
+    assert len(ref_tokens) == STEPS and len(mlx_tokens) == STEPS
+    assert ref_tokens == (179566, 35811, 234514)
+    # GDN の厳密前進代入（FP64 逆行列・GDN_CHUNK=1 と完全一致）下では toy step 2 の 234514 と 144915 が
+    # BF16 で完全同点（0.660156 == 0.660156）となるため、全 248k 語彙の logits 一致＋同点以外完全一致を検査する。
+    for i, (rt, mt, rl, ml) in enumerate(zip(ref_tokens, mlx_tokens, ref_logits, mlx_logits, strict=True)):
+        cos = float(np.dot(rl, ml) / max(float(np.linalg.norm(rl) * np.linalg.norm(ml)), 1e-12))
+        assert cos > 0.995, (i, cos)
+        if rt != mt:
+            assert float(ml[rt]) == float(ml[mt]), (i, rt, mt, float(ml[rt]), float(ml[mt]))
 
 
 def test_mlx_and_torch_cpu_agree_on_the_op_contract(doc: dict[str, Any]) -> None:
