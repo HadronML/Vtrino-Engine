@@ -110,19 +110,13 @@ Every `vtrino run` and `vtrino serve` instance serves a lightweight, zero-depend
 
 ---
 
-## Verified Hardware & Benchmarks
+## Supported Hardware
 
-All numbers below are measured directly on real hardware using the official `HadronML/Vtrino-V1-Flash` distribution (manifest `81b670dd...`).
-
-| Hardware | Backend | Configuration | Decode | Prefill | Notes |
-|---|---|---|---:|---:|---|
-| **RTX 3060 12 GB** + 32 GB RAM | CUDA (`torch`) | Default fast path, spec block 4 | **42.2 tok/s** | **617–679 tok/s** | Minimum NVIDIA target (`--gpu-standin balanced`, two-tier VRAM/RAM) |
-| **RTX A5000 24 GB** (ECC off) | CUDA (`torch`) | Exact routing (`--gpu-standin 0`), Direct UVA, spec block 4 | **40–56.6 tok/s** | — | ~130 tok/s aggregate on 4× A5000; 91–100% multi-turn KV reuse |
-| **Apple Silicon (M1–M6)** 32 GB+ | Metal (`mlx`) | 1-blob 24-expert NVFP4 MoE, 128B-coalesced FP8, `gdn_solve_tril`, spec block 4 | *M6 re-bench in progress* | *M6 re-bench in progress* | M2 kernel ceiling: **73.5 GB/s** NVFP4 MoE (98.5% of BF16 peak), **76.8 GB/s** FP8; M6 32 GB end-to-end verified (71.7% draft acceptance, 3.15 tok/step) |
-
-### Agentic Evaluation (Exact Routing)
-
-- **DeepSWE v1.1 (fixed 8-task official harness, `--gpu-standin 0`, up to 261.7k context)**: **6 / 8 PASS (75.0%)**, `8/8` graded, `0` invalid, `0` OOM across 1,078 turns.
+| Hardware | Backend | Notes |
+|---|---|---|
+| **NVIDIA GPU 12 GB+** + 32 GB RAM (e.g., RTX 3060) | CUDA (`torch`) | Minimum NVIDIA target (two-tier VRAM/RAM cache, speculative block 4) |
+| **NVIDIA GPU 24 GB+** (e.g., RTX 3090 / RTX A5000) | CUDA (`torch`) | Direct UVA + exact routing (`--gpu-standin 0`), multi-turn KV reuse |
+| **Apple Silicon (M1–M6)** 32 GB+ unified memory | Metal (`mlx`) | 1-blob 24-expert NVFP4 MoE, 128B-coalesced FP8, `gdn_solve_tril`, speculative block 4 |
 
 ---
 
