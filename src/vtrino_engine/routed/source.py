@@ -11,6 +11,7 @@ import contextlib
 import mmap
 import os
 import stat
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,23 @@ from vtrino_engine.errors import BlockError
 
 OFFSET_SCHEMA_VERSION = 1
 OFFSET_ORIGIN = "file-start"
+
+
+def _disable_os_read_cache(fd: int) -> None:
+    """macOS の Unified Buffer Cache (UBC) への二重キャッシュを `F_NOCACHE` で抑止する。
+
+    Apple Silicon の統一メモリ（32 GB 等）では、routed expert（15.2 GiB）を Metal wired バッファへ
+    読み込む際に OS のファイルページキャッシュ（UBC）へ同じ 15.2 GiB が二重堆積すると、合計 30+ GiB の
+    瞬間圧迫で `memory_pressure level 4 (CRITICAL)` と大量スワップを起こす。`F_NOCACHE` は unaligned
+    `preadv` にも対応し、UBC をバイパスして Metal バッファだけへ読み込む。非対応 FS は無視する。
+    """
+    if sys.platform != "darwin":
+        return
+    import fcntl
+
+    nocache = getattr(fcntl, "F_NOCACHE", 48)
+    with contextlib.suppress(OSError):
+        fcntl.fcntl(fd, nocache, 1)
 
 
 @dataclass(frozen=True)
@@ -131,6 +149,7 @@ class ExpertSource:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 os.close(fd)
                 raise BlockError(f"BLOCK routed file is not a regular file: {name}")
+            _disable_os_read_cache(fd)
             self._fds[name] = fd
             return fd
 

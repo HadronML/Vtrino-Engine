@@ -62,3 +62,35 @@ def test_symlink_and_header_corruption(tmp_path: Path) -> None:
         path.write_bytes(struct.pack("<Q", len(data)) + data + payload)
         with pytest.raises(BlockError):
             read_tensors(path)
+
+
+def test_macos_nocache_on_file_pin_and_tensor_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS では `file_pin(..., drop_cache=True)` と `read_tensors` の読出しに `F_NOCACHE` を立てる。"""
+    import fcntl
+    import sys
+
+    spec = TensorSpec("U8", (16,))
+    t = Tensor(spec, lambda offset, size: bytes(range(16))[offset:offset + size])
+    path = tmp_path / "weights.safetensors"
+    write_tensors(path, {"w": t}, chunk_bytes=8)
+
+    calls: list[tuple[int, int]] = []
+    real_fcntl = fcntl.fcntl
+    expected_cmd = getattr(fcntl, "F_NOCACHE", 48)
+
+    def spy_fcntl(fd: int, cmd: int, arg: int = 0) -> int:
+        calls.append((cmd, arg))
+        return real_fcntl(fd, cmd, arg)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(fcntl, "fcntl", spy_fcntl)
+
+    pin = file_pin(path, drop_cache=True)
+    assert pin["size"] == path.stat().st_size
+    assert (expected_cmd, 1) in calls
+
+    calls.clear()
+    tensors = read_tensors(path)
+    assert tensors["w"].read(0, 16) == bytes(range(16))
+    assert (expected_cmd, 1) in calls
+

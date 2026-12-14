@@ -199,3 +199,30 @@ def test_reads_open_each_file_once_and_reject_a_symlinked_file(tmp_path: Path, m
         fresh.read(1, 0)
     source.close()
     fresh.close()
+
+
+def test_macos_sets_f_nocache_on_routed_fd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS の統一メモリでは routed ファイル読込に `F_NOCACHE` を立て、UBC 二重キャッシュを防ぐ。"""
+    import fcntl
+    import sys
+
+    sizes = [4] * TENSORS
+    _write_files(tmp_path, sizes)
+    calls: list[tuple[int, int]] = []
+    real_fcntl = fcntl.fcntl
+    expected_cmd = getattr(fcntl, "F_NOCACHE", 48)
+
+    def spy_fcntl(fd: int, cmd: int, arg: int = 0) -> int:
+        calls.append((cmd, arg))
+        return real_fcntl(fd, cmd, arg)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(fcntl, "fcntl", spy_fcntl)
+    source = ExpertSource(tmp_path, parse_offsets(_table(sizes), layers=LAYERS, experts=EXPERTS, tensors_per_expert=TENSORS))
+    try:
+        data = source.read(0, 0)
+        assert len(data) == sum(sizes)
+        assert (expected_cmd, 1) in calls
+    finally:
+        source.close()
+

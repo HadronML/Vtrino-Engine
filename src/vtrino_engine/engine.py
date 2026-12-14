@@ -466,7 +466,10 @@ class Engine:
             # device 実行の backend: loader が CPU に読んだ non-routed を device へ（host 常駐の表は除く）。
             # MLX 統一メモリでは変換済み CPU 重みを順次解放し起動時の二重保持スパイク（+5.2 GiB）を防ぐ。
             if is_mlx_backend(chosen):
+                import gc
+
                 weights, _kept = place(loaded.weights, release_source=True)
+                gc.collect()
             else:
                 weights, _kept = place(loaded.weights)
         if is_mlx_backend(chosen) and config.speculative is not None:

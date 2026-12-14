@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import bisect
+import contextlib
 import hashlib
 import json
 import math
 import os
 import stat
 import struct
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,14 +70,27 @@ def safe_path(root: Path, name: str) -> Path:
     return path
 
 
-def _open(path: Path) -> BinaryIO:
-    """通常fileだけをnofollowで開く。"""
+def _set_nocache_darwin(fd: int) -> None:
+    """macOS は `os.posix_fadvise` を持たないため、`fcntl(F_NOCACHE, 1)` で UBC 汚染を防ぐ。"""
+    if sys.platform != "darwin":
+        return
+    import fcntl
+
+    nocache = getattr(fcntl, "F_NOCACHE", 48)
+    with contextlib.suppress(OSError):
+        fcntl.fcntl(fd, nocache, 1)
+
+
+def _open(path: Path, *, nocache: bool = False) -> BinaryIO:
+    """通常fileだけをnofollowで開く。`nocache=True` 時は macOS で `F_NOCACHE` を立てる。"""
     safe_path(path.parent, path.name)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise BlockError("regular file required")
+        if nocache:
+            _set_nocache_darwin(fd)
         return os.fdopen(fd, "rb")
     except OSError as exc:
         raise BlockError(f"cannot open file: {path}: {exc}") from exc
@@ -89,7 +104,7 @@ def identity(handle: BinaryIO) -> tuple[int, int, int, int, int]:
 
 def file_pin(path: Path, *, drop_cache: bool = False) -> dict[str, Any]:
     """上限付きbufferで全byteをSHA検査する。"""
-    with _open(path) as f:
+    with _open(path, nocache=drop_cache) as f:
         before = identity(f)
         fadvise = getattr(os, "posix_fadvise", None)
         fadv_seq = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
@@ -173,7 +188,8 @@ def read_tensors(path: Path, *, expected_identity: tuple[int, int, int, int, int
         intervals.append((offsets[0], offsets[1]))
 
         def reader(offset: int, count: int, base: int = start+offsets[0]) -> bytes:
-            with _open(path) as src:
+            # non-routed / drafter 重みは直後に RAM/Metal へ常駐するため macOS UBC への二重堆積を防ぐ
+            with _open(path, nocache=True) as src:
                 if identity(src) != before:
                     raise BlockError("source tensor file changed")
                 src.seek(base+offset)
