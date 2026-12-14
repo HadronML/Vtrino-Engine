@@ -937,6 +937,7 @@ name = "vtrino-engine"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "huggingface-hub" },
     { name = "jinja2" },
     { name = "numpy" },
     { name = "pydantic" },
@@ -975,6 +976,7 @@ dev = [
 requires-dist = [
     { name = "einops", marker = "extra == 'cuda'", specifier = "==0.8.2" },
     { name = "fla-core", marker = "extra == 'cuda'", specifier = "==0.5.2" },
+    { name = "huggingface-hub", specifier = ">=0.24" },
     { name = "jinja2", specifier = ">=3.1" },
     { name = "mlx", marker = "extra == 'mlx'", specifier = "==0.32.4" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.10" },

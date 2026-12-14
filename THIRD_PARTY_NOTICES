@@ -180,17 +180,17 @@ Vtrino-Engine depends on external packages installed separately via Python
 package managers. Each package remains subject to its own license:
 
   Core dependencies (`pyproject.toml`):
-    - pydantic       — MIT License
-    - numpy          — BSD 3-Clause License
-    - PyYAML         — MIT License
-    - safetensors    — Apache License 2.0
-    - tokenizers     — Apache License 2.0
-    - Jinja2         — BSD 3-Clause License
+    - pydantic        — MIT License
+    - numpy           — BSD 3-Clause License
+    - PyYAML          — MIT License
+    - safetensors     — Apache License 2.0
+    - tokenizers      — Apache License 2.0
+    - Jinja2          — BSD 3-Clause License
+    - huggingface-hub — Apache License 2.0
 
-  Optional backend & tooling dependencies:
+  Optional backend dependencies:
     - torch (`cuda` extra)          — BSD 3-Clause License
     - triton (with CUDA PyTorch)    — MIT License
     - fla-core (`cuda` extra)       — MIT License (see Section 6)
     - einops (`cuda` extra)         — MIT License
     - mlx (`mlx` extra)             — MIT License (Copyright Apple Inc.)
-    - huggingface-hub (model pull)  — Apache License 2.0
