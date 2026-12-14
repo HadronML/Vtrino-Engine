@@ -31,9 +31,12 @@ def _get(url: str, timeout: float) -> tuple[int, Any]:
 
 
 def guide(base: str) -> str:
-    """接続の設定例（API の形ごと）。"""
+    """接続の設定例（Web UI・API の形ごと）。"""
     return "\n".join([
         f"Vtrino-Engine is serving {MODEL_NAME} at {base}",
+        "",
+        "Built-in Web UI:",
+        f"  {base}/",
         "",
         "OpenAI-compatible (chat.completions):",
         f"  base URL : {base}/v1",
@@ -45,6 +48,10 @@ def guide(base: str) -> str:
         "  export ANTHROPIC_AUTH_TOKEN=vtrino-local",
         f"  export ANTHROPIC_MODEL={MODEL_NAME}",
         "  (thinking.budget_tokens is accepted but not enforced; the length of thinking follows the model's effort setting)",
+        "",
+        "Quick curl test:",
+        f"  curl {base}/v1/chat/completions -H 'Content-Type: application/json' \\",
+        f'    -d \'{{"model":"{MODEL_NAME}","messages":[{{"role":"user","content":"Hello!"}}]}}\'',
         "",
         "Not supported yet: OpenAI Responses API, image input.",
     ])

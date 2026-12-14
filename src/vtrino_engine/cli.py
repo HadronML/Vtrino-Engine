@@ -16,6 +16,12 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 def main(argv: list[str] | None = None) -> int:
     """サブコマンドを振り分ける。未対応は非 0 で終わり、成功を装わない。"""
     arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "run":
+        from vtrino_engine.launch import main_run
+        return main_run(arguments[1:])
+    if arguments and arguments[0] == "pull":
+        from vtrino_engine.launch import main_pull
+        return main_pull(arguments[1:])
     if arguments and arguments[0] == "check":
         from vtrino_engine.check import main as check_main
         return check_main(arguments[1:])
@@ -27,10 +33,11 @@ def main(argv: list[str] | None = None) -> int:
     if arguments and arguments[0] == "connect":
         from vtrino_engine.connect import main as connect_main
         return connect_main(arguments[1:])
-    parser = argparse.ArgumentParser(prog="vtrino", description="Vtrino-V1-Flash-only engine (in development)")
-    parser.add_argument("command", choices=["check", "serve", "connect", "top"],
-                        help="check: verify config and theoretical capacity / serve: OpenAI- and Anthropic-compatible API / "
-                             "connect: check the running server and print connection settings / top: watch speed, cache, memory and requests")
+    parser = argparse.ArgumentParser(prog="vtrino", description="Local inference engine for Vtrino-V1-Flash (CUDA & Apple Silicon MLX)")
+    parser.add_argument("command", choices=["run", "pull", "check", "serve", "connect", "top"],
+                        help="run: one-command start with auto-detect & Web UI / pull: download & verify model / "
+                             "serve: strict explicit API server / connect: print API & tool connection settings / "
+                             "top: live terminal monitor / check: verify hardware & capacity plan")
     parser.parse_args(arguments)
     return 0
 
@@ -64,6 +71,7 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="listen host (default: loopback)")
     parser.add_argument("--port", type=int, default=18085, help="listen port")
     parser.add_argument("--allow-remote", action="store_true", help="explicitly allow binding to non-loopback addresses")
+    parser.add_argument("--open", action="store_true", help="open the built-in Web UI in your default browser once ready")
     parser.add_argument("--max-queue", type=int, default=4, help="queue limit (429 when exceeded)")
     parser.add_argument("--request-timeout", type=float, default=0.0,
                         help="time limit per request in seconds (default: 0 = unlimited; cancelled on client disconnect)")
@@ -320,6 +328,7 @@ def _serve(arguments: list[str]) -> int:
                                        mlx_gdn_kernel=args.mlx_gdn_kernel != "off",
                                        mlx_routed_kernel=args.mlx_routed_kernel != "off",
                                        policy_experiment=args.p2t_policy_experiment,
+                                       open_browser=args.open,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_layer_thresholds", "p2t_token_cap",
                                                             "p2t_layer_cap", "p2t_prefill_cap",
@@ -329,7 +338,8 @@ def _serve(arguments: list[str]) -> int:
     from vtrino_engine.serve import run_toy_server
 
     return run_toy_server(host=args.host, port=args.port, max_queue=args.max_queue, request_timeout=request_timeout,
-                          history_pool=args.history_pool, p2t_mode=args.p2t_mode, speculative=speculative)
+                          history_pool=args.history_pool, p2t_mode=args.p2t_mode, speculative=speculative,
+                          open_browser=args.open)
 
 
 def _speculative_option(value: str) -> Any:

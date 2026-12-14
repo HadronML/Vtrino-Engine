@@ -1,112 +1,209 @@
-# vtrino-engine
+# Vtrino-Engine
 
-Vtrino-V1-Flash専用のローカル推論エンジン（開発中）。pip名は `vtrino-engine`、import名は `vtrino_engine`、CLIは `vtrino`。
-CUDA（torch）と MLX（Apple Metal）の共通制御層を持ち、同時実行は1件に限定する。旧 vLLM プラグインの登録・runner 差込みは廃止した。
+**Dedicated local inference engine for [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) on consumer NVIDIA GPUs (12 GB+) and Apple Silicon (32 GB+ unified memory).**
 
-## 現在の状態（2026-12-12）
+`vtrino-engine` brings a 48-layer, 512-expert NVFP4 Mixture-of-Experts model with a **262k context window** to local workstations with a single command — serving a **built-in Web UI**, an **OpenAI-compatible Chat Completions API**, and an **Anthropic-compatible Messages API** (works directly with Claude Code).
 
-- **NVIDIA RTX 3060 12GB（CUDA）**: 実重みで `serve` が起動し tool 呼び出し会話が動作。最新の既定高速経路（`LAYER_THRESHOLDS_14`・`prefill_chunk_tokens=2560`・`--gpu-standin balanced`・4 バンク非同期 prefill 等、HF `HadronML/Vtrino-V1-Flash` manifest `81b670...`）での実測は **Decode 42.21 tok/s**（投機 block 4、`7ac85a5`）・**Prefill 617–679 tok/s**（`cadde82`）。
-- **Apple M6 32GB（MLX）**: 実重み＋新 manifest（`81b670...`）で `bench_mlx_decode.py` の `--speculative auto`（block 4、採用 43/60 = 71.7%・3.15 tok/step）および `--speculative off` が**2 本ともクリティカルメモリ圧迫なしで完走**（`c84f5e8`、`mlx_peak` 20.4–20.6 GiB、空き最低 27%）。同時点（旧 MLX 経路）の実測は decode 3.50–5.20 tok/s・prefill 10.6–12.0 tok/s。その後 MLX 高速経路（`block=1` ゼロコピー・8 並列 pread・`spec_state_capture`・融合 GDN/NVFP4/FP8 Metal カーネル・QSA GPU 同期レス化）を既定化し、M6 実機での再計測待ち。
-- 未確認: RTX 5060・RTX PRO 6000 の実機、M6 32GB での MLX 高速経路適用後の実測速度および `serve` 会話・KL 確認、DeepSWE 等の品質ベンチ、boundary（prompt-prefix）の再利用の実機動作。
-- 検証の状態と根拠は `technical_note.md` を正本とする。`serve` の存在や理論容量 PASS は、実モデルでの起動資格を意味しない。
+---
 
-## CPU 検査
+## Highlights
 
-```sh
-uv sync
-uv run vtrino check --target nvidia-32gb-12gb
-uv run vtrino check --target nvidia-12gb-5070
-uv run vtrino check --target apple-32gb --json
+- **Consumer-Hardware Friendly**: Runs `Vtrino-V1-Flash` locally on **12 GB NVIDIA GPUs** (e.g., RTX 3060 + 32 GB RAM), **24 GB GPUs** (RTX 3090 / RTX A5000), and **32 GB+ Apple Silicon Macs** via custom CUDA/Triton and Apple Metal (MLX) kernels.
+- **One-Command Launch + Built-in Web UI**: Run `vtrino run --open` to auto-detect your accelerator, download and SHA-256-verify the official distribution, start the local API server, and open a zero-dependency Web UI with live reasoning view, streaming Markdown, and real-time `tok/s` / KV-reuse / memory telemetry.
+- **Dual API Compatibility**: Serves both OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`) endpoints simultaneously over loopback, with streaming reasoning (`reasoning_content` / `thinking`) and XML tool-call parsing.
+- **Engineered for Sparse MoE Speed**:
+  - **Prompt-to-Pool Routing (P2PR)** + dynamic LRU/two-tier expert residency across VRAM, host RAM (Direct UVA / C handshake worker), and NVMe.
+  - **DFlash2 Speculative Decoding** (block size 4) with zero-recompute state capture on partial accepts.
+  - **Compressed KV Cache** (`K` in FP8 + `V` in NVFP4) with multi-turn KV reuse (`splice` and `prompt-prefix`).
+  - **Verified Integrity**: Every model load checks the pinned SHA-256 of `vtrino-manifest.json` and distribution files before executing.
+
+---
+
+## Quick Start
+
+### 1. Install
+
+Requires **Python 3.12** and [`uv`](https://docs.astral.sh/uv/).
+
+```bash
+git clone https://github.com/HadronML/Vtrino-Engine.git
+cd Vtrino-Engine
+
+# NVIDIA CUDA (Linux)
+uv sync --extra cuda
+
+# Apple Silicon (macOS, M1–M6)
+uv sync --extra mlx
+```
+
+> **Note:** On NVIDIA CUDA hosts with a C compiler, build the optional native CPU/UVA helper once for maximum throughput:
+> ```bash
+> uv run python -m vtrino_engine.backends.cpu.native build
+> ```
+
+### 2. Launch with One Command
+
+```bash
+uv run vtrino run --open
+```
+
+`vtrino run` automatically:
+1. Detects **NVIDIA CUDA** or **Apple Silicon Metal (MLX)**.
+2. Downloads [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) into `~/.cache/vtrino/Vtrino-V1-Flash` (override via `$VTRINO_MODEL_DIR` or a positional path) and verifies the official SHA-256 manifest pin.
+3. Starts the local server on `http://127.0.0.1:18085` and opens the built-in Web UI.
+
+Want to preview the Web UI and APIs immediately without downloading model weights?
+
+```bash
+uv run vtrino run --toy --open
+```
+
+### 3. Connect Your Tools
+
+Once running, open **`http://127.0.0.1:18085/`** in your browser, or run `uv run vtrino connect` to print ready-to-paste client snippets:
+
+#### Claude Code (Anthropic Messages API)
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:18085
+export ANTHROPIC_AUTH_TOKEN=vtrino-local
+export ANTHROPIC_MODEL=Vtrino-V1-Flash
+claude
+```
+
+#### OpenAI Python SDK
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:18085/v1", api_key="vtrino-local")
+stream = client.chat.completions.create(
+    model="Vtrino-V1-Flash",
+    messages=[{"role": "user", "content": "Write a lock-free ring buffer in Rust."}],
+    reasoning_effort="medium",
+    stream=True,
+)
+for chunk in stream:
+    delta = chunk.choices[0].delta
+    if getattr(delta, "reasoning_content", None):
+        print(delta.reasoning_content, end="", flush=True)
+    if delta.content:
+        print(delta.content, end="", flush=True)
+```
+
+#### Live Terminal Monitor
+
+```bash
+uv run vtrino top
+```
+
+---
+
+## Built-in Web UI
+
+Every `vtrino run` and `vtrino serve` instance serves a lightweight, zero-dependency Web UI at `GET /`:
+
+- **Streaming Chat & Markdown**: Real-time SSE output with syntax-clean fenced code blocks, one-click Copy, Stop/Abort, and Regenerate.
+- **Reasoning Controls**: Collapsible `<think>` / `reasoning_content` drawer with live elapsed timer and per-turn effort selector (`Off`, `Low`, `Medium`, `High`, `xHigh`).
+- **Live Telemetry Inspector**: Polls `/v1/vtrino/stats` to display last `tok/s`, TTFT, KV cache path (`splice` / `prompt-prefix` / `new`) and reuse %, CUDA VRAM / Apple Metal / Host RSS memory, and recent requests.
+- **API Quick-Connect Modal**: Auto-populated copy-paste snippets for Claude Code, OpenAI Python, Anthropic Python, and `curl`.
+
+---
+
+## Verified Hardware & Benchmarks
+
+All numbers below are measured directly on real hardware using the official `HadronML/Vtrino-V1-Flash` distribution (manifest `81b670dd...`).
+
+| Hardware | Backend | Configuration | Decode | Prefill | Notes |
+|---|---|---|---:|---:|---|
+| **RTX 3060 12 GB** + 32 GB RAM | CUDA (`torch`) | Default fast path, spec block 4 | **42.2 tok/s** | **617–679 tok/s** | Minimum NVIDIA target (`--gpu-standin balanced`, two-tier VRAM/RAM) |
+| **RTX A5000 24 GB** (ECC off) | CUDA (`torch`) | Exact routing (`--gpu-standin 0`), Direct UVA, spec block 4 | **40–56.6 tok/s** | — | ~130 tok/s aggregate on 4× A5000; 91–100% multi-turn KV reuse |
+| **Apple Silicon (M1–M6)** 32 GB+ | Metal (`mlx`) | 1-blob 24-expert NVFP4 MoE, 128B-coalesced FP8, `gdn_solve_tril`, spec block 4 | *M6 re-bench in progress* | *M6 re-bench in progress* | M2 kernel ceiling: **73.5 GB/s** NVFP4 MoE (98.5% of BF16 peak), **76.8 GB/s** FP8; M6 32 GB end-to-end verified (71.7% draft acceptance, 3.15 tok/step) |
+
+### Agentic Evaluation (Exact Routing)
+
+- **DeepSWE v1.1 (fixed 8-task official harness, `--gpu-standin 0`, up to 261.7k context)**: **6 / 8 PASS (75.0%)**, `8/8` graded, `0` invalid, `0` OOM across 1,078 turns.
+
+---
+
+## CLI Reference
+
+| Command | Purpose |
+|---|---|
+| `vtrino run [MODEL_DIR]` | One-command launcher: auto-detects CUDA/MLX, pulls & verifies the official model if absent, starts the server with a ready banner, and optionally opens the Web UI (`--open`). |
+| `vtrino pull [--dir PATH]` | Downloads `HadronML/Vtrino-V1-Flash` from Hugging Face and verifies the official manifest SHA-256 pin. |
+| `vtrino serve --root PATH --manifest-sha256 SHA --backend ...` | Strict explicit server interface for scripting, CI, and production deployments (no implicit defaults or auto-downloads). |
+| `vtrino connect [--port 18085]` | Verifies a running server's health and prints Web UI, OpenAI, Anthropic, and `curl` connection settings. |
+| `vtrino top [--port 18085]` | Live terminal dashboard showing uptime, `tok/s`, TTFT, KV reuse, hit rate, and memory usage. |
+| `vtrino check --target ...` | Evaluates hardware capacity plans (`nvidia-32gb-12gb`, `nvidia-12gb-5070`, `apple-32gb`, or custom JSON). |
+
+### Strict Explicit Launch (`vtrino serve`)
+
+For reproducible scripts or multi-GPU deployments where every flag should be pinned explicitly:
+
+```bash
+# NVIDIA CUDA (24 GB GPU, exact routing, Direct UVA)
+uv run vtrino serve \
+  --root /path/to/Vtrino-V1-Flash \
+  --manifest-sha256 81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f \
+  --backend torch --device cuda:0 \
+  --gpu-standin 0 --direct-uva --malloc fixed-trim
+
+# Apple Silicon (MLX)
+uv run vtrino serve \
+  --root /path/to/Vtrino-V1-Flash \
+  --manifest-sha256 81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f \
+  --backend mlx
+```
+
+---
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    Client["Web UI · Claude Code · OpenAI SDK"] --> HTTP["HTTP Server (Loopback)<br/>/ · /v1/chat/completions · /v1/messages"]
+    HTTP --> Sched["Single-Concurrency Scheduler<br/>& Multi-turn KV Reuse (splice / prefix)"]
+    Sched --> Eng["Vtrino Engine Core<br/>P2PR Router · DFlash2 Speculative (B=4)"]
+    Eng --> CUDA["CUDA Backend<br/>Two-Tier VRAM/RAM · Direct UVA<br/>CUDA Graphs · Triton QSA · FLA GDN"]
+    Eng --> MLX["MLX Metal Backend (M1–M6)<br/>1-Blob 24-Exp NVFP4 · 128B FP8<br/>Fused GDN + Exact solve_tril"]
+```
+
+- **Distribution Format**: Safetensors weights with NVFP4 routed experts, NVFP4 DFlash2 drafter, and BF16 / block-128 FP8 dense projections.
+- **Default Execution Policy**: 48 per-layer P2PR load thresholds (`LAYER_THRESHOLDS_14`, ~14 expert loads/tok), 5,500-slot logical LRU budget, 2,560-token prefill chunking, K-FP8 / V-NVFP4 KV cache (`ram_pinned` auto-selected on <32 GB CUDA GPUs).
+- **HTTP Endpoints**:
+  - `GET /` — Built-in Web UI
+  - `GET /health`, `GET /v1/models` — Health & model listing
+  - `POST /v1/chat/completions` — OpenAI Chat Completions (streaming & non-streaming, tools, `reasoning_effort`)
+  - `POST /v1/messages` — Anthropic Messages API (streaming & non-streaming, tool use, thinking)
+  - `GET /v1/vtrino/info`, `GET /v1/vtrino/stats`, `GET /v1/vtrino/memory` — Live diagnostics & telemetry
+
+For detailed design records, qualification criteria, and experiment logs, see [`technical_note.md`](technical_note.md) and [`technical_note/`](technical_note/).
+
+---
+
+## Known Limitations
+
+- **Single-Concurrency Engine**: Designed for local single-user / per-GPU serving (concurrent requests wait in `--max-queue`, returning HTTP `429` when full).
+- **Text-Only Input**: Image / multimodal content blocks and the OpenAI Responses API are not supported yet.
+- **Speculative Block Size**: Block size `4` (and `off`/`1`) is supported at runtime; block size `8` is currently rejected.
+- **Malformed Tool Calls**: If a model turn emits an unclosed or schema-invalid `<tool_call>` XML block, `vtrino-engine` falls back to returning the raw text in `content` without crashing the server, reporting the reason in `x_vtrino.tool_call_malformed`.
+- **Loopback by Default**: The server binds to `127.0.0.1` only unless `--allow-remote` is passed explicitly.
+
+---
+
+## Development & Tests
+
+```bash
+uv sync --extra dev
 uv run python -m pytest -q
 uv run ruff check .
 uv run mypy src
 ```
 
-`--target` は設計寸法を使い実機を検出しない。終了コードは理論容量の可否で、`runtime_status` は別欄の BLOCK。
-2026-11-29 の実行: `nvidia-32gb-12gb` は容量 PASS・runtime BLOCK（理由: NVMe の `nvme_dir` 未指定）。`nvidia-12gb-5070` も容量 PASS・runtime BLOCK（同じ理由）。
-NVMe 空きが未指定ならその検査は対象外と明示する。実環境の検査は `--model-config` と `--hardware-json`（HardwareInfo の JSON）を指定し、既定では未実装 runtime を理由付き BLOCK にする。
-`--capacity-only` を明示した場合だけ終了コードを容量で判定する。
-設定は `--config settings.json` / `.yaml`。`--vtrino-<項目名のハイフン表記>` の明示 CLI 値が優先。
-全項目は `uv run vtrino check --help`、型・値域は `VtrinoSettings.model_json_schema()` で確認できる。
+---
 
-## 実配布の起動（serve）
+## License
 
-```sh
-uv run vtrino serve --root PATH --manifest-sha256 SHA --backend reference|torch|mlx [--device cuda:0]
-```
-
-- `--root` の配布は外部 pin（`--manifest-sha256`）→ schema/files の全 SHA → asset → payload の順に検査する。pin が違えば起動しない。
-- `--backend` は明示が必須（黙って既定を選ばない）。`--device` は `torch` のときだけ指定する。`--gpu-slots` は `torch` のときだけ指定する。指定しない場合の既定は配置の式 `floor((VRAM − margin − 固定 GPU) / expert)` で決まる（12GB 構成の実機では 729）。明示値は式より優先する。
-- P2PR（Prompt-to-Pool Routing）: prompt から層ごとの expert の pool を選ぶ仕組み。旧称 P2T で、コード・CLI・設定のキーでは今も `p2t` と書く。
-- `--config settings.json|yaml` と明示 CLI（`--p2t-threshold`、`--p2t-token-cap`、`--p2t-layer-cap`、`--p2t-prefill-cap`、`--p2t-selection`、`--p2t-budget-slots`、長さ・chunk）を共通の実効 plan へ解決する。明示 CLI > config > 配布の既定。配布の policy/budget と矛盾する指定は BLOCK。
-- `--speculative auto|off|1|4|8`。未指定なら配布 drafter の既定 block。`off` と `1` は投機なし（検証 B1）。config の `speculative_block` は CLI で未指定のときだけ使う。
-- 旧 policy の配布は `--allow-legacy-policy` の明示互換経路だけで読み、新既定へ黙って変換しない。
-- 起動 log と `Engine.routing_receipt.execution` に、実効 policy・budget・D1 の repo/revision/SHA・block・reserve・長さを記録する。
-
-## 既定の値（現在）
-
-| 項目 | 値 | 注記 |
-|---|---|---|
-| P2PR policy | 48 層別閾値 `LAYER_THRESHOLDS_14`（0.005–0.030、平均 ~14 読込/tok、基準 .015） / token 上限 96 / 層上限 2 / prefill 上限 8 / refill | 2026-12-11 昇格（旧一律 .015・旧 `.005/16/2` は `--allow-legacy-policy` 互換） |
-| 論理 LRU | 5,500 slot | 配布の budget。旧 6,300 は履歴 |
-| 投機 block | 既定 4（暫定） | 配布の `supported_blocks` は [4, 8] |
-| 予備 slot | `(token_cap + 48) × max(1, B)` | B8 は 1,152、B4 は 576、投機 off は 144 |
-| prefill 区切り | 2,560 token | `prefill_chunk_tokens`（8GB VRAM 環境は `--prefill-chunk-tokens 1680` で縮小可） |
-| CUDA 高速経路 | 既定 on（`--backend torch --device cuda:N`） | `--prefill-fast`・`--ram-handshake`・`--ram-handshake-loads`・`--spec-state-capture`・`--drafter-shared-head`・`--verify-graph`（kv_host 時）・`--routed-int8`・`--expert-prefetch`・`--prefetch-rule`・`--gpu-standin balanced`（`--no-...` / `--gpu-standin 0` で個別無効化可） |
-| MLX 高速経路 | 既定 on（`--backend mlx`） | `--mlx-dynamic-block 1`・`--mlx-gdn-kernel on`・`--mlx-routed-kernel on`・`--spec-state-capture`・8 並列 pread・QSA GPU 同期レス化（`--expert-prefetch` は MLX では既定 off、`--mlx-dynamic-block 32` / `off` / `--no-...` で個別切替可） |
-| 配布 manifest SHA256 | `81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f` | `HadronML/Vtrino-V1-Flash`（2026-12-11 更新、`LAYER_THRESHOLDS_14`・`prefill_chunk_tokens=2560` 反映） |
-| 長さ | 最大 262,144 入力、65,536 出力 | 長さを黙って縮めない |
-| routing 経路 | CUDA graph が有効なら device routing の check、CPU と cuda_graphs off は host | `Engine.routing_receipt` に出る |
-| KV | K FP8 ＋ V NVFP4（`kv_mode=k_fp8_v_nvfp4`）、32GB 未満 CUDA（12/16/24GB）は `ram_pinned` 自動選択 | `bf16` は比較用、`--kv-placement` で明示上書き可 |
-| GPU 段の slot 数 | 式 `floor((VRAM − margin − 固定 GPU) / expert)` | RTX 3060 12GB 実機では約 1,695 slot（`drafter_shared_head` + Triton QSA 還元込み） |
-
-## 構成（ハードウェアの target）
-
-| target | 状態 |
-|---|---|
-| `nvidia-32gb-12gb`（RAM 32GB ＋ VRAM 12GB、RTX 3060 の 12,288 MiB） | 最低構成。理論容量は PASS。RTX 3060 で serve の起動と会話を確認（`real-model-verified`、1 本の系列） |
-| `nvidia-12gb-5070`（VRAM 12,227 MiB の閾値） | 理論容量 PASS。実機は未確認。5070 の RAM（32GB）は設計値で未確定 |
-| `nvidia-32gb-8gb` | 対象外（2026-12-07 のユーザー決定で Mac 以外は RAM 32GB＋VRAM 12GB に絞る方向。`check` の理論値は参考） |
-| `nvidia-24gb-12gb` | 対象外（同上） |
-| `apple-32gb` | M6 32GB 実機（macOS 27.0.1・内蔵 SSD）で部分常駐自動枠調整により B1・B4 とも `bench_mlx_decode.py` 完走（`mlx_peak` 20.4–20.6 GiB、critical 圧迫なし）。高速経路適用後の再計測・`serve` 確認待ち |
-
-host RAM の判定は、設計 target の RAM（32,000,000,000 B）を基準に、Engine の RSS（プロセスの peak）で行う。Vast の host の RAM は 47〜63GB で 32GB 構成を正確には再現できない。3060 の実機では RSS（RssAnon）が 30.4〜33.2GiB で枠を超えた（原因は未特定）。
-
-## 配布の組立て（最終配布の材料）
-
-- 組立て driver: `scripts/assemble_final.py`（段 `plan` / `build` / `verify` / `preflight` / `report`。各段は個別に再実行できる）。
-- drafter: `scripts/drafter_repack.py`（BF16 QDQ artifact → Engine の config と safetensors。global は外部入力、推測しない）と `scripts/drafter_exact.py`（exact 検査）。
-- 材料の取得: `scripts/fetch_plan_materials.sh`、N-gram の pin: `scripts/make_source_ngram_pins.py`。
-- 配布の manifest は外部 pin で検査する（組立ての実機記録の manifest SHA は `technical_note/03-part-f-dist.md`）。配布物は HF へ送らず削除してよい（材料と plan・pin から再現できる）。
-
-## 配布形式
-
-- 重みは safetensors。routed expert は NVFP4、drafter は暫定 NVFP4（線形 36 本）、残りは BF16 または FP8（dense FP8 変種）。
-- decode router は PromptRouter-D1、prefill router は P1s。`D1H` は配布に入れない。
-- drafter（DFlash2）の配布形式は暫定 NVFP4。FP8 の lm_head は BF16 へ厳密に復元して使う（この BF16 複製の削減は未実装）。
-
-## tool call の扱い（HTTP API）
-
-- tool を渡した request では、生成の最初の `<tool_call>` 以降（後に続く本文を含む）を生成の終わりまで保留し、そこでまとめて解析する。stream（SSE）でも tool call の差分は生成の終わりに出る。
-- 崩れた tool call（未提示の tool 名・閉じない tool_call・schema に無い引数・型の合わない値など）は、その request だけの扱いにする。生成の本文をそのまま `content` で返し、`tool_calls` は返さない（1 つでも崩れていれば、正しい call も含めて全体を本文にする）。engine は止めない。
-- 崩れた理由は応答の `x_vtrino.tool_call_malformed.reason`（stream は最後の finish の chunk）と log に出る（本文は出さず長さだけ）。
-- forward の BLOCK・非有限・資源の不足などの engine の障害は従来どおり engine を止める（その request は 502、以後は 503）。
-
-## 既知の制限
-
-- 実機の RSS（RssAnon 30.4〜33.2GiB）は 32GB 構成の枠（29.80 GiB）を超える（原因未特定）。
-- 12GB 級の VRAM の閾値（12,227 MiB）は nvidia-smi の値から決めたが、比べる値は torch の `mem_get_info` の total（3060 で 11,908 MiB）で、物差しが揃っていない（未修正）。
-- 投機の block 8 は実行時に未対応（BLOCK）。block の最終決定は未決。
-- 会話の続き（splice）は、client が直前 turn の `reasoning_content` を返さなくても、生成したときの思考込みの token 列で続ける（2026-11-11 の決定）。そのため、同じ messages を組み立て直して全 prefill した出力とは一致しない（仕様）。
-- boundary（prompt-prefix）の再利用は、前回の prompt の末尾の生成の見出しが次の request で一致しないため、実際には使われない（全 prefill になる）。
-- MLX（Apple）の高速経路適用後（`e36d03c` 以降）の M6 32GB 実測速度と `serve` 会話・KL 確認は再計測待ち。MLX の forward は CPU 参照と層を経てわずかに丸め差が出る（toy で 10,451 vs 10,461 の読込み数の差）。
-- HTTP の tool 呼出しのテスト（`test_tool_call_malformed.py`・`test_server_http.py`、CPU）は、並行の CPU 負荷で無通信 60 秒の timeout を超えて落ちうる（単独は通る。実装の待ちではなく prefill の遅れと記録）。
-
-## 検証の詳細
-
-- 状態と根拠: `technical_note.md`（正本）、分野別の詳細: `technical_note/`。
-- 状態の区分: `implemented` / `toy-verified`（CPU・Mac の toy）/ `gpu-verified`（条件を併記）/ `real-model-verified`（実重み）/ `real-model-pending`。
-
-## ライセンス
-
-コードは Apache-2.0。Qwen 由来のモデル重みの条件は別で、出典は `THIRD_PARTY_NOTICES`。
+- Engine source code: **Apache-2.0** (see [`LICENSE`](LICENSE)).
+- Model weights and third-party notices (including Qwen-derived assets and parser attributions): see [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES).

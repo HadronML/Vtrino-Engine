@@ -10,6 +10,7 @@ import dataclasses
 import json
 import sys
 import tempfile
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -24,8 +25,18 @@ CHAT_TEMPLATE = Path(__file__).parent / "chat" / "assets" / "chat_template.jinja
 # E-H20: 適応の入替えの既定の値（window, swaps, decay）。h20 の routing の記録の比較で最も GPU 段の割合が高かった組（0.743）
 GPU_TIER_ADAPTIVE: tuple[int, int, float] = (1, 32, 0.9)
 
+def _open_webui(host: str, port: int) -> None:
+    """Open the built-in Web UI in the default browser (best-effort; never crashes headless hosts)."""
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    try:
+        webbrowser.open(f"http://{display_host}:{port}/")
+    except Exception as exc:  # noqa: BLE001
+        print(f"vtrino: could not open browser automatically: {exc}", file=sys.stderr)
+
+
 def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float | None = None, history_pool: str = "c",
-                   p2t_mode: str = "dynamic", speculative: Any = None) -> int:
+                   p2t_mode: str = "dynamic", speculative: Any = None,
+                   show_banner: bool = False, quiet_startup: bool = False, open_browser: bool = False) -> int:
     """合成モデルで engine を作り、serve_forever を回す。Ctrl-C で終了する。
 
     toy の既定の投機は、検査用の drafter（DFlash2 の toy 配布）が無いため `--speculative off` だけを受ける（既定の auto は理由付き BLOCK）。
@@ -46,9 +57,17 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
         except BlockError as exc:
             print(f"{exc}", file=sys.stderr)
             return 2
-        print(f"vtrino serve --toy: {routing_log_line(engine.routing_receipt)}", file=sys.stderr)  # E-H12d
+        if not quiet_startup:
+            print(f"vtrino serve --toy: {routing_log_line(engine.routing_receipt)}", file=sys.stderr)  # E-H12d
         server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
-        print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
+        actual_port = int(server.server_address[1])
+        print(f"listening on http://{host}:{actual_port}", file=sys.stderr)
+        if show_banner:
+            from vtrino_engine.launch import format_ready_banner
+
+            print(format_ready_banner(host=host, port=actual_port, backend_label="synthetic toy"), file=sys.stderr)
+        if open_browser:
+            _open_webui(host, actual_port)
         try:
             server.serve_forever()
         except KeyboardInterrupt:
@@ -59,7 +78,7 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
 
 
 def _mlx_backend(*, dynamic_block: int = 1, fp8_kernel: bool = True, gdn_kernel: bool = True,
-                 routed_kernel: bool = True) -> object:
+                 routed_kernel: bool = True, quiet: bool = False) -> object:
     """MLX backend を作る。mlx が無い・Metal GPU で無い環境は理由付きで BLOCK（CPU へ黙って落とさない）。"""
     import importlib.util
 
@@ -69,17 +88,18 @@ def _mlx_backend(*, dynamic_block: int = 1, fp8_kernel: bool = True, gdn_kernel:
         raise BlockError("BLOCK backend=mlx requires mlx (uv sync --extra mlx). Does not silently switch to CPU")
     from vtrino_engine.backends.mlx.backend import MLXBackend
 
-    if dynamic_block != 32:
-        print(f"vtrino serve: mlx_dynamic_block={dynamic_block} (experimental E-H18: faster expert loads; prefill values may differ "
-              "from block 32)", file=sys.stderr)
-    print(f"vtrino serve: mlx_fp8_kernel={'on' if fp8_kernel else 'off'} (E-H18 B: 1-8 row FP8 linears read FP8 directly; "
-          "~0.1% of outputs differ by ~1 BF16 ulp from off)", file=sys.stderr)
-    if gdn_kernel:
-        print("vtrino serve: mlx_gdn_kernel=on (GDN decode recurrence as one Metal kernel; values differ "
-              "slightly from off)", file=sys.stderr)
-    if routed_kernel and dynamic_block == 1:
-        print("vtrino serve: mlx_routed_kernel=on (fused NVFP4 Metal kernel for block=1 decode/verify routed MoE; "
-              "~1 BF16 ulp summation order difference from off)", file=sys.stderr)
+    if not quiet:
+        if dynamic_block != 32:
+            print(f"vtrino serve: mlx_dynamic_block={dynamic_block} (experimental E-H18: faster expert loads; prefill values may differ "
+                  "from block 32)", file=sys.stderr)
+        print(f"vtrino serve: mlx_fp8_kernel={'on' if fp8_kernel else 'off'} (E-H18 B: 1-8 row FP8 linears read FP8 directly; "
+              "~0.1% of outputs differ by ~1 BF16 ulp from off)", file=sys.stderr)
+        if gdn_kernel:
+            print("vtrino serve: mlx_gdn_kernel=on (GDN decode recurrence as one Metal kernel; values differ "
+                  "slightly from off)", file=sys.stderr)
+        if routed_kernel and dynamic_block == 1:
+            print("vtrino serve: mlx_routed_kernel=on (fused NVFP4 Metal kernel for block=1 decode/verify routed MoE; "
+                  "~1 BF16 ulp summation order difference from off)", file=sys.stderr)
     return MLXBackend(dynamic_block=dynamic_block, fp8_kernel=fp8_kernel, gdn_kernel=gdn_kernel,
                       routed_kernel=routed_kernel)
 
@@ -250,7 +270,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             gpu_standin: int | str | tuple[int, ...] = 0,
                             routed_int8: bool = False,
                             prefetch_rule: bool = False, prefetch_top_k: int = 10, prefetch_max_rows: int = 0,
-                            prefetch_scale: float = 1.0) -> int:
+                            prefetch_scale: float = 1.0,
+                            show_banner: bool = False, quiet_startup: bool = False,
+                            open_browser: bool = False, backend_label: str = "") -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -259,6 +281,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     """
     from vtrino_engine.errors import BlockError
 
+    def _info(msg: str) -> None:
+        if not quiet_startup:
+            print(msg, file=sys.stderr)
+
     if malloc_policy not in ("default", "fixed-trim"):
         print(f"BLOCK unknown malloc policy: {malloc_policy}", file=sys.stderr)
         return 2
@@ -266,7 +292,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         from vtrino_engine import runtime_malloc
 
         # E-H16a: 読込み前に固定する（読込み中の解放で閾値が動的に上がる前に）
-        print(f"vtrino serve: malloc fixed-trim {json.dumps(runtime_malloc.configure())}", file=sys.stderr)
+        _info(f"vtrino serve: malloc fixed-trim {json.dumps(runtime_malloc.configure())}")
     try:
         settings, engine_config, verified = _resolve_distribution_config_with_verified(
             Path(root), manifest_sha256=manifest_sha256,
@@ -280,15 +306,15 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             if backend not in ("torch", "mlx"):
                 raise BlockError("BLOCK --spec-state-capture needs backend=torch or backend=mlx")
             engine_config = dataclasses.replace(engine_config, spec_state_capture=True)
-            print("vtrino serve: spec_state_capture=on (no re-forward after a partial accept; values may change "
-                  "by rounding)", file=sys.stderr)
+            _info("vtrino serve: spec_state_capture=on (no re-forward after a partial accept; values may change "
+                  "by rounding)")
         if drafter_shared_head:
             engine_config = dataclasses.replace(engine_config, drafter_shared_head=True)
-            print("vtrino serve: drafter_shared_head=on (experimental E-H21: the drafter uses the target lm_head linear, no BF16 copy; "
-                  "drafts may change, greedy outputs do not)", file=sys.stderr)
+            _info("vtrino serve: drafter_shared_head=on (experimental E-H21: the drafter uses the target lm_head linear, no BF16 copy; "
+                  "drafts may change, greedy outputs do not)")
         if expert_prefetch:
             engine_config = dataclasses.replace(engine_config, expert_prefetch=True)
-            print("vtrino serve: expert_prefetch=on (E-H18 D2: read next-layer experts ahead; values unchanged)", file=sys.stderr)
+            _info("vtrino serve: expert_prefetch=on (E-H18 D2: read next-layer experts ahead; values unchanged)")
         if gpu_slots is None and "p2t_gpu_slots" in settings.model_fields_set and settings.p2t_gpu_slots > 0:
             gpu_slots = settings.p2t_gpu_slots
         chosen: Any = None
@@ -337,7 +363,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 # 明示の gpu_slots は式より優先する。表示にも実際に使う値と出所を出す（E-H15-4 §5-4: 式の値だけが出ていた）
                 doc = {**placement.document(), "applied_gpu_slots": gpu_slots,
                        "applied_source": "explicit" if explicit_slots else "formula"}
-                print(f"vtrino serve: placement {doc}", file=sys.stderr)
+                _info(f"vtrino serve: placement {doc}")
             kv_host = settings.kv_placement == "ram_pinned"
             tier_cfg = (GPU_TIER_ADAPTIVE[0], gpu_tier_swaps if gpu_tier_swaps is not None else GPU_TIER_ADAPTIVE[1],
                         GPU_TIER_ADAPTIVE[2]) if gpu_tier_adaptive else None
@@ -352,14 +378,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 chosen.prefetch_top_k = int(prefetch_top_k)
                 chosen.prefetch_max_rows = int(prefetch_max_rows)
                 chosen.prefetch_scale = float(prefetch_scale)
-                print(f"vtrino serve: prefetch_narrowing rule={prefetch_rule} top_k={prefetch_top_k} "
-                      f"max_rows={prefetch_max_rows} scale={prefetch_scale:g} (B6: values unchanged)", file=sys.stderr)
+                _info(f"vtrino serve: prefetch_narrowing rule={prefetch_rule} top_k={prefetch_top_k} "
+                      f"max_rows={prefetch_max_rows} scale={prefetch_scale:g} (B6: values unchanged)")
             if pcie_share > 0.0:
                 if not (ram_handshake and ram_handshake_loads and str(device).startswith("cuda")):
                     raise BlockError("BLOCK --pcie-share needs CUDA and --ram-handshake --ram-handshake-loads")
                 chosen.pcie_share = float(pcie_share)
-                print(f"vtrino serve: pcie_share={pcie_share:g} (experimental E-H24 C: compute that share of RAM-tier experts on the "
-                      "GPU via UVA from pinned host buffers; values change by rounding)", file=sys.stderr)
+                _info(f"vtrino serve: pcie_share={pcie_share:g} (experimental E-H24 C: compute that share of RAM-tier experts on the "
+                      "GPU via UVA from pinned host buffers; values change by rounding)")
             if standin_rank > 0 or standin_layers is not None:
                 if not str(device).startswith("cuda"):
                     raise BlockError("BLOCK --gpu-standin needs CUDA")
@@ -367,17 +393,17 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 chosen.gpu_standin_layers = standin_layers
                 if standin_layers is not None:
                     avg_k = sum(standin_layers) / len(standin_layers)
-                    print(f"vtrino serve: gpu_standin_layers={gpu_standin} (avg_K={avg_k:.2f}, experimental E-H37: per-layer "
-                          "Strata-HotRod GPU stand-in; values change)", file=sys.stderr)
+                    _info(f"vtrino serve: gpu_standin_layers={gpu_standin} (avg_K={avg_k:.2f}, experimental E-H37: per-layer "
+                          "Strata-HotRod GPU stand-in; values change)")
                 else:
-                    print(f"vtrino serve: gpu_standin={standin_rank} (experimental E-H32: Strata-HotRod GPU stand-in; keeps top-{standin_rank} "
-                          "ranks exact and substitutes lower-rank VRAM misses with GPU-resident experts; values change)", file=sys.stderr)
+                    _info(f"vtrino serve: gpu_standin={standin_rank} (experimental E-H32: Strata-HotRod GPU stand-in; keeps top-{standin_rank} "
+                          "ranks exact and substitutes lower-rank VRAM misses with GPU-resident experts; values change)")
             if routed_int8:
                 if not str(device).startswith("cuda"):
                     raise BlockError("BLOCK --routed-int8 needs CUDA")
                 chosen.routed_int8 = True
-                print("vtrino serve: routed_int8=on (experimental B3: q8_16 int8 activation x 2*E2M1 int8 integer dot products for "
-                      "GPU routed MoE; values change by rounding, judge by KL)", file=sys.stderr)
+                _info("vtrino serve: routed_int8=on (experimental B3: q8_16 int8 activation x 2*E2M1 int8 integer dot products for "
+                      "GPU routed MoE; values change by rounding, judge by KL)")
             verify_graph_effective = verify_graph
             if verify_graph_effective is None:
                 # CUDA 既定 (auto): 前提（ram_handshake・ram_handshake_loads・spec_state_capture）が揃う構成で有効化（KV は gpu / ram_pinned 両対応）
@@ -389,52 +415,49 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                     raise BlockError("BLOCK --verify-graph needs CUDA, --ram-handshake --ram-handshake-loads and --spec-state-capture")
                 chosen.verify_graph = True
                 chosen.drafter_graph = True
-                print("vtrino serve: verify_graph=on (E-H23: the whole verify forward is one CUDA graph; QSA score/attention "
-                      "in a static form, values change by rounding)", file=sys.stderr)
+                _info("vtrino serve: verify_graph=on (E-H23: the whole verify forward is one CUDA graph; QSA score/attention "
+                      "in a static form, values change by rounding)")
             if ram_handshake:
-                print("vtrino serve: ram_handshake=on (experimental E-H21: RAM-tier experts via a C worker and pinned tables; values "
-                      "unchanged)", file=sys.stderr)
+                _info("vtrino serve: ram_handshake=on (experimental E-H21: RAM-tier experts via a C worker and pinned tables; values "
+                      "unchanged)")
             if ram_handshake_loads:
-                print("vtrino serve: ram_handshake_loads=on (experimental E-H21 stage 2: the worker also reads missing experts, no "
-                      "per-layer host sync in the routing; values unchanged)", file=sys.stderr)
+                _info("vtrino serve: ram_handshake_loads=on (experimental E-H21 stage 2: the worker also reads missing experts, no "
+                      "per-layer host sync in the routing; values unchanged)")
                 if routed_int8 and str(device).startswith("cuda") and ((gpu_slots or 0) >= 3000 or direct_uva is True):
                     chosen.hs_gpu_loads = True
                     chosen.direct_uva = direct_uva
-                    print("vtrino serve: hs_gpu_loads=on (dynamic loads & RAM-tier experts staged via pinned UVA and computed on GPU "
-                          "dp4a; zero CPU MoE compute)", file=sys.stderr)
+                    _info("vtrino serve: hs_gpu_loads=on (dynamic loads & RAM-tier experts staged via pinned UVA and computed on GPU "
+                          "dp4a; zero CPU MoE compute)")
                 elif direct_uva is True:
                     raise BlockError("BLOCK --direct-uva needs CUDA, --ram-handshake-loads and --routed-int8")
             elif direct_uva is True:
                 raise BlockError("BLOCK --direct-uva needs --ram-handshake-loads")
             if gpu_tier_adaptive:
-                print(f"vtrino serve: gpu_tier_adaptive=on {tier_cfg} policy={gpu_tier_policy} (experimental E-H20/E-H24 A: swap "
-                      "GPU-tier experts by use within a turn; values may change by rounding)", file=sys.stderr)
+                _info(f"vtrino serve: gpu_tier_adaptive=on {tier_cfg} policy={gpu_tier_policy} (experimental E-H20/E-H24 A: swap "
+                      "GPU-tier experts by use within a turn; values may change by rounding)")
             if routed_prefill_bf16:
-                print("vtrino serve: routed_prefill_bf16=on (experimental E-H19: prefill routed MoE on BF16 tensor cores; values may "
-                      "change by rounding)", file=sys.stderr)
+                _info("vtrino serve: routed_prefill_bf16=on (experimental E-H19: prefill routed MoE on BF16 tensor cores; values may "
+                      "change by rounding)")
             if prefill_observe_gpu:
                 chosen.prefill_observe_gpu = True
-                print("vtrino serve: prefill_observe_gpu=on (experimental B8: prefill P2T observations aggregated to [1, E] FP64 on "
-                      "device; 192KB D2H per chunk)", file=sys.stderr)
+                _info("vtrino serve: prefill_observe_gpu=on (experimental B8: prefill P2T observations aggregated to [1, E] FP64 on "
+                      "device; 192KB D2H per chunk)")
             if qsa_triton_attention:
-                print("vtrino serve: qsa_triton_attention=on (experimental E-H19: prefill QSA attention in one Triton sparse kernel; "
-                      "values may change by rounding)", file=sys.stderr)
+                _info("vtrino serve: qsa_triton_attention=on (experimental E-H19: prefill QSA attention in one Triton sparse kernel; "
+                      "values may change by rounding)")
             if kv_host:
-                print("vtrino serve: kv_placement=ram_pinned (E-H19: QSA KV in host RAM, selected rows sent to the GPU per layer)",
-                      file=sys.stderr)
+                _info("vtrino serve: kv_placement=ram_pinned (E-H19: QSA KV in host RAM, selected rows sent to the GPU per layer)")
             if qsa_prefill_batched:
-                print("vtrino serve: qsa_prefill_batched=on (experimental E-H17: prefill QSA is batched; not bit-identical to the row-wise path)",
-                      file=sys.stderr)
+                _info("vtrino serve: qsa_prefill_batched=on (experimental E-H17: prefill QSA is batched; not bit-identical to the row-wise path)")
         elif backend == "mlx":
             import mlx.core as mx
 
             mx.set_cache_limit(256 * 2**20)
             chosen = _mlx_backend(dynamic_block=mlx_dynamic_block, fp8_kernel=mlx_fp8_kernel,
-                                  gdn_kernel=mlx_gdn_kernel, routed_kernel=mlx_routed_kernel)
+                                  gdn_kernel=mlx_gdn_kernel, routed_kernel=mlx_routed_kernel, quiet=quiet_startup)
             plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,
                                      settings=settings, execution=engine_config.execution_plan)
-            print(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})",
-                  file=sys.stderr)
+            _info(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})")
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
                                           config=engine_config,
                                           expert_cache_bytes=expert_cache_bytes, backend=chosen,
@@ -444,8 +467,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         return 2
     label = {"reference": "CPU reference backend (slow; numerical reference for verification)", "mlx": "MLX backend (Metal; correctness version)"}.get(
         backend, f"torch backend (device={device})")
-    print(f"vtrino serve: {label}: loaded the distribution.", file=sys.stderr)
-    print(f"vtrino serve: {routing_log_line(engine.routing_receipt)}", file=sys.stderr)  # E-H12d: 選ばれた routing の経路
+    _info(f"vtrino serve: {label}: loaded the distribution.")
+    _info(f"vtrino serve: {routing_log_line(engine.routing_receipt)}")  # E-H12d: 選ばれた routing の経路
     import gc
 
     from vtrino_engine import runtime_malloc
@@ -455,12 +478,19 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     gc.collect()
     trim_info = runtime_malloc.trim()
     if trim_info.get("applied"):
-        print(f"vtrino serve: startup malloc_trim {json.dumps(trim_info)}", file=sys.stderr)
+        _info(f"vtrino serve: startup malloc_trim {json.dumps(trim_info)}")
     # E-H16a: 読込み後・request 前の host の memory（census なし。内訳は GET /v1/vtrino/memory）
-    print(f"vtrino serve: memory {json.dumps(memory_report(engine, census=False), ensure_ascii=False)}", file=sys.stderr)
+    _info(f"vtrino serve: memory {json.dumps(memory_report(engine, census=False), ensure_ascii=False)}")
     server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout,
                                               trim_after_request=malloc_policy == "fixed-trim", exit_on_engine_failure=True))
-    print(f"listening on http://{host}:{server.server_address[1]}", file=sys.stderr)
+    actual_port = int(server.server_address[1])
+    print(f"listening on http://{host}:{actual_port}", file=sys.stderr)
+    if show_banner:
+        from vtrino_engine.launch import format_ready_banner
+
+        print(format_ready_banner(host=host, port=actual_port, backend_label=backend_label or label), file=sys.stderr)
+    if open_browser:
+        _open_webui(host, actual_port)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

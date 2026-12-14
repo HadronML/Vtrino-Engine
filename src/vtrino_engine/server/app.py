@@ -149,7 +149,30 @@ class _App:
 
             out["cuda_allocated"] = int(torch.cuda.memory_allocated(device))
             out["cuda_reserved"] = int(torch.cuda.memory_reserved(device))
+        elif type(getattr(self.engine, "backend", None)).__name__ == "MLXBackend":
+            import mlx.core as mx
+
+            out["mlx_active"] = int(mx.get_active_memory())
+            out["mlx_peak"] = int(mx.get_peak_memory())
         return out
+
+    def info(self) -> dict[str, Any]:
+        """Web UI / クライアント向けの軽量メタ情報（モデル名・backend・文脈上限）。"""
+        backend = getattr(self.engine, "backend", None)
+        bname = type(backend).__name__ if backend is not None else "unknown"
+        device = getattr(backend, "device", None)
+        label_map = {
+            "TorchDeviceBackend": "CUDA / PyTorch",
+            "MLXBackend": "Apple Metal (MLX)",
+            "ReferenceBackend": "CPU Reference",
+        }
+        return {
+            "model": MODEL_NAME,
+            "backend": label_map.get(bname, bname),
+            "device": str(device) if device is not None else None,
+            "max_total_tokens": int(self.engine.config.max_total_tokens),
+            "max_output_tokens": int(self.engine.config.max_output_tokens),
+        }
 
     def submit(self, body: Any, *, api: str = "openai") -> tuple[str, NormalizedRequest, RequestHandle]:
         """request を検査して scheduler へ入れる。検査失敗は RequestError、待ち満杯は QueueFull。"""
@@ -207,21 +230,37 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _html(self, status: int, body: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
         def _error(self, status: int, kind: str, message: str) -> None:
             self._json(status, {"error": {"message": message, "type": kind, "code": status}})
 
         def do_GET(self) -> None:
+            path = self.path.split("?", 1)[0]
             broken = app.scheduler.broken
-            if self.path in ("/health", "/v1/models") and broken is not None:
+            if path in ("/", "/index.html"):
+                from vtrino_engine.server.webui import webui_html_bytes
+
+                self._html(200, webui_html_bytes())
+            elif path in ("/health", "/v1/models") and broken is not None:
                 # A30: engine が止まった後も 200 を返して監視が気づけなかった。止まっていれば 503 と理由を返す
                 self._json(503, {"status": "failed", "error": {"message": f"engine failure: {broken}", "type": "engine_failed", "code": 503}})
-            elif self.path == "/health":
+            elif path == "/health":
                 self._json(200, {"status": "ok"})
-            elif self.path == "/v1/models":
+            elif path == "/v1/models":
                 self._json(200, {"object": "list", "data": [{"id": MODEL_NAME, "object": "model", "created": 0, "owned_by": "HadronML"}]})
-            elif self.path == "/v1/vtrino/stats":
+            elif path == "/v1/vtrino/info":
+                self._json(200, app.info())
+            elif path == "/v1/vtrino/stats":
                 self._json(200, app.stats.document(engine_failure=broken, memory=app.memory()))
-            elif self.path == "/v1/vtrino/memory":
+            elif path == "/v1/vtrino/memory":
                 # E-H16a: host の RSS の内訳（診断。census は Engine の object graph をたどるので重い。loopback だけで待ち受ける）
                 from vtrino_engine.diag.memory import memory_report
 

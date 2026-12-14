@@ -1,7 +1,7 @@
 [project]
 name = "vtrino-engine"
 version = "0.1.0"
-description = "Vtrino-V1-Flash専用の共通制御層とCUDA/MLX backend（開発中）"
+description = "Local inference engine for Vtrino-V1-Flash (NVIDIA CUDA & Apple Silicon MLX)"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 license = { text = "Apache-2.0" }
