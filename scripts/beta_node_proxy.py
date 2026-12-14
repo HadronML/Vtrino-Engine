@@ -19,8 +19,10 @@ import http.client
 import json
 import os
 import queue
+import select
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -43,6 +45,7 @@ class ProxyConfig:
     origin_secret: str = ""
     max_body_bytes: int = MAX_BODY_BYTES_DEFAULT
     max_concurrent: int = 1
+    max_queue: int = 0
     sse_keepalive_sec: float = 15.0
     upstream_connect_timeout: float = 10.0
 
@@ -85,9 +88,27 @@ def _error_payload(path: str, status: int, kind: str, message: str) -> dict[str,
     return {"error": {"message": message, "type": kind, "code": status}}
 
 
+def _client_disconnected(sock: Any) -> bool:
+    """クライアント側 TCP 切断（EOF/エラー）を非ブロッキングで検出する。"""
+    if sock is None:
+        return False
+    try:
+        r, _, x = select.select([sock], [], [sock], 0.0)
+        if x:
+            return True
+        if r:
+            peek = sock.recv(1, 0x02)  # MSG_PEEK
+            return len(peek) == 0
+    except OSError:
+        return True
+    return False
+
+
 def make_proxy_server(config: ProxyConfig) -> ThreadingHTTPServer:
     """設定済みの ThreadingHTTPServer を返す。"""
-    sem = threading.Semaphore(config.max_concurrent) if config.max_concurrent > 0 else None
+    exec_sem = threading.Semaphore(config.max_concurrent) if config.max_concurrent > 0 else None
+    total_cap = config.max_concurrent + max(0, config.max_queue) if config.max_concurrent > 0 else 0
+    total_sem = threading.Semaphore(total_cap) if total_cap > 0 else None
 
     class ProxyHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -132,12 +153,13 @@ def make_proxy_server(config: ProxyConfig) -> ThreadingHTTPServer:
                 raise ValueError("incomplete request body")
             return body
 
-        def _forward(self, method: str, path: str, body: bytes | None) -> None:
+        def _forward(self, method: str, path: str, body: bytes | None) -> int:
             conn = http.client.HTTPConnection(
                 config.upstream_host,
                 config.upstream_port,
                 timeout=config.upstream_connect_timeout,
             )
+            status = 502
             try:
                 headers: dict[str, str] = {"Connection": "close"}
                 if body is not None:
@@ -148,6 +170,7 @@ def make_proxy_server(config: ProxyConfig) -> ThreadingHTTPServer:
                 if conn.sock is not None:
                     conn.sock.settimeout(None)
                 resp = conn.getresponse()
+                status = resp.status
                 ctype = resp.getheader("Content-Type") or "application/json; charset=utf-8"
                 if ctype.lower().startswith("text/event-stream"):
                     self._relay_sse(conn, resp, ctype)
@@ -163,8 +186,9 @@ def make_proxy_server(config: ProxyConfig) -> ThreadingHTTPServer:
                         self.wfile.write(data)
                         self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
-                return
+                status = 499
             except OSError as exc:
+                status = 502
                 try:
                     self._send_json(502, _error_payload(path, 502, "bad_gateway", f"upstream unreachable: {exc}"))
                 except OSError:
@@ -174,6 +198,7 @@ def make_proxy_server(config: ProxyConfig) -> ThreadingHTTPServer:
                     conn.close()
                 except OSError:
                     pass
+            return status
 
         def _relay_sse(
             self,
@@ -257,8 +282,17 @@ def make_proxy_server(config: ProxyConfig) -> ThreadingHTTPServer:
                 self._send_json(400, _error_payload(path, 400, "invalid_request_error", "empty request body"))
                 return
 
-            if sem is not None:
-                if not sem.acquire(blocking=False):
+            is_stream: bool | None = None
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+                if isinstance(parsed, dict) and "stream" in parsed:
+                    is_stream = bool(parsed["stream"])
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                is_stream = None
+
+            t0 = time.monotonic()
+            if total_sem is not None and exec_sem is not None:
+                if not total_sem.acquire(blocking=False):
                     kind = "rate_limit_error" if path == "/v1/messages" else "rate_limit_exceeded"
                     self._send_json(
                         429,
@@ -266,16 +300,44 @@ def make_proxy_server(config: ProxyConfig) -> ThreadingHTTPServer:
                             path,
                             429,
                             kind,
-                            f"concurrency limit ({config.max_concurrent}) reached for this beta slot",
+                            f"concurrency limit ({config.max_concurrent}, queue {config.max_queue}) reached for this beta slot",
                         ),
                     )
+                    print(
+                        json.dumps({"event": "beta_req", "path": path, "stream": is_stream, "status": 429, "wait_s": 0.0, "sec": 0.0}),
+                        flush=True,
+                    )
                     return
+                acquired_exec = False
                 try:
-                    self._forward("POST", path, body)
+                    if config.max_queue <= 0:
+                        acquired_exec = exec_sem.acquire(blocking=False)
+                    else:
+                        while not acquired_exec:
+                            if _client_disconnected(self.connection):
+                                print(
+                                    json.dumps({"event": "beta_req", "path": path, "stream": is_stream, "status": 499, "wait_s": round(time.monotonic() - t0, 2), "sec": 0.0}),
+                                    flush=True,
+                                )
+                                return
+                            acquired_exec = exec_sem.acquire(timeout=0.5)
+                    wait_s = time.monotonic() - t0
+                    t1 = time.monotonic()
+                    status = self._forward("POST", path, body)
+                    print(
+                        json.dumps({"event": "beta_req", "path": path, "stream": is_stream, "status": status, "wait_s": round(wait_s, 2), "sec": round(time.monotonic() - t1, 2)}),
+                        flush=True,
+                    )
                 finally:
-                    sem.release()
+                    if acquired_exec:
+                        exec_sem.release()
+                    total_sem.release()
             else:
-                self._forward("POST", path, body)
+                status = self._forward("POST", path, body)
+                print(
+                    json.dumps({"event": "beta_req", "path": path, "stream": is_stream, "status": status, "wait_s": 0.0, "sec": round(time.monotonic() - t0, 2)}),
+                    flush=True,
+                )
 
     ThreadingHTTPServer.allow_reuse_address = True
     return ThreadingHTTPServer((config.listen_host, config.listen_port), ProxyHandler)
@@ -290,6 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--upstream-port", type=int, default=18085)
     p.add_argument("--max-body-bytes", type=int, default=MAX_BODY_BYTES_DEFAULT)
     p.add_argument("--max-concurrent", type=int, default=1)
+    p.add_argument("--max-queue", type=int, default=0)
     p.add_argument("--sse-keepalive-sec", type=float, default=15.0)
     p.add_argument("--require-origin-secret", action="store_true")
     args = p.parse_args(argv)
@@ -307,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
         origin_secret=secret,
         max_body_bytes=args.max_body_bytes,
         max_concurrent=args.max_concurrent,
+        max_queue=args.max_queue,
         sse_keepalive_sec=args.sse_keepalive_sec,
     )
     server = make_proxy_server(cfg)
@@ -317,6 +381,7 @@ def main(argv: list[str] | None = None) -> int:
                 "listen": f"{cfg.listen_host}:{cfg.listen_port}",
                 "upstream": f"{cfg.upstream_host}:{cfg.upstream_port}",
                 "max_concurrent": cfg.max_concurrent,
+                "max_queue": cfg.max_queue,
                 "origin_secret_enabled": bool(cfg.origin_secret),
                 "sse_keepalive_sec": cfg.sse_keepalive_sec,
             }

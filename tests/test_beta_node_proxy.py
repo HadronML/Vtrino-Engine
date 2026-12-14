@@ -175,3 +175,57 @@ def test_beta_node_proxy_auth_allowlist_chunked_concurrency_and_keepalive() -> N
         proxy.server_close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_beta_node_proxy_queue_waits_then_succeeds() -> None:
+    """max_queue > 0 のとき待機枠内の重複リクエストは 429 にならず順次 200 を返し、枠超過のみ 429 になる。"""
+    release_ev = threading.Event()
+    upstream, up_port = _start_mock_vtrino(release_ev)
+    proxy = make_proxy_server(
+        ProxyConfig(
+            listen_host="127.0.0.1",
+            listen_port=0,
+            upstream_host="127.0.0.1",
+            upstream_port=up_port,
+            origin_secret="q-secret",
+            max_concurrent=1,
+            max_queue=1,
+        )
+    )
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    port = int(proxy.server_address[1])
+    hdr = {"X-Vtrino-Origin-Secret": "q-secret", "Content-Type": "application/json"}
+    try:
+        res: dict[str, int] = {}
+
+        def _req(name: str, body: bytes) -> None:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("POST", "/v1/chat/completions", body=body, headers=hdr)
+            r = c.getresponse()
+            r.read()
+            res[name] = r.status
+            c.close()
+
+        t1 = threading.Thread(target=_req, args=("r1", b'{"hold":true}'))
+        t1.start()
+        time.sleep(0.08)
+
+        # 2本目はキューに入って待機する
+        t2 = threading.Thread(target=_req, args=("r2", b'{"x":2}'))
+        t2.start()
+        time.sleep(0.08)
+
+        # 3本目は max_concurrent(1) + max_queue(1) を超えるため即 429
+        _req("r3", b'{"x":3}')
+        assert res["r3"] == 429
+
+        release_ev.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        assert res["r1"] == 200
+        assert res["r2"] == 200
+    finally:
+        proxy.shutdown()
+        proxy.server_close()
+        upstream.shutdown()
+        upstream.server_close()
