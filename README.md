@@ -172,8 +172,6 @@ flowchart LR
   - `POST /v1/messages` — Anthropic Messages API (streaming & non-streaming, tool use, thinking)
   - `GET /v1/vtrino/info`, `GET /v1/vtrino/stats`, `GET /v1/vtrino/memory` — Live diagnostics & telemetry
 
-For detailed design records, qualification criteria, and experiment logs, see [`technical_note.md`](technical_note.md) and [`technical_note/`](technical_note/).
-
 ---
 
 ## Known Limitations
