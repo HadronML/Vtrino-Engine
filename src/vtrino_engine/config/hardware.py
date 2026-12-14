@@ -231,4 +231,5 @@ def detect_hardware(*, nvme_dir: str | None = None, backend: str = "cuda", devic
     available = _host_available_bytes()
     return HardwareInfo(gpu_total_bytes=int(total), gpu_free_bytes=int(free), host_ram_bytes=int(host_ram),
                         nvme_free_bytes=int(nvme_free), unified=unified, device_name=str(props.name),
+                        nvme_capacity_known=bool(nvme_dir),
                         host_available_bytes=None if available is None else min(available, int(host_ram)))

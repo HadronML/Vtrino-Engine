@@ -412,3 +412,36 @@ def test_serve_cuda_capacity_gate_blocks_low_vram_and_forwards_ignore_flag(
         "--backend", "torch", "--device", "cuda:0", "--ignore-hardware-check",
     ]) == 0
     assert captured["ignore_hardware_check"] is True
+
+
+def test_detect_hardware_cuda_marks_nvme_unknown_without_nvme_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`detect_hardware(backend='cuda')` must set `nvme_capacity_known=False` when `nvme_dir=None` (regression test)."""
+    import sys
+    import types
+
+    from vtrino_engine.config import hardware
+
+    class _FakeProps:
+        name = "NVIDIA GeForce RTX 3090"
+        is_integrated = False
+
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        device_count=lambda: 1,
+        get_device_properties=lambda _idx: _FakeProps(),
+        mem_get_info=lambda _idx: (23 * GiB, 24 * GiB),
+    )
+    fake_torch = types.SimpleNamespace(cuda=fake_cuda)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setattr(hardware, "_host_available_bytes", lambda: 180 * GiB)
+
+    hw_no_dir = hardware.detect_hardware(backend="cuda", device_index=0)
+    assert hw_no_dir.nvme_capacity_known is False
+    assert hw_no_dir.nvme_free_bytes == 0
+
+    hw_with_dir = hardware.detect_hardware(nvme_dir=str(tmp_path), backend="cuda", device_index=0)
+    assert hw_with_dir.nvme_capacity_known is True
+    assert hw_with_dir.nvme_free_bytes > 0
+
