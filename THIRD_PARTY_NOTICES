@@ -1,58 +1,196 @@
-Vtrino-Engine 第三者ソフトウェアの通知
+Vtrino-Engine Third-Party Notices
+=================================
 
-1. vLLM 0.31.0（tag v0.31.0）
+Vtrino-Engine source code is licensed under the Apache License, Version 2.0
+(see `LICENSE` in this repository). This file documents third-party software,
+specifications, bundled assets, and external runtime dependencies referenced,
+adapted, or used by Vtrino-Engine.
 
-出典: https://github.com/vllm-project/vllm/tree/v0.31.0
-ライセンス: Apache License 2.0（全文は本リポジトリの LICENSE）
-SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+Model weights are distributed separately from this engine and are governed by
+their own licenses (see Section 4 below and `src/vtrino_engine/dist/release/NOTICE`).
 
-対象: vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py
-      vllm/model_executor/layers/quantization/utils/marlin_utils.py
-残る範囲: src/vtrino_engine/backends/cuda/routed_convert.py のNVFP4 scale変換・
-scale permutation・global scale・paddingのmirror、およびrouted_layout.pyのMarlin領域契約。
-変更点: 層一括処理をexpert単位に分け、repack opを注入可能にし、入力検査と日本語説明を追加した。
-実GPU repackは未検証。vLLM scheduler/runner/registry/plugin/monkeypatchは同梱・登録しない。
 
-N-gram head寸法の規則:
-対象: vllm/models/qwen4_exp/nvidia/ngram_embedding.py
-元ファイルSHA-256: 7c3f00b5b77b364062dd28b49f3fc43c52fd74b7b0d63a32870937eb10ff16e4
-src/vtrino_engine/dist/contract.py のngram_heads/ngram_geometryは同じ規則を独立に記述したもの。
-base以上の素数列、prefix和、paddingの規約を保持する。N-gram hash抽出fixtureと
-標準Qwen3 parserのAST抽出テストは第1段で削除し、runtimeのEngram橋渡しも廃止した。
+-------------------------------------------------------------------------------
+1. vLLM (v0.31.0)
+-------------------------------------------------------------------------------
+Source:    https://github.com/vllm-project/vllm/tree/v0.31.0
+License:   Apache License, Version 2.0 (full text in `LICENSE`)
+Copyright: Copyright contributors to the vLLM project
 
-2. NVMe配置の参考調査（コードの転載・改変流用なし）
+(a) Marlin NVFP4 weight/scale conversion & layout mirror:
+    Upstream files:
+      - vllm/model_executor/layers/quantization/utils/marlin_utils_fp4.py
+      - vllm/model_executor/layers/quantization/utils/marlin_utils.py
+    Used in:
+      - src/vtrino_engine/backends/cuda/routed_convert.py
+      - src/vtrino_engine/backends/cuda/routed_layout.py
+    Modifications:
+      Split layer-wide conversion into per-expert conversion, made the repack
+      operator injectable, and added strict input validation. No vLLM
+      scheduler, runner, registry, plugin, or monkeypatch code is bundled.
 
-https://github.com/tonyd2wild/Qwen38-Flash-Next-4x3090
-参照commit: 2d1c12b8b12f654881e3f26f8f2c1d15ef9f274f
-ライセンス: Apache-2.0（当該repositoryのLICENSE/NOTICE）
-参考対象: vllm-w4a16/patch/ple_mmap.py、ple_layer.py、model_state.py。
-safetensors連続行、FP8生byte転送、graph外stagingを参考にした。
-preadv reader・FP8変換・TP4 launcherは流用していない。共通mmap/LRUは独立実装。
+(b) Qwen4Exp N-gram head sizing, model op order, and hardware conventions:
+    Upstream files referenced (rules/conventions only; independently implemented):
+      - vllm/models/qwen4_exp/nvidia/ngram_embedding.py
+        (SHA-256: 7c3f00b5b77b364062dd28b49f3fc43c52fd74b7b0d63a32870937eb10ff16e4)
+        Prime head-size sequence, prefix sums, and alignment rules in
+        `src/vtrino_engine/dist/contract.py` and `src/vtrino_engine/config/memory.py`.
+      - vllm/models/qwen4_exp/nvidia/model.py, hyperconnection.py, ops/hc.py,
+        vllm/model_executor/models/qwen3_5.py
+        Operation ordering and `packed_modules_mapping` referenced in
+        `src/vtrino_engine/backends/reference/ops.py` and
+        `src/vtrino_engine/dist/contract.py`.
+      - vllm/platforms/cuda.py, vllm/utils/mem_utils.py
+        `is_integrated` unified-memory detection convention referenced in
+        `src/vtrino_engine/config/hardware.py`.
+      - vllm/reasoning/qwen3_reasoning_parser.py
+        `</think>` reasoning-delimitation rule referenced in
+        `src/vtrino_engine/chat/parse.py` (rules only; independently implemented).
 
-本通知はコードに関するもので、Qwen由来モデル重みのライセンスとは別である。
-実行時の外部依存ライブラリはそれぞれのライセンスに従う。
 
-3. 配布エンジンの chat 出力解析（第3段）
+-------------------------------------------------------------------------------
+2. SGLang (DFlash2 Speculative Drafter Equations)
+-------------------------------------------------------------------------------
+Source:    https://github.com/sgl-project/sglang
+Commit:    3c560089e1818a5217a73f2168273485a5350341
+License:   Apache License, Version 2.0 (full text in `LICENSE`)
+Copyright: Copyright contributors to the SGLang project
 
-(a) mlx-lm 0.31.1 `mlx_lm/tool_parsers/qwen3_coder.py`（MIT License、Copyright © 2023 Apple Inc. の配布物。
-    当該ファイルは Copyright © 2025 Apple Inc.、Qwen3-Coder の parser（HuggingFace qwen3coder_tool_parser.py）から改変）
-出典: https://github.com/ml-explore/mlx-lm （v0.31.1）
-ライセンス: MIT（全文は mlx-lm 配布物 licenses/LICENSE）
-対象: src/vtrino_engine/chat/parse.py の tool call の XML 文法（`<tool_call>`・`<function=名>`・`<parameter=名>`、
-      前後の改行の除去、閉じタグの検査）。
-変更点: 値の型変換は schema の型で行い、schema に無い引数・型に合わない値は明示エラーにする。
-        mlx-lm の ast.literal_eval による推測は採らない。逐次（token 境界をまたぐ差分）解析と、stop 文字列の保留を追加した。
+Upstream files referenced:
+  - python/sglang/srt/models/dflash.py
+    (DFlashDecoderLayer, DFlashGroupedConv, DFlashDraftModel.forward,
+     project_target_hidden, DFlashAttention context KV/RoPE, candidate selector
+     scoring and greedy walk)
+  - python/sglang/srt/speculative/dflash_utils.py
+    (sliding-window sizing convention)
+Used in:
+  - src/vtrino_engine/backends/reference/drafter.py (PyTorch implementation)
+  - src/vtrino_engine/backends/mlx/drafter.py (Apple MLX implementation)
+Modifications:
+  Re-implemented independently in standalone PyTorch and MLX without any
+  SGLang runtime dependencies (RadixAttention, KV pool, or tensor parallelism),
+  adding NVFP4 weight loading and streaming tap-window support.
 
-(b) vLLM 0.31.0 `vllm/reasoning/qwen3_reasoning_parser.py`（Apache License 2.0。全文は本リポジトリの LICENSE）
-出典: https://github.com/vllm-project/vllm/tree/v0.31.0
-Copyright contributors to the vLLM project
-対象: src/vtrino_engine/chat/parse.py の reasoning の分離規則（`</think>` までを reasoning、以降を本文）。
-      コードは写していない（規則のみ）。区切りの改行の扱いは配布 chat template の出力形に合わせて独立に実装した。
 
-4. flash-linear-attention の fla-core 0.5.2（実行時の依存。コードの転載なし）
+-------------------------------------------------------------------------------
+3. mlx-lm (v0.31.1) — Qwen3-Coder Tool Call Grammar
+-------------------------------------------------------------------------------
+Source:    https://github.com/ml-explore/mlx-lm (tag v0.31.1)
+License:   MIT License
+Copyright: Copyright © 2023-2025 Apple Inc.
 
-出典: https://pypi.org/project/fla-core/0.5.2/ （sdist fla_core-0.5.2.tar.gz、SHA-256 9360fc412f784c1c8f05c320ec2902d5d968764178c9b8a92efc919e17a39680）
-ライセンス: MIT License（Copyright (c) 2023-2026 Songlin Yang, Yu Zhang, Zhiyuan Li。全文は配布物の LICENSE）
-使い方: CUDA の既定の GDN（src/vtrino_engine/backends/torch_device/gdn_fla.py）が import して呼ぶ（cuda extra の依存。
-        sdist から入れる）。src/vtrino_engine/backends/torch_device/gdn_fla_source_manifest.json は FLA の source の
-        file 名と SHA-256 の一覧（Vtrino-V1-Flash の binding の写し）で、FLA のコードは含まない。
+Upstream file:
+  - mlx_lm/tool_parsers/qwen3_coder.py
+    (Copyright © 2025 Apple Inc., adapted from the Qwen3-Coder / Hugging Face
+     `qwen3coder_tool_parser.py` parser)
+Used in:
+  - src/vtrino_engine/chat/parse.py
+    XML tool-call grammar (`<tool_call>`, `<function=name>`,
+    `<parameter=name>`, surrounding newline trimming, closing-tag checks).
+Modifications:
+  Replaced `ast.literal_eval` type guessing with strict JSON-Schema-driven
+  type conversion, added incremental streaming diff parsing across token
+  boundaries, stop-string buffering, and malformed-call fallback to plain text.
+
+MIT License (applicable to adapted portions from mlx-lm):
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in
+  all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+
+-------------------------------------------------------------------------------
+4. Qwen3.8-Flash-Next-FP8 Chat Template & Model Distribution Assets
+-------------------------------------------------------------------------------
+(a) Bundled chat template:
+    File:      src/vtrino_engine/chat/assets/chat_template.jinja
+    Derived:   https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8
+               (revision 970c569adaca6b35532111fd6b27351b2baefe50,
+                `chat_template.jinja`)
+    License:   Qwen Community License 1.0 (by Qwen)
+    Changes:   Modified `default_system` to
+               `You are Vtrino-V1-Flash, a large language model developed by HadronML.`
+               and aligned reasoning-effort system instructions.
+    Note:      This bundled template is governed by the Qwen Community License
+               1.0 (not Apache-2.0).
+
+(b) Separately distributed model weights (not included in this repository):
+    - Vtrino-V1-Flash target weights are derived from
+      Qwen/Qwen3.8-Flash-Next-FP8 (Qwen Community License 1.0).
+    - The speculative drafter (`drafter/`) is repacked into NVFP4 from
+      incoai/Qwen3.8-Flash-Next-DFlash2
+      (https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2,
+       revision a22a1744e85c17364dcc54a6a420af7135d4c7f6, Apache License 2.0).
+    See `src/vtrino_engine/dist/release/NOTICE` for the model distribution
+    notice bundled with Vtrino-V1-Flash releases.
+
+
+-------------------------------------------------------------------------------
+5. NVMe / mmap Architecture Reference Study (No Code Copied)
+-------------------------------------------------------------------------------
+Source:    https://github.com/tonyd2wild/Qwen38-Flash-Next-4x3090
+Commit:    2d1c12b8b12f654881e3f26f8f2c1d15ef9f274f
+License:   Apache License, Version 2.0
+
+Referenced files (design study only):
+  - vllm-w4a16/patch/ple_mmap.py, ple_layer.py, model_state.py
+Notes:
+  Studied contiguous safetensors row layouts, raw FP8 byte transfers, and
+  out-of-graph staging concepts. No source code (preadv reader, FP8 converter,
+  or TP4 launcher) was copied or adapted; Vtrino-Engine's mmap and LRU cache
+  implementations are written independently.
+
+
+-------------------------------------------------------------------------------
+6. flash-linear-attention / fla-core (0.5.2) — Runtime Dependency (Not Bundled)
+-------------------------------------------------------------------------------
+Source:    https://pypi.org/project/fla-core/0.5.2/
+           (sdist `fla_core-0.5.2.tar.gz`,
+            SHA-256: 9360fc412f784c1c8f05c320ec2902d5d968764178c9b8a92efc919e17a39680)
+License:   MIT License
+Copyright: Copyright (c) 2023-2026 Songlin Yang, Yu Zhang, Zhiyuan Li
+
+Usage:
+  Optional CUDA runtime dependency (`cuda` extra, installed from sdist)
+  imported by `src/vtrino_engine/backends/torch_device/gdn_fla.py` for CUDA
+  Gated DeltaNet kernels.
+  `src/vtrino_engine/backends/torch_device/gdn_fla_source_manifest.json`
+  records file names and SHA-256 digests for integrity verification only and
+  does not include any FLA source code.
+
+
+-------------------------------------------------------------------------------
+7. Other External Runtime Dependencies (Not Bundled)
+-------------------------------------------------------------------------------
+Vtrino-Engine depends on external packages installed separately via Python
+package managers. Each package remains subject to its own license:
+
+  Core dependencies (`pyproject.toml`):
+    - pydantic       — MIT License
+    - numpy          — BSD 3-Clause License
+    - PyYAML         — MIT License
+    - safetensors    — Apache License 2.0
+    - tokenizers     — Apache License 2.0
+    - Jinja2         — BSD 3-Clause License
+
+  Optional backend & tooling dependencies:
+    - torch (`cuda` extra)          — BSD 3-Clause License
+    - triton (with CUDA PyTorch)    — MIT License
+    - fla-core (`cuda` extra)       — MIT License (see Section 6)
+    - einops (`cuda` extra)         — MIT License
+    - mlx (`mlx` extra)             — MIT License (Copyright Apple Inc.)
+    - huggingface-hub (model pull)  — Apache License 2.0
