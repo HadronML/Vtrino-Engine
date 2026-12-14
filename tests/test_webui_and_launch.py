@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import urllib.request
+from collections import namedtuple
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,9 @@ import pytest
 from tests.test_server_http import TEMPLATE, _serve, _text_script
 from vtrino_engine import cli
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer
-from vtrino_engine.launch import format_ready_banner, pull_model
+from vtrino_engine.config.hardware import GiB, HardwareInfo
+from vtrino_engine.errors import BlockError
+from vtrino_engine.launch import format_ready_banner, preflight_hardware_check, pull_model
 
 
 @pytest.fixture(scope="module")
@@ -116,3 +119,223 @@ def test_cli_pull_rejects_mismatched_manifest_after_sync(
     monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_download)
     assert cli.main(["pull", "--dir", str(root), "--manifest-sha256", "0" * 64]) == 2
     assert "does not match expected pin" in capsys.readouterr().err
+
+
+_DiskUsage = namedtuple("_DiskUsage", ["total", "used", "free"])
+
+
+def _disk(free_gib: float) -> Any:
+    free = int(free_gib * GiB)
+    return lambda _path: _DiskUsage(free * 2, free, free)
+
+
+def test_preflight_blocks_low_memory_apple_and_nvidia_before_download(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Preflight rejects <32 GB Apple Silicon, 8 GB NVIDIA VRAM, 16 GB RAM + 12 GB VRAM, and low disk BEFORE download."""
+    root = tmp_path / "model"
+
+    # 16 GB & 24 GB Mac: blocked with clear 32 GB requirement and NO nonsensical sysctl wired_limit suggestion
+    for ram_gb, metal_gb in ((16, 11), (24, 18)):
+        hw_mac = HardwareInfo(
+            ram_gb * GiB, ram_gb * GiB, ram_gb * GiB, 0, True, f"Apple {ram_gb}GB",
+            host_available_bytes=(ram_gb - 4) * GiB, metal_working_set_bytes=metal_gb * GiB,
+            nvme_capacity_known=False,
+        )
+        with pytest.raises(BlockError) as exc_info:
+            preflight_hardware_check(
+                backend="mlx", device=None, root=root, will_download=True,
+                detect=lambda _hw=hw_mac, **_kw: _hw, disk_usage=_disk(300),
+            )
+        msg = str(exc_info.value)
+        assert "at least 32 GB unified memory" in msg
+        assert "sudo sysctl iogpu.wired_limit_mb=" not in msg
+        assert "--ignore-hardware-check" in msg
+
+    # 8 GB VRAM NVIDIA + 32 GB RAM: blocked on VRAM
+    hw_8g = HardwareInfo(
+        8 * GiB, int(7.5 * GiB), 32 * GiB, 0, False, "RTX 4060 8GB",
+        host_available_bytes=28 * GiB, nvme_capacity_known=False,
+    )
+    with pytest.raises(BlockError) as exc_info:
+        preflight_hardware_check(
+            backend="torch", device="cuda:0", root=root, will_download=True,
+            detect=lambda **_kw: hw_8g, disk_usage=_disk(300),
+        )
+    assert "at least 12 GB GPU VRAM" in str(exc_info.value)
+
+    # 12 GB VRAM NVIDIA + 16 GB RAM: blocked on system RAM
+    hw_16g_ram = HardwareInfo(
+        12 * GiB, int(11.4 * GiB), 16 * GiB, 0, False, "RTX 3060 12GB",
+        host_available_bytes=14 * GiB, nvme_capacity_known=False,
+    )
+    with pytest.raises(BlockError) as exc_info:
+        preflight_hardware_check(
+            backend="torch", device="cuda:0", root=root, will_download=True,
+            detect=lambda **_kw: hw_16g_ram, disk_usage=_disk(300),
+        )
+    assert "Insufficient system RAM" in str(exc_info.value)
+
+    # Valid 12 GB VRAM + 32 GB RAM, but only 50 GiB free disk before download: blocked on disk space
+    hw_ok = HardwareInfo(
+        12 * GiB, int(11.4 * GiB), 32 * GiB, 0, False, "RTX 3060 12GB",
+        host_available_bytes=27 * GiB, nvme_capacity_known=False,
+    )
+    with pytest.raises(BlockError) as exc_info:
+        preflight_hardware_check(
+            backend="torch", device="cuda:0", root=root, will_download=True,
+            detect=lambda **_kw: hw_ok, disk_usage=_disk(50),
+        )
+    assert "insufficient disk space" in str(exc_info.value)
+
+    # `--ignore-hardware-check` bypasses the block with an explicit WARNING
+    warnings = preflight_hardware_check(
+        backend="torch", device="cuda:0", root=root, will_download=True,
+        ignore_hardware_check=True, detect=lambda **_kw: hw_8g, disk_usage=_disk(50),
+    )
+    assert warnings == []
+    assert "WARNING: --ignore-hardware-check bypassed" in capsys.readouterr().err
+
+
+def test_preflight_passes_valid_hardware_and_warns_when_headroom_is_tight(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Valid 32 GB+ systems pass; 24 GB RAM / busy 32 GB Mac emit clear headroom warnings; 64 GB stays quiet."""
+    root = tmp_path / "model"
+
+    # 32 GB Mac with 27 GiB available: passes with tight headroom warning
+    hw_mac32 = HardwareInfo(
+        32 * GiB, 32 * GiB, 32 * GiB, 0, True, "Apple M6 32GB",
+        host_available_bytes=27 * GiB, metal_working_set_bytes=26_800_603_136,
+        nvme_capacity_known=False,
+    )
+    warns = preflight_hardware_check(
+        backend="mlx", device=None, root=root, will_download=False,
+        detect=lambda **_kw: hw_mac32, disk_usage=_disk(10),
+    )
+    assert len(warns) == 1
+    assert "tight unified memory headroom" in warns[0]
+    assert "WARNING:" in capsys.readouterr().err
+
+    # 64 GB Mac with ample free RAM: passes silently (no warnings)
+    hw_mac64 = HardwareInfo(
+        64 * GiB, 64 * GiB, 64 * GiB, 0, True, "Apple M4 Max 64GB",
+        host_available_bytes=52 * GiB, metal_working_set_bytes=48 * GiB,
+        nvme_capacity_known=False,
+    )
+    assert preflight_hardware_check(
+        backend="mlx", device=None, root=root, will_download=False,
+        detect=lambda **_kw: hw_mac64,
+    ) == []
+    assert capsys.readouterr().err == ""
+
+    # 12 GB VRAM + 24 GB RAM: passes with <32 GB RAM warning
+    hw_24g_ram = HardwareInfo(
+        12 * GiB, int(11.4 * GiB), 24 * GiB, 0, False, "RTX 3060 12GB",
+        host_available_bytes=20 * GiB, nvme_capacity_known=False,
+    )
+    warns_cuda = preflight_hardware_check(
+        backend="torch", device="cuda:0", root=root, will_download=True,
+        detect=lambda **_kw: hw_24g_ram, disk_usage=_disk(200),
+    )
+    assert any("32 GB+ recommended" in w for w in warns_cuda)
+    assert "WARNING:" in capsys.readouterr().err
+
+    # 24 GB VRAM + 32 GB RAM with Chrome open (16 GiB free): passes cleanly because GPU slots free CPU RAM
+    hw_24vram_busy = HardwareInfo(
+        24 * GiB, int(23.4 * GiB), 32 * GiB, 0, False, "RTX 3090 24GB",
+        host_available_bytes=16 * GiB, nvme_capacity_known=False,
+    )
+    assert preflight_hardware_check(
+        backend="torch", device="cuda:0", root=root, will_download=False,
+        detect=lambda **_kw: hw_24vram_busy,
+    ) == []
+
+
+def test_cli_run_stops_at_preflight_before_calling_pull_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`vtrino run` must NOT invoke `pull_model` when preflight rejects insufficient hardware."""
+    from vtrino_engine import launch
+    from vtrino_engine.config import hardware
+
+    pulled = False
+
+    def fail_if_called(**_kw: Any) -> Path:
+        nonlocal pulled
+        pulled = True
+        raise AssertionError("pull_model must not be called after preflight block")
+
+    hw_16g_mac = HardwareInfo(
+        16 * GiB, 16 * GiB, 16 * GiB, 0, True, "Apple M2 16GB",
+        host_available_bytes=12 * GiB, metal_working_set_bytes=11 * GiB,
+        nvme_capacity_known=False,
+    )
+    monkeypatch.setattr(launch, "pull_model", fail_if_called)
+    monkeypatch.setattr(hardware, "detect_hardware", lambda **_kw: hw_16g_mac)
+
+    rc = cli.main(["run", str(tmp_path / "missing-model"), "--backend", "mlx"])
+    assert rc == 2
+    assert not pulled
+    err = capsys.readouterr().err
+    assert "at least 32 GB unified memory" in err
+
+
+def test_serve_cuda_capacity_gate_blocks_low_vram_and_forwards_ignore_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`cuda_capacity_gate` blocks 8 GB VRAM / 16 GB RAM before weight load, and `vtrino serve` wires `--ignore-hardware-check`."""
+    from vtrino_engine import serve
+    from vtrino_engine.config import load_settings
+    from vtrino_engine.config.memory import target_geometry
+    from vtrino_engine.config.resolved import ResolvedExecutionPlan
+
+    g = target_geometry()
+    cfg = {
+        "model_type": "qwen4_exp",
+        "text_config": {
+            "hidden_size": g.hidden, "num_hidden_layers": g.num_layers, "num_experts": g.routed_experts,
+            "num_experts_per_tok": g.top_k, "moe_intermediate_size": g.moe_intermediate,
+            "shared_expert_intermediate_size": g.shared_intermediate, "num_attention_heads": g.query_heads,
+            "num_key_value_heads": g.kv_heads, "head_dim": g.head_dim, "layer_types": list(g.layer_types),
+            "linear_num_key_heads": g.gdn_key_heads, "linear_num_value_heads": g.gdn_value_heads,
+            "linear_key_head_dim": g.gdn_key_dim, "linear_value_head_dim": g.gdn_value_dim,
+            "linear_conv_kernel_dim": g.gdn_conv_kernel, "indexer_n_heads": g.indexer_heads,
+            "indexer_head_dim": g.indexer_head_dim, "indexer_compress_ratio": g.indexer_compress_ratio,
+            "hc_count": g.hc_count, "hc_lowrank": g.hc_lowrank, "ngram_size": g.ngram_size,
+            "heads_per_ngram": g.heads_per_ngram, "ple_embed_dim": g.ple_embed_dim,
+            "ple_conv_kernel_size": g.ple_conv_kernel, "ple_layer_ids": list(g.ple_layer_ids),
+            "vocab_size": g.vocab_size, "ngram_vocab_size_base": g.ngram_base,
+            "make_ngram_vocab_size_divisible_by": g.vocab_divisor, "rope_parameters": {},
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (tmp_path / "vtrino-manifest.json").write_text("{}", encoding="utf-8")
+    pin = hashlib.sha256(b"{}").hexdigest()
+
+    settings = load_settings(None, {"backend": "torch", "device": "cuda:0", "kv_placement": "ram_pinned"})
+    execution = ResolvedExecutionPlan.from_settings(settings)
+
+    hw_ok = HardwareInfo(12 * GiB, int(11.4 * GiB), 32 * GiB, 0, False, "RTX 3060 12GB", host_available_bytes=26 * GiB, nvme_capacity_known=False)
+    plan = serve.cuda_capacity_gate(tmp_path, manifest_sha256=pin, settings=settings, execution=execution, gpu_slots=1836, detect=lambda **_kw: hw_ok)
+    assert plan.fits
+
+    hw_8g = HardwareInfo(8 * GiB, int(7.5 * GiB), 32 * GiB, 0, False, "RTX 4060 8GB", host_available_bytes=26 * GiB, nvme_capacity_known=False)
+    with pytest.raises(BlockError, match="at least 12 GB GPU VRAM"):
+        serve.cuda_capacity_gate(tmp_path, manifest_sha256=pin, settings=settings, execution=execution, gpu_slots=0, detect=lambda **_kw: hw_8g)
+
+    with pytest.raises(BlockError, match="does not match external pin"):
+        serve.cuda_capacity_gate(tmp_path, manifest_sha256="0" * 64, settings=settings, execution=execution, detect=lambda **_kw: hw_ok)
+
+    captured: dict[str, Any] = {}
+
+    def fake_run(**kwargs: Any) -> int:
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(serve, "run_distribution_server", fake_run)
+    assert cli.main([
+        "serve", "--root", str(tmp_path), "--manifest-sha256", pin,
+        "--backend", "torch", "--device", "cuda:0", "--ignore-hardware-check",
+    ]) == 0
+    assert captured["ignore_hardware_check"] is True

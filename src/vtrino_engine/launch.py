@@ -11,6 +11,7 @@ import argparse
 import importlib.util
 import os
 import platform
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -58,6 +59,138 @@ def detect_default_backend() -> tuple[str, str | None, str]:
     )
 
 
+def _nearest_existing_dir(path: Path) -> Path:
+    """Walk upward from `path` until an existing directory is found (for disk space checks before download)."""
+    cur = path.expanduser().resolve()
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return cur if cur.is_dir() else cur.parent
+
+
+def _existing_dir_bytes(path: Path) -> int:
+    """Total size of regular files already present in `path` (supports resuming a partial HF download)."""
+    if not path.is_dir():
+        return 0
+    total = 0
+    for item in path.rglob("*"):
+        try:
+            if item.is_file() and not item.is_symlink():
+                total += item.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def preflight_hardware_check(
+    *,
+    backend: str,
+    device: str | None,
+    root: Path,
+    will_download: bool,
+    kv_placement: str | None = None,
+    gpu_slots: int | None = None,
+    speculative: str = "auto",
+    settings_path: Path | None = None,
+    ignore_hardware_check: bool = False,
+    detect: Any = None,
+    disk_usage: Any = None,
+) -> list[str]:
+    """Validate RAM / VRAM / Metal working set and download disk space BEFORE pulling 120 GB or loading weights.
+
+    Returns any non-blocking headroom warnings (also printed to stderr). Raises `BlockError` on insufficient
+    hardware unless `ignore_hardware_check=True`, in which case a warning is printed and execution proceeds.
+    """
+    from vtrino_engine.config import _load_file, load_settings
+    from vtrino_engine.config.hardware import GiB, cuda_device_index, detect_hardware
+    from vtrino_engine.config.memory import (
+        GeometryError,
+        adjust_plan_for_gpu_slots,
+        compute_plan,
+        geometry_from_config,
+        hardware_warnings,
+        require_fits,
+        required_download_bytes,
+        target_geometry,
+    )
+    from vtrino_engine.config.placement import auto_kv_placement, resolve_placement
+    from vtrino_engine.config.resolved import ResolvedExecutionPlan
+    from vtrino_engine.dist.io import read_json, safe_path
+
+    geometry = target_geometry()
+    if (root / "config.json").is_file():
+        try:
+            geometry = geometry_from_config(read_json(safe_path(root, "config.json")))
+        except (BlockError, GeometryError, OSError, ValueError):
+            geometry = target_geometry()
+
+    is_mlx = backend == "mlx"
+    is_cuda = backend == "torch" and isinstance(device, str) and device.startswith("cuda")
+    warnings_out: list[str] = []
+
+    try:
+        if is_mlx or is_cuda:
+            values: dict[str, Any] = {} if settings_path is None else dict(_load_file(settings_path))
+            if is_mlx:
+                values["backend"] = "mlx"
+                values["device"] = None
+                values.setdefault("pool_resident_all", True)
+            else:
+                values["backend"] = "torch"
+                values["device"] = device
+            if kv_placement is not None:
+                values["kv_placement"] = kv_placement
+            if speculative in ("off", "1"):
+                values["speculative_block"] = 0
+            elif speculative in ("4", "8"):
+                values["speculative_block"] = int(speculative)
+            settings = load_settings(None, values)
+            execution = ResolvedExecutionPlan.from_settings(settings)
+            if is_mlx:
+                hw = (detect or detect_hardware)(backend="mlx")
+                plan = compute_plan(settings, geometry, hw, execution=execution)
+            else:
+                dev_idx = cuda_device_index(device)
+                hw = (detect or detect_hardware)(backend="cuda", device_index=dev_idx)
+                settings, _ = auto_kv_placement(
+                    settings, geometry, hw, execution=execution,
+                    drafter_shared_head=True, qsa_triton_attention=True,
+                )
+                eff_slots = (
+                    gpu_slots if gpu_slots is not None else resolve_placement(
+                        settings, geometry, hw, execution=execution, backend="cuda",
+                        drafter_shared_head=True, qsa_triton_attention=True,
+                    ).gpu_slots
+                )
+                plan = adjust_plan_for_gpu_slots(compute_plan(settings, geometry, hw, execution=execution), eff_slots)
+            require_fits(plan)
+            warnings_out.extend(hardware_warnings(plan))
+
+        if will_download:
+            needed = required_download_bytes(geometry)
+            target_parent = _nearest_existing_dir(root)
+            free = int((disk_usage or shutil.disk_usage)(target_parent).free)
+            existing = _existing_dir_bytes(root)
+            if free + existing < needed:
+                extra_note = f" ({(free + existing) / GiB:.1f} GiB incl. partial files)" if existing > 0 else ""
+                raise BlockError(
+                    f"BLOCK insufficient disk space at {root}: "
+                    f"{free / GiB:.1f} GiB free{extra_note}, ~{needed / GiB:.1f} GiB required to download {MODEL_NAME}. "
+                    "Free up space or set --root / VTRINO_MODEL_DIR to another drive."
+                )
+    except BlockError as exc:
+        if ignore_hardware_check:
+            print(f"WARNING: --ignore-hardware-check bypassed hardware/disk preflight block:\n{exc}", file=sys.stderr)
+            return []
+        raise BlockError(f"{exc}\n  Pass --ignore-hardware-check to override this preflight check at your own risk.") from exc
+
+    for msg in warnings_out:
+        print(msg, file=sys.stderr)
+    return warnings_out
+
+
 def pull_model(
     *,
     repo_id: str = OFFICIAL_REPO_ID,
@@ -89,6 +222,19 @@ def pull_model(
     from huggingface_hub import snapshot_download
 
     dest.mkdir(parents=True, exist_ok=True)
+    if repo_id == OFFICIAL_REPO_ID:
+        from vtrino_engine.config.hardware import GiB
+        from vtrino_engine.config.memory import required_download_bytes, target_geometry
+
+        needed = required_download_bytes(target_geometry())
+        free = int(shutil.disk_usage(dest).free)
+        existing = _existing_dir_bytes(dest)
+        if free + existing < needed:
+            print(
+                f"WARNING: low free disk space at {dest}: {free / GiB:.1f} GiB free, "
+                f"~{needed / GiB:.1f} GiB required for {repo_id}.",
+                file=sys.stderr,
+            )
     print(f"vtrino pull: downloading {repo_id} -> {dest}", file=sys.stderr)
     snapshot_download(repo_id=repo_id, local_dir=str(dest))
     if not manifest_path.is_file():
@@ -194,6 +340,8 @@ def main_run(argv: list[str]) -> int:
     parser.add_argument("--max-queue", type=int, default=4, help="queue limit (default: 4)")
     parser.add_argument("--request-timeout", type=float, default=0.0, help="per-request timeout seconds (0 = unlimited)")
     parser.add_argument("--config", type=Path, default=None, help="execution settings JSON/YAML")
+    parser.add_argument("--ignore-hardware-check", action="store_true",
+                        help="bypass pre-download and startup RAM/VRAM/Metal/disk capacity checks (unsafe; may OOM or swap heavily)")
     parser.add_argument("--verbose", action="store_true", help="show detailed internal backend diagnostics during startup")
     args = parser.parse_args(argv)
 
@@ -242,12 +390,26 @@ def main_run(argv: list[str]) -> int:
                 device = None
                 hw_label = "MLX / Metal" if backend == "mlx" else "CPU reference"
 
-        if not (root / "vtrino-manifest.json").is_file():
-            if args.no_download:
-                raise BlockError(
-                    f"BLOCK model directory does not contain vtrino-manifest.json: {root}. "
-                    "Run `vtrino pull` or omit `--no-download` to download automatically."
-                )
+        has_manifest = (root / "vtrino-manifest.json").is_file()
+        if not has_manifest and args.no_download:
+            raise BlockError(
+                f"BLOCK model directory does not contain vtrino-manifest.json: {root}. "
+                "Run `vtrino pull` or omit `--no-download` to download automatically."
+            )
+
+        preflight_hardware_check(
+            backend=backend,
+            device=device,
+            root=root,
+            will_download=not has_manifest,
+            kv_placement=args.kv_placement,
+            gpu_slots=args.gpu_slots,
+            speculative=args.speculative,
+            settings_path=args.config,
+            ignore_hardware_check=args.ignore_hardware_check,
+        )
+
+        if not has_manifest:
             root = pull_model(
                 repo_id=args.repo_id,
                 target_dir=root,
@@ -308,6 +470,8 @@ def main_run(argv: list[str]) -> int:
         quiet_startup=not args.verbose,
         open_browser=args.open,
         backend_label=hw_label,
+        ignore_hardware_check=args.ignore_hardware_check,
+        emit_hardware_warnings=False,
     )
 
 
@@ -319,5 +483,6 @@ __all__ = [
     "format_ready_banner",
     "main_pull",
     "main_run",
+    "preflight_hardware_check",
     "pull_model",
 ]

@@ -112,35 +112,81 @@ def _torch_placement(*, root: Path, settings: Any, device: str, drafter_shared_h
     """
     if not device.startswith("cuda"):
         return None
-    from vtrino_engine.config.hardware import detect_hardware
+    from vtrino_engine.config.hardware import cuda_device_index, detect_hardware
     from vtrino_engine.config.memory import geometry_from_config
     from vtrino_engine.config.placement import resolve_placement
     from vtrino_engine.config.resolved import ResolvedExecutionPlan
     from vtrino_engine.dist.io import read_json, safe_path
 
     geometry = geometry_from_config(read_json(safe_path(root, "config.json")))
-    hw = detect_hardware(nvme_dir=settings.nvme_dir, backend="cuda")
+    hw = detect_hardware(nvme_dir=settings.nvme_dir, backend="cuda", device_index=cuda_device_index(device))
     execution = ResolvedExecutionPlan.from_settings(settings)
     return resolve_placement(settings, geometry, hw, execution=execution, backend="cuda",
                              drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention)
 
 
-def _auto_torch_kv(*, root: Path, settings: Any, device: str) -> Any:
+def _auto_torch_kv(*, root: Path, settings: Any, device: str, drafter_shared_head: bool = False,
+                   qsa_triton_attention: bool = False, quiet: bool = False) -> Any:
     """E-H19: CUDA の構成から KV の置き場を選ぶ（明示の値は変えない。check と同じ規則）。CPU の torch はそのまま。"""
     if not device.startswith("cuda"):
         return settings
-    from vtrino_engine.config.hardware import detect_hardware
+    from vtrino_engine.config.hardware import cuda_device_index, detect_hardware
     from vtrino_engine.config.memory import geometry_from_config
     from vtrino_engine.config.placement import auto_kv_placement
     from vtrino_engine.config.resolved import ResolvedExecutionPlan
     from vtrino_engine.dist.io import read_json, safe_path
 
     geometry = geometry_from_config(read_json(safe_path(root, "config.json")))
-    hw = detect_hardware(nvme_dir=settings.nvme_dir, backend="cuda")
-    chosen, reason = auto_kv_placement(settings, geometry, hw, execution=ResolvedExecutionPlan.from_settings(settings))
-    if reason is not None:
+    hw = detect_hardware(nvme_dir=settings.nvme_dir, backend="cuda", device_index=cuda_device_index(device))
+    chosen, reason = auto_kv_placement(
+        settings, geometry, hw, execution=ResolvedExecutionPlan.from_settings(settings),
+        drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention,
+    )
+    if reason is not None and not quiet:
         print(f"vtrino serve: {reason}", file=sys.stderr)
     return chosen
+
+
+def cuda_capacity_gate(
+    root: Path,
+    *,
+    manifest_sha256: str,
+    settings: Any,
+    execution: Any,
+    device: str = "cuda:0",
+    gpu_slots: int | None = None,
+    detect: Any = None,
+) -> Any:
+    """CUDA の起動前容量判定。配布 config の寸法と実機 VRAM / Host RAM で計算し、足りなければ BLOCK。
+
+    manifest の SHA を外部 pin と照合してから config を読む（loader と同じ順序。pin 前に配布物を読まない）。
+    GPU 段へ置かれる expert slot 分の Host RAM 解放（`release_host=True`）を反映したうえで判定する。
+    """
+    from vtrino_engine.config.hardware import cuda_device_index, detect_hardware
+    from vtrino_engine.config.memory import adjust_plan_for_gpu_slots, compute_plan, geometry_from_config, require_fits
+    from vtrino_engine.dist.io import file_pin, read_json, safe_path
+    from vtrino_engine.errors import BlockError
+
+    if file_pin(safe_path(Path(root), "vtrino-manifest.json"))["sha256"] != manifest_sha256:
+        raise BlockError("BLOCK distribution manifest SHA does not match external pin")
+    geometry = geometry_from_config(read_json(safe_path(Path(root), "config.json")))
+    dev_idx = cuda_device_index(device)
+    hw = (detect or detect_hardware)(nvme_dir=settings.nvme_dir, backend="cuda", device_index=dev_idx)
+    plan = compute_plan(settings, geometry, hw, execution=execution)
+    if gpu_slots is not None:
+        plan = adjust_plan_for_gpu_slots(plan, gpu_slots)
+    require_fits(plan)
+    return plan
+
+
+def _emit_hardware_warnings(plan: Any) -> None:
+    """Emit user-facing hardware headroom warnings to stderr when a real MemoryPlan is returned."""
+    from vtrino_engine.config.memory import MemoryPlan, hardware_warnings
+
+    if not isinstance(plan, MemoryPlan):
+        return
+    for msg in hardware_warnings(plan):
+        print(msg, file=sys.stderr)
 
 
 def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None,
@@ -272,7 +318,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             prefetch_rule: bool = False, prefetch_top_k: int = 10, prefetch_max_rows: int = 0,
                             prefetch_scale: float = 1.0,
                             show_banner: bool = False, quiet_startup: bool = False,
-                            open_browser: bool = False, backend_label: str = "") -> int:
+                            open_browser: bool = False, backend_label: str = "",
+                            ignore_hardware_check: bool = False, emit_hardware_warnings: bool = True) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -352,7 +399,11 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 raise BlockError("BLOCK backend=torch requires device")
             # 配置の GPU 段は明示で渡す（TorchDeviceBackend の既定 None に任せない。E-H15-3 段 2・案 1）。
             # 明示の gpu_slots（引数・設定）は式より優先し、無ければ CUDA の式の値、CPU の torch は 0 にしない（従来の全 slot）。
-            settings = _auto_torch_kv(root=Path(root), settings=settings, device=device)
+            settings = _auto_torch_kv(
+                root=Path(root), settings=settings, device=device,
+                drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention,
+                quiet=quiet_startup,
+            )
             placement = _torch_placement(root=Path(root), settings=settings, device=device,
                                          drafter_shared_head=drafter_shared_head,
                                          qsa_triton_attention=qsa_triton_attention)
@@ -364,6 +415,25 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 doc = {**placement.document(), "applied_gpu_slots": gpu_slots,
                        "applied_source": "explicit" if explicit_slots else "formula"}
                 _info(f"vtrino serve: placement {doc}")
+            if str(device).startswith("cuda"):
+                try:
+                    cuda_plan = cuda_capacity_gate(
+                        Path(root), manifest_sha256=manifest_sha256,
+                        settings=settings, execution=engine_config.execution_plan,
+                        device=device, gpu_slots=gpu_slots,
+                    )
+                except BlockError as exc:
+                    if not ignore_hardware_check:
+                        raise BlockError(f"{exc}\n  Pass --ignore-hardware-check to override this capacity check at your own risk.") from exc
+                    print(f"WARNING: --ignore-hardware-check bypassed CUDA capacity block:\n{exc}", file=sys.stderr)
+                else:
+                    _info(
+                        f"vtrino serve: CUDA capacity OK ({cuda_plan.hardware.device_name}, "
+                        f"VRAM {cuda_plan.hardware.gpu_total_bytes / 2**30:.1f} GiB, "
+                        f"RAM {cuda_plan.hardware.host_ram_bytes / 2**30:.1f} GiB)"
+                    )
+                    if emit_hardware_warnings:
+                        _emit_hardware_warnings(cuda_plan)
             kv_host = settings.kv_placement == "ram_pinned"
             tier_cfg = (GPU_TIER_ADAPTIVE[0], gpu_tier_swaps if gpu_tier_swaps is not None else GPU_TIER_ADAPTIVE[1],
                         GPU_TIER_ADAPTIVE[2]) if gpu_tier_adaptive else None
@@ -455,9 +525,19 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             mx.set_cache_limit(256 * 2**20)
             chosen = _mlx_backend(dynamic_block=mlx_dynamic_block, fp8_kernel=mlx_fp8_kernel,
                                   gdn_kernel=mlx_gdn_kernel, routed_kernel=mlx_routed_kernel, quiet=quiet_startup)
-            plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,
-                                     settings=settings, execution=engine_config.execution_plan)
-            _info(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})")
+            try:
+                plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,
+                                         settings=settings, execution=engine_config.execution_plan)
+            except BlockError as exc:
+                if not ignore_hardware_check:
+                    if "BLOCK insufficient memory" in str(exc):
+                        raise BlockError(f"{exc}\n  Pass --ignore-hardware-check to override this capacity check at your own risk.") from exc
+                    raise
+                print(f"WARNING: --ignore-hardware-check bypassed MLX capacity block:\n{exc}", file=sys.stderr)
+            else:
+                _info(f"vtrino serve: MLX capacity OK (pool {plan.resident_pool_slots} experts all resident, {plan.hardware.device_name})")
+                if emit_hardware_warnings:
+                    _emit_hardware_warnings(plan)
         engine = Engine.from_distribution(Path(root), manifest_sha256=manifest_sha256,
                                           config=engine_config,
                                           expert_cache_bytes=expert_cache_bytes, backend=chosen,

@@ -164,6 +164,8 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--mlx-routed-kernel", choices=("on", "off"), default=None,
                         help="run block=1 NVFP4 routed MoE (1-8 rows) with fused gate+up+SiLU and down Metal kernels (MLX default: on; "
                              "use 'off' for gather_qmm). Only with --backend mlx")
+    parser.add_argument("--ignore-hardware-check", action="store_true",
+                        help="bypass startup RAM/VRAM/Metal capacity blocks (unsafe; may OOM or swap heavily)")
     args = parser.parse_args(arguments)
     speculative = _speculative_option(args.speculative or "auto")
     if args.mlx_dynamic_block is not None and args.backend != "mlx":
@@ -329,6 +331,7 @@ def _serve(arguments: list[str]) -> int:
                                        mlx_routed_kernel=args.mlx_routed_kernel != "off",
                                        policy_experiment=args.p2t_policy_experiment,
                                        open_browser=args.open,
+                                       ignore_hardware_check=args.ignore_hardware_check,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_layer_thresholds", "p2t_token_cap",
                                                             "p2t_layer_cap", "p2t_prefill_cap",

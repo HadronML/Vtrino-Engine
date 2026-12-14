@@ -193,7 +193,18 @@ def _detect_mlx(nvme_dir: str | None) -> HardwareInfo:
                         host_available_bytes=None if available is None else min(available, memory))
 
 
-def detect_hardware(*, nvme_dir: str | None = None, backend: str = "cuda") -> HardwareInfo:
+def cuda_device_index(device: str | None) -> int:
+    """Parse a CUDA device string like `'cuda:1'` into its integer GPU index (default `0`)."""
+    if not device or device == "cuda":
+        return 0
+    if device.startswith("cuda:"):
+        tail = device.split(":", 1)[1]
+        if tail.isdigit():
+            return int(tail)
+    return 0
+
+
+def detect_hardware(*, nvme_dir: str | None = None, backend: str = "cuda", device_index: int = 0) -> HardwareInfo:
     """明示されたbackendだけを照会する（cuda は torch、mlx は mlx.core と sysctl）。他へ fallback しない。"""
     if backend == "mlx":
         return _detect_mlx(nvme_dir)
@@ -207,8 +218,11 @@ def detect_hardware(*, nvme_dir: str | None = None, backend: str = "cuda") -> Ha
         raise BlockError("torch is not installed, so GPU capacity cannot be determined (use --hardware-json in CPU environments)") from exc
     if not torch.cuda.is_available():
         raise BlockError("no CUDA device")
-    props = torch.cuda.get_device_properties(0)
-    free, total = torch.cuda.mem_get_info(0)
+    count = int(torch.cuda.device_count())
+    if device_index < 0 or device_index >= count:
+        raise BlockError(f"BLOCK CUDA device cuda:{device_index} does not exist (detected {count} device(s))")
+    props = torch.cuda.get_device_properties(device_index)
+    free, total = torch.cuda.mem_get_info(device_index)
     unified = bool(getattr(props, "is_integrated", False))
     host_ram = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     nvme_free = shutil.disk_usage(nvme_dir).free if nvme_dir else 0

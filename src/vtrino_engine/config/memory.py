@@ -8,10 +8,10 @@ unified属性だけを根拠にzero-copyやcache複製の省略を仮定しな�
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from vtrino_engine.config import VtrinoSettings
+from vtrino_engine.config import PRODUCTION_DRAFTER_NVFP4_BYTES, VtrinoSettings
 from vtrino_engine.config.hardware import GiB, HardwareInfo, unified_capacity
 from vtrino_engine.config.resolved import ResolvedExecutionPlan
 from vtrino_engine.errors import BlockError
@@ -548,19 +548,170 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo,
     return MemoryPlan(s, g, hw, items, tuple(constraints), tuple(warnings))
 
 
+_RECOMMENDED_RAM_BYTES = 31 * 10**9
+_RECOMMENDED_VRAM_BYTES = 11_800_000_000
+_TIGHT_RAM_HEADROOM_BYTES = 4 * GiB
+_TIGHT_VRAM_HEADROOM_BYTES = GiB
+_TIGHT_METAL_HEADROOM_BYTES = int(1.5 * GiB)
+_DOWNLOAD_MARGIN_BYTES = 2 * GiB
+
+
+def required_download_bytes(geometry: Geometry, *, router_reserve_bytes: int = 119_975_680 + 51_806_400) -> int:
+    """Minimum free disk space required to download the full model distribution (+ staging headroom)."""
+    routed = geometry.num_layers * geometry.routed_experts * geometry.expert_nvfp4_bytes
+    payload = geometry.non_routed_bytes() + routed + geometry.ngram_bytes + PRODUCTION_DRAFTER_NVFP4_BYTES + router_reserve_bytes
+    return payload + _DOWNLOAD_MARGIN_BYTES
+
+
+def adjust_plan_for_gpu_slots(plan: MemoryPlan, gpu_slots: int) -> MemoryPlan:
+    """Credit host RAM freed by GPU-resident expert slots (`DeviceSlotMirror(..., release_host=True)`).
+
+    Discrete CUDA GPUs hold up to `gpu_slots` dynamic pool/reserve experts in VRAM instead of CPU RAM.
+    GPU VRAM constraints stay at the conservative base plan (blocking <12 GB cards that cannot hold
+    non-routed + runtime workspace), while CPU RAM constraints reflect the actual host-resident portion.
+    """
+    if plan.hardware.unified or gpu_slots <= plan.settings.p2t_gpu_slots:
+        return plan
+    expert = plan.geometry.expert_nvfp4_bytes
+    reserve_bytes = sum(i.bytes for i in plan.items if i.name == "verify_reserve")
+    total_slots = plan.settings.p2t_budget_slots + (reserve_bytes // expert if expert else 0)
+    effective = min(gpu_slots, total_slots)
+    extra = max(0, effective - plan.settings.p2t_gpu_slots)
+    if extra == 0:
+        return plan
+    moved = extra * expert
+    cpu_names = frozenset({"cpu RAM (total)", "RAM available (excluding OS reserve)"})
+    adjusted = tuple(
+        Constraint(c.name, max(0, c.used - moved), c.capacity) if c.name in cpu_names else c
+        for c in plan.constraints
+    )
+    return replace(plan, constraints=adjusted)
+
+
+def hardware_warnings(plan: MemoryPlan) -> tuple[str, ...]:
+    """Return user-facing startup warnings when capacity passes with tight memory or below-recommended specs."""
+    hw = plan.hardware
+    msgs: list[str] = []
+    if hw.unified:
+        ram_constraints = [c for c in plan.constraints if c.name in ("unified RAM (total)", "RAM available (excluding OS reserve)")]
+        ram_headroom = min((c.capacity - c.used for c in ram_constraints), default=None)
+        metal = next((c for c in plan.constraints if c.name == "Metal recommended working set"), None)
+        if hw.host_ram_bytes < _RECOMMENDED_RAM_BYTES:
+            msgs.append(
+                f"WARNING: unified memory is {hw.host_ram_bytes / GiB:.1f} GiB "
+                "(32 GB+ recommended for Vtrino-V1-Flash). Heavy swapping or OOM is likely."
+            )
+        elif ram_headroom is not None and ram_headroom < _TIGHT_RAM_HEADROOM_BYTES:
+            if hw.host_available_bytes is not None:
+                avail_c = next((c for c in plan.constraints if c.name == "RAM available (excluding OS reserve)"), None)
+                planned_gib = (avail_c.used / GiB) if avail_c is not None else 0.0
+                msgs.append(
+                    f"WARNING: tight unified memory headroom on {hw.host_ram_bytes / GiB:.0f} GiB Mac "
+                    f"({hw.host_available_bytes / GiB:.1f} GiB available vs {planned_gib:.1f} GiB planned). "
+                    "Close heavy applications to avoid macOS swap and slowdown."
+                )
+            else:
+                msgs.append(
+                    f"WARNING: tight unified memory headroom on {hw.host_ram_bytes / GiB:.0f} GiB Mac "
+                    f"({ram_headroom / GiB:.1f} GiB remaining). Close heavy applications to avoid macOS swap."
+                )
+        elif metal is not None and (metal.capacity - metal.used) < _TIGHT_METAL_HEADROOM_BYTES:
+            msgs.append(
+                f"WARNING: Metal working set headroom is tight "
+                f"({metal.used / GiB:.1f} / {metal.capacity / GiB:.1f} GiB). "
+                "Close heavy GPU/browser apps to avoid memory pressure."
+            )
+        return tuple(msgs)
+
+    ram_constraints = [c for c in plan.constraints if c.name in ("cpu RAM (total)", "RAM available (excluding OS reserve)")]
+    ram_headroom = min((c.capacity - c.used for c in ram_constraints), default=None)
+    if hw.host_ram_bytes < _RECOMMENDED_RAM_BYTES:
+        msgs.append(
+            f"WARNING: system RAM is {hw.host_ram_bytes / GiB:.1f} GiB "
+            "(32 GB+ recommended for Vtrino-V1-Flash). Close heavy applications to avoid swapping "
+            "or reduced N-gram/PLE caching."
+        )
+    elif ram_headroom is not None and ram_headroom < _TIGHT_RAM_HEADROOM_BYTES:
+        msgs.append(
+            f"WARNING: tight available system RAM ({ram_headroom / GiB:.1f} GiB headroom). "
+            "Close heavy applications to avoid swapping during inference."
+        )
+    gpu_avail = next((c for c in plan.constraints if c.name == "gpu available (excluding driver reserve)"), None)
+    if hw.gpu_total_bytes < _RECOMMENDED_VRAM_BYTES:
+        msgs.append(
+            f"WARNING: GPU VRAM is {hw.gpu_total_bytes / GiB:.1f} GiB "
+            "(12 GB+ recommended for Vtrino-V1-Flash). Fewer experts will fit on GPU, reducing decode speed."
+        )
+    elif gpu_avail is not None and (gpu_avail.capacity - gpu_avail.used) < _TIGHT_VRAM_HEADROOM_BYTES:
+        msgs.append(
+            f"WARNING: tight free GPU VRAM ({(gpu_avail.capacity - gpu_avail.used) / GiB:.1f} GiB headroom). "
+            "Close other GPU applications to prevent CUDA OOM."
+        )
+    return tuple(msgs)
+
+
 def require_fits(plan: MemoryPlan) -> None:
     """容量を超えたら内訳付きで BLOCK する。長さ・配置は変えない。"""
     if plan.fits:
         return
+    hw = plan.hardware
     lines = ["BLOCK insufficient memory at startup (configuration not changed)"]
+    if hw.unified:
+        ram_fail = any(
+            not c.ok for c in plan.constraints
+            if c.name in ("unified RAM (total)", "RAM available (excluding OS reserve)", "unified available (excluding OS reserve)")
+        )
+        if ram_fail and hw.host_ram_bytes < _RECOMMENDED_RAM_BYTES:
+            lines.append(
+                f"  Apple Silicon requires at least 32 GB unified memory for Vtrino-V1-Flash "
+                f"(detected {hw.host_ram_bytes / GiB:.1f} GiB)."
+            )
+        elif ram_fail and hw.host_available_bytes is not None:
+            lines.append(
+                f"  Not enough available unified memory right now "
+                f"({hw.host_available_bytes / GiB:.1f} GiB available out of {hw.host_ram_bytes / GiB:.1f} GiB installed). "
+                "Close heavy applications and retry."
+            )
+    else:
+        gpu_fail = any(
+            not c.ok for c in plan.constraints
+            if c.name in ("gpu VRAM (total×util)", "gpu available (excluding driver reserve)")
+        )
+        cpu_fail = any(
+            not c.ok for c in plan.constraints
+            if c.name in ("cpu RAM (total)", "RAM available (excluding OS reserve)")
+        )
+        if gpu_fail:
+            lines.append(
+                f"  NVIDIA CUDA requires at least 12 GB GPU VRAM for Vtrino-V1-Flash "
+                f"(detected {hw.gpu_total_bytes / GiB:.1f} GiB total, {hw.gpu_free_bytes / GiB:.1f} GiB free)."
+            )
+        if cpu_fail:
+            if hw.host_ram_bytes < _RECOMMENDED_RAM_BYTES:
+                lines.append(
+                    f"  Insufficient system RAM (detected {hw.host_ram_bytes / GiB:.1f} GiB total; "
+                    "32 GB+ system RAM recommended with 12 GB+ VRAM)."
+                )
+            elif hw.host_available_bytes is not None:
+                lines.append(
+                    f"  Not enough available system RAM right now "
+                    f"({hw.host_available_bytes / GiB:.1f} GiB available out of {hw.host_ram_bytes / GiB:.1f} GiB installed). "
+                    "Close heavy applications and retry."
+                )
     metal = next((c for c in plan.constraints if c.name == "Metal recommended working set"), None)
     if metal is not None and not metal.ok:
         need_mb = -(-(metal.used + GiB) // 2**20)  # 使用量＋1 GiB の余裕（MiB、切上げ）
-        lines.append(f"  Metal limit is insufficient (used {metal.used / GiB:.2f} GiB / limit {metal.capacity / GiB:.2f} GiB). "
-                     f"To raise the limit manually: sudo sysctl iogpu.wired_limit_mb={need_mb} "
-                     "(reverts on reboot; reduces memory available to the OS and other apps. The engine does not change it automatically)")
-        if plan.settings.pool_resident_all:
-            lines.append("  or stop keeping the whole pool resident (pool_resident_all=false for partial residency; non-resident parts are read from NVMe)")
+        if need_mb * 2**20 < hw.host_ram_bytes:
+            lines.append(
+                f"  Metal limit is insufficient (used {metal.used / GiB:.2f} GiB / limit {metal.capacity / GiB:.2f} GiB). "
+                f"To raise the limit manually: sudo sysctl iogpu.wired_limit_mb={need_mb} "
+                "(reverts on reboot; reduces memory available to the OS and other apps. The engine does not change it automatically)"
+            )
+            if plan.settings.pool_resident_all:
+                lines.append(
+                    "  or stop keeping the whole pool resident "
+                    "(pool_resident_all=false for partial residency; non-resident parts are read from NVMe)"
+                )
     for c in plan.constraints:
         mark = "OK" if c.ok else "exceeds"
         lines.append(f"  [{mark}] {c.name}: used {c.used / GiB:.2f} GiB / capacity {c.capacity / GiB:.2f} GiB")

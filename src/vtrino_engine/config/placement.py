@@ -16,7 +16,7 @@ from typing import Literal
 
 from vtrino_engine.config import VtrinoSettings
 from vtrino_engine.config.hardware import GiB, HardwareInfo
-from vtrino_engine.config.memory import Geometry, compute_plan
+from vtrino_engine.config.memory import Geometry, adjust_plan_for_gpu_slots, compute_plan
 from vtrino_engine.config.resolved import ResolvedExecutionPlan
 from vtrino_engine.errors import BlockError
 
@@ -88,7 +88,8 @@ def _all_slots_fit_in_gpu(settings: VtrinoSettings, geometry: Geometry, hw: Hard
 
 
 def auto_kv_placement(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,
-                      execution: ResolvedExecutionPlan) -> tuple[VtrinoSettings, str | None]:
+                      execution: ResolvedExecutionPlan, drafter_shared_head: bool = False,
+                      qsa_triton_attention: bool = False) -> tuple[VtrinoSettings, str | None]:
     """KV の置き場を構成から選ぶ（E-H19、値は bit 一致）。戻りは (使う設定, 自動で変えた理由 or None)。
 
     明示の kv_placement は変えない。NVIDIA（unified でない）で、全 pool slot＋GPU KV が VRAM に収まらない構成
@@ -101,7 +102,14 @@ def auto_kv_placement(settings: VtrinoSettings, geometry: Geometry, hw: Hardware
     if _all_slots_fit_in_gpu(settings, geometry, hw, execution):
         return settings, None
     host = settings.model_copy(update={"kv_placement": "ram_pinned"})
-    if not compute_plan(host, geometry, hw, execution=execution).fits:
+    host_plan = compute_plan(host, geometry, hw, execution=execution)
+    if not host_plan.fits and settings.p2t_gpu_slots == 0:
+        slots = resolve_placement(
+            host, geometry, hw, execution=execution, backend="cuda",
+            drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention,
+        ).gpu_slots
+        host_plan = adjust_plan_for_gpu_slots(host_plan, slots)
+    if not host_plan.fits:
         return settings, None
     if not _gpu_fits(settings, geometry, hw, execution):
         return host, "kv_placement=ram_pinned (auto: the KV does not fit in VRAM; it fits in host RAM, selected rows go to the GPU)"
