@@ -1,3 +1,0 @@
-# ローカル確認用ダミー（本番は wrangler secret put で登録すること。実キーは絶対にコミットしない）
-ORIGIN_SECRET=dev-origin-secret-change-me
-BETA_ROUTES_JSON=[{"key":"sk-vtrino-beta-dev-0","user":"member-0","origin":"http://127.0.0.1:18086"}]
