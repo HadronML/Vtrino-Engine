@@ -157,7 +157,7 @@ class _App:
         return out
 
     def info(self) -> dict[str, Any]:
-        """Web UI / クライアント向けの軽量メタ情報（モデル名・backend・文脈上限）。"""
+        """クライアント・CLI 向けの軽量メタ情報（モデル名・backend・文脈上限）。"""
         backend = getattr(self.engine, "backend", None)
         bname = type(backend).__name__ if backend is not None else "unknown"
         device = getattr(backend, "device", None)
@@ -230,26 +230,13 @@ def make_server(engine: Engine, config: ServerConfig) -> ThreadingHTTPServer:
             self.end_headers()
             self.wfile.write(raw)
 
-        def _html(self, status: int, body: bytes) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            self.end_headers()
-            self.wfile.write(body)
-
         def _error(self, status: int, kind: str, message: str) -> None:
             self._json(status, {"error": {"message": message, "type": kind, "code": status}})
 
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             broken = app.scheduler.broken
-            if path in ("/", "/index.html"):
-                from vtrino_engine.server.webui import webui_html_bytes
-
-                self._html(200, webui_html_bytes())
-            elif path in ("/health", "/v1/models") and broken is not None:
+            if path in ("/health", "/v1/models") and broken is not None:
                 # A30: engine が止まった後も 200 を返して監視が気づけなかった。止まっていれば 503 と理由を返す
                 self._json(503, {"status": "failed", "error": {"message": f"engine failure: {broken}", "type": "engine_failed", "code": 503}})
             elif path == "/health":

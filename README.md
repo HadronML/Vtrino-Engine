@@ -2,15 +2,18 @@
 
 **Dedicated local inference engine for [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) on consumer NVIDIA GPUs (12 GB+) and Apple Silicon (32 GB+ unified memory).**
 
-`vtrino-engine` brings a 48-layer, 512-expert NVFP4 Mixture-of-Experts model with a **262k context window** to local workstations with a single command — serving a **built-in Web UI**, an **OpenAI-compatible Chat Completions API**, and an **Anthropic-compatible Messages API** (works directly with Claude Code).
+`vtrino-engine` brings a 48-layer, 512-expert NVFP4 Mixture-of-Experts model with a **262k context window** to local workstations — with a clean three-command CLI:
+- **`vtrino chat`** — Ollama-style interactive terminal chat (`>>> `)
+- **`vtrino run`** — one-command auto-configured local API server (OpenAI + Anthropic)
+- **`vtrino serve`** — strict, fully configurable API server for scripts, benchmarks, and production tuning
 
 ---
 
 ## Highlights
 
 - **Consumer-Hardware Friendly**: Runs `Vtrino-V1-Flash` locally on **12 GB+ NVIDIA GPUs** (with 32 GB+ system RAM) and **32 GB+ Apple Silicon Macs** via custom CUDA/Triton and Apple Metal (MLX) kernels.
-- **One-Command Launch + Built-in Web UI**: Run `vtrino run --open` to auto-detect your accelerator, download and SHA-256-verify the official distribution, start the local API server, and open a zero-dependency Web UI with live reasoning view, streaming Markdown, and real-time `tok/s` / KV-reuse / memory telemetry.
-- **Dual API Compatibility**: Serves both OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`) endpoints simultaneously over loopback, with streaming reasoning (`reasoning_content` / `thinking`) and XML tool-call parsing.
+- **Zero-Friction Startup & Preflight**: `vtrino chat` and `vtrino run` automatically detect CUDA or Apple Metal, verify RAM / VRAM / Metal / disk capacity **before** downloading, pull and SHA-256-verify the official model, and enable optimal backend settings.
+- **Dual API Compatibility**: Serves both OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`) endpoints simultaneously over loopback — connects directly to **Claude Code**, OpenAI SDKs, and custom agents.
 - **Engineered for Sparse MoE Speed**:
   - **Prompt-to-Pool Routing (P2PR)** + dynamic LRU/two-tier expert residency across VRAM, host RAM (Direct UVA / C handshake worker), and NVMe.
   - **DFlash2 Speculative Decoding** (block size 4) with zero-recompute state capture on partial accepts.
@@ -41,26 +44,37 @@ uv sync --extra mlx
 > uv run python -m vtrino_engine.backends.cpu.native build
 > ```
 
-### 2. Launch with One Command
+### 2. Chat in the Terminal (`vtrino chat`)
 
 ```bash
-uv run vtrino run --open
+uv run vtrino chat
 ```
 
-`vtrino run` automatically:
-1. Detects **NVIDIA CUDA** or **Apple Silicon Metal (MLX)**.
-2. Downloads [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) into `~/.cache/vtrino/Vtrino-V1-Flash` (override via `$VTRINO_MODEL_DIR` or a positional path) and verifies the official SHA-256 manifest pin.
-3. Starts the local server on `http://127.0.0.1:18085` and opens the built-in Web UI.
+```text
+Vtrino-V1-Flash (MLX / Metal) — /? for help, /bye to exit
+>>> Hello!
+Thinking...
+...done thinking.
 
-Want to preview the Web UI and APIs immediately without downloading model weights?
+Hello! How can I help you today?
+
+>>> /bye
+```
+
+- Supports multi-line input (`""" ... """` or trailing `\`), live thinking display, Ctrl-C to cancel generation, and slash commands (`/?`, `/think off|low|medium|xhigh`, `/show-thinking on|off`, `/system`, `/set`, `/stats`, `/clear`, `/bye`).
+- Single-shot / pipe mode: `uv run vtrino chat -p "Explain KV cache quantization"`
+- Attach to an already-running API server: `uv run vtrino chat --attach`
+- Try the REPL immediately without downloading weights: `uv run vtrino chat --toy`
+
+### 3. Run the Local API Server (`vtrino run`)
 
 ```bash
-uv run vtrino run --toy --open
+uv run vtrino run
 ```
 
-### 3. Connect Your Tools
+`vtrino run` automatically detects your GPU, checks memory/disk headroom, downloads & verifies [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) into `~/.cache/vtrino/Vtrino-V1-Flash` (override via `$VTRINO_MODEL_DIR`), and starts the loopback OpenAI + Anthropic API server on `http://127.0.0.1:18085`.
 
-Once running, open **`http://127.0.0.1:18085/`** in your browser, or run `uv run vtrino connect` to print ready-to-paste client snippets:
+Run `uv run vtrino connect` to print ready-to-paste client snippets:
 
 #### Claude Code (Anthropic Messages API)
 
@@ -99,17 +113,6 @@ uv run vtrino top
 
 ---
 
-## Built-in Web UI
-
-Every `vtrino run` and `vtrino serve` instance serves a lightweight, zero-dependency Web UI at `GET /`:
-
-- **Streaming Chat & Markdown**: Real-time SSE output with syntax-clean fenced code blocks, one-click Copy, Stop/Abort, and Regenerate.
-- **Reasoning Controls**: Collapsible `<think>` / `reasoning_content` drawer with live elapsed timer and per-turn effort selector (`Off`, `Low`, `Medium`, `High`, `xHigh`).
-- **Live Telemetry Inspector**: Polls `/v1/vtrino/stats` to display last `tok/s`, TTFT, KV cache path (`splice` / `prompt-prefix` / `new`) and reuse %, CUDA VRAM / Apple Metal / Host RSS memory, and recent requests.
-- **API Quick-Connect Modal**: Auto-populated copy-paste snippets for Claude Code, OpenAI Python, Anthropic Python, and `curl`.
-
----
-
 ## Supported Hardware
 
 | Hardware | Backend | Notes |
@@ -123,16 +126,17 @@ Every `vtrino run` and `vtrino serve` instance serves a lightweight, zero-depend
 
 | Command | Purpose |
 |---|---|
-| `vtrino run [MODEL_DIR]` | One-command launcher: auto-detects CUDA/MLX, pulls & verifies the official model if absent, starts the server with a ready banner, and optionally opens the Web UI (`--open`). |
+| `vtrino chat [MODEL_DIR]` | Interactive terminal chat (`>>> ` REPL). Auto-detects hardware, downloads & verifies the model if needed, or attaches to a running server (`--attach` / `--url`). |
+| `vtrino run [MODEL_DIR]` | Auto-configured API server (OpenAI + Anthropic). Auto-detects CUDA/MLX, runs preflight checks, pulls & verifies the official model if absent, and starts on `127.0.0.1:18085`. |
+| `vtrino serve --root PATH --manifest-sha256 SHA --backend ...` | Strict, fully configurable API server exposing every CUDA/MLX/P2T/kernel tuning flag (no implicit defaults or auto-downloads). |
 | `vtrino pull [--dir PATH]` | Downloads `HadronML/Vtrino-V1-Flash` from Hugging Face and verifies the official manifest SHA-256 pin. |
-| `vtrino serve --root PATH --manifest-sha256 SHA --backend ...` | Strict explicit server interface for scripting, CI, and production deployments (no implicit defaults or auto-downloads). |
-| `vtrino connect [--port 18085]` | Verifies a running server's health and prints Web UI, OpenAI, Anthropic, and `curl` connection settings. |
+| `vtrino connect [--port 18085]` | Verifies a running server's health and prints OpenAI, Anthropic, `vtrino chat --url`, and `curl` connection settings. |
 | `vtrino top [--port 18085]` | Live terminal dashboard showing uptime, `tok/s`, TTFT, KV reuse, hit rate, and memory usage. |
 | `vtrino check --target ...` | Evaluates hardware capacity plans (`nvidia-32gb-12gb`, `nvidia-12gb-5070`, `apple-32gb`, or custom JSON). |
 
-### Strict Explicit Launch (`vtrino serve`)
+### Configurable Explicit API Launch (`vtrino serve`)
 
-For reproducible scripts or multi-GPU deployments where every flag should be pinned explicitly:
+For reproducible scripts, benchmarks, or multi-GPU deployments where every flag should be pinned explicitly:
 
 ```bash
 # NVIDIA CUDA
@@ -155,7 +159,7 @@ uv run vtrino serve \
 
 ```mermaid
 flowchart LR
-    Client["Web UI · Claude Code · OpenAI SDK"] --> HTTP["HTTP Server (Loopback)<br/>/ · /v1/chat/completions · /v1/messages"]
+    Client["vtrino chat · Claude Code · OpenAI SDK"] --> HTTP["HTTP Server (Loopback)<br/>/v1/chat/completions · /v1/messages"]
     HTTP --> Sched["Single-Concurrency Scheduler<br/>& Multi-turn KV Reuse (splice / prefix)"]
     Sched --> Eng["Vtrino Engine Core<br/>P2PR Router · DFlash2 Speculative (B=4)"]
     Eng --> CUDA["CUDA Backend<br/>Two-Tier VRAM/RAM · Direct UVA<br/>CUDA Graphs · Triton QSA · FLA GDN"]
@@ -165,7 +169,6 @@ flowchart LR
 - **Distribution Format**: Safetensors weights with NVFP4 routed experts, NVFP4 DFlash2 drafter, and BF16 / block-128 FP8 dense projections.
 - **Default Execution Policy**: 48 per-layer P2PR load thresholds (`LAYER_THRESHOLDS_14`, ~14 expert loads/tok), 5,500-slot logical LRU budget, 2,560-token prefill chunking, K-FP8 / V-NVFP4 KV cache (`ram_pinned` auto-selected on <32 GB CUDA GPUs).
 - **HTTP Endpoints**:
-  - `GET /` — Built-in Web UI
   - `GET /health`, `GET /v1/models` — Health & model listing
   - `POST /v1/chat/completions` — OpenAI Chat Completions (streaming & non-streaming, tools, `reasoning_effort`)
   - `POST /v1/messages` — Anthropic Messages API (streaming & non-streaming, tool use, thinking)
@@ -175,7 +178,7 @@ flowchart LR
 
 ## Known Limitations
 
-- **Single-Concurrency Engine**: Designed for local single-user / per-GPU serving (concurrent requests wait in `--max-queue`, returning HTTP `429` when full).
+- **Single-Concurrency Engine**: Designed for local single-user / per-GPU serving (concurrent requests wait in `--max-queue`, returning HTTP `429` when full; alternating unrelated conversations evicts the single-slot KV cache).
 - **Text-Only Input**: Image / multimodal content blocks and the OpenAI Responses API are not supported yet.
 - **Speculative Block Size**: Block size `4` (and `off`/`1`) is supported at runtime; block size `8` is currently rejected.
 - **Malformed Tool Calls**: If a model turn emits an unclosed or schema-invalid `<tool_call>` XML block, `vtrino-engine` falls back to returning the raw text in `content` without crashing the server, reporting the reason in `x_vtrino.tool_call_malformed`.

@@ -31,12 +31,9 @@ def _get(url: str, timeout: float) -> tuple[int, Any]:
 
 
 def guide(base: str) -> str:
-    """接続の設定例（Web UI・API の形ごと）。"""
+    """接続の設定例（API の形ごと＋ターミナルチャット）。"""
     return "\n".join([
         f"Vtrino-Engine is serving {MODEL_NAME} at {base}",
-        "",
-        "Built-in Web UI:",
-        f"  {base}/",
         "",
         "OpenAI-compatible (chat.completions):",
         f"  base URL : {base}/v1",
@@ -48,6 +45,9 @@ def guide(base: str) -> str:
         "  export ANTHROPIC_AUTH_TOKEN=vtrino-local",
         f"  export ANTHROPIC_MODEL={MODEL_NAME}",
         "  (thinking.budget_tokens is accepted but not enforced; the length of thinking follows the model's effort setting)",
+        "",
+        "Terminal chat (attach to this server):",
+        f"  vtrino chat --url {base}",
         "",
         "Quick curl test:",
         f"  curl {base}/v1/chat/completions -H 'Content-Type: application/json' \\",
@@ -67,7 +67,7 @@ def main(argv: list[str]) -> int:
     base = f"http://{args.host}:{args.port}"
     status, body = _get(base + "/health", args.timeout)
     if status == 0:
-        print(f"BLOCK cannot reach the server at {base}: {body}. Start it with `vtrino serve` first.")
+        print(f"BLOCK cannot reach the server at {base}: {body}. Start it with `vtrino run` or `vtrino serve` first.")
         return 2
     if status != 200:
         reason = (body or {}).get("error", {}).get("message", body) if isinstance(body, dict) else body

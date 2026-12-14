@@ -1,8 +1,8 @@
-"""User-friendly launch helpers: `vtrino run` (one-command start) and `vtrino pull` (verified HF download).
+"""User-friendly launch helpers: `vtrino run` (auto-configured API server) and `vtrino pull` (verified HF download).
 
-`vtrino serve` remains the strict explicit interface for scripting and CI; `vtrino run` wraps the exact same
-verified `Engine` + `Server` path with hardware auto-detection, official manifest SHA-256 pinning, automatic
-model download, and a clean startup banner pointing to the built-in Web UI and APIs.
+`vtrino serve` remains the strict configurable interface for scripting, CI, and tuning experiments;
+`vtrino run` wraps the exact same verified `Engine` + `Server` API path with hardware auto-detection,
+pre-download capacity checks, official manifest SHA-256 pinning, automatic model download, and a clean ready banner.
 """
 
 from __future__ import annotations
@@ -258,13 +258,13 @@ def format_ready_banner(
     """Render a compact, readable terminal box once the HTTP server is ready."""
     display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     base = f"http://{display_host}:{port}"
-    header = f"Vtrino-Engine ready  ·  {model}"
+    header = f"Vtrino-Engine API ready  ·  {model}"
     if backend_label:
         header += f"  ({backend_label})"
     rows = [
-        ("Web UI", f"{base}/"),
         ("OpenAI API", f"{base}/v1"),
         ("Anthropic", base),
+        ("Chat", f"vtrino chat --attach --port {port}"),
         ("Monitor", f"vtrino top --port {port}"),
         ("Connect", f"vtrino connect --port {port}"),
     ]
@@ -306,13 +306,13 @@ def main_pull(argv: list[str]) -> int:
 
 
 def main_run(argv: list[str]) -> int:
-    """CLI entrypoint for `vtrino run`: one-command launch with auto-detection, Web UI, and clean banner."""
+    """CLI entrypoint for `vtrino run`: auto-configured local API server (OpenAI + Anthropic)."""
     from vtrino_engine.cli import _speculative_option
     from vtrino_engine.routed.dynamic_types import parse_gpu_standin
 
     parser = argparse.ArgumentParser(
         prog="vtrino run",
-        description="Start Vtrino-Engine with hardware auto-detection, built-in Web UI, and OpenAI/Anthropic APIs",
+        description="Start the local OpenAI/Anthropic API server with automatic hardware detection and optimization",
     )
     parser.add_argument("model_dir", nargs="?", type=Path, default=None,
                         help="local model directory (default: $VTRINO_MODEL_DIR or ~/.cache/vtrino/Vtrino-V1-Flash)")
@@ -324,11 +324,10 @@ def main_run(argv: list[str]) -> int:
     parser.add_argument("--backend", choices=["auto", "torch", "mlx", "reference"], default="auto",
                         help="compute backend (default: auto-detect NVIDIA CUDA or Apple Metal MLX)")
     parser.add_argument("--device", default=None, help="torch device (default: cuda:0 when CUDA is detected)")
-    parser.add_argument("--toy", action="store_true", help="launch the tiny synthetic model for instant Web UI / API smoke testing")
+    parser.add_argument("--toy", action="store_true", help="launch the tiny synthetic model for instant API smoke testing")
     parser.add_argument("--host", default="127.0.0.1", help="listen host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=18085, help="listen port (default: 18085)")
     parser.add_argument("--allow-remote", action="store_true", help="explicitly allow listening on non-loopback interfaces")
-    parser.add_argument("--open", action="store_true", help="open the built-in Web UI in your default browser once ready")
     parser.add_argument("--speculative", default="auto", choices=["auto", "off", "1", "4", "8"],
                         help="speculative decoding block (default: auto)")
     parser.add_argument("--gpu-slots", type=int, default=None, help="CUDA GPU-tier expert slots override")
@@ -365,7 +364,6 @@ def main_run(argv: list[str]) -> int:
             speculative=spec,
             show_banner=True,
             quiet_startup=not args.verbose,
-            open_browser=args.open,
         )
 
     if args.model_dir is not None and args.root is not None:
@@ -468,7 +466,6 @@ def main_run(argv: list[str]) -> int:
         settings_overrides=overrides,
         show_banner=True,
         quiet_startup=not args.verbose,
-        open_browser=args.open,
         backend_label=hw_label,
         ignore_hardware_check=args.ignore_hardware_check,
         emit_hardware_warnings=False,

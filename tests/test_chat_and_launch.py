@@ -1,9 +1,11 @@
-"""Tests for the built-in Web UI (`GET /`, `/v1/vtrino/info`) and launch UX (`vtrino run`, `vtrino pull`)."""
+"""Tests for `vtrino chat` terminal REPL, `vtrino run` / `vtrino pull` launch UX, preflight checks, and `/v1/vtrino/info`."""
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import urllib.error
 import urllib.request
 from collections import namedtuple
 from pathlib import Path
@@ -17,6 +19,7 @@ from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer
 from vtrino_engine.config.hardware import GiB, HardwareInfo
 from vtrino_engine.errors import BlockError
 from vtrino_engine.launch import format_ready_banner, preflight_hardware_check, pull_model
+from vtrino_engine.repl import ChatSession, handle_slash_command, run_chat_repl
 
 
 @pytest.fixture(scope="module")
@@ -29,19 +32,14 @@ def template() -> ChatTemplate:
     return ChatTemplate(TEMPLATE.read_text(encoding="utf-8"))
 
 
-def test_server_serves_webui_and_info_endpoint(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
-    """`GET /`, `GET /index.html`, and `GET /v1/vtrino/info` work cleanly without affecting API routes."""
+def test_server_exposes_api_info_without_webui(tokenizer: ChatTokenizer, template: ChatTemplate) -> None:
+    """API servers expose `/v1/vtrino/info` and do not serve a Web UI at `/`."""
     server, addr = _serve(tokenizer, template, _text_script("hello"))
     try:
-        for path in ("/", "/index.html", "/?theme=dark"):
-            with urllib.request.urlopen(f"http://{addr}{path}", timeout=5) as res:
-                assert res.status == 200
-                assert "text/html" in res.headers.get("Content-Type", "")
-                assert res.headers.get("X-Content-Type-Options") == "nosniff"
-                body = res.read().decode("utf-8")
-                assert "Vtrino-Engine" in body
-                assert "/v1/chat/completions" in body
-                assert "/v1/vtrino/stats" in body
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(f"http://{addr}/", timeout=5)
+        assert exc_info.value.code == 404
+
         with urllib.request.urlopen(f"http://{addr}/v1/vtrino/info", timeout=5) as res:
             assert res.status == 200
             info = json.loads(res.read().decode("utf-8"))
@@ -54,29 +52,112 @@ def test_server_serves_webui_and_info_endpoint(tokenizer: ChatTokenizer, templat
         server.server_close()
 
 
-def test_connect_guide_includes_webui_url(tokenizer: ChatTokenizer, template: ChatTemplate,
-                                          capsys: pytest.CaptureFixture[str]) -> None:
-    """`vtrino connect` includes the Built-in Web UI URL and quick curl snippet."""
+def test_connect_guide_includes_api_and_terminal_chat(tokenizer: ChatTokenizer, template: ChatTemplate,
+                                                      capsys: pytest.CaptureFixture[str]) -> None:
+    """`vtrino connect` prints OpenAI, Anthropic, terminal chat attach command, and quick curl snippet."""
     server, addr = _serve(tokenizer, template, _text_script("ok"))
     try:
         host, port = addr.split(":")
         assert cli.main(["connect", "--host", host, "--port", port]) == 0
         out = capsys.readouterr().out
-        assert f"http://{host}:{port}/" in out
-        assert "Built-in Web UI:" in out
+        assert f"vtrino chat --url http://{host}:{port}" in out
         assert f"http://{host}:{port}/v1/chat/completions" in out
+        assert "Built-in Web UI" not in out
     finally:
         server.shutdown()
         server.server_close()
 
 
-def test_ready_banner_formats_loopback_and_wildcard_hosts() -> None:
-    """`format_ready_banner` renders a clean box and maps 0.0.0.0 to 127.0.0.1 for clickable local URLs."""
+def test_ready_banner_formats_api_endpoints_and_chat_attach() -> None:
+    """`format_ready_banner` renders API endpoints + chat attach/monitor/connect commands without Web UI."""
     box = format_ready_banner(host="0.0.0.0", port=18085, backend_label="CUDA (RTX 3090)")
-    assert "http://127.0.0.1:18085/" in box
+    assert "Vtrino-Engine API ready" in box
     assert "http://127.0.0.1:18085/v1" in box
-    assert "CUDA (RTX 3090)" in box
+    assert "vtrino chat --attach --port 18085" in box
     assert "vtrino top --port 18085" in box
+    assert "Web UI" not in box
+
+
+def test_chat_repl_streams_thinking_and_answer_and_handles_commands(
+    tokenizer: ChatTokenizer, template: ChatTemplate,
+) -> None:
+    """`vtrino chat` REPL streams thinking + content, supports multi-line input, slash commands, and `/bye`."""
+    server, addr = _serve(tokenizer, template, _text_script("step 1</think>\n\nHello from Vtrino!"))
+    try:
+        session = ChatSession(base_url=f"http://{addr}", verbose=True)
+        user_script = io.StringIO(
+            "/?\n"
+            "/think low\n"
+            "/system Be concise.\n"
+            '"""\n'
+            "hello\n"
+            "world\n"
+            '"""\n'
+            "/stats\n"
+            "/clear\n"
+            "/bye\n"
+        )
+        out = io.StringIO()
+        err = io.StringIO()
+        rc = run_chat_repl(session, header="Test Chat", interactive=True, inp=user_script, out=out, err=err)
+        assert rc == 0
+        assert err.getvalue() == ""
+        rendered = out.getvalue()
+        assert "Available commands:" in rendered
+        assert "Reasoning effort set to low." in rendered
+        assert "System prompt updated." in rendered
+        assert "Thinking..." in rendered
+        assert "step 1" in rendered
+        assert "...done thinking." in rendered
+        assert "Hello from Vtrino!" in rendered
+        assert "tok/s" in rendered
+        assert "Last turn:" in rendered
+        assert "Cleared conversation history." in rendered
+        assert session.messages == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_chat_cli_attach_one_shot_and_unreachable_block(
+    tokenizer: ChatTokenizer, template: ChatTemplate, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`vtrino chat --url ... -p ...` streams one reply and exits 0; unreachable server exits 2 with BLOCK."""
+    server, addr = _serve(tokenizer, template, _text_script("thought</think>\n\nQuick answer"))
+    try:
+        assert cli.main(["chat", "--url", f"http://{addr}", "--no-show-thinking", "-p", "hi"]) == 0
+        out = capsys.readouterr().out
+        assert "Quick answer" in out
+        assert "thought" not in out
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert cli.main(["chat", "--url", f"http://{addr}", "-p", "hi"]) == 2
+    assert "cannot reach Vtrino-Engine" in capsys.readouterr().err
+
+
+def test_chat_slash_command_validation() -> None:
+    """Slash commands validate arguments cleanly without raising uncaught exceptions."""
+    session = ChatSession(base_url="http://127.0.0.1:18085")
+    buf = io.StringIO()
+    assert handle_slash_command(session, "/think invalid", out=buf) is None
+    assert "Unknown reasoning level" in buf.getvalue()
+
+    buf = io.StringIO()
+    assert handle_slash_command(session, "/set temperature 0.6", out=buf) is None
+    assert session.temperature == pytest.approx(0.6)
+
+    buf = io.StringIO()
+    assert handle_slash_command(session, "/set max_tokens 1024", out=buf) is None
+    assert session.max_tokens == 1024
+
+    buf = io.StringIO()
+    assert handle_slash_command(session, "/show-thinking off", out=buf) is None
+    assert session.show_thinking is False
+
+    buf = io.StringIO()
+    assert handle_slash_command(session, "/bye", out=buf) == "exit"
 
 
 def test_cli_run_rejects_remote_without_flag_and_missing_dir_with_no_download(
@@ -135,7 +216,6 @@ def test_preflight_blocks_low_memory_apple_and_nvidia_before_download(
     """Preflight rejects <32 GB Apple Silicon, 8 GB NVIDIA VRAM, 16 GB RAM + 12 GB VRAM, and low disk BEFORE download."""
     root = tmp_path / "model"
 
-    # 16 GB & 24 GB Mac: blocked with clear 32 GB requirement and NO nonsensical sysctl wired_limit suggestion
     for ram_gb, metal_gb in ((16, 11), (24, 18)):
         hw_mac = HardwareInfo(
             ram_gb * GiB, ram_gb * GiB, ram_gb * GiB, 0, True, f"Apple {ram_gb}GB",
@@ -152,7 +232,6 @@ def test_preflight_blocks_low_memory_apple_and_nvidia_before_download(
         assert "sudo sysctl iogpu.wired_limit_mb=" not in msg
         assert "--ignore-hardware-check" in msg
 
-    # 8 GB VRAM NVIDIA + 32 GB RAM: blocked on VRAM
     hw_8g = HardwareInfo(
         8 * GiB, int(7.5 * GiB), 32 * GiB, 0, False, "RTX 4060 8GB",
         host_available_bytes=28 * GiB, nvme_capacity_known=False,
@@ -164,7 +243,6 @@ def test_preflight_blocks_low_memory_apple_and_nvidia_before_download(
         )
     assert "at least 12 GB GPU VRAM" in str(exc_info.value)
 
-    # 12 GB VRAM NVIDIA + 16 GB RAM: blocked on system RAM
     hw_16g_ram = HardwareInfo(
         12 * GiB, int(11.4 * GiB), 16 * GiB, 0, False, "RTX 3060 12GB",
         host_available_bytes=14 * GiB, nvme_capacity_known=False,
@@ -176,7 +254,6 @@ def test_preflight_blocks_low_memory_apple_and_nvidia_before_download(
         )
     assert "Insufficient system RAM" in str(exc_info.value)
 
-    # Valid 12 GB VRAM + 32 GB RAM, but only 50 GiB free disk before download: blocked on disk space
     hw_ok = HardwareInfo(
         12 * GiB, int(11.4 * GiB), 32 * GiB, 0, False, "RTX 3060 12GB",
         host_available_bytes=27 * GiB, nvme_capacity_known=False,
@@ -188,7 +265,6 @@ def test_preflight_blocks_low_memory_apple_and_nvidia_before_download(
         )
     assert "insufficient disk space" in str(exc_info.value)
 
-    # `--ignore-hardware-check` bypasses the block with an explicit WARNING
     warnings = preflight_hardware_check(
         backend="torch", device="cuda:0", root=root, will_download=True,
         ignore_hardware_check=True, detect=lambda **_kw: hw_8g, disk_usage=_disk(50),
@@ -203,7 +279,6 @@ def test_preflight_passes_valid_hardware_and_warns_when_headroom_is_tight(
     """Valid 32 GB+ systems pass; 24 GB RAM / busy 32 GB Mac emit clear headroom warnings; 64 GB stays quiet."""
     root = tmp_path / "model"
 
-    # 32 GB Mac with 27 GiB available: passes with tight headroom warning
     hw_mac32 = HardwareInfo(
         32 * GiB, 32 * GiB, 32 * GiB, 0, True, "Apple M6 32GB",
         host_available_bytes=27 * GiB, metal_working_set_bytes=26_800_603_136,
@@ -217,7 +292,6 @@ def test_preflight_passes_valid_hardware_and_warns_when_headroom_is_tight(
     assert "tight unified memory headroom" in warns[0]
     assert "WARNING:" in capsys.readouterr().err
 
-    # 64 GB Mac with ample free RAM: passes silently (no warnings)
     hw_mac64 = HardwareInfo(
         64 * GiB, 64 * GiB, 64 * GiB, 0, True, "Apple M4 Max 64GB",
         host_available_bytes=52 * GiB, metal_working_set_bytes=48 * GiB,
@@ -229,7 +303,6 @@ def test_preflight_passes_valid_hardware_and_warns_when_headroom_is_tight(
     ) == []
     assert capsys.readouterr().err == ""
 
-    # 12 GB VRAM + 24 GB RAM: passes with <32 GB RAM warning
     hw_24g_ram = HardwareInfo(
         12 * GiB, int(11.4 * GiB), 24 * GiB, 0, False, "RTX 3060 12GB",
         host_available_bytes=20 * GiB, nvme_capacity_known=False,
@@ -241,7 +314,6 @@ def test_preflight_passes_valid_hardware_and_warns_when_headroom_is_tight(
     assert any("32 GB+ recommended" in w for w in warns_cuda)
     assert "WARNING:" in capsys.readouterr().err
 
-    # 24 GB VRAM + 32 GB RAM with Chrome open (16 GiB free): passes cleanly because GPU slots free CPU RAM
     hw_24vram_busy = HardwareInfo(
         24 * GiB, int(23.4 * GiB), 32 * GiB, 0, False, "RTX 3090 24GB",
         host_available_bytes=16 * GiB, nvme_capacity_known=False,
@@ -252,11 +324,11 @@ def test_preflight_passes_valid_hardware_and_warns_when_headroom_is_tight(
     ) == []
 
 
-def test_cli_run_stops_at_preflight_before_calling_pull_model(
+def test_cli_run_and_chat_stop_at_preflight_before_calling_pull_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`vtrino run` must NOT invoke `pull_model` when preflight rejects insufficient hardware."""
-    from vtrino_engine import launch
+    """Neither `vtrino run` nor `vtrino chat` invokes `pull_model` when preflight rejects insufficient hardware."""
+    from vtrino_engine import launch, repl
     from vtrino_engine.config import hardware
 
     pulled = False
@@ -272,13 +344,14 @@ def test_cli_run_stops_at_preflight_before_calling_pull_model(
         nvme_capacity_known=False,
     )
     monkeypatch.setattr(launch, "pull_model", fail_if_called)
+    monkeypatch.setattr(repl, "pull_model", fail_if_called)
     monkeypatch.setattr(hardware, "detect_hardware", lambda **_kw: hw_16g_mac)
 
-    rc = cli.main(["run", str(tmp_path / "missing-model"), "--backend", "mlx"])
-    assert rc == 2
-    assert not pulled
-    err = capsys.readouterr().err
-    assert "at least 32 GB unified memory" in err
+    for sub in ("run", "chat"):
+        rc = cli.main([sub, str(tmp_path / "missing-model"), "--backend", "mlx"])
+        assert rc == 2
+        assert not pulled
+        assert "at least 32 GB unified memory" in capsys.readouterr().err
 
 
 def test_serve_cuda_capacity_gate_blocks_low_vram_and_forwards_ignore_flag(

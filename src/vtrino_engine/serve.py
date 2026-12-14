@@ -10,7 +10,8 @@ import dataclasses
 import json
 import sys
 import tempfile
-import webbrowser
+import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -25,27 +26,41 @@ CHAT_TEMPLATE = Path(__file__).parent / "chat" / "assets" / "chat_template.jinja
 # E-H20: 適応の入替えの既定の値（window, swaps, decay）。h20 の routing の記録の比較で最も GPU 段の割合が高かった組（0.743）
 GPU_TIER_ADAPTIVE: tuple[int, int, float] = (1, 32, 0.9)
 
-def _open_webui(host: str, port: int) -> None:
-    """Open the built-in Web UI in the default browser (best-effort; never crashes headless hosts)."""
-    display_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+def _run_http_server(server: Any, *, on_ready: Callable[[int], int] | None) -> int:
+    """Serve indefinitely, or run `on_ready(port)` against a background loopback thread and shut down cleanly."""
+    actual_port = int(server.server_address[1])
+    if on_ready is None:
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
     try:
-        webbrowser.open(f"http://{display_host}:{port}/")
-    except Exception as exc:  # noqa: BLE001
-        print(f"vtrino: could not open browser automatically: {exc}", file=sys.stderr)
+        return int(on_ready(actual_port))
+    finally:
+        server.shutdown()
+        thread.join(timeout=5.0)
+        server.server_close()
 
 
 def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: float | None = None, history_pool: str = "c",
                    p2t_mode: str = "dynamic", speculative: Any = None,
-                   show_banner: bool = False, quiet_startup: bool = False, open_browser: bool = False) -> int:
-    """合成モデルで engine を作り、serve_forever を回す。Ctrl-C で終了する。
+                   show_banner: bool = False, quiet_startup: bool = False,
+                   on_ready: Callable[[int], int] | None = None) -> int:
+    """合成モデルで engine を作り、serve_forever（または on_ready 対話）を回す。Ctrl-C で終了する。
 
     toy の既定の投機は、検査用の drafter（DFlash2 の toy 配布）が無いため `--speculative off` だけを受ける（既定の auto は理由付き BLOCK）。
     """
-    print(
-        "vtrino serve --toy: starts with a synthetic tokenizer (byte-level, for checks only) and synthetic weights."
-        "Responses are not from a real model.",
-        file=sys.stderr,
-    )
+    if not quiet_startup or on_ready is None:
+        print(
+            "vtrino serve --toy: starts with a synthetic tokenizer (byte-level, for checks only) and synthetic weights."
+            "Responses are not from a real model.",
+            file=sys.stderr,
+        )
     with tempfile.TemporaryDirectory(prefix="vtrino-toy-") as tmp:
         tok_path = Path(tmp) / "tokenizer.json"
         build_byte_tokenizer(tok_path)
@@ -61,20 +76,13 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
             print(f"vtrino serve --toy: {routing_log_line(engine.routing_receipt)}", file=sys.stderr)  # E-H12d
         server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout))
         actual_port = int(server.server_address[1])
-        print(f"listening on http://{host}:{actual_port}", file=sys.stderr)
-        if show_banner:
-            from vtrino_engine.launch import format_ready_banner
+        if on_ready is None:
+            print(f"listening on http://{host}:{actual_port}", file=sys.stderr)
+            if show_banner:
+                from vtrino_engine.launch import format_ready_banner
 
-            print(format_ready_banner(host=host, port=actual_port, backend_label="synthetic toy"), file=sys.stderr)
-        if open_browser:
-            _open_webui(host, actual_port)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.server_close()
-    return 0
+                print(format_ready_banner(host=host, port=actual_port, backend_label="synthetic toy"), file=sys.stderr)
+        return _run_http_server(server, on_ready=on_ready)
 
 
 def _mlx_backend(*, dynamic_block: int = 1, fp8_kernel: bool = True, gdn_kernel: bool = True,
@@ -318,8 +326,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             prefetch_rule: bool = False, prefetch_top_k: int = 10, prefetch_max_rows: int = 0,
                             prefetch_scale: float = 1.0,
                             show_banner: bool = False, quiet_startup: bool = False,
-                            open_browser: bool = False, backend_label: str = "",
-                            ignore_hardware_check: bool = False, emit_hardware_warnings: bool = True) -> int:
+                            backend_label: str = "",
+                            ignore_hardware_check: bool = False, emit_hardware_warnings: bool = True,
+                            on_ready: Callable[[int], int] | None = None) -> int:
     """配布物を読み、serve_forever を回す。backend=reference は CPU 参照、backend=torch は指定 device（既定なし）。
 
     speculative は既定の auto（配布の drafter で解決。drafter が無い配布は理由付き BLOCK）・None（`--speculative off`）・明示の block。
@@ -564,23 +573,17 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     server = make_server(engine, ServerConfig(host=host, port=port, max_queue=max_queue, request_timeout=request_timeout,
                                               trim_after_request=malloc_policy == "fixed-trim", exit_on_engine_failure=True))
     actual_port = int(server.server_address[1])
-    print(f"listening on http://{host}:{actual_port}", file=sys.stderr)
-    if show_banner:
-        from vtrino_engine.launch import format_ready_banner
+    if on_ready is None:
+        print(f"listening on http://{host}:{actual_port}", file=sys.stderr)
+        if show_banner:
+            from vtrino_engine.launch import format_ready_banner
 
-        print(format_ready_banner(host=host, port=actual_port, backend_label=backend_label or label), file=sys.stderr)
-    if open_browser:
-        _open_webui(host, actual_port)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+            print(format_ready_banner(host=host, port=actual_port, backend_label=backend_label or label), file=sys.stderr)
+    rc = _run_http_server(server, on_ready=on_ready)
     app = getattr(server, "vtrino_app", None)  # make_server の戻り値（検査の代役の server には無い）
     broken = None if app is None else app.scheduler.broken
     if broken is not None:
         # A30: engine が止まったら process も非 0 で終える（HTTP だけ 200 で生き残らない。監視・supervisor が気づける）
         print(f"BLOCK vtrino serve: engine failure, the server stopped: {broken}", file=sys.stderr)
         return 3
-    return 0
+    return rc
