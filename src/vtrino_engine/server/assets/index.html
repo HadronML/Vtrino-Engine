@@ -617,7 +617,7 @@ button { cursor: pointer; background: none; border: none; }
     { title: "Write a clean Python utility", desc: "Concurrent file hash verifier with asyncio", prompt: "Write a concise, production-ready Python script that computes SHA-256 hashes for all files in a directory using a thread pool and verifies them against a manifest JSON." },
     { title: "Explain a systems concept", desc: "KV cache quantization & prefix reuse", prompt: "Explain how FP8 keys and NVFP4 values reduce KV cache bandwidth during long-context autoregressive decoding, and what trade-offs appear at 100k+ tokens." },
     { title: "Debug & refactor", desc: "Find subtle concurrency bugs", prompt: "What are the 3 most common subtle bugs when implementing an LRU cache shared across a producer thread and a GPU consumer thread, and how do you structure tests to catch them?" },
-    { title: "日本語で技術要約", desc: "MoE の動的キャッシュ配置を分かりやすく解説", prompt: "大規模 MoE モデルをコンシューマー GPU（12GB〜24GB）で動かすときの 2 段エキスパートキャッシュ（VRAM / RAM）と投機デコーディングの相乗効果を分かりやすく解説してください。" },
+    { title: "日本語で技術要約", desc: "MoE の動的キャッシュ配置を分かりやすく解説", prompt: "大規模 MoE モデルをコンシューマー GPU（12GB+）で動かすときの 2 段エキスパートキャッシュ（VRAM / RAM）と投機デコーディングの相乗効果を分かりやすく解説してください。" },
   ];
 
   function updateContextHint() {

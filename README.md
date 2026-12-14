@@ -8,7 +8,7 @@
 
 ## Highlights
 
-- **Consumer-Hardware Friendly**: Runs `Vtrino-V1-Flash` locally on **12 GB NVIDIA GPUs** (e.g., RTX 3060 + 32 GB RAM), **24 GB GPUs** (RTX 3090 / RTX A5000), and **32 GB+ Apple Silicon Macs** via custom CUDA/Triton and Apple Metal (MLX) kernels.
+- **Consumer-Hardware Friendly**: Runs `Vtrino-V1-Flash` locally on **12 GB+ NVIDIA GPUs** (with 32 GB+ system RAM) and **32 GB+ Apple Silicon Macs** via custom CUDA/Triton and Apple Metal (MLX) kernels.
 - **One-Command Launch + Built-in Web UI**: Run `vtrino run --open` to auto-detect your accelerator, download and SHA-256-verify the official distribution, start the local API server, and open a zero-dependency Web UI with live reasoning view, streaming Markdown, and real-time `tok/s` / KV-reuse / memory telemetry.
 - **Dual API Compatibility**: Serves both OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`) endpoints simultaneously over loopback, with streaming reasoning (`reasoning_content` / `thinking`) and XML tool-call parsing.
 - **Engineered for Sparse MoE Speed**:
@@ -114,9 +114,8 @@ Every `vtrino run` and `vtrino serve` instance serves a lightweight, zero-depend
 
 | Hardware | Backend | Notes |
 |---|---|---|
-| **NVIDIA GPU 12 GB+** + 32 GB RAM (e.g., RTX 3060) | CUDA (`torch`) | Minimum NVIDIA target (two-tier VRAM/RAM cache, speculative block 4) |
-| **NVIDIA GPU 24 GB+** (e.g., RTX 3090 / RTX A5000) | CUDA (`torch`) | Direct UVA + exact routing (`--gpu-standin 0`), multi-turn KV reuse |
-| **Apple Silicon (M1–M6)** 32 GB+ unified memory | Metal (`mlx`) | 1-blob 24-expert NVFP4 MoE, 128B-coalesced FP8, `gdn_solve_tril`, speculative block 4 |
+| **NVIDIA GPU (12 GB+ VRAM)** + 32 GB+ RAM | CUDA (`torch`) | Two-tier VRAM/RAM cache, CUDA graphs, Triton QSA, speculative block 4 |
+| **Apple Silicon (M1–M6)**, 32 GB+ unified memory | Metal (`mlx`) | 1-blob 24-expert NVFP4 MoE, 128B-coalesced FP8, `gdn_solve_tril`, speculative block 4 |
 
 ---
 
@@ -136,12 +135,12 @@ Every `vtrino run` and `vtrino serve` instance serves a lightweight, zero-depend
 For reproducible scripts or multi-GPU deployments where every flag should be pinned explicitly:
 
 ```bash
-# NVIDIA CUDA (24 GB GPU, exact routing, Direct UVA)
+# NVIDIA CUDA
 uv run vtrino serve \
   --root /path/to/Vtrino-V1-Flash \
   --manifest-sha256 81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f \
   --backend torch --device cuda:0 \
-  --gpu-standin 0 --direct-uva --malloc fixed-trim
+  --malloc fixed-trim
 
 # Apple Silicon (MLX)
 uv run vtrino serve \
