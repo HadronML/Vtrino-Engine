@@ -302,7 +302,7 @@ def preflight_hardware_check(
     hardware unless `ignore_hardware_check=True`, in which case a warning is printed and execution proceeds.
     """
     from vtrino_engine.config import _load_file, load_settings
-    from vtrino_engine.config.hardware import GiB, cuda_device_index, detect_hardware
+    from vtrino_engine.config.hardware import GB, cuda_device_index, detect_hardware
     from vtrino_engine.config.memory import (
         GeometryError,
         adjust_plan_for_gpu_slots,
@@ -372,10 +372,10 @@ def preflight_hardware_check(
             free = int((disk_usage or shutil.disk_usage)(target_parent).free)
             existing = _existing_dir_bytes(root)
             if free + existing < needed:
-                extra_note = f" ({(free + existing) / GiB:.1f} GiB incl. partial files)" if existing > 0 else ""
+                extra_note = f" ({(free + existing) / GB:.1f} GB incl. partial files)" if existing > 0 else ""
                 raise BlockError(
                     f"BLOCK insufficient disk space at {root}: "
-                    f"{free / GiB:.1f} GiB free{extra_note}, ~{needed / GiB:.1f} GiB required to download {MODEL_NAME}. "
+                    f"{free / GB:.1f} GB free{extra_note}, ~{needed / GB:.1f} GB required to download {MODEL_NAME}. "
                     "Free up space or set --root / VTRINO_MODEL_DIR to another drive."
                 )
     except BlockError as exc:
@@ -421,7 +421,7 @@ def pull_model(
 
     dest.mkdir(parents=True, exist_ok=True)
     if repo_id == OFFICIAL_REPO_ID:
-        from vtrino_engine.config.hardware import GiB
+        from vtrino_engine.config.hardware import GB
         from vtrino_engine.config.memory import required_download_bytes, target_geometry
 
         needed = required_download_bytes(target_geometry())
@@ -429,8 +429,8 @@ def pull_model(
         existing = _existing_dir_bytes(dest)
         if free + existing < needed:
             print(
-                f"WARNING: low free disk space at {dest}: {free / GiB:.1f} GiB free, "
-                f"~{needed / GiB:.1f} GiB required for {repo_id}.",
+                f"WARNING: low free disk space at {dest}: {free / GB:.1f} GB free, "
+                f"~{needed / GB:.1f} GB required for {repo_id}.",
                 file=sys.stderr,
             )
     print(f"vtrino pull: downloading {repo_id} -> {dest}", file=sys.stderr)

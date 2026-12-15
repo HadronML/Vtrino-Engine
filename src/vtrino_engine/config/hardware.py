@@ -22,6 +22,7 @@ from typing import Any
 from vtrino_engine.errors import BlockError
 
 GiB = 2**30
+GB = 10**9
 
 
 @dataclass(frozen=True)

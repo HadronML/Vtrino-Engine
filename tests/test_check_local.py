@@ -211,3 +211,41 @@ def test_target_rejects_device_and_root(capsys: pytest.CaptureFixture[str]) -> N
     assert "--device cannot be used with --target" in capsys.readouterr().out
     assert check.main(["--target", "nvidia-32gb-12gb", "--root", "/tmp"]) == 1
     assert "--root cannot be used with --target" in capsys.readouterr().out
+
+
+def test_required_download_threshold_is_at_least_130gb_and_formatted_in_gb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Download disk check requires >=130 GB (~130.9 GB with 5 GiB margin) and displays decimal GB."""
+    from vtrino_engine.config.hardware import GB
+    from vtrino_engine.config.memory import required_download_bytes, target_geometry
+
+    req = required_download_bytes(target_geometry())
+    assert 130 * GB <= req < 135 * GB
+
+    hw = HardwareInfo(
+        gpu_total_bytes=12 * GiB,
+        gpu_free_bytes=12 * GiB,
+        host_ram_bytes=32 * GiB,
+        nvme_free_bytes=0,
+        unified=False,
+        device_name="RTX 3060",
+        host_available_bytes=28 * GiB,
+        nvme_capacity_known=False,
+    )
+    monkeypatch.setattr(launch, "detect_default_backend", lambda: ("torch", "cuda:0", "CUDA (RTX 3060)"))
+    monkeypatch.setattr(launch, "list_cuda_gpus", lambda: [launch.CudaGpuInfo(0, "RTX 3060", 12 * GiB, 12 * GiB)])
+    monkeypatch.setattr(check, "detect_hardware", lambda **_kw: hw)
+    monkeypatch.setattr(check.shutil, "disk_usage", lambda _p: _DiskUsage(200 * GB, 72 * GB, 128 * GB))
+
+    assert check.main(["--root", str(tmp_path / "model")]) == 1
+    out_block = capsys.readouterr().out
+    assert "128.0 GB free" in out_block
+    assert "GB required" in out_block
+    assert "[INSUFFICIENT]" in out_block
+
+    monkeypatch.setattr(check.shutil, "disk_usage", lambda _p: _DiskUsage(200 * GB, 65 * GB, 135 * GB))
+    assert check.main(["--root", str(tmp_path / "model")]) == 0
+    out_ok = capsys.readouterr().out
+    assert "135.0 GB free" in out_ok
+    assert "[OK]" in out_ok

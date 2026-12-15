@@ -17,6 +17,7 @@ from typing import Any
 
 from vtrino_engine.config import VtrinoSettings, load_settings, require_supported, settings_warnings
 from vtrino_engine.config.hardware import (
+    GB,
     GiB,
     HardwareInfo,
     cuda_device_index,
@@ -114,10 +115,10 @@ def _check_local_disk(model_root: Path, required_bytes: int) -> dict[str, Any]:
     ok = has_manifest or (free_bytes + existing_bytes >= required_bytes)
     block_reason: str | None = None
     if not ok:
-        extra_note = f" ({(free_bytes + existing_bytes) / GiB:.1f} GiB incl. partial files)" if existing_bytes > 0 else ""
+        extra_note = f" ({(free_bytes + existing_bytes) / GB:.1f} GB incl. partial files)" if existing_bytes > 0 else ""
         block_reason = (
             f"BLOCK insufficient disk space at {model_root}: "
-            f"{free_bytes / GiB:.1f} GiB free{extra_note}, ~{required_bytes / GiB:.1f} GiB required to download Vtrino-V1-Flash. "
+            f"{free_bytes / GB:.1f} GB free{extra_note}, ~{required_bytes / GB:.1f} GB required to download Vtrino-V1-Flash. "
             "Free up space or pass --root PATH / set VTRINO_MODEL_DIR to check another drive."
         )
     return {
@@ -545,12 +546,12 @@ def _print_local_text(result: dict[str, Any], *, verbose: bool = False) -> None:
     disk = result.get("disk")
     if isinstance(disk, dict):
         if disk["model_ready"]:
-            print(f"storage: {disk['model_dir']} (model ready; {disk['free_bytes'] / GiB:.1f} GiB free)")
+            print(f"storage: {disk['model_dir']} (model ready; {disk['free_bytes'] / GB:.1f} GB free)")
         else:
             state = "OK" if disk["ok"] else "INSUFFICIENT"
             print(
                 f"storage: {disk['model_dir']} (not downloaded; "
-                f"{disk['free_bytes'] / GiB:.1f} GiB free / ~{disk['required_bytes'] / GiB:.1f} GiB required [{state}])"
+                f"{disk['free_bytes'] / GB:.1f} GB free / ~{disk['required_bytes'] / GB:.1f} GB required [{state}])"
             )
 
     if isinstance(rec, dict):

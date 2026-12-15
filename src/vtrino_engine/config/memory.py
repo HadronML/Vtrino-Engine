@@ -553,7 +553,7 @@ _RECOMMENDED_VRAM_BYTES = 11_800_000_000
 _TIGHT_RAM_HEADROOM_BYTES = 4 * GiB
 _TIGHT_VRAM_HEADROOM_BYTES = GiB
 _TIGHT_METAL_HEADROOM_BYTES = int(1.5 * GiB)
-_DOWNLOAD_MARGIN_BYTES = 2 * GiB
+_DOWNLOAD_MARGIN_BYTES = 5 * GiB  # ~5.4 GB headroom above the ~125.7 GB distribution (~131 GB total required)
 
 
 def required_download_bytes(geometry: Geometry, *, router_reserve_bytes: int = 119_975_680 + 51_806_400) -> int:
