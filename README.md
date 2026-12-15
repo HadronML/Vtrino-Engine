@@ -26,13 +26,21 @@
 
 ### 1. Install
 
-**One-line installer (macOS Apple Silicon & Linux NVIDIA CUDA):**
+**macOS (Apple Silicon) & Linux (NVIDIA CUDA):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/HadronML/Vtrino-Engine/main/install.sh | sh
 ```
 
-The installer automatically installs [`uv`](https://docs.astral.sh/uv/) if needed, detects Apple Silicon (`mlx`) or NVIDIA CUDA (`cuda`), installs Python 3.12 + dependencies, builds the native CUDA/CPU helper on Linux, and puts `vtrino` in `~/.local/bin/vtrino`. Re-run the same command to update.
+**Windows (PowerShell, NVIDIA CUDA via WSL2):**
+
+```powershell
+irm https://raw.githubusercontent.com/HadronML/Vtrino-Engine/main/install.ps1 | iex
+```
+
+- On **macOS / Linux**, `install.sh` installs [`uv`](https://docs.astral.sh/uv/) if needed, auto-detects Apple Silicon (`mlx`) or NVIDIA CUDA (`cuda`), sets up Python 3.12 + dependencies, builds the native CUDA/CPU helper on Linux, and puts `vtrino` in `~/.local/bin/vtrino`.
+- On **Windows**, `install.ps1` sets up the CUDA backend inside **WSL2** (and offers to raise `%USERPROFILE%\.wslconfig` memory if WSL2 is capped at 50%) and installs a `vtrino` command directly into PowerShell — `vtrino check`, `vtrino chat`, `vtrino run`, `vtrino top`, and `http://127.0.0.1:18085` work seamlessly from Windows.
+- Re-run the same command anytime to update.
 
 Check that your machine is ready:
 
@@ -134,8 +142,8 @@ vtrino top
 
 | Hardware | Backend | Notes |
 |---|---|---|
-| **NVIDIA GPU (12 GB+ VRAM)** + 32 GB+ RAM | CUDA (`torch`) | Two-tier VRAM/RAM cache, CUDA graphs, Triton QSA, speculative block 4 |
-| **Apple Silicon (M1–M6)**, 32 GB+ unified memory | Metal (`mlx`) | 1-blob 24-expert NVFP4 MoE, 128B-coalesced FP8, `gdn_solve_tril`, speculative block 4 |
+| **NVIDIA GPU (12 GB+ VRAM)** + 32 GB+ RAM (Linux / Windows WSL2) | CUDA (`torch`) | Two-tier VRAM/RAM cache, CUDA graphs, Triton QSA, speculative block 4 |
+| **Apple Silicon (M1–M6)**, 32 GB+ unified memory (macOS) | Metal (`mlx`) | 1-blob 24-expert NVFP4 MoE, 128B-coalesced FP8, `gdn_solve_tril`, speculative block 4 |
 
 ---
 

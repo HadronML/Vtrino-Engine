@@ -1,0 +1,292 @@
+# Vtrino-Engine Windows one-line installer (PowerShell CLI backed by WSL2 CUDA)
+#
+# Usage (PowerShell):
+#   irm https://raw.githubusercontent.com/HadronML/Vtrino-Engine/main/install.ps1 | iex
+#
+# Optional environment variables:
+#   $env:VTRINO_WSL_DISTRO      Target WSL2 distro name (default: default Linux distro)
+#   $env:VTRINO_EXTRA           Backend extra override inside WSL2 (cuda | cpu)
+#   $env:VTRINO_REF             Git branch or tag (default: main)
+#   $env:VTRINO_REPO_URL        Git repository URL override
+#   $env:VTRINO_BIN_DIR         Windows bin directory for vtrino.cmd (default: %LOCALAPPDATA%\Vtrino\bin)
+#   $env:VTRINO_AUTO_WSLCONFIG  Set to "1" to auto-update %USERPROFILE%\.wslconfig without prompting
+
+$ErrorActionPreference = 'Stop'
+
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {
+    # Non-fatal on non-interactive hosts.
+}
+
+function Write-Info {
+    param([string]$Message)
+    Write-Host "==> $Message" -ForegroundColor Cyan
+}
+
+function Write-Warn {
+    param([string]$Message)
+    Write-Host "WARNING: $Message" -ForegroundColor Yellow
+}
+
+function Fail-Install {
+    param([string]$Message)
+    Write-Host "ERROR: $Message" -ForegroundColor Red
+    throw $Message
+}
+
+function Get-WslDistros {
+    $raw = & wsl.exe -l -q 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $raw) {
+        return @()
+    }
+    $ignored = @('docker-desktop', 'docker-desktop-data', 'rancher-desktop', 'rancher-desktop-data')
+    $list = @()
+    foreach ($line in $raw) {
+        $clean = ($line -replace "`0", '').Trim()
+        if (-not $clean) { continue }
+        $lower = $clean.ToLowerInvariant()
+        if ($ignored -contains $lower) { continue }
+        if ($lower.StartsWith('podman-machine')) { continue }
+        $list += $clean
+    }
+    return $list
+}
+
+function Update-WslConfigMemory {
+    param([int]$MemoryGb)
+    $cfgPath = Join-Path $env:USERPROFILE '.wslconfig'
+    $memLine = "memory=${MemoryGb}GB"
+
+    if (Test-Path $cfgPath) {
+        Copy-Item -Path $cfgPath -Destination "${cfgPath}.bak" -Force
+        $lines = Get-Content -Path $cfgPath -ErrorAction SilentlyContinue
+        if ($null -eq $lines) { $lines = @() }
+
+        $out = New-Object System.Collections.Generic.List[string]
+        $inWsl2 = $false
+        $sawWsl2 = $false
+        $replaced = $false
+
+        foreach ($line in $lines) {
+            if ($line -match '^\s*\[([^\]]+)\]\s*$') {
+                if ($inWsl2 -and -not $replaced) {
+                    $out.Add($memLine)
+                    $replaced = $true
+                }
+                $section = $Matches[1].Trim().ToLowerInvariant()
+                $inWsl2 = ($section -eq 'wsl2')
+                if ($inWsl2) { $sawWsl2 = $true }
+                $out.Add($line)
+                continue
+            }
+            if ($inWsl2 -and $line -match '^\s*memory\s*=') {
+                if (-not $replaced) {
+                    $out.Add($memLine)
+                    $replaced = $true
+                }
+                continue
+            }
+            $out.Add($line)
+        }
+        if ($inWsl2 -and -not $replaced) {
+            $out.Add($memLine)
+            $replaced = $true
+        }
+        if (-not $sawWsl2) {
+            if ($out.Count -gt 0 -and $out[$out.Count - 1] -ne '') {
+                $out.Add('')
+            }
+            $out.Add('[wsl2]')
+            $out.Add($memLine)
+        }
+        Set-Content -Path $cfgPath -Value $out -Encoding ASCII
+    } else {
+        Set-Content -Path $cfgPath -Value @('[wsl2]', $memLine) -Encoding ASCII
+    }
+}
+
+function Install-VtrinoWindows {
+    $ref = if ($env:VTRINO_REF) { $env:VTRINO_REF } else { 'main' }
+    $binDir = if ($env:VTRINO_BIN_DIR) { $env:VTRINO_BIN_DIR } else { Join-Path $env:LOCALAPPDATA 'Vtrino\bin' }
+
+    # 1. Verify WSL2 is available and pick a Linux distro.
+    $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+    if (-not $wslCmd) {
+        Write-Host ""
+        Write-Host "WSL2 is required to run Vtrino-Engine's CUDA backend on Windows." -ForegroundColor Yellow
+        Write-Host "Install WSL2 + Ubuntu in an Administrator PowerShell, restart Windows, then re-run this installer:"
+        Write-Host "  wsl --install -d Ubuntu"
+        Write-Host ""
+        Fail-Install "wsl.exe was not found."
+    }
+
+    $distros = @(Get-WslDistros)
+    if ($distros.Count -eq 0) {
+        Write-Host ""
+        Write-Host "No Linux distribution is installed in WSL2 yet." -ForegroundColor Yellow
+        Write-Host "Run the following command, finish creating your Ubuntu user, then re-run this installer:"
+        Write-Host "  wsl --install -d Ubuntu"
+        Write-Host ""
+        Fail-Install "No usable WSL2 Linux distribution found."
+    }
+
+    if ($env:VTRINO_WSL_DISTRO) {
+        if ($distros -notcontains $env:VTRINO_WSL_DISTRO) {
+            Fail-Install "Requested VTRINO_WSL_DISTRO='$($env:VTRINO_WSL_DISTRO)' not found. Installed: $($distros -join ', ')"
+        }
+        $distro = $env:VTRINO_WSL_DISTRO
+    } else {
+        $distro = $distros[0]
+    }
+    Write-Info "Using WSL2 distribution: $distro"
+
+    $kernelRaw = (& wsl.exe -d $distro -- uname -r 2>$null)
+    $kernel = (($kernelRaw | ForEach-Object { "$_" }) -join ' ').Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $kernel) {
+        Fail-Install "Failed to start WSL2 distro '$distro'. Run 'wsl -d $distro' manually to complete first-time setup."
+    }
+    if ($kernel -notmatch 'WSL2|microsoft-standard') {
+        Fail-Install "Distro '$distro' appears to be WSL1 (kernel: $kernel). Upgrade with: wsl --set-version $distro 2"
+    }
+
+    # 2. Check host RAM vs WSL2 memory limit (.wslconfig).
+    $hostRamBytes = 0
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        $hostRamBytes = [int64]$cs.TotalPhysicalMemory
+    } catch {
+        $hostRamBytes = 0
+    }
+    $hostRamGib = if ($hostRamBytes -gt 0) { [math]::Floor($hostRamBytes / 1GB) } else { 0 }
+
+    $wslMemKbRaw = (& wsl.exe -d $distro -- awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>$null)
+    $wslMemKbStr = (($wslMemKbRaw | Select-Object -Last 1) -as [string])
+    $wslRamGib = 0
+    if ($wslMemKbStr -and ($wslMemKbStr.Trim() -match '^\d+$')) {
+        $wslRamGib = [math]::Round(([double]$wslMemKbStr.Trim()) / 1048576.0, 1)
+    }
+
+    if ($hostRamGib -ge 30 -and $wslRamGib -gt 0 -and $wslRamGib -lt 24) {
+        $recommendedGb = [int][math]::Min($hostRamGib - 4, [math]::Floor($hostRamGib * 0.85))
+        if ($recommendedGb -lt 26) { $recommendedGb = 26 }
+        Write-Warn "WSL2 currently has ${wslRamGib} GiB RAM (host has ${hostRamGib} GiB; WSL2 defaults to 50%)."
+        Write-Warn "Vtrino-V1-Flash needs ~26+ GB RAM inside WSL2."
+
+        $applyCfg = $false
+        if ($env:VTRINO_AUTO_WSLCONFIG -eq '1') {
+            $applyCfg = $true
+        } else {
+            try {
+                $ans = Read-Host "Set memory=${recommendedGb}GB in %USERPROFILE%\.wslconfig and restart WSL2 now? [Y/n]"
+                if (-not $ans -or $ans.Trim().ToLowerInvariant() -eq 'y' -or $ans.Trim().ToLowerInvariant() -eq 'yes') {
+                    $applyCfg = $true
+                }
+            } catch {
+                $applyCfg = $false
+            }
+        }
+
+        if ($applyCfg) {
+            Write-Info "Updating %USERPROFILE%\.wslconfig (memory=${recommendedGb}GB) and restarting WSL2..."
+            Update-WslConfigMemory -MemoryGb $recommendedGb
+            & wsl.exe --shutdown
+            Start-Sleep -Seconds 2
+            $newMemKbRaw = (& wsl.exe -d $distro -- awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>$null)
+            $newMemKbStr = (($newMemKbRaw | Select-Object -Last 1) -as [string])
+            if ($newMemKbStr -and ($newMemKbStr.Trim() -match '^\d+$')) {
+                $newWslGib = [math]::Round(([double]$newMemKbStr.Trim()) / 1048576.0, 1)
+                Write-Info "WSL2 memory is now ${newWslGib} GiB."
+            }
+        } else {
+            Write-Warn "Skipped .wslconfig update. Add these lines to %USERPROFILE%\.wslconfig and run 'wsl --shutdown' before running Vtrino:"
+            Write-Host "  [wsl2]"
+            Write-Host "  memory=${recommendedGb}GB"
+        }
+    } elseif ($hostRamGib -gt 0 -and $hostRamGib -lt 30) {
+        Write-Warn "Detected ${hostRamGib} GiB system RAM (32 GB+ recommended for Vtrino-V1-Flash)."
+    }
+
+    # 3. Check NVIDIA GPU visibility in WSL2 (unless cpu extra explicitly requested).
+    if ($env:VTRINO_EXTRA -ne 'cpu') {
+        & wsl.exe -d $distro -- sh -c 'command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1'
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warn "NVIDIA GPU was not detected inside WSL2 ($distro)."
+            Write-Warn "Install or update the Windows NVIDIA driver (do NOT install a Linux GPU driver inside WSL2)."
+            Write-Warn "Or set `$env:VTRINO_EXTRA='cpu' to install CLI/toy mode without a GPU."
+        }
+    }
+
+    # 4. Run install.sh inside WSL2.
+    $installUrl = "https://raw.githubusercontent.com/HadronML/Vtrino-Engine/$ref/install.sh"
+    $envPrefix = "VTRINO_REF='$ref'"
+    if ($env:VTRINO_EXTRA) {
+        $envPrefix = "$envPrefix VTRINO_EXTRA='$($env:VTRINO_EXTRA)'"
+    }
+    if ($env:VTRINO_REPO_URL) {
+        $envPrefix = "$envPrefix VTRINO_REPO_URL='$($env:VTRINO_REPO_URL)'"
+    }
+
+    Write-Info "Installing Vtrino-Engine inside WSL2 ($distro)..."
+    $wslInstallCmd = "if command -v curl >/dev/null 2>&1; then curl -fsSL '$installUrl' | $envPrefix sh; " +
+        "elif command -v wget >/dev/null 2>&1; then wget -qO- '$installUrl' | $envPrefix sh; " +
+        "else echo 'ERROR: install curl or wget inside WSL2 (sudo apt update && sudo apt install -y curl)' >&2; exit 1; fi"
+    & wsl.exe -d $distro -- sh -c $wslInstallCmd
+    if ($LASTEXITCODE -ne 0) {
+        Fail-Install "Installation inside WSL2 failed (exit code $LASTEXITCODE)."
+    }
+
+    $wslVtrinoRaw = (& wsl.exe -d $distro -- sh -c 'printf "%s" "$HOME/.local/bin/vtrino"')
+    $wslVtrinoPath = (($wslVtrinoRaw | Select-Object -Last 1) -as [string])
+    if ($wslVtrinoPath) { $wslVtrinoPath = $wslVtrinoPath.Trim() }
+    if (-not $wslVtrinoPath) {
+        Fail-Install "Could not resolve ~/.local/bin/vtrino inside WSL2."
+    }
+
+    # 5. Create Windows vtrino.cmd shim and add to User PATH.
+    New-Item -ItemType Directory -Path $binDir -Force | Out-Null
+    $shimPath = Join-Path $binDir 'vtrino.cmd'
+    $shimLines = @(
+        '@echo off',
+        'setlocal',
+        'chcp 65001 >nul 2>&1',
+        "wsl.exe -d `"$distro`" -- `"$wslVtrinoPath`" %*",
+        'exit /b %ERRORLEVEL%'
+    )
+    Set-Content -Path $shimPath -Value $shimLines -Encoding ASCII
+    Write-Info "Installed Windows CLI shim -> $shimPath"
+
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = if ($userPath) { $userPath.Split(';') | Where-Object { $_ -ne '' } } else { @() }
+    $alreadyInPath = $false
+    foreach ($p in $parts) {
+        if ($p.TrimEnd('\').ToLowerInvariant() -eq $binDir.TrimEnd('\').ToLowerInvariant()) {
+            $alreadyInPath = $true
+            break
+        }
+    }
+    if (-not $alreadyInPath) {
+        $newUserPath = if ($userPath) { "$binDir;$userPath" } else { $binDir }
+        [Environment]::SetEnvironmentVariable('Path', $newUserPath, 'User')
+        Write-Info "Added $binDir to your User PATH."
+    }
+    if (-not ($env:Path -like "*$binDir*")) {
+        $env:Path = "$binDir;$env:Path"
+    }
+
+    Write-Host ""
+    Write-Host "Vtrino-Engine is installed for PowerShell (backed by WSL2: $distro)!" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "Next steps (run directly in PowerShell):"
+    Write-Host "  vtrino check   # verify GPU, RAM, disk space & optimal settings"
+    Write-Host "  vtrino chat    # interactive terminal chat"
+    Write-Host "  vtrino run     # start local API server (reachable at http://127.0.0.1:18085 from Windows apps)"
+    Write-Host ""
+    Write-Host "Note: Model weights are stored inside WSL2 Linux storage (~/.cache/vtrino/Vtrino-V1-Flash) for full NVMe speed."
+    Write-Host "To update later, re-run this installer."
+    Write-Host "To uninstall:"
+    Write-Host "  Remove-Item -Recurse -Force `"$binDir`""
+    Write-Host "  wsl.exe -d `"$distro`" -- sh -c 'rm -rf ~/.local/share/vtrino-engine ~/.local/bin/vtrino'"
+}
+
+Install-VtrinoWindows
