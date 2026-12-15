@@ -132,7 +132,7 @@ uv run vtrino top
 | `vtrino pull [--dir PATH]` | Downloads `HadronML/Vtrino-V1-Flash` from Hugging Face and verifies the official manifest SHA-256 pin. |
 | `vtrino connect [--port 18085]` | Verifies a running server's health and prints OpenAI, Anthropic, `vtrino chat --url`, and `curl` connection settings. |
 | `vtrino top [--port 18085]` | Live terminal dashboard showing uptime, `tok/s`, TTFT, KV reuse, hit rate, and memory usage. |
-| `vtrino check --target ...` | Evaluates hardware capacity plans (`nvidia-32gb-12gb`, `nvidia-12gb-5070`, `apple-32gb`, or custom JSON). |
+| `vtrino check [--target ...]` | Auto-detects this machine's GPU, RAM, Metal limit, and disk space to verify compatibility and show optimal settings (or evaluates a design `--target` / `--model-config`). |
 
 ### Configurable Explicit API Launch (`vtrino serve`)
 

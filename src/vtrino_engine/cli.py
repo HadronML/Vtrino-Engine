@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
                              "serve: configurable explicit API server / "
                              "pull: download & verify model / "
                              "connect: print API & tool connection settings / "
-                             "top: live terminal monitor / check: verify hardware & capacity plan")
+                             "top: live terminal monitor / check: inspect local hardware & optimal settings")
     parser.parse_args(arguments)
     return 0
 
