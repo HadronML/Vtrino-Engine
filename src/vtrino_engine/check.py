@@ -41,8 +41,14 @@ from vtrino_engine.errors import BlockError
 APPLE_TARGETS = frozenset({"apple-32gb", "apple-36gb"})
 APPLE_METAL_WORKING_SET: dict[str, int] = {"apple-32gb": 26_800_603_136, "apple-36gb": 27_000_000_000}
 
+def _cli_option_name(field_name: str) -> str:
+    """公開 CLI フラグ名（内部の `p2t_*` 項目は公開名 `--vtrino-p2pr-*` に揃える）。"""
+    public = ("p2pr_" + field_name.removeprefix("p2t_")) if field_name.startswith("p2t_") else field_name
+    return "--vtrino-" + public.replace("_", "-")
+
+
 # 全schema項目へ同じ命名でCLIを提供する。型・値域の正本はPydantic schema。
-_CLI_OPTIONS: dict[str, str] = {name: "--vtrino-" + name.replace("_", "-") for name in VtrinoSettings.model_fields}
+_CLI_OPTIONS: dict[str, str] = {name: _cli_option_name(name) for name in VtrinoSettings.model_fields}
 _STRING_OPTIONS = frozenset({"backend", "routed_all", "prompt_pool", "token_active", "ngram", "nvme_dir", "kv_mode",
                              "kv_placement", "decode_miss_compute", "prefill_compute", "p2t_selection", "device"})
 _FLOAT_OPTIONS = frozenset({"gpu_memory_utilization", "workspace_reserve_gib", "host_reserve_gib", "p2t_threshold"})
@@ -69,14 +75,24 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default=None, help="CUDA device to inspect (e.g. cuda:0; default: GPU with the most free VRAM)")
     p.add_argument("--nvme-dir", default=None)
     for key, option in _CLI_OPTIONS.items():
+        dest = option.removeprefix("--").replace("-", "_")
+        legacy = ("--vtrino-" + key.replace("_", "-")) if key.startswith("p2t_") else None
         if key in _STRING_OPTIONS:
-            p.add_argument(option, default=None)
+            p.add_argument(option, dest=dest, default=None)
+            if legacy:
+                p.add_argument(legacy, dest=dest, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         elif key in _BOOL_OPTIONS:
-            p.add_argument(option, choices=["true", "false"], default=None)
+            p.add_argument(option, dest=dest, choices=["true", "false"], default=None)
+            if legacy:
+                p.add_argument(legacy, dest=dest, choices=["true", "false"], default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         elif key in _FLOAT_OPTIONS:
-            p.add_argument(option, type=float, default=None)
+            p.add_argument(option, dest=dest, type=float, default=None)
+            if legacy:
+                p.add_argument(legacy, dest=dest, type=float, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         else:
-            p.add_argument(option, type=int, default=None)
+            p.add_argument(option, dest=dest, type=int, default=None)
+            if legacy:
+                p.add_argument(legacy, dest=dest, type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     p.add_argument("--capacity-only", action="store_true", help="exit code is decided by capacity only; execution/disk BLOCK is shown in a separate field")
     p.add_argument("--verbose", action="store_true", help="show full per-component memory breakdown and theoretical notes in local check mode")
     p.add_argument("--json", action="store_true", help="output JSON")

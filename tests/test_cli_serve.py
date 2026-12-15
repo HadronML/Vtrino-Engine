@@ -129,14 +129,45 @@ def test_serve_rejects_invalid_p2t_mode_before_startup(
 
 
 def test_serve_help_describes_p2t_modes_and_default(capsys: pytest.CaptureFixture[str]) -> None:
-    """ヘルプは両方式と dynamic の既定、および fixed の比較用途を明示する。"""
+    """ヘルプは公開名 --p2pr-*（--p2pr-mode と既定 dynamic・比較用途 fixed）を表示し、旧 --p2t-* は隠す。"""
     with pytest.raises(SystemExit) as error:
         main(["serve", "--help"])
     assert error.value.code == 0
     help_text = capsys.readouterr().out
-    assert "--p2t-mode {dynamic,fixed}" in help_text
+    assert "--p2pr-mode {dynamic,fixed}" in help_text
+    assert "--p2t-mode" not in help_text
     assert "default: dynamic" in help_text
     assert "comparison" in help_text
+
+
+def test_p2pr_flags_and_legacy_p2t_aliases_both_work(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """公開 --p2pr-* と後方互換 --p2t-* の両方が serve / check で同じ設定値へ解決される。"""
+    from vtrino_engine import check, serve
+
+    got: dict[str, Any] = {}
+
+    def fake_run(**kwargs: Any) -> int:
+        got.clear()
+        got.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(serve, "run_distribution_server", fake_run)
+    base = ["serve", "--root", "/nonexistent", "--manifest-sha256", "0" * 64, "--backend", "reference"]
+    assert main([*base, "--p2pr-mode", "fixed", "--p2pr-threshold", "0.03", "--p2pr-budget-slots", "4000",
+                 "--p2pr-policy-experiment"]) == 0
+    assert got["p2t_mode"] == "fixed"
+    assert got["policy_experiment"] is True
+    assert got["settings_overrides"]["p2t_threshold"] == pytest.approx(0.03)
+    assert got["settings_overrides"]["p2t_budget_slots"] == 4000
+
+    # check --help shows --vtrino-p2pr-* and hides --vtrino-p2t-*, while both work at runtime
+    with pytest.raises(SystemExit):
+        check.main(["--help"])
+    chk_help = capsys.readouterr().out
+    assert "--vtrino-p2pr-budget-slots" in chk_help
+    assert "--vtrino-p2t-budget-slots" not in chk_help
+    assert check.main(["--target", "nvidia-32gb-12gb", "--vtrino-p2pr-budget-slots", "5500", "--json"]) == 0
+    assert check.main(["--target", "nvidia-32gb-12gb", "--vtrino-p2t-budget-slots", "5500", "--json"]) == 0
 
 
 @pytest.mark.parametrize("command", ["check", "serve"])

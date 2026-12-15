@@ -153,7 +153,7 @@ vtrino top
 |---|---|
 | `vtrino chat [MODEL_DIR]` | Interactive terminal chat (`>>> ` REPL). Auto-detects hardware, downloads & verifies the model if needed, or attaches to a running server (`--attach` / `--url`). |
 | `vtrino run [MODEL_DIR]` | Auto-configured API server (OpenAI + Anthropic). Auto-detects CUDA/MLX, runs preflight checks, pulls & verifies the official model if absent, and starts on `127.0.0.1:18085`. |
-| `vtrino serve --root PATH --manifest-sha256 SHA --backend ...` | Strict, fully configurable API server exposing every CUDA/MLX/P2T/kernel tuning flag (no implicit defaults or auto-downloads). |
+| `vtrino serve --root PATH --manifest-sha256 SHA --backend ...` | Strict, fully configurable API server exposing every CUDA/MLX/P2PR/kernel tuning flag (no implicit defaults or auto-downloads). |
 | `vtrino pull [--dir PATH]` | Downloads `HadronML/Vtrino-V1-Flash` from Hugging Face and verifies the official manifest SHA-256 pin. |
 | `vtrino connect [--port 18085]` | Verifies a running server's health and prints OpenAI, Anthropic, `vtrino chat --url`, and `curl` connection settings. |
 | `vtrino top [--port 18085]` | Live terminal dashboard showing uptime, `tok/s`, TTFT, KV reuse, hit rate, and memory usage. |

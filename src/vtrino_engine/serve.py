@@ -271,9 +271,9 @@ def _resolve_distribution_config_with_verified(
         if not policy_experiment:
             raise BlockError("BLOCK config policy/budget differs from the distribution")
         print(f"vtrino serve: EXPERIMENT routing policy {asdict(settings.dynamic_policy)} differs from the distribution "
-              f"{asdict(policy)} (--p2t-policy-experiment; quality is only qualified for the distribution policy)", file=sys.stderr)
+              f"{asdict(policy)} (--p2pr-policy-experiment; quality is only qualified for the distribution policy)", file=sys.stderr)
     elif policy_experiment:
-        raise BlockError("BLOCK --p2t-policy-experiment needs a policy that differs from the distribution")
+        raise BlockError("BLOCK --p2pr-policy-experiment needs a policy that differs from the distribution")
     if not speculative_explicit and "speculative_block" in explicit:
         block = settings.speculative_block
     elif speculative == "auto":

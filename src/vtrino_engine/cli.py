@@ -54,17 +54,32 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--config", type=Path, default=None, help="execution settings JSON/YAML; explicit CLI values take precedence")
     parser.add_argument("--allow-legacy-policy", action="store_true", default=None,
                         help="explicit compatibility mode for an old distribution policy (no silent fallback)")
-    parser.add_argument("--p2t-threshold", type=float, default=None)
-    parser.add_argument("--p2t-layer-thresholds", type=str, default=None,
-                        help="E-H34: per-layer P2T load thresholds ('14' for 14 loads/tok preset, 'off', or 48 comma-separated floats)")
-    parser.add_argument("--p2t-token-cap", type=int, default=None)
-    parser.add_argument("--p2t-layer-cap", type=int, default=None)
-    parser.add_argument("--p2t-prefill-cap", type=int, default=None)
-    parser.add_argument("--p2t-selection", choices=["refill", "drop"], default=None)
-    parser.add_argument("--p2t-policy-experiment", action="store_true",
-                        help="experimental (E-H18): allow --p2t-* policy values that differ from the distribution's routing_policy "
+    parser.add_argument("--p2pr-threshold", dest="p2t_threshold", type=float, default=None,
+                        help="P2PR uniform expert load threshold (overrides per-layer table when changed)")
+    parser.add_argument("--p2t-threshold", dest="p2t_threshold", type=float, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--p2pr-layer-thresholds", dest="p2t_layer_thresholds", type=str, default=None,
+                        help="E-H34: per-layer P2PR load thresholds ('14' for 14 loads/tok preset, 'off', or 48 comma-separated floats)")
+    parser.add_argument("--p2t-layer-thresholds", dest="p2t_layer_thresholds", type=str, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--p2pr-token-cap", dest="p2t_token_cap", type=int, default=None,
+                        help="P2PR max expert loads per token")
+    parser.add_argument("--p2t-token-cap", dest="p2t_token_cap", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--p2pr-layer-cap", dest="p2t_layer_cap", type=int, default=None,
+                        help="P2PR max expert loads per layer per token")
+    parser.add_argument("--p2t-layer-cap", dest="p2t_layer_cap", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--p2pr-prefill-cap", dest="p2t_prefill_cap", type=int, default=None,
+                        help="P2PR max expert loads per layer during prefill")
+    parser.add_argument("--p2t-prefill-cap", dest="p2t_prefill_cap", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--p2pr-selection", dest="p2t_selection", choices=["refill", "drop"], default=None,
+                        help="P2PR overflow selection policy ('refill' or 'drop')")
+    parser.add_argument("--p2t-selection", dest="p2t_selection", choices=["refill", "drop"], default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--p2pr-policy-experiment", dest="p2t_policy_experiment", action="store_true",
+                        help="experimental (E-H18): allow --p2pr-* policy values that differ from the distribution's routing_policy "
                              "(for speed/load comparison; quality is only qualified for the distribution policy)")
-    parser.add_argument("--p2t-budget-slots", type=int, default=None)
+    parser.add_argument("--p2t-policy-experiment", dest="p2t_policy_experiment", action="store_true",
+                        default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--p2pr-budget-slots", dest="p2t_budget_slots", type=int, default=None,
+                        help="P2PR logical expert pool budget in slots (default: 5500)")
+    parser.add_argument("--p2t-budget-slots", dest="p2t_budget_slots", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--max-total-tokens", type=int, default=None)
     parser.add_argument("--max-output-tokens", type=int, default=None)
     parser.add_argument("--prefill-chunk-tokens", type=int, default=None)
@@ -82,8 +97,9 @@ def _serve(arguments: list[str]) -> int:
                         help="time limit per request in seconds (default: 0 = unlimited; cancelled on client disconnect)")
     parser.add_argument("--kv-placement", choices=["gpu", "ram_pinned", "unified"], default=None,
                         help="KV cache placement override (CUDA auto-selects ram_pinned unless all pool slots + KV fit in VRAM)")
-    parser.add_argument("--p2t-mode", choices=["dynamic", "fixed"], default="dynamic",
-                        help="P2T selection mode (default: dynamic; fixed: comparison mode)")
+    parser.add_argument("--p2pr-mode", dest="p2t_mode", choices=["dynamic", "fixed"], default="dynamic",
+                        help="P2PR selection mode (default: dynamic; fixed: comparison mode)")
+    parser.add_argument("--p2t-mode", dest="p2t_mode", choices=["dynamic", "fixed"], default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--history-pool", choices=["a", "b", "c"], default="c",
                         help="prefill pool for conversations without KV (a: reproduce own conversation; b: one pool for all; c: P pool per turn; default c)")
     parser.add_argument("--speculative", default=None, choices=["auto", "off", "1", "4", "8"],
@@ -101,7 +117,7 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--prefill-bf16", action=argparse.BooleanOptionalAction, default=None,
                         help="prefill routed MoE and dense FP8 linear on BF16 tensor cores (CUDA default: on; use --no-prefill-bf16 to disable)")
     parser.add_argument("--prefill-observe-gpu", action=argparse.BooleanOptionalAction, default=None,
-                        help="aggregate prefill P2T observations into [1, E] FP64 on device (CUDA default: on; use --no-prefill-observe-gpu to disable)")
+                        help="aggregate prefill P2PR observations into [1, E] FP64 on device (CUDA default: on; use --no-prefill-observe-gpu to disable)")
     parser.add_argument("--prefill-fast", action=argparse.BooleanOptionalAction, default=None,
                         help="prefill fast-path preset enabling --qsa-prefill-batched, --qsa-triton-attention, --prefill-bf16, and "
                              "--prefill-observe-gpu together (CUDA default: on; use --no-prefill-fast to disable all four)")
