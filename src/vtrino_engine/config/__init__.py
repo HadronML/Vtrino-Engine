@@ -38,6 +38,29 @@ MIN_P2T_BUDGET_SLOTS = NATIVE_LAYERS * NATIVE_TOP_K
 MAX_P2T_BUDGET_SLOTS = NATIVE_LAYERS * 512
 
 
+_P2PR_TO_P2T: dict[str, str] = {
+    "p2pr_threshold": "p2t_threshold",
+    "p2pr_layer_thresholds": "p2t_layer_thresholds",
+    "p2pr_token_cap": "p2t_token_cap",
+    "p2pr_layer_cap": "p2t_layer_cap",
+    "p2pr_prefill_cap": "p2t_prefill_cap",
+    "p2pr_selection": "p2t_selection",
+    "p2pr_budget_slots": "p2t_budget_slots",
+    "p2pr_gpu_slots": "p2t_gpu_slots",
+}
+
+
+def _normalize_p2pr_keys(data: Mapping[str, Any]) -> dict[str, Any]:
+    """公開設定キー `p2pr_*` を内部フィールド `p2t_*` へ正規化する（同一入力での重複指定は拒否）。"""
+    out: dict[str, Any] = {}
+    for key, val in data.items():
+        canon = _P2PR_TO_P2T.get(key, key)
+        if canon in out:
+            raise ValueError(f"cannot specify both {key} and {canon}")
+        out[canon] = val
+    return out
+
+
 class VtrinoSettings(BaseModel):
     """起動時設定。frozen・未知キー拒否。既定は32GB主対象の設計配置。"""
 
@@ -133,11 +156,14 @@ class VtrinoSettings(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _threshold_override_clears_layer_default(cls, value: Any) -> Any:
-        """`p2t_threshold` だけを既定と異なる値へ明示変更した時は、`p2t_layer_thresholds` が既定の層別表のまま上書きを無効化しないよう None にする。"""
-        if (isinstance(value, Mapping) and "p2t_threshold" in value
-                and "p2t_layer_thresholds" not in value and value["p2t_threshold"] != 0.015):
-            return {**value, "p2t_layer_thresholds": None}
-        return value
+        """`p2pr_*` キーを正規化し、`p2t_threshold` だけを既定と異なる値へ明示変更した時は層別表既定を None にする。"""
+        if not isinstance(value, Mapping):
+            return value
+        normalized = _normalize_p2pr_keys(value)
+        if ("p2t_threshold" in normalized
+                and "p2t_layer_thresholds" not in normalized and normalized["p2t_threshold"] != 0.015):
+            return {**normalized, "p2t_layer_thresholds": None}
+        return normalized
 
     @model_validator(mode="before")
     @classmethod
@@ -213,13 +239,20 @@ def _load_file(path: Path) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         raise BlockError("the top level of the config file must be an object (mapping)")
-    return data
+    try:
+        return _normalize_p2pr_keys(data)
+    except ValueError as exc:
+        raise BlockError(f"invalid config: {exc}") from exc
 
 
 def load_settings(path: Path | None, overrides: Mapping[str, object]) -> VtrinoSettings:
     """設定ファイルを読み、CLI 指定（None 以外）で上書きして検査する。CLI が優先する。"""
     merged: dict[str, Any] = dict(_load_file(path)) if path is not None else {}
-    merged.update({key: value for key, value in overrides.items() if value is not None})
+    try:
+        norm_overrides = _normalize_p2pr_keys({key: value for key, value in overrides.items() if value is not None})
+    except ValueError as exc:
+        raise BlockError(f"invalid config: {exc}") from exc
+    merged.update(norm_overrides)
     try:
         return VtrinoSettings.model_validate(merged)
     except ValidationError as exc:

@@ -186,3 +186,38 @@ def test_parallel_settings_are_calculable_but_not_executable() -> None:
     with pytest.raises(BlockError, match="max_num_seqs") as info:
         require_supported(settings)
     assert "tensor_parallel" in str(info.value)
+
+
+def test_p2pr_config_file_keys_work_and_reject_duplicate_aliases(tmp_path: Path) -> None:
+    """設定ファイル（JSON/YAML）で公開キー `p2pr_*` が通り、CLI 上書きも効き、同一ファイル内の `p2pr_*`+`p2t_*` 重複は拒否する。"""
+    cfg_file = tmp_path / "settings.json"
+    cfg_file.write_text(
+        json.dumps({
+            "p2pr_threshold": 0.03,
+            "p2pr_token_cap": 64,
+            "p2pr_layer_cap": 3,
+            "p2pr_prefill_cap": 12,
+            "p2pr_selection": "drop",
+            "p2pr_budget_slots": 4000,
+            "p2pr_gpu_slots": 1500,
+        }),
+        encoding="utf-8",
+    )
+    loaded = load_settings(cfg_file, {})
+    assert loaded.p2t_threshold == pytest.approx(0.03)
+    assert loaded.p2t_layer_thresholds is None  # non-default threshold clears layer table
+    assert (loaded.p2t_token_cap, loaded.p2t_layer_cap, loaded.p2t_prefill_cap) == (64, 3, 12)
+    assert loaded.p2t_selection == "drop"
+    assert (loaded.p2t_budget_slots, loaded.p2t_gpu_slots) == (4000, 1500)
+    assert "p2t_gpu_slots" in loaded.model_fields_set
+
+    # CLI override wins cleanly even when file uses p2pr_* and override uses p2t_* (or p2pr_*)
+    overridden = load_settings(cfg_file, {"p2t_threshold": 0.02, "p2pr_budget_slots": 5000})
+    assert overridden.p2t_threshold == pytest.approx(0.02)
+    assert overridden.p2t_budget_slots == 5000
+
+    # Duplicate p2pr_* and p2t_* in the same config file is rejected (fail closed)
+    dup_file = tmp_path / "dup.json"
+    dup_file.write_text(json.dumps({"p2pr_threshold": 0.03, "p2t_threshold": 0.02}), encoding="utf-8")
+    with pytest.raises(BlockError, match="cannot specify both"):
+        load_settings(dup_file, {})
