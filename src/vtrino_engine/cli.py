@@ -131,8 +131,8 @@ def _serve(arguments: list[str]) -> int:
                         help="experimental (E-H24 C, default 0.0, CUDA; needs --ram-handshake --ram-handshake-loads): fraction [0, 1] of "
                              "RAM-tier experts computed on the GPU via UVA from pinned host buffers. Values change by rounding")
     parser.add_argument("--gpu-standin", type=str, default=None,
-                        help="Strata-HotRod GPU stand-in (CUDA default: balanced; use 0/off for exact routing): rank K in [0, 9], "
-                             "per-layer preset ('hiq', 'balanced', 'fast'), or 48 comma-separated ints in [0, 9]")
+                        help="Strata-HotRod GPU stand-in on CUDA (default: auto — 0/exact for >=5000 GPU slots [24GB+], balanced for 12-16GB): "
+                             "'auto', 0/off, rank K in [0, 9], per-layer preset ('hiq', 'balanced', 'fast'), or 48 comma-separated ints in [0, 9]")
     parser.add_argument("--routed-int8", action=argparse.BooleanOptionalAction, default=None,
                         help="compute GPU-tier routed MoE with q8_16 int8 dp4a integer dot products (CUDA default: on; "
                              "use --no-routed-int8 to disable)")
@@ -207,14 +207,15 @@ def _serve(arguments: list[str]) -> int:
     if args.pcie_share > 0.0 and args.backend != "torch":
         print("BLOCK --pcie-share can only be specified with --backend torch.", file=sys.stderr)
         return 2
+    from vtrino_engine.config.placement import is_auto_gpu_standin
     from vtrino_engine.errors import BlockError
     from vtrino_engine.routed.dynamic_types import parse_gpu_standin
 
     is_cuda = args.backend == "torch" and isinstance(args.device, str) and args.device.startswith("cuda")
     is_mlx = args.backend == "mlx"
-    gpu_standin_raw = ("balanced" if is_cuda else "0") if args.gpu_standin is None else args.gpu_standin
+    gpu_standin_raw = ("auto" if is_cuda else "0") if args.gpu_standin is None else args.gpu_standin
     try:
-        standin_rank, standin_layers = parse_gpu_standin(gpu_standin_raw)
+        standin_rank, standin_layers = (0, None) if is_auto_gpu_standin(gpu_standin_raw) else parse_gpu_standin(gpu_standin_raw)
     except BlockError as exc:
         print(str(exc), file=sys.stderr)
         return 2

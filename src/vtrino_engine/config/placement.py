@@ -20,8 +20,23 @@ from vtrino_engine.config.memory import Geometry, adjust_plan_for_gpu_slots, com
 from vtrino_engine.config.resolved import ResolvedExecutionPlan
 from vtrino_engine.errors import BlockError
 
-DEFAULT_MARGIN_BYTES = GiB  # 仮値（判断 7）。3060 の実測までの暫定。receipt・docs に仮値であることを残す。
+DEFAULT_MARGIN_BYTES = GiB  # 仮値（判断 7）。12GB 帯の既定マージン。receipt・docs に仮値であることを残す。
 MARGIN_NOTE = "provisional: 1 GiB is a design placeholder; measure on RTX 3060 before fixing"
+MID_VRAM_THRESHOLD_BYTES = 15 * GiB  # 16 GB 帯（hs_gpu_loads >= 3000 開始帯）
+HIGH_VRAM_THRESHOLD_BYTES = 20 * GiB  # 24 GB+ 帯（フル 262k + Direct-UVA 運用帯）
+MID_VRAM_EXTRA_RESERVE_BYTES = 512 * 2**20  # 16 GB 帯の hs_gpu_loads / 長文余裕 (+512 MiB → ~3,040–3,196 slot)
+HIGH_VRAM_EXTRA_RESERVE_BYTES = 768 * 2**20  # 24 GB+ 帯の Direct-UVA ステージ＋262k 断片化余裕 (+768 MiB → 24GB で ~5,347 slot)
+AUTO_STANDIN_EXACT_SLOTS = 5000  # GPU スロット >= 5000（24 GB+）は既定で厳密ルーティング（gpu_standin=0）
+
+
+def is_auto_gpu_standin(value: object) -> bool:
+    """Return True if `--gpu-standin` requests automatic selection (`'auto'`)."""
+    return isinstance(value, str) and value.strip().lower() == "auto"
+
+
+def default_gpu_standin(gpu_slots: int | None) -> str:
+    """Select default CUDA Strata-HotRod stand-in from resolved `gpu_slots` (`0` for >=5000 slots / 24GB+, else `balanced`)."""
+    return "0" if (gpu_slots or 0) >= AUTO_STANDIN_EXACT_SLOTS else "balanced"
 
 
 def default_gpu_slots(*, vram_bytes: int, fixed_gpu_bytes: int, expert_bytes: int, cap: int,
@@ -126,15 +141,23 @@ def resolve_placement(settings: VtrinoSettings, geometry: Geometry, hw: Hardware
     """
     plan = compute_plan(settings, geometry, hw, execution=execution)
     gpu_fixed = sum(i.bytes for i in plan.items if i.declared == "gpu" and i.name not in ("prompt_pool_gpu", "expert_cache"))
-    if drafter_shared_head and backend == "cuda":
-        # E-H21: drafter が target の lm_head を共有すると、CUDA の drafter が持っていた BF16 の head の複製（vocab × hidden × 2 byte、
-        # 計上の外で実機の VRAM を使っていた）が無くなる。その分を GPU 段へ回す（3060 の実機: 1,290 slot で検証 forward 17% 減・OOM なし）
-        gpu_fixed -= geometry.vocab_size * geometry.hidden * 2
-    if qsa_triton_attention and backend == "cuda" and settings.kv_placement == "ram_pinned":
-        # E-H27/E-H29/E-H31/E-H39a: CUDA の drafter codebook CPU 退避（244 MiB）＋ QSA Triton 化による Prefill peak 削減（383 MiB）
-        # ＋ Decode 時の未使用 Prefill staging 解放（127 MiB）＋ E-H39a Zero-Copy GDN Capture & PLE FP8 化（610 MiB のうち安全枠 296 MiB 還元）
-        # ＝計 1,050 MiB 実測削減分を GPU 段へ還元（RTX 3060 12GB [実効 11.63 GiB] で約 1,695 slot、chunk=2560 Prefill でも余裕動作）
-        gpu_fixed = max(0, gpu_fixed - 1050 * 2**20)
+    if backend == "cuda" and hw.gpu_total_bytes < HIGH_VRAM_THRESHOLD_BYTES:
+        if drafter_shared_head:
+            # E-H21: drafter が target の lm_head を共有すると、CUDA の drafter が持っていた BF16 の head の複製（vocab × hidden × 2 byte、
+            # 計上の外で実機の VRAM を使っていた）が無くなる。その分を GPU 段へ回す（3060 の実機: 1,290 slot で検証 forward 17% 減・OOM なし）
+            gpu_fixed -= geometry.vocab_size * geometry.hidden * 2
+        if qsa_triton_attention and settings.kv_placement == "ram_pinned":
+            # E-H27/E-H29/E-H31/E-H39a: CUDA の drafter codebook CPU 退避（244 MiB）＋ QSA Triton 化による Prefill peak 削減（383 MiB）
+            # ＋ Decode 時の未使用 Prefill staging 解放（127 MiB）＋ E-H39a Zero-Copy GDN Capture & PLE FP8 化（610 MiB のうち安全枠 296 MiB 還元）
+            # ＝計 1,050 MiB 実測削減分を GPU 段へ還元（RTX 3060 12GB [実効 11.63 GiB] で約 1,695 slot、chunk=2560 Prefill でも余裕動作）
+            gpu_fixed = max(0, gpu_fixed - 1050 * 2**20)
+        if hw.gpu_total_bytes >= MID_VRAM_THRESHOLD_BYTES:
+            # 16 GB 帯: hs_gpu_loads (>= 3000 slot) と長文コンテキスト用の追加余裕を確保
+            gpu_fixed += MID_VRAM_EXTRA_RESERVE_BYTES
+    elif backend == "cuda":
+        # 24 GB+ 帯: 12 GB 向けの攻めた差引きを行わず、計画上の固定 VRAM に Direct-UVA ステージ・262k 長文断片化余裕 (+768 MiB) を加える
+        # （RTX 3090/A5000 24 GB 実測の 262k ゼロ OOM 上限 ~5,350 slot に収めつつ、32 GB+ は全 6,076 slot＋GPU KV を維持）
+        gpu_fixed += HIGH_VRAM_EXTRA_RESERVE_BYTES
     cap = execution.reserve_slots + 5500
     expert = geometry.expert_nvfp4_bytes
     formula = default_gpu_slots(vram_bytes=hw.gpu_total_bytes, fixed_gpu_bytes=gpu_fixed, expert_bytes=expert, cap=cap)

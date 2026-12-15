@@ -171,10 +171,12 @@ def _build_local_recommended(
         rec["mlx_kernels"] = ["fp8", "gdn", "routed"]
         rec["expert_prefetch"] = False
     else:
+        from vtrino_engine.config.placement import default_gpu_standin
+
         eff_slots = gpu_slots if gpu_slots is not None else 0
         rec["gpu_slots"] = eff_slots
         rec["gpu_slots_source"] = gpu_slots_source or "formula"
-        rec["gpu_standin"] = "balanced"
+        rec["gpu_standin"] = default_gpu_standin(eff_slots)
         rec["verify_graph"] = settings.kv_placement == "ram_pinned"
         rec["drafter_shared_head"] = True
         rec["routed_int8"] = True
@@ -568,8 +570,10 @@ def _print_local_text(result: dict[str, Any], *, verbose: bool = False) -> None:
             logical = int(rec["logical_pool_slots"])
             tier_desc = "all logical pool in VRAM" if slots >= logical else "two-tier VRAM + pinned RAM (Direct UVA / C worker)"
             vg = "on" if rec.get("verify_graph") else "off"
+            standin_val = rec.get("gpu_standin", "0")
+            standin_desc = "0 (exact routing)" if standin_val == "0" else f"{standin_val} (--gpu-standin 0 for exact)"
             print(f"  expert cache: {slots} / {logical} GPU slots ({tier_desc})")
-            print(f"  CUDA optimizations: verify_graph={vg}, drafter_shared_head=on, routed_int8=on, gpu_standin=balanced (--gpu-standin 0 for exact)")
+            print(f"  CUDA optimizations: verify_graph={vg}, drafter_shared_head=on, routed_int8=on, gpu_standin={standin_desc}")
 
     warnings_to_show = result["warnings"] if verbose else result.get("actionable_warnings", [])
     for warning in warnings_to_show:

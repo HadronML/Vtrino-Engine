@@ -118,7 +118,8 @@ def test_local_check_cuda_multi_gpu_auto_selects_most_free_and_suggests_second(
     assert payload["runtime_status"] == "PASS"
     assert payload["recommended"]["device"] == "cuda:1"
     assert payload["recommended"]["kv_placement"] == "ram_pinned"
-    assert payload["recommended"]["gpu_slots"] >= 5000
+    assert 5200 <= payload["recommended"]["gpu_slots"] <= 5400
+    assert payload["recommended"]["gpu_standin"] == "0"
     assert payload["recommended"]["second_gpu_hint"]["device"] == "cuda:0"
     assert "--device cuda:0 --port 18086" in payload["recommended"]["second_gpu_hint"]["command"]
     assert len(payload["gpus"]) == 2
@@ -249,3 +250,53 @@ def test_required_download_threshold_is_at_least_130gb_and_formatted_in_gb(
     out_ok = capsys.readouterr().out
     assert "135.0 GB free" in out_ok
     assert "[OK]" in out_ok
+
+
+def test_cuda_placement_scales_safely_across_12gb_16gb_24gb_32gb() -> None:
+    """12 GB formula is preserved, 16 GB stays >=3000 with headroom, 24 GB stays <=5400 (262k-safe) with exact routing, 32 GB+ holds all."""
+    from vtrino_engine.config import VtrinoSettings
+    from vtrino_engine.config.memory import target_geometry
+    from vtrino_engine.config.placement import (
+        auto_kv_placement,
+        default_gpu_standin,
+        is_auto_gpu_standin,
+        resolve_placement,
+    )
+    from vtrino_engine.config.resolved import ResolvedExecutionPlan
+
+    assert is_auto_gpu_standin("auto") and is_auto_gpu_standin(" AUTO ")
+    assert not is_auto_gpu_standin("balanced") and not is_auto_gpu_standin(0)
+    assert default_gpu_standin(4999) == "balanced"
+    assert default_gpu_standin(5000) == "0"
+
+    g = target_geometry()
+    s0 = VtrinoSettings(backend="torch", device="cuda:0")
+    ex = ResolvedExecutionPlan.from_settings(s0)
+
+    def _eval(vram_bytes: int) -> tuple[str, int, str]:
+        hw = HardwareInfo(vram_bytes, vram_bytes, 64 * GiB, 0, False, "GPU", 56 * GiB, None, False)
+        s, _ = auto_kv_placement(s0, g, hw, execution=ex, drafter_shared_head=True, qsa_triton_attention=True)
+        pl = resolve_placement(s, g, hw, execution=ex, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True)
+        return s.kv_placement, pl.gpu_slots, default_gpu_standin(pl.gpu_slots)
+
+    # 12 GB (RTX 3060 usable 11.63 GiB & nominal 12 GiB): unchanged formula + balanced stand-in
+    kv12u, sl12u, st12u = _eval(int(11.63 * GiB))
+    kv12, sl12, st12 = _eval(12 * GiB)
+    assert kv12u == "ram_pinned" and 1680 <= sl12u <= 1710 and st12u == "balanced"
+    assert kv12 == "ram_pinned" and 1820 <= sl12 <= 1850 and st12 == "balanced"
+
+    # 16 GB (RTX 4070 TiS usable 15.6 GiB & 16 GiB): stays >=3000 for hs_gpu_loads + balanced stand-in
+    kv16u, sl16u, st16u = _eval(int(15.60 * GiB))
+    kv16, sl16, st16 = _eval(16 * GiB)
+    assert kv16u == "ram_pinned" and 3000 <= sl16u <= 3150 and st16u == "balanced"
+    assert kv16 == "ram_pinned" and 3100 <= sl16 <= 3250 and st16 == "balanced"
+
+    # 24 GB (RTX 3090 / A5000): safe ~5343-5347 slots for 262k zero-OOM + exact routing (0)
+    kv24a, sl24a, st24a = _eval(24564 * 2**20)
+    kv24, sl24, st24 = _eval(24 * GiB)
+    assert kv24a == "ram_pinned" and 5300 <= sl24a <= 5380 and st24a == "0"
+    assert kv24 == "ram_pinned" and 5300 <= sl24 <= 5380 and st24 == "0"
+
+    # 32 GB+ (RTX 5090): GPU KV + all 6076 slots + exact routing (0)
+    kv32, sl32, st32 = _eval(32 * GiB)
+    assert kv32 == "gpu" and sl32 == 6076 and st32 == "0"

@@ -608,7 +608,7 @@ def main_chat(argv: list[str]) -> int:
     parser.add_argument("--gpu-slots", type=int, default=None, help="CUDA GPU-tier expert slots override")
     parser.add_argument("--kv-placement", choices=["gpu", "ram_pinned", "unified"], default=None, help="KV cache placement override")
     parser.add_argument("--gpu-standin", type=str, default=None,
-                        help="Strata-HotRod GPU stand-in on CUDA (default: balanced; use 0 for exact routing)")
+                        help="Strata-HotRod GPU stand-in on CUDA (default: auto — 0/exact on 24GB+ [>=5000 slots], balanced on 12-16GB)")
     parser.add_argument("--direct-uva", action=argparse.BooleanOptionalAction, default=None,
                         help="CUDA Direct UVA toggle (default: auto)")
     parser.add_argument("--config", type=Path, default=None, help="execution settings JSON/YAML")
@@ -751,8 +751,11 @@ def main_chat(argv: list[str]) -> int:
 
         is_cuda = backend == "torch" and isinstance(device, str) and device.startswith("cuda")
         is_mlx = backend == "mlx"
-        gpu_standin_raw = ("balanced" if is_cuda else "0") if args.gpu_standin is None else args.gpu_standin
-        parse_gpu_standin(gpu_standin_raw)
+        from vtrino_engine.config.placement import is_auto_gpu_standin
+
+        gpu_standin_raw = ("auto" if is_cuda else "0") if args.gpu_standin is None else args.gpu_standin
+        if not is_auto_gpu_standin(gpu_standin_raw):
+            parse_gpu_standin(gpu_standin_raw)
     except (BlockError, OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 2

@@ -394,9 +394,11 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             raise BlockError(f"BLOCK --pcie-share must be within [0, 1] (got {pcie_share})")
         if pcie_share > 0.0 and backend != "torch":
             raise BlockError("BLOCK --pcie-share is only for backend=torch")
+        from vtrino_engine.config.placement import AUTO_STANDIN_EXACT_SLOTS, default_gpu_standin, is_auto_gpu_standin
         from vtrino_engine.routed.dynamic_types import parse_gpu_standin
 
-        standin_rank, standin_layers = parse_gpu_standin(gpu_standin)
+        standin_auto = is_auto_gpu_standin(gpu_standin)
+        standin_rank, standin_layers = (0, None) if standin_auto else parse_gpu_standin(gpu_standin)
         if (standin_rank > 0 or standin_layers is not None) and backend != "torch":
             raise BlockError("BLOCK --gpu-standin is only for backend=torch")
         if routed_int8 and backend != "torch":
@@ -435,6 +437,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             explicit_slots = gpu_slots is not None
             if gpu_slots is None and placement is not None:
                 gpu_slots = placement.gpu_slots
+            if standin_auto:
+                resolved_standin = default_gpu_standin(gpu_slots) if str(device).startswith("cuda") else "0"
+                standin_rank, standin_layers = parse_gpu_standin(resolved_standin)
+                gpu_standin = resolved_standin
+                if resolved_standin == "0" and str(device).startswith("cuda"):
+                    _info(
+                        f"vtrino serve: gpu_standin=0 (auto: exact routing for gpu_slots={gpu_slots} >= {AUTO_STANDIN_EXACT_SLOTS})"
+                    )
             if placement is not None:
                 # 明示の gpu_slots は式より優先する。表示にも実際に使う値と出所を出す（E-H15-4 §5-4: 式の値だけが出ていた）
                 doc = {**placement.document(), "applied_gpu_slots": gpu_slots,

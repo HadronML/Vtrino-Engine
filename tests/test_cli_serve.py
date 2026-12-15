@@ -190,14 +190,18 @@ def test_serve_cuda_fast_path_defaults_and_opt_out(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(serve, "run_distribution_server", fake_run)
     base = ["serve", "--root", "/nonexistent", "--manifest-sha256", "0" * 64]
 
-    # CUDA 既定: 高速経路すべて on + gpu_standin="balanced" + verify_graph=None(auto)
+    # CUDA 既定: 高速経路すべて on + gpu_standin="auto"（24GB+/5000slot以上は0、12-16GBはbalanced）+ verify_graph=None(auto)
     assert main([*base, "--backend", "torch", "--device", "cuda:0"]) == 0
     for key in ("qsa_prefill_batched", "qsa_triton_attention", "routed_prefill_bf16", "prefill_observe_gpu",
                 "ram_handshake", "ram_handshake_loads", "spec_state_capture", "drafter_shared_head",
                 "routed_int8", "expert_prefetch", "prefetch_rule"):
         assert got[key] is True, key
-    assert got["gpu_standin"] == "balanced"
+    assert got["gpu_standin"] == "auto"
     assert got["verify_graph"] is None
+
+    # 明示指定: --gpu-standin balanced はそのまま渡る
+    assert main([*base, "--backend", "torch", "--device", "cuda:0", "--gpu-standin", "balanced"]) == 0
+    assert got["gpu_standin"] == "balanced"
 
     # 明示 opt-out: --no-prefill-fast, --no-ram-handshake, --gpu-standin 0, --no-routed-int8
     assert main([*base, "--backend", "torch", "--device", "cuda:0",
