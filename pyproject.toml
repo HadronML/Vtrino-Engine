@@ -26,7 +26,7 @@ mlx = [
     "mlx==0.32.4",
 ]
 dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "types-PyYAML>=6", "torch==2.13.0"]
-cpu = []
+cpu = ["torch==2.13.0"]
 
 [project.scripts]
 vtrino = "vtrino_engine.cli:main"

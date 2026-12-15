@@ -143,17 +143,34 @@ function Install-VtrinoWindows {
     $statusRes = Invoke-WslCapture -Arguments @('--status')
     $distros = @(Get-WslDistros)
     if ($distros.Count -eq 0) {
-        Write-Host ""
         if ($statusRes.ExitCode -ne 0) {
+            Write-Host ""
             Write-Host "WSL2 is not set up on this Windows machine yet." -ForegroundColor Yellow
             Write-Host "Open an Administrator PowerShell, run the command below, restart Windows if prompted, then re-run this installer:"
-        } else {
-            Write-Host "No Linux distribution is installed in WSL2 yet." -ForegroundColor Yellow
-            Write-Host "Run the command below, finish creating your Ubuntu user, then re-run this installer:"
+            Write-Host "  wsl --install -d Ubuntu"
+            Write-Host ""
+            Fail-Install "WSL2 is not enabled yet."
         }
-        Write-Host "  wsl --install -d Ubuntu"
-        Write-Host ""
-        Fail-Install "No usable WSL2 Linux distribution found."
+        Write-Info "WSL2 is ready, but no Linux distribution is installed yet. Installing Ubuntu automatically..."
+        $prevAuto = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            & wsl.exe --install -d Ubuntu --no-launch
+            $ubCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevAuto
+        }
+        if ($ubCode -ne 0) {
+            Write-Host ""
+            Write-Host "Automatic Ubuntu installation failed. Run manually, then re-run this installer:" -ForegroundColor Yellow
+            Write-Host "  wsl --install -d Ubuntu"
+            Write-Host ""
+            Fail-Install "Failed to install Ubuntu in WSL2 (exit code $ubCode)."
+        }
+        $distros = @(Get-WslDistros)
+        if ($distros.Count -eq 0) {
+            Fail-Install "Ubuntu was installed, but no WSL2 distribution was reported by wsl.exe -l -q."
+        }
     }
 
     if ($env:VTRINO_WSL_DISTRO) {
@@ -243,7 +260,11 @@ function Install-VtrinoWindows {
     }
 
     # 4. Run install.sh inside WSL2.
-    $installUrl = "https://raw.githubusercontent.com/HadronML/Vtrino-Engine/$ref/install.sh"
+    $installUrl = if ($env:VTRINO_INSTALL_SH_URL) {
+        $env:VTRINO_INSTALL_SH_URL
+    } else {
+        "https://raw.githubusercontent.com/HadronML/Vtrino-Engine/$ref/install.sh"
+    }
     $envPrefix = "VTRINO_REF='$ref'"
     if ($env:VTRINO_EXTRA) {
         $envPrefix = "$envPrefix VTRINO_EXTRA='$($env:VTRINO_EXTRA)'"
@@ -253,9 +274,13 @@ function Install-VtrinoWindows {
     }
 
     Write-Info "Installing Vtrino-Engine inside WSL2 ($distro)..."
-    $wslInstallCmd = "if command -v curl >/dev/null 2>&1; then curl -fsSL '$installUrl' | $envPrefix sh; " +
-        "elif command -v wget >/dev/null 2>&1; then wget -qO- '$installUrl' | $envPrefix sh; " +
-        "else echo 'ERROR: install curl or wget inside WSL2 (sudo apt update && sudo apt install -y curl)' >&2; exit 1; fi"
+    if ($installUrl.StartsWith('/')) {
+        $wslInstallCmd = "$envPrefix sh '$installUrl'"
+    } else {
+        $wslInstallCmd = "if command -v curl >/dev/null 2>&1; then curl -fsSL '$installUrl' | $envPrefix sh; " +
+            "elif command -v wget >/dev/null 2>&1; then wget -qO- '$installUrl' | $envPrefix sh; " +
+            "else echo 'ERROR: install curl or wget inside WSL2 (sudo apt update && sudo apt install -y curl)' >&2; exit 1; fi"
+    }
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
@@ -268,6 +293,8 @@ function Install-VtrinoWindows {
         Fail-Install "Installation inside WSL2 failed (exit code $wslInstallCode)."
     }
 
+    $userRes = Invoke-WslCapture -Arguments @('-d', $distro, '--', 'whoami')
+    $wslUser = if ($userRes.Lines.Count -gt 0) { $userRes.Lines[$userRes.Lines.Count - 1] } else { '' }
     $pathRes = Invoke-WslCapture -Arguments @('-d', $distro, '--', 'sh', '-c', 'printf "%s" "$HOME/.local/bin/vtrino"')
     $wslVtrinoPath = if ($pathRes.Lines.Count -gt 0) { $pathRes.Lines[$pathRes.Lines.Count - 1] } else { '' }
     if ($pathRes.ExitCode -ne 0 -or -not $wslVtrinoPath) {
@@ -275,13 +302,22 @@ function Install-VtrinoWindows {
     }
 
     # 5. Create Windows vtrino.cmd shim and add to User PATH.
+    # Note: wsl.exe treats literal quotes around `-d "Ubuntu"` as part of the distro name on Windows 11,
+    # so only quote values if they actually contain whitespace.
     New-Item -ItemType Directory -Path $binDir -Force | Out-Null
     $shimPath = Join-Path $binDir 'vtrino.cmd'
+    $distroArg = if ($distro -match '\s') { "`"$distro`"" } else { $distro }
+    $userFlag = if ($wslUser) {
+        $uArg = if ($wslUser -match '\s') { "`"$wslUser`"" } else { $wslUser }
+        " -u $uArg"
+    } else { '' }
+    $binArg = if ($wslVtrinoPath -match '\s') { "`"$wslVtrinoPath`"" } else { $wslVtrinoPath }
     $shimLines = @(
         '@echo off',
         'setlocal',
         'chcp 65001 >nul 2>&1',
-        "wsl.exe -d `"$distro`" -- `"$wslVtrinoPath`" %*",
+        'set WSL_UTF8=1',
+        "wsl.exe -d $distroArg$userFlag -- $binArg %*",
         'exit /b %ERRORLEVEL%'
     )
     Set-Content -Path $shimPath -Value $shimLines -Encoding ASCII
@@ -317,7 +353,7 @@ function Install-VtrinoWindows {
     Write-Host "To update later, re-run this installer."
     Write-Host "To uninstall:"
     Write-Host "  Remove-Item -Recurse -Force `"$binDir`""
-    Write-Host "  wsl.exe -d `"$distro`" -- sh -c 'rm -rf ~/.local/share/vtrino-engine ~/.local/bin/vtrino'"
+    Write-Host "  wsl.exe -d $distroArg$userFlag -- sh -c 'rm -rf ~/.local/share/vtrino-engine ~/.local/bin/vtrino'"
 }
 
 try {

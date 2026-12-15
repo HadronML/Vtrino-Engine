@@ -947,6 +947,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+cpu = [
+    { name = "torch" },
+]
 cuda = [
     { name = "einops" },
     { name = "fla-core" },
@@ -987,6 +990,7 @@ requires-dist = [
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
     { name = "safetensors", specifier = ">=0.4" },
     { name = "tokenizers", specifier = ">=0.21" },
+    { name = "torch", marker = "extra == 'cpu'", specifier = "==2.13.0" },
     { name = "torch", marker = "extra == 'cuda'", specifier = "==2.13.0" },
     { name = "torch", marker = "extra == 'dev'", specifier = "==2.13.0" },
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = ">=6" },

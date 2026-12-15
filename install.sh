@@ -166,11 +166,7 @@ main() {
     BIN_DIR="$(cd "$BIN_DIR" && pwd)"
 
     info "Installing Vtrino-Engine with Python 3.12 (uv sync --extra $extra)..."
-    if [ "$extra" = "cpu" ]; then
-        (cd "$INSTALL_DIR" && uv sync --python 3.12 --no-dev)
-    else
-        (cd "$INSTALL_DIR" && uv sync --python 3.12 --no-dev --extra "$extra")
-    fi
+    (cd "$INSTALL_DIR" && uv sync --python 3.12 --no-dev --extra "$extra")
 
     if [ "$extra" = "cuda" ]; then
         if has_cmd cc || has_cmd gcc || has_cmd clang; then
