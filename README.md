@@ -26,6 +26,23 @@
 
 ### 1. Install
 
+**One-line installer (macOS Apple Silicon & Linux NVIDIA CUDA):**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/HadronML/Vtrino-Engine/main/install.sh | sh
+```
+
+The installer automatically installs [`uv`](https://docs.astral.sh/uv/) if needed, detects Apple Silicon (`mlx`) or NVIDIA CUDA (`cuda`), installs Python 3.12 + dependencies, builds the native CUDA/CPU helper on Linux, and puts `vtrino` in `~/.local/bin/vtrino`. Re-run the same command to update.
+
+Check that your machine is ready:
+
+```bash
+vtrino check
+```
+
+<details>
+<summary>Install from source (developers)</summary>
+
 Requires **Python 3.12** and [`uv`](https://docs.astral.sh/uv/).
 
 ```bash
@@ -34,20 +51,20 @@ cd Vtrino-Engine
 
 # NVIDIA CUDA (Linux)
 uv sync --extra cuda
+uv run python -m vtrino_engine.backends.cpu.native build  # optional native CPU/UVA helper
 
 # Apple Silicon (macOS, M1–M6)
 uv sync --extra mlx
 ```
 
-> **Note:** On NVIDIA CUDA hosts with a C compiler, build the optional native CPU/UVA helper once for maximum throughput:
-> ```bash
-> uv run python -m vtrino_engine.backends.cpu.native build
-> ```
+Then run commands via `uv run vtrino ...`.
+
+</details>
 
 ### 2. Chat in the Terminal (`vtrino chat`)
 
 ```bash
-uv run vtrino chat
+vtrino chat
 ```
 
 ```text
@@ -62,19 +79,19 @@ Hello! How can I help you today?
 ```
 
 - Supports multi-line input (`""" ... """` or trailing `\`), live thinking display, Ctrl-C to cancel generation, and slash commands (`/?`, `/think off|low|medium|xhigh`, `/show-thinking on|off`, `/system`, `/set`, `/stats`, `/clear`, `/bye`).
-- Single-shot / pipe mode: `uv run vtrino chat -p "Explain KV cache quantization"`
-- Attach to an already-running API server: plain `uv run vtrino chat` auto-attaches if a server is already running on `127.0.0.1:18085` (or pass `--attach --port <PORT>` / `--url <URL>`).
-- Try the REPL immediately without downloading weights: `uv run vtrino chat --toy`
+- Single-shot / pipe mode: `vtrino chat -p "Explain KV cache quantization"`
+- Attach to an already-running API server: plain `vtrino chat` auto-attaches if a server is already running on `127.0.0.1:18085` (or pass `--attach --port <PORT>` / `--url <URL>`).
+- Try the REPL immediately without downloading weights: `vtrino chat --toy`
 
 ### 3. Run the Local API Server (`vtrino run`)
 
 ```bash
-uv run vtrino run
+vtrino run
 ```
 
-`vtrino run` automatically selects the CUDA GPU with the most free VRAM (or Apple Metal MLX), checks port availability and memory/disk headroom before downloading, downloads & verifies [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) into `~/.cache/vtrino/Vtrino-V1-Flash` (override via `$VTRINO_MODEL_DIR`), and starts the loopback OpenAI + Anthropic API server on `http://127.0.0.1:18085`. On multi-GPU hosts, launch additional instances on separate ports (`uv run vtrino run --port 18086`, which automatically picks the next free GPU).
+`vtrino run` automatically selects the CUDA GPU with the most free VRAM (or Apple Metal MLX), checks port availability and memory/disk headroom before downloading, downloads & verifies [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) into `~/.cache/vtrino/Vtrino-V1-Flash` (override via `$VTRINO_MODEL_DIR`), and starts the loopback OpenAI + Anthropic API server on `http://127.0.0.1:18085`. On multi-GPU hosts, launch additional instances on separate ports (`vtrino run --port 18086`, which automatically picks the next free GPU).
 
-Run `uv run vtrino connect` to print ready-to-paste client snippets:
+Run `vtrino connect` to print ready-to-paste client snippets:
 
 #### Claude Code (Anthropic Messages API)
 
@@ -108,7 +125,7 @@ for chunk in stream:
 #### Live Terminal Monitor
 
 ```bash
-uv run vtrino top
+vtrino top
 ```
 
 ---
