@@ -127,7 +127,9 @@ class _App:
                                             completion_tokens=result.usage.completion_tokens, seconds=round(seconds, 3),
                                             first_delta_seconds=None if first is None else round(first, 3), kv_path=result.cache.path,
                                             kv_reused_tokens=result.cache.reused_tokens,
-                                            hit_rate=float(hit) if isinstance(hit, (int, float)) else None, finished_at=time.time()))
+                                            hit_rate=float(hit) if isinstance(hit, (int, float)) else None, finished_at=time.time(),
+                                            prefill_tokens=result.cache.forwarded_tokens,
+                                            prefill_seconds=None if result.prefill_seconds is None else round(result.prefill_seconds, 3)))
         else:
             self.stats.record(RequestRecord(request_id=request_id, api=job.api, status="failed", prompt_tokens=0, completion_tokens=0,
                                             seconds=round(seconds, 3), first_delta_seconds=None, kv_path=None, kv_reused_tokens=None,

@@ -17,6 +17,7 @@ import itertools
 import json
 import logging
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -240,6 +241,8 @@ class GenerationResult:
     speculative: dict[str, Any] | None = None
     # E-H13: 崩れた tool call の理由（その request だけの扱いで本文を content に返した時）。崩れ無しは None
     tool_call_malformed: str | None = None
+    # prefill 区間の実測所要時間（秒、観測専用・生成に影響しない）
+    prefill_seconds: float | None = None
 
 
 @dataclass
@@ -389,6 +392,9 @@ class Engine:
         self._conversation: _Conversation | None = None
         self._active_executor: Executor | None = None
         self._draft_reused_position: int | None = None
+        self._prefill_t0: float | None = None
+        self._prefill_extra: float = 0.0
+        self._prefill_seconds: float | None = None
 
     @classmethod
     def toy(cls, *, tokenizer: ChatTokenizer, template: ChatTemplate, config: EngineConfig,
@@ -569,15 +575,18 @@ class Engine:
         bounds = self._history_bounds(messages, tools, kwargs, prompt, strict=method == "a") if cache.path == "new" else []
         flow_cached = cache.reused_tokens
         prefill_chunks: list[tuple[int, int]] = []  # prefill の forward の receipt（実行順）
+        replay_seconds = 0.0
         if method == "a" and bounds:
             # 方式 a: 過去 turn を自前会話と同じ手順でたどり、KV・P2T 記録を作ってから最後の turn を始める。
             # 過去 turn の区切りは自前会話の見出しの位置（native の各 turn と同じ位置）。
             headings = self._history_headings(messages, tools, kwargs, prompt, bounds)
+            replay_t0 = time.perf_counter()
             try:
                 flow_cached = self._replay_history(prompt, bounds, executor, kwargs, request_id, prefill_chunks, headings=headings)
             except BaseException:
                 self._conversation = None
                 raise
+            replay_seconds = time.perf_counter() - replay_t0
         p2t = self._begin_p2t(request_id, prompt, flow_cached, kwargs,
                               boundary=saved_p2t if cache.path == "prompt-prefix" else None)
         flow = p2t.flow
@@ -622,6 +631,9 @@ class Engine:
         if found is not None and found == flow_cached and saved_p2t is not None and saved_p2t.position == found:
             # B が再利用の範囲の末尾（KV に既にある・保存済みの観測の位置と一致）なら、保存済みの観測をそのまま次の境界へ持ち越す。
             boundary_p2t = saved_p2t
+        self._prefill_extra = replay_seconds
+        self._prefill_seconds = None
+        self._prefill_t0 = time.perf_counter()
         try:
             # 再利用した分を除く新しい区間だけを prefill。最後の位置の logits で最初の token を決める。
             # 新しい区間は先頭（flow_cached）から prefill_chunk_tokens ずつ区切り、各区切りを 1 forward（E-H12b、配布の設計）。
@@ -703,6 +715,8 @@ class Engine:
                     forward_flow.begin((token,), phase_prefill=False)
                     logits = executor.forward((token,), phase="decode", last_only=True).logits
                     forward_flow.end()
+            if self._prefill_seconds is None and self._prefill_t0 is not None:
+                self._prefill_seconds = self._prefill_extra + (time.perf_counter() - self._prefill_t0)
             if finish != "stop" or stop_token is not None:
                 # 長さ・EOS の終わり: decoder と stop の保留を確定する（E-H13: EOS でも保留を捨てない）。
                 held += decoder.flush()
@@ -762,6 +776,7 @@ class Engine:
             history_pool=method,
             speculative=spec_doc,
             tool_call_malformed=parser.malformed,
+            prefill_seconds=self._prefill_seconds,
         )
 
     # --- 内部 -----------------------------------------------------------------------------------
@@ -899,13 +914,17 @@ class Engine:
         形が合わなければ黙って直さず例外にする。
         """
         if self.chooser is not None:
-            return int(self.chooser(step, history))
-        shape = tuple(getattr(logits, "shape", ()))
-        if len(shape) != 2 or shape[0] != 1:
-            raise BlockError(f"BLOCK logits at the last position must be [1, V]: {shape}")
-        row = logits[0]
-        uniform = float(rng.random())
-        return self.backend.sample(row, sampling, history, uniform=uniform)
+            chosen = int(self.chooser(step, history))
+        else:
+            shape = tuple(getattr(logits, "shape", ()))
+            if len(shape) != 2 or shape[0] != 1:
+                raise BlockError(f"BLOCK logits at the last position must be [1, V]: {shape}")
+            row = logits[0]
+            uniform = float(rng.random())
+            chosen = self.backend.sample(row, sampling, history, uniform=uniform)
+        if step == 0 and self._prefill_t0 is not None and self._prefill_seconds is None:
+            self._prefill_seconds = self._prefill_extra + (time.perf_counter() - self._prefill_t0)
+        return chosen
 
     def _prepare(self, prompt: tuple[int, ...], *, spliced: bool = False, effort: str = DEFAULT_EFFORT) -> tuple[Executor, CacheReport]:
         """splice なら生成の終わりの状態をそのまま使う。prompt-prefix は前 turn の境界（生成の見出しの直後・E-H16b）まで一致で再利用。

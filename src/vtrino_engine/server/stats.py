@@ -35,6 +35,8 @@ class RequestRecord:
     kv_reused_tokens: int | None
     hit_rate: float | None
     finished_at: float
+    prefill_tokens: int | None = None
+    prefill_seconds: float | None = None
 
     @property
     def tokens_per_second(self) -> float | None:
@@ -43,6 +45,19 @@ class RequestRecord:
             return None
         span = self.seconds - self.first_delta_seconds
         return (self.completion_tokens / span) if span > 0 else None
+
+    @property
+    def prefill_tokens_per_second(self) -> float | None:
+        """実際に新規 prefill した token 数 / prefill 所要時間（KV 再利用分は除く）。"""
+        tokens = (
+            self.prefill_tokens
+            if self.prefill_tokens is not None
+            else max(0, self.prompt_tokens - (self.kv_reused_tokens or 0))
+        )
+        span = self.prefill_seconds if self.prefill_seconds is not None else self.first_delta_seconds
+        if tokens <= 0 or span is None or span <= 0:
+            return None
+        return tokens / span
 
 
 class ServerStats:
@@ -64,7 +79,14 @@ class ServerStats:
 
     def document(self, *, engine_failure: str | None, memory: dict[str, Any] | None) -> dict[str, Any]:
         with self._lock:
-            recent = [{**asdict(r), "tokens_per_second": r.tokens_per_second} for r in self.recent]
+            recent = [
+                {
+                    **asdict(r),
+                    "tokens_per_second": r.tokens_per_second,
+                    "prefill_tokens_per_second": r.prefill_tokens_per_second,
+                }
+                for r in self.recent
+            ]
             totals = dict(self.totals)
         return {"schema": SCHEMA, "uptime_seconds": round(time.time() - self.started, 1), "engine_failure": engine_failure,
                 "totals": totals, "recent": recent, "memory": memory}
@@ -72,6 +94,24 @@ class ServerStats:
 
 def _fmt(value: Any, spec: str, empty: str = "-") -> str:
     return empty if value is None else format(value, spec)
+
+
+def _prefill_tps(r: dict[str, Any]) -> float | None:
+    """stats レコードから prefill tok/s を取り出す（旧 JSON 互換フォールバック付き）。"""
+    val = r.get("prefill_tokens_per_second")
+    if isinstance(val, (int, float)):
+        return float(val)
+    tokens = r.get("prefill_tokens")
+    if not isinstance(tokens, int):
+        prompt = r.get("prompt_tokens")
+        reused = r.get("kv_reused_tokens") or 0
+        tokens = max(0, int(prompt) - int(reused)) if isinstance(prompt, int) else 0
+    span = r.get("prefill_seconds")
+    if not isinstance(span, (int, float)):
+        span = r.get("first_delta_seconds")
+    if tokens > 0 and isinstance(span, (int, float)) and span > 0:
+        return tokens / float(span)
+    return None
 
 
 def render(doc: dict[str, Any]) -> str:
@@ -85,13 +125,14 @@ def render(doc: dict[str, Any]) -> str:
     if mem:
         lines.append("memory  " + "  ".join(f"{k} {v / 2**30:.2f}GiB" for k, v in mem.items() if isinstance(v, (int, float))))
     lines.append("")
-    lines.append(f"{'request':<14}{'api':<10}{'status':<8}{'prompt':>8}{'out':>7}{'tok/s':>8}{'ttft':>7}{'kv':>14}{'hit':>6}")
+    lines.append(f"{'request':<14}{'api':<10}{'status':<8}{'prompt':>8}{'out':>7}{'prefill':>9}{'decode':>8}{'ttft':>7}{'kv':>14}{'hit':>6}")
     for r in reversed(doc.get("recent", [])[-12:]):
         kv = r.get("kv_path") or "-"
         if r.get("kv_reused_tokens"):
             kv = f"{kv}+{r['kv_reused_tokens']}"
         lines.append(f"{r['request_id'][-12:]:<14}{r['api']:<10}{r['status']:<8}{r['prompt_tokens']:>8}{r['completion_tokens']:>7}"
-                     f"{_fmt(r.get('tokens_per_second'), '.1f'):>8}{_fmt(r.get('first_delta_seconds'), '.1f'):>7}{kv:>14}"
+                     f"{_fmt(_prefill_tps(r), '.1f'):>9}{_fmt(r.get('tokens_per_second'), '.1f'):>8}"
+                     f"{_fmt(r.get('first_delta_seconds'), '.1f'):>7}{kv:>14}"
                      f"{_fmt(r.get('hit_rate'), '.2f'):>6}")
     return "\n".join(lines)
 
@@ -105,19 +146,22 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
     url = f"http://{args.host}:{args.port}/v1/vtrino/stats"
-    while True:
-        try:
-            with urllib.request.urlopen(url, timeout=5) as res:
-                doc = json.loads(res.read())
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            print(f"BLOCK cannot read {url}: {exc}")
-            return 2
-        screen = render(doc)
-        if args.once:
-            print(screen)
-            return 0
-        print("\x1b[2J\x1b[H" + screen, flush=True)
-        time.sleep(args.interval)
+    try:
+        while True:
+            try:
+                with urllib.request.urlopen(url, timeout=5) as res:
+                    doc = json.loads(res.read())
+            except (urllib.error.URLError, OSError, ValueError) as exc:
+                print(f"BLOCK cannot read {url}: {exc}")
+                return 2
+            screen = render(doc)
+            if args.once:
+                print(screen)
+                return 0
+            print("\x1b[2J\x1b[H" + screen, flush=True)
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        return 0
 
 
 __all__ = ["RequestRecord", "ServerStats", "main", "render"]
