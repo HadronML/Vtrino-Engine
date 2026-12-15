@@ -545,7 +545,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                       "change by rounding)")
             if prefill_observe_gpu:
                 chosen.prefill_observe_gpu = True
-                _info("vtrino serve: prefill_observe_gpu=on (experimental B8: prefill P2T observations aggregated to [1, E] FP64 on "
+                _info("vtrino serve: prefill_observe_gpu=on (experimental B8: prefill P2PR observations aggregated to [1, E] FP64 on "
                       "device; 192KB D2H per chunk)")
             if qsa_triton_attention:
                 _info("vtrino serve: qsa_triton_attention=on (experimental E-H19: prefill QSA attention in one Triton sparse kernel; "
