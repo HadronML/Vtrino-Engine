@@ -55,6 +55,14 @@ def run_toy_server(*, host: str, port: int, max_queue: int, request_timeout: flo
 
     toy の既定の投機は、検査用の drafter（DFlash2 の toy 配布）が無いため `--speculative off` だけを受ける（既定の auto は理由付き BLOCK）。
     """
+    if port > 0:
+        from vtrino_engine.launch import check_port_available
+
+        try:
+            check_port_available(host, port, command_name="vtrino serve --toy")
+        except BlockError as exc:
+            print(f"{exc}", file=sys.stderr)
+            return 2
     if not quiet_startup or on_ready is None:
         print(
             "vtrino serve --toy: starts with a synthetic tokenizer (byte-level, for checks only) and synthetic weights."
@@ -344,6 +352,14 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
     if malloc_policy not in ("default", "fixed-trim"):
         print(f"BLOCK unknown malloc policy: {malloc_policy}", file=sys.stderr)
         return 2
+    if port > 0:
+        from vtrino_engine.launch import check_port_available
+
+        try:
+            check_port_available(host, port, command_name="vtrino serve")
+        except BlockError as exc:
+            print(f"{exc}", file=sys.stderr)
+            return 2
     if malloc_policy == "fixed-trim":
         from vtrino_engine import runtime_malloc
 

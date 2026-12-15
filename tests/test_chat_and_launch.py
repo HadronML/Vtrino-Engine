@@ -445,3 +445,129 @@ def test_detect_hardware_cuda_marks_nvme_unknown_without_nvme_dir(
     assert hw_with_dir.nvme_capacity_known is True
     assert hw_with_dir.nvme_free_bytes > 0
 
+
+def test_select_best_cuda_device_picks_max_free_vram(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-GPU auto-selection picks the CUDA device with the most free VRAM (tie-breaking on total VRAM, then index)."""
+    import sys
+
+    from vtrino_engine.launch import CudaGpuInfo, detect_default_backend, select_best_cuda_device
+
+    gpus_busy0 = [
+        CudaGpuInfo(0, "RTX 3090", int(1.5 * GiB), 24 * GiB),
+        CudaGpuInfo(1, "RTX 3090", int(23.4 * GiB), 24 * GiB),
+    ]
+    assert select_best_cuda_device(gpus_busy0).index == 1
+
+    gpus_mixed = [
+        CudaGpuInfo(0, "RTX 4060", int(7.5 * GiB), 8 * GiB),
+        CudaGpuInfo(1, "RTX 4090", int(23.1 * GiB), 24 * GiB),
+    ]
+    assert select_best_cuda_device(gpus_mixed).index == 1
+
+    gpus_tie_free = [
+        CudaGpuInfo(0, "RTX 3060", 12 * GiB, 12 * GiB),
+        CudaGpuInfo(1, "RTX 3090", 12 * GiB, 24 * GiB),
+    ]
+    assert select_best_cuda_device(gpus_tie_free).index == 1
+
+    gpus_exact_tie = [
+        CudaGpuInfo(0, "RTX 3090", 23 * GiB, 24 * GiB),
+        CudaGpuInfo(1, "RTX 3090", 23 * GiB, 24 * GiB),
+    ]
+    assert select_best_cuda_device(gpus_exact_tie).index == 0
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    backend, device, label = detect_default_backend(list_gpus=lambda: gpus_busy0)
+    assert backend == "torch"
+    assert device == "cuda:1"
+    assert "cuda:1" in label and "2 GPUs" in label
+
+
+def test_check_port_available_messages_for_vtrino_multi_gpu_and_other_process() -> None:
+    """Port precheck distinguishes running Vtrino (with/without spare GPU+RAM) from unrelated processes."""
+    from vtrino_engine.launch import CudaGpuInfo, check_port_available
+
+    # Ephemeral port 0 is always allowed
+    check_port_available("127.0.0.1", 0, port_in_use=lambda _h, _p: True)
+
+    running = {"base_url": "http://127.0.0.1:18085", "models": ["Vtrino-V1-Flash"], "backend": "cuda"}
+    gpus_spare = [
+        CudaGpuInfo(0, "RTX 3090", int(1.5 * GiB), 24 * GiB),
+        CudaGpuInfo(1, "RTX 3090", int(23.4 * GiB), 24 * GiB),
+    ]
+
+    # Case 1: Vtrino running + spare GPU + enough free RAM -> block AND show 2nd-instance command
+    with pytest.raises(BlockError) as exc1:
+        check_port_available(
+            "127.0.0.1", 18085, command_name="vtrino run",
+            port_in_use=lambda _h, p: p == 18085,
+            probe=lambda _h, _p: running,
+            list_gpus=lambda: gpus_spare,
+            host_avail=lambda: 120 * GiB,
+        )
+    msg1 = str(exc1.value)
+    assert "Vtrino-Engine is already running at http://127.0.0.1:18085" in msg1
+    assert "vtrino chat --attach --port 18085" in msg1
+    assert "vtrino run --device cuda:1 --port 18086" in msg1
+
+    # Case 2: Vtrino running + spare GPU BUT low free host RAM -> do NOT suggest 2nd instance
+    with pytest.raises(BlockError) as exc2:
+        check_port_available(
+            "127.0.0.1", 18085, command_name="vtrino run",
+            port_in_use=lambda _h, p: p == 18085,
+            probe=lambda _h, _p: running,
+            list_gpus=lambda: gpus_spare,
+            host_avail=lambda: 8 * GiB,
+        )
+    msg2 = str(exc2.value)
+    assert "vtrino chat --attach --port 18085" in msg2
+    assert "none currently have enough free VRAM/RAM" in msg2
+    assert "--device cuda:1" not in msg2
+
+    # Case 3: Unrelated process on port -> suggest --port
+    with pytest.raises(BlockError) as exc3:
+        check_port_available(
+            "127.0.0.1", 18085, command_name="vtrino serve",
+            port_in_use=lambda _h, p: p == 18085,
+            probe=lambda _h, _p: None,
+        )
+    msg3 = str(exc3.value)
+    assert "another process" in msg3
+    assert "vtrino serve --port 18086" in msg3
+
+
+def test_live_port_conflict_and_chat_auto_attach(
+    tokenizer: ChatTokenizer, template: ChatTemplate,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Real loopback server: `vtrino run` and `vtrino serve` fail fast before load, while plain `vtrino chat` auto-attaches."""
+    from vtrino_engine import repl
+
+    srv, addr = _serve(tokenizer, template, _text_script("auto attached reply"))
+    port = int(addr.split(":")[1])
+    try:
+        # 1. `vtrino run --toy --port <occupied>` fails fast with Vtrino running message
+        rc_run = cli.main(["run", "--toy", "--port", str(port)])
+        assert rc_run == 2
+        err_run = capsys.readouterr().err
+        assert f"Vtrino-Engine is already running at http://127.0.0.1:{port}" in err_run
+        assert f"vtrino chat --attach --port {port}" in err_run
+
+        # 2. `vtrino serve --toy --backend reference --port <occupied>` also fails fast before constructing Engine
+        rc_serve = cli.main(["serve", "--toy", "--backend", "reference", "--port", str(port)])
+        assert rc_serve == 2
+        err_serve = capsys.readouterr().err
+        assert f"Vtrino-Engine is already running at http://127.0.0.1:{port}" in err_serve
+
+        # 3. Plain `vtrino chat -p hello` probes default port and auto-attaches seamlessly
+        real_probe = repl.probe_vtrino_server
+        monkeypatch.setattr(repl, "probe_vtrino_server", lambda h, _p: real_probe(h, port))
+        rc_chat = cli.main(["chat", "-p", "hello"])
+        assert rc_chat == 0
+        out_chat = capsys.readouterr().out
+        assert "auto attached reply" in out_chat
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+

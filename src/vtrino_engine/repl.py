@@ -28,8 +28,11 @@ from vtrino_engine.launch import (
     OFFICIAL_REPO_ID,
     default_model_dir,
     detect_default_backend,
+    list_cuda_gpus,
     preflight_hardware_check,
+    probe_vtrino_server,
     pull_model,
+    select_best_cuda_device,
 )
 
 THINK_LEVELS = ("off", "low", "medium", "xhigh")
@@ -598,7 +601,7 @@ def main_chat(argv: list[str]) -> int:
     parser.add_argument("--no-download", action="store_true", help="fail instead of auto-downloading if model_dir is missing")
     parser.add_argument("--backend", choices=["auto", "torch", "mlx", "reference"], default="auto",
                         help="compute backend for standalone mode (default: auto-detect CUDA or MLX)")
-    parser.add_argument("--device", default=None, help="torch device for standalone mode (default: cuda:0)")
+    parser.add_argument("--device", default=None, help="torch device for standalone mode (default: CUDA GPU with the most free VRAM)")
     parser.add_argument("--toy", action="store_true", help="launch the tiny synthetic model for instant terminal chat testing")
     parser.add_argument("--speculative", default="auto", choices=["auto", "off", "1", "4", "8"],
                         help="speculative decoding block (default: auto)")
@@ -660,6 +663,29 @@ def main_chat(argv: list[str]) -> int:
             on_ready=_chat_toy,
         )
 
+    # Auto-attach when plain `vtrino chat` is invoked and a Vtrino server is already running on default port 18085.
+    explicit_standalone = any((
+        args.model_dir is not None,
+        args.root is not None,
+        args.device is not None,
+        args.backend != "auto",
+        args.gpu_slots is not None,
+        args.kv_placement is not None,
+        args.gpu_standin is not None,
+        args.direct_uva is not None,
+        args.config is not None,
+        args.no_download,
+    ))
+    if not explicit_standalone:
+        running = probe_vtrino_server(args.host, 18085)
+        if running is not None:
+            session = _make_session(str(running["base_url"]))
+            header = (
+                f"Auto-attached to running server at {running['base_url']} · {MODEL_NAME} "
+                f"({running['backend']}) — /? for help, /bye to exit"
+            )
+            return run_chat_repl(session, header=header, one_shot=args.prompt)
+
     if args.model_dir is not None and args.root is not None:
         print("BLOCK specify either positional model_dir or --root, not both.", file=sys.stderr)
         return 2
@@ -674,8 +700,23 @@ def main_chat(argv: list[str]) -> int:
         else:
             backend = args.backend
             if backend == "torch":
-                device = args.device or "cuda:0"
-                hw_label = f"torch ({device})"
+                if args.device is not None:
+                    device = args.device
+                    hw_label = f"torch ({device})"
+                else:
+                    gpus = list_cuda_gpus()
+                    if gpus:
+                        best = select_best_cuda_device(gpus)
+                        device = f"cuda:{best.index}"
+                        hw_label = (
+                            f"CUDA {best.name} ({device}, {best.free_bytes / (2**30):.1f}/{best.total_bytes / (2**30):.1f} GiB free; "
+                            f"{len(gpus)} GPUs)"
+                            if len(gpus) > 1
+                            else f"CUDA ({best.name})"
+                        )
+                    else:
+                        device = "cuda:0"
+                        hw_label = "torch (cuda:0)"
             else:
                 if args.device is not None:
                     raise BlockError("BLOCK --device can only be specified with --backend torch.")

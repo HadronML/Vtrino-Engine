@@ -63,7 +63,7 @@ Hello! How can I help you today?
 
 - Supports multi-line input (`""" ... """` or trailing `\`), live thinking display, Ctrl-C to cancel generation, and slash commands (`/?`, `/think off|low|medium|xhigh`, `/show-thinking on|off`, `/system`, `/set`, `/stats`, `/clear`, `/bye`).
 - Single-shot / pipe mode: `uv run vtrino chat -p "Explain KV cache quantization"`
-- Attach to an already-running API server: `uv run vtrino chat --attach`
+- Attach to an already-running API server: plain `uv run vtrino chat` auto-attaches if a server is already running on `127.0.0.1:18085` (or pass `--attach --port <PORT>` / `--url <URL>`).
 - Try the REPL immediately without downloading weights: `uv run vtrino chat --toy`
 
 ### 3. Run the Local API Server (`vtrino run`)
@@ -72,7 +72,7 @@ Hello! How can I help you today?
 uv run vtrino run
 ```
 
-`vtrino run` automatically detects your GPU, checks memory/disk headroom, downloads & verifies [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) into `~/.cache/vtrino/Vtrino-V1-Flash` (override via `$VTRINO_MODEL_DIR`), and starts the loopback OpenAI + Anthropic API server on `http://127.0.0.1:18085`.
+`vtrino run` automatically selects the CUDA GPU with the most free VRAM (or Apple Metal MLX), checks port availability and memory/disk headroom before downloading, downloads & verifies [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) into `~/.cache/vtrino/Vtrino-V1-Flash` (override via `$VTRINO_MODEL_DIR`), and starts the loopback OpenAI + Anthropic API server on `http://127.0.0.1:18085`. On multi-GPU hosts, launch additional instances on separate ports (`uv run vtrino run --port 18086`, which automatically picks the next free GPU).
 
 Run `uv run vtrino connect` to print ready-to-paste client snippets:
 

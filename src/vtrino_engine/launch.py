@@ -8,11 +8,17 @@ pre-download capacity checks, official manifest SHA-256 pinning, automatic model
 from __future__ import annotations
 
 import argparse
+import contextlib
+import http.client
 import importlib.util
+import json
 import os
 import platform
 import shutil
+import socket
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +28,194 @@ from vtrino_engine.errors import BlockError
 OFFICIAL_REPO_ID = "HadronML/Vtrino-V1-Flash"
 OFFICIAL_MANIFEST_SHA256 = "81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f"
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+_SECOND_GPU_MIN_FREE_VRAM_BYTES = 11 * 2**30
+_SECOND_GPU_MIN_FREE_RAM_BYTES = 20 * 2**30
+
+
+@dataclass(frozen=True)
+class CudaGpuInfo:
+    """Snapshot of a single NVIDIA CUDA device's identity and current free/total VRAM."""
+
+    index: int
+    name: str
+    free_bytes: int
+    total_bytes: int
+
+
+def list_cuda_gpus() -> list[CudaGpuInfo]:
+    """Enumerate all visible CUDA GPUs with their current free and total VRAM (returns `[]` if CUDA unavailable)."""
+    if importlib.util.find_spec("torch") is None:
+        return []
+    import torch
+
+    if not torch.cuda.is_available():
+        return []
+    count = int(torch.cuda.device_count())
+    gpus: list[CudaGpuInfo] = []
+    for idx in range(count):
+        props = torch.cuda.get_device_properties(idx)
+        total_fallback = int(getattr(props, "total_memory", 0))
+        try:
+            free_b, total_b = torch.cuda.mem_get_info(idx)
+            free_int, total_int = int(free_b), int(total_b)
+        except RuntimeError:
+            free_int, total_int = total_fallback, total_fallback
+        gpus.append(CudaGpuInfo(index=idx, name=str(props.name), free_bytes=free_int, total_bytes=total_int))
+    return gpus
+
+
+def select_best_cuda_device(gpus: Sequence[CudaGpuInfo]) -> CudaGpuInfo:
+    """Pick the CUDA GPU with the most free VRAM (tie-breaking on largest total VRAM, then lowest index)."""
+    if not gpus:
+        raise BlockError("BLOCK no CUDA GPU detected.")
+    return max(gpus, key=lambda g: (g.free_bytes, g.total_bytes, -g.index))
+
+
+def _display_host(host: str) -> str:
+    return "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+
+
+def _is_port_in_use(host: str, port: int) -> bool:
+    """Return True if `(host, port)` cannot be bound (or already accepts TCP connections on loopback)."""
+    if port <= 0:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        infos = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", (host, port))]
+    family, socktype, proto, _canon, sockaddr = infos[0]
+    with socket.socket(family, socktype, proto) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(sockaddr)
+        except OSError:
+            return True
+    if host in ("0.0.0.0", "::", ""):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def find_free_port(host: str, start_port: int, *, attempts: int = 20, port_in_use: Any = None) -> int:
+    """Find the first unused TCP port after `start_port` for actionable CLI suggestions."""
+    checker = port_in_use or _is_port_in_use
+    for candidate in range(start_port + 1, min(65536, start_port + 1 + attempts)):
+        if not checker(host, candidate):
+            return candidate
+    return start_port + 1
+
+
+def probe_vtrino_server(host: str, port: int, *, timeout: float = 0.5) -> dict[str, Any] | None:
+    """Return server metadata if a Vtrino-Engine server is already responding on `(host, port)`, else `None`."""
+    if port <= 0:
+        return None
+    target = _display_host(host)
+    conn = http.client.HTTPConnection(target, port, timeout=timeout)
+    try:
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        body = resp.read()
+        if resp.status != 200:
+            return None
+        health = json.loads(body.decode("utf-8"))
+        if not isinstance(health, dict) or health.get("status") != "ok":
+            return None
+        conn.request("GET", "/v1/models")
+        resp2 = conn.getresponse()
+        body2 = resp2.read()
+        if resp2.status != 200:
+            return None
+        models_doc = json.loads(body2.decode("utf-8"))
+        ids = [m.get("id") for m in models_doc.get("data", []) if isinstance(m, dict)] if isinstance(models_doc, dict) else []
+        if MODEL_NAME not in ids:
+            return None
+        backend_name = "running"
+        with contextlib.suppress(Exception):
+            conn.request("GET", "/v1/vtrino/stats")
+            resp3 = conn.getresponse()
+            body3 = resp3.read()
+            if resp3.status == 200:
+                stats_doc = json.loads(body3.decode("utf-8"))
+                if isinstance(stats_doc, dict):
+                    backend_name = str(stats_doc.get("backend") or stats_doc.get("routing") or "running")
+        return {
+            "base_url": f"http://{target}:{port}",
+            "models": ids,
+            "backend": backend_name,
+        }
+    except (OSError, http.client.HTTPException, ValueError, json.JSONDecodeError):
+        return None
+    finally:
+        conn.close()
+
+
+def suggest_second_gpu_instance(
+    *,
+    list_gpus: Any = None,
+    host_avail: Any = None,
+) -> tuple[CudaGpuInfo | None, int]:
+    """Return `(best_available_gpu, total_gpu_count)` if a second CUDA instance can fit on another GPU + free RAM."""
+    gpus: list[CudaGpuInfo] = list((list_gpus or list_cuda_gpus)())
+    if len(gpus) < 2:
+        return None, len(gpus)
+    eligible = [g for g in gpus if g.free_bytes >= _SECOND_GPU_MIN_FREE_VRAM_BYTES]
+    if not eligible:
+        return None, len(gpus)
+    if host_avail is None:
+        from vtrino_engine.config.hardware import _host_available_bytes
+
+        avail_ram = _host_available_bytes()
+    else:
+        avail_ram = host_avail()
+    if avail_ram is not None and avail_ram < _SECOND_GPU_MIN_FREE_RAM_BYTES:
+        return None, len(gpus)
+    return select_best_cuda_device(eligible), len(gpus)
+
+
+def check_port_available(
+    host: str,
+    port: int,
+    *,
+    command_name: str = "vtrino run",
+    port_in_use: Any = None,
+    probe: Any = None,
+    list_gpus: Any = None,
+    host_avail: Any = None,
+) -> None:
+    """Fail fast before model download/load if `(host, port)` is already occupied, with actionable guidance."""
+    if port <= 0:
+        return
+    checker = port_in_use or _is_port_in_use
+    if not checker(host, port):
+        return
+    next_port = find_free_port(host, port, port_in_use=checker)
+    running = (probe or probe_vtrino_server)(host, port)
+    if running is not None:
+        lines = [
+            f"BLOCK port {port} on {host} is already in use (Vtrino-Engine is already running at {running['base_url']}).",
+            f"  - To chat with the running server:  vtrino chat --attach --port {port}",
+            f"  - To inspect live stats:            vtrino top --port {port}",
+        ]
+        cand, gpu_count = suggest_second_gpu_instance(list_gpus=list_gpus, host_avail=host_avail)
+        if cand is not None:
+            free_gib = cand.free_bytes / (2**30)
+            lines.append(
+                f"  - Another GPU is available (cuda:{cand.index}: {cand.name}, {free_gib:.1f} GiB free). "
+                "To launch a second instance:"
+            )
+            lines.append(f"      {command_name} --device cuda:{cand.index} --port {next_port}")
+        elif gpu_count >= 2:
+            lines.append(
+                f"  - {gpu_count} CUDA GPUs detected, but none currently have enough free VRAM/RAM for an additional instance."
+            )
+        raise BlockError("\n".join(lines))
+    raise BlockError(
+        f"BLOCK port {port} on {host} is already in use by another process.\n"
+        f"  - Pass `--port {next_port}` to listen on a different port (e.g. `{command_name} --port {next_port}`)."
+    )
 
 
 def default_model_dir() -> Path:
@@ -32,8 +226,8 @@ def default_model_dir() -> Path:
     return Path.home() / ".cache" / "vtrino" / "Vtrino-V1-Flash"
 
 
-def detect_default_backend() -> tuple[str, str | None, str]:
-    """Auto-detect the best local compute backend (Apple Metal MLX or NVIDIA CUDA)."""
+def detect_default_backend(*, list_gpus: Any = None) -> tuple[str, str | None, str]:
+    """Auto-detect the best local compute backend (Apple Metal MLX or NVIDIA CUDA with max free VRAM)."""
     if sys.platform == "darwin" and platform.machine() == "arm64":
         if importlib.util.find_spec("mlx") is not None:
             import mlx.core as mx
@@ -46,12 +240,16 @@ def detect_default_backend() -> tuple[str, str | None, str]:
             "BLOCK Apple Silicon detected, but MLX is not installed. "
             "Install it with `uv sync --extra mlx` (or pass `--backend reference` explicitly)."
         )
-    if importlib.util.find_spec("torch") is not None:
-        import torch
-
-        if torch.cuda.is_available():
-            name = str(torch.cuda.get_device_name(0))
-            return "torch", "cuda:0", f"CUDA ({name})"
+    gpus = list((list_gpus or list_cuda_gpus)())
+    if gpus:
+        best = select_best_cuda_device(gpus)
+        if len(gpus) > 1:
+            free_gib = best.free_bytes / (2**30)
+            total_gib = best.total_bytes / (2**30)
+            label = f"CUDA {best.name} (cuda:{best.index}, {free_gib:.1f}/{total_gib:.1f} GiB free; {len(gpus)} GPUs)"
+        else:
+            label = f"CUDA ({best.name})"
+        return "torch", f"cuda:{best.index}", label
     raise BlockError(
         "BLOCK No supported GPU accelerator detected (NVIDIA CUDA or Apple Silicon MLX). "
         "Install CUDA extras (`uv sync --extra cuda`) or MLX extras (`uv sync --extra mlx`), "
@@ -323,7 +521,7 @@ def main_run(argv: list[str]) -> int:
     parser.add_argument("--no-download", action="store_true", help="fail instead of auto-downloading if model_dir is missing")
     parser.add_argument("--backend", choices=["auto", "torch", "mlx", "reference"], default="auto",
                         help="compute backend (default: auto-detect NVIDIA CUDA or Apple Metal MLX)")
-    parser.add_argument("--device", default=None, help="torch device (default: cuda:0 when CUDA is detected)")
+    parser.add_argument("--device", default=None, help="torch device (default: CUDA GPU with the most free VRAM)")
     parser.add_argument("--toy", action="store_true", help="launch the tiny synthetic model for instant API smoke testing")
     parser.add_argument("--host", default="127.0.0.1", help="listen host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=18085, help="listen port (default: 18085)")
@@ -351,6 +549,16 @@ def main_run(argv: list[str]) -> int:
         print("BLOCK --request-timeout must be >= 0 (0 = unlimited).", file=sys.stderr)
         return 2
     request_timeout = None if args.request_timeout == 0 else args.request_timeout
+
+    try:
+        check_port_available(
+            args.host,
+            args.port,
+            command_name="vtrino run --toy" if args.toy else "vtrino run",
+        )
+    except BlockError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
 
     if args.toy:
         from vtrino_engine.serve import run_toy_server
@@ -380,8 +588,23 @@ def main_run(argv: list[str]) -> int:
         else:
             backend = args.backend
             if backend == "torch":
-                device = args.device or "cuda:0"
-                hw_label = f"torch ({device})"
+                if args.device is not None:
+                    device = args.device
+                    hw_label = f"torch ({device})"
+                else:
+                    gpus = list_cuda_gpus()
+                    if gpus:
+                        best = select_best_cuda_device(gpus)
+                        device = f"cuda:{best.index}"
+                        hw_label = (
+                            f"CUDA {best.name} ({device}, {best.free_bytes / (2**30):.1f}/{best.total_bytes / (2**30):.1f} GiB free; "
+                            f"{len(gpus)} GPUs)"
+                            if len(gpus) > 1
+                            else f"CUDA ({best.name})"
+                        )
+                    else:
+                        device = "cuda:0"
+                        hw_label = "torch (cuda:0)"
             else:
                 if args.device is not None:
                     raise BlockError("BLOCK --device can only be specified with --backend torch.")
@@ -475,11 +698,18 @@ def main_run(argv: list[str]) -> int:
 __all__ = [
     "OFFICIAL_MANIFEST_SHA256",
     "OFFICIAL_REPO_ID",
+    "CudaGpuInfo",
+    "check_port_available",
     "default_model_dir",
     "detect_default_backend",
+    "find_free_port",
     "format_ready_banner",
+    "list_cuda_gpus",
     "main_pull",
     "main_run",
     "preflight_hardware_check",
+    "probe_vtrino_server",
     "pull_model",
+    "select_best_cuda_device",
+    "suggest_second_gpu_instance",
 ]
