@@ -12,6 +12,7 @@
 #   $env:VTRINO_AUTO_WSLCONFIG  Set to "1" to auto-update %USERPROFILE%\.wslconfig without prompting
 
 $ErrorActionPreference = 'Stop'
+$env:WSL_UTF8 = '1'
 
 try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -31,20 +32,38 @@ function Write-Warn {
 
 function Fail-Install {
     param([string]$Message)
-    Write-Host "ERROR: $Message" -ForegroundColor Red
-    throw $Message
+    throw [System.InvalidOperationException]::new($Message)
+}
+
+function Invoke-WslCapture {
+    param([string[]]$Arguments)
+    # In Windows PowerShell 5.1, $ErrorActionPreference='Stop' turns any stderr output
+    # from a native command (even with 2>$null) into a terminating NativeCommandError.
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $raw = & wsl.exe @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $lines = @()
+    foreach ($item in @($raw)) {
+        if ($null -eq $item) { continue }
+        $text = ($item.ToString() -replace "`0", '').Trim()
+        if ($text) { $lines += $text }
+    }
+    return @{ ExitCode = $code; Lines = $lines }
 }
 
 function Get-WslDistros {
-    $raw = & wsl.exe -l -q 2>$null
-    if ($LASTEXITCODE -ne 0 -or -not $raw) {
+    $res = Invoke-WslCapture -Arguments @('-l', '-q')
+    if ($res.ExitCode -ne 0 -or $res.Lines.Count -eq 0) {
         return @()
     }
     $ignored = @('docker-desktop', 'docker-desktop-data', 'rancher-desktop', 'rancher-desktop-data')
     $list = @()
-    foreach ($line in $raw) {
-        $clean = ($line -replace "`0", '').Trim()
-        if (-not $clean) { continue }
+    foreach ($clean in $res.Lines) {
         $lower = $clean.ToLowerInvariant()
         if ($ignored -contains $lower) { continue }
         if ($lower.StartsWith('podman-machine')) { continue }
@@ -121,11 +140,17 @@ function Install-VtrinoWindows {
         Fail-Install "wsl.exe was not found."
     }
 
+    $statusRes = Invoke-WslCapture -Arguments @('--status')
     $distros = @(Get-WslDistros)
     if ($distros.Count -eq 0) {
         Write-Host ""
-        Write-Host "No Linux distribution is installed in WSL2 yet." -ForegroundColor Yellow
-        Write-Host "Run the following command, finish creating your Ubuntu user, then re-run this installer:"
+        if ($statusRes.ExitCode -ne 0) {
+            Write-Host "WSL2 is not set up on this Windows machine yet." -ForegroundColor Yellow
+            Write-Host "Open an Administrator PowerShell, run the command below, restart Windows if prompted, then re-run this installer:"
+        } else {
+            Write-Host "No Linux distribution is installed in WSL2 yet." -ForegroundColor Yellow
+            Write-Host "Run the command below, finish creating your Ubuntu user, then re-run this installer:"
+        }
         Write-Host "  wsl --install -d Ubuntu"
         Write-Host ""
         Fail-Install "No usable WSL2 Linux distribution found."
@@ -141,9 +166,9 @@ function Install-VtrinoWindows {
     }
     Write-Info "Using WSL2 distribution: $distro"
 
-    $kernelRaw = (& wsl.exe -d $distro -- uname -r 2>$null)
-    $kernel = (($kernelRaw | ForEach-Object { "$_" }) -join ' ').Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $kernel) {
+    $kernelRes = Invoke-WslCapture -Arguments @('-d', $distro, '--', 'uname', '-r')
+    $kernel = ($kernelRes.Lines -join ' ').Trim()
+    if ($kernelRes.ExitCode -ne 0 -or -not $kernel) {
         Fail-Install "Failed to start WSL2 distro '$distro'. Run 'wsl -d $distro' manually to complete first-time setup."
     }
     if ($kernel -notmatch 'WSL2|microsoft-standard') {
@@ -160,11 +185,11 @@ function Install-VtrinoWindows {
     }
     $hostRamGib = if ($hostRamBytes -gt 0) { [math]::Floor($hostRamBytes / 1GB) } else { 0 }
 
-    $wslMemKbRaw = (& wsl.exe -d $distro -- awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>$null)
-    $wslMemKbStr = (($wslMemKbRaw | Select-Object -Last 1) -as [string])
+    $memRes = Invoke-WslCapture -Arguments @('-d', $distro, '--', 'awk', '/^MemTotal:/ {print $2}', '/proc/meminfo')
+    $wslMemKbStr = if ($memRes.Lines.Count -gt 0) { $memRes.Lines[$memRes.Lines.Count - 1] } else { '' }
     $wslRamGib = 0
-    if ($wslMemKbStr -and ($wslMemKbStr.Trim() -match '^\d+$')) {
-        $wslRamGib = [math]::Round(([double]$wslMemKbStr.Trim()) / 1048576.0, 1)
+    if ($wslMemKbStr -match '^\d+$') {
+        $wslRamGib = [math]::Round(([double]$wslMemKbStr) / 1048576.0, 1)
     }
 
     if ($hostRamGib -ge 30 -and $wslRamGib -gt 0 -and $wslRamGib -lt 24) {
@@ -190,12 +215,12 @@ function Install-VtrinoWindows {
         if ($applyCfg) {
             Write-Info "Updating %USERPROFILE%\.wslconfig (memory=${recommendedGb}GB) and restarting WSL2..."
             Update-WslConfigMemory -MemoryGb $recommendedGb
-            & wsl.exe --shutdown
+            $null = Invoke-WslCapture -Arguments @('--shutdown')
             Start-Sleep -Seconds 2
-            $newMemKbRaw = (& wsl.exe -d $distro -- awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>$null)
-            $newMemKbStr = (($newMemKbRaw | Select-Object -Last 1) -as [string])
-            if ($newMemKbStr -and ($newMemKbStr.Trim() -match '^\d+$')) {
-                $newWslGib = [math]::Round(([double]$newMemKbStr.Trim()) / 1048576.0, 1)
+            $newMemRes = Invoke-WslCapture -Arguments @('-d', $distro, '--', 'awk', '/^MemTotal:/ {print $2}', '/proc/meminfo')
+            $newMemKbStr = if ($newMemRes.Lines.Count -gt 0) { $newMemRes.Lines[$newMemRes.Lines.Count - 1] } else { '' }
+            if ($newMemKbStr -match '^\d+$') {
+                $newWslGib = [math]::Round(([double]$newMemKbStr) / 1048576.0, 1)
                 Write-Info "WSL2 memory is now ${newWslGib} GiB."
             }
         } else {
@@ -209,8 +234,8 @@ function Install-VtrinoWindows {
 
     # 3. Check NVIDIA GPU visibility in WSL2 (unless cpu extra explicitly requested).
     if ($env:VTRINO_EXTRA -ne 'cpu') {
-        & wsl.exe -d $distro -- sh -c 'command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1'
-        if ($LASTEXITCODE -ne 0) {
+        $gpuRes = Invoke-WslCapture -Arguments @('-d', $distro, '--', 'sh', '-c', 'command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1')
+        if ($gpuRes.ExitCode -ne 0) {
             Write-Warn "NVIDIA GPU was not detected inside WSL2 ($distro)."
             Write-Warn "Install or update the Windows NVIDIA driver (do NOT install a Linux GPU driver inside WSL2)."
             Write-Warn "Or set `$env:VTRINO_EXTRA='cpu' to install CLI/toy mode without a GPU."
@@ -231,15 +256,21 @@ function Install-VtrinoWindows {
     $wslInstallCmd = "if command -v curl >/dev/null 2>&1; then curl -fsSL '$installUrl' | $envPrefix sh; " +
         "elif command -v wget >/dev/null 2>&1; then wget -qO- '$installUrl' | $envPrefix sh; " +
         "else echo 'ERROR: install curl or wget inside WSL2 (sudo apt update && sudo apt install -y curl)' >&2; exit 1; fi"
-    & wsl.exe -d $distro -- sh -c $wslInstallCmd
-    if ($LASTEXITCODE -ne 0) {
-        Fail-Install "Installation inside WSL2 failed (exit code $LASTEXITCODE)."
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & wsl.exe -d $distro -- sh -c $wslInstallCmd
+        $wslInstallCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($wslInstallCode -ne 0) {
+        Fail-Install "Installation inside WSL2 failed (exit code $wslInstallCode)."
     }
 
-    $wslVtrinoRaw = (& wsl.exe -d $distro -- sh -c 'printf "%s" "$HOME/.local/bin/vtrino"')
-    $wslVtrinoPath = (($wslVtrinoRaw | Select-Object -Last 1) -as [string])
-    if ($wslVtrinoPath) { $wslVtrinoPath = $wslVtrinoPath.Trim() }
-    if (-not $wslVtrinoPath) {
+    $pathRes = Invoke-WslCapture -Arguments @('-d', $distro, '--', 'sh', '-c', 'printf "%s" "$HOME/.local/bin/vtrino"')
+    $wslVtrinoPath = if ($pathRes.Lines.Count -gt 0) { $pathRes.Lines[$pathRes.Lines.Count - 1] } else { '' }
+    if ($pathRes.ExitCode -ne 0 -or -not $wslVtrinoPath) {
         Fail-Install "Could not resolve ~/.local/bin/vtrino inside WSL2."
     }
 
@@ -289,4 +320,12 @@ function Install-VtrinoWindows {
     Write-Host "  wsl.exe -d `"$distro`" -- sh -c 'rm -rf ~/.local/share/vtrino-engine ~/.local/bin/vtrino'"
 }
 
-Install-VtrinoWindows
+try {
+    Install-VtrinoWindows
+} catch {
+    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    $global:LASTEXITCODE = 1
+    if ($PSCommandPath) {
+        exit 1
+    }
+}
