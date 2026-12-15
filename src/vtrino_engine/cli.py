@@ -54,19 +54,19 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--config", type=Path, default=None, help="execution settings JSON/YAML; explicit CLI values take precedence")
     parser.add_argument("--allow-legacy-policy", action="store_true", default=None,
                         help="explicit compatibility mode for an old distribution policy (no silent fallback)")
-    parser.add_argument("--p2pr-threshold", dest="p2t_threshold", type=float, default=None,
+    parser.add_argument("--p2pr-threshold", dest="p2t_threshold", metavar="P2PR_THRESHOLD", type=float, default=None,
                         help="P2PR uniform expert load threshold (overrides per-layer table when changed)")
     parser.add_argument("--p2t-threshold", dest="p2t_threshold", type=float, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--p2pr-layer-thresholds", dest="p2t_layer_thresholds", type=str, default=None,
+    parser.add_argument("--p2pr-layer-thresholds", dest="p2t_layer_thresholds", metavar="P2PR_LAYER_THRESHOLDS", type=str, default=None,
                         help="E-H34: per-layer P2PR load thresholds ('14' for 14 loads/tok preset, 'off', or 48 comma-separated floats)")
     parser.add_argument("--p2t-layer-thresholds", dest="p2t_layer_thresholds", type=str, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--p2pr-token-cap", dest="p2t_token_cap", type=int, default=None,
+    parser.add_argument("--p2pr-token-cap", dest="p2t_token_cap", metavar="P2PR_TOKEN_CAP", type=int, default=None,
                         help="P2PR max expert loads per token")
     parser.add_argument("--p2t-token-cap", dest="p2t_token_cap", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--p2pr-layer-cap", dest="p2t_layer_cap", type=int, default=None,
+    parser.add_argument("--p2pr-layer-cap", dest="p2t_layer_cap", metavar="P2PR_LAYER_CAP", type=int, default=None,
                         help="P2PR max expert loads per layer per token")
     parser.add_argument("--p2t-layer-cap", dest="p2t_layer_cap", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--p2pr-prefill-cap", dest="p2t_prefill_cap", type=int, default=None,
+    parser.add_argument("--p2pr-prefill-cap", dest="p2t_prefill_cap", metavar="P2PR_PREFILL_CAP", type=int, default=None,
                         help="P2PR max expert loads per layer during prefill")
     parser.add_argument("--p2t-prefill-cap", dest="p2t_prefill_cap", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--p2pr-selection", dest="p2t_selection", choices=["refill", "drop"], default=None,
@@ -77,7 +77,7 @@ def _serve(arguments: list[str]) -> int:
                              "(for speed/load comparison; quality is only qualified for the distribution policy)")
     parser.add_argument("--p2t-policy-experiment", dest="p2t_policy_experiment", action="store_true",
                         default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    parser.add_argument("--p2pr-budget-slots", dest="p2t_budget_slots", type=int, default=None,
+    parser.add_argument("--p2pr-budget-slots", dest="p2t_budget_slots", metavar="P2PR_BUDGET_SLOTS", type=int, default=None,
                         help="P2PR logical expert pool budget in slots (default: 5500)")
     parser.add_argument("--p2t-budget-slots", dest="p2t_budget_slots", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--max-total-tokens", type=int, default=None)
