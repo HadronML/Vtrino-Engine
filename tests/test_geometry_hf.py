@@ -11,7 +11,8 @@ import pytest
 
 from vtrino_engine.backends.base import Geometry, geometry_from_hf, hf_config, hf_text_config
 
-REAL = Path(os.environ.get("VTRINO_REAL_CONFIG", "/Users/brulee/Documents/Vtrino-PRouter-Experiments/gb-v1/dev4/payload/meta/config.json"))
+_REAL_ENV = os.environ.get("VTRINO_REAL_CONFIG")
+REAL = Path(_REAL_ENV) if _REAL_ENV else None
 
 
 def test_roundtrip_of_toy_geometry() -> None:
@@ -22,9 +23,10 @@ def test_roundtrip_of_toy_geometry() -> None:
         assert geometry_from_hf(hf_config(g)) == g
 
 
-@pytest.mark.skipif(not REAL.is_file(), reason="実 config（repo 外 metadata）が無い")
+@pytest.mark.skipif(REAL is None or not REAL.is_file(), reason="実 config（VTRINO_REAL_CONFIG）が未指定または無い")
 def test_real_config_matches_default_geometry() -> None:
     """実 Vtrino-V1-Flash の config.json は既定 Geometry（実寸法）と一致する。"""
+    assert REAL is not None
     config = json.loads(REAL.read_text(encoding="utf-8"))
     assert geometry_from_hf(config) == Geometry()
 

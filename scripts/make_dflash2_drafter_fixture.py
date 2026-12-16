@@ -11,19 +11,19 @@ codebook は学習側 toy では 0 のまま（selector が退化して greedy w
 - drafter_toy.safetensors: 重み（checkpoint 形式の名前）・case ごとの HC tap・embed・lm_head と、学習側の出力。
 - drafter_toy.json: 形状・case・手順・判定基準（許容は実行前に宣言した値）。
 
-実行例（Engine の repo で、V1-Flash の venv を使う）:
-  /Users/brulee/Documents/Vtrino-V1-Flash/.venv-torch/bin/python scripts/make_dflash2_drafter_fixture.py
+実行例（Engine の repo で、V1-Flash の環境を使う）:
+  VTRINO_V1_FLASH_ROOT=/path/to/Vtrino-V1-Flash python scripts/make_dflash2_drafter_fixture.py
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 SEED = 20261117
-DEFAULT_V1_FLASH = Path("/Users/brulee/Documents/Vtrino-V1-Flash")
 DEFAULT_OUT = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "dflash2"
 # 学習側の toy 形状（tests/gb2_dflash2_toy.py と同じ寸法）
 VOCAB = 20
@@ -53,9 +53,13 @@ CASES = (
 def main() -> None:
     """学習側の式を実行し、fixture の 2 ファイルを書く。既存の出力は上書きする（再生成は決定的）。"""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--v1-flash", type=Path, default=DEFAULT_V1_FLASH)
+    default_v1 = os.environ.get("VTRINO_V1_FLASH_ROOT")
+    parser.add_argument("--v1-flash", type=Path, default=Path(default_v1) if default_v1 else None,
+                        help="Path to Vtrino-V1-Flash repo (or set VTRINO_V1_FLASH_ROOT)")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
+    if args.v1_flash is None:
+        parser.error("--v1-flash or VTRINO_V1_FLASH_ROOT is required")
     sys.path.insert(0, str(args.v1_flash / "src"))  # 学習側の正本を明示的に読む
 
     import torch

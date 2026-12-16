@@ -15,6 +15,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_reference_loader import _write_distribution
 from vtrino_engine.backends.base import Geometry, Route
 from vtrino_engine.backends.cpu import native
@@ -31,8 +32,7 @@ from vtrino_engine.routed.source import ExpertSource, parse_offsets
 @pytest.fixture(scope="module")
 def moe() -> native.NativeMoE:
     """process で共有する NativeMoE（既定 lib）。test_cpu_native と同じ instance を使う。"""
-    if not Path(native.__file__).with_name(native.LIB_NAME).is_file():
-        native.build()
+    ensure_native_moe_lib()
     return native.NativeMoE.shared()
 
 

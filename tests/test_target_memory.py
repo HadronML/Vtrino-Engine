@@ -107,8 +107,8 @@ def test_apple_residency_does_not_shrink_logical_pool() -> None:
     assert plan.constraints[0].used == unified_sum
     assert items["kv"].location == "unified"
     # 新式（段c）の判定は実測の値で固定する（旧 5.11 GiB を含む旧期待 32.0159 は使わない）。
-    # E-H19: OS の分は設計の目安 4GiB（macOS、旧 6GiB）、embedding は memmap、MLX の drafter は実装どおり（この test は投機なし）
-    assert unified_sum / GiB == pytest.approx(24.7, abs=.5)
+    # E-H19: OS 4GiB（macOS）・embedding memmap、E-H28: 作業領域・キャッシュ圧縮（−1.35 GiB）＋Drafter 省メモリ化（−0.85 GiB）で計 22.51 GiB
+    assert unified_sum / GiB == pytest.approx(22.5, abs=.5)
 
 
 @pytest.mark.parametrize("axis", ["host_ram_bytes", "gpu_total_bytes", "gpu_free_bytes"])

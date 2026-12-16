@@ -907,7 +907,10 @@ class DeviceDynamicRouting(_core.DynamicRouting):
         sub = loads_np[:block.layers_done, k:]
         if not (sub >= 0).any():
             return ()
-        return tuple(sorted({(layer, int(e)) for layer, layer_rows in enumerate(sub.tolist()) for row in layer_rows for e in row if e >= 0}))
+        acc_sub = loads_np[:block.layers_done, :k]
+        acc = {(layer, int(e)) for layer, layer_rows in enumerate(acc_sub.tolist()) for row in layer_rows for e in row if e >= 0}
+        rej = {(layer, int(e)) for layer, layer_rows in enumerate(sub.tolist()) for row in layer_rows for e in row if e >= 0}
+        return tuple(sorted(rej - acc))
 
     def block_layers(self) -> list[tuple[int, Any]]:
         """開いている block の層ごとの routing（host の `BlockRoute`）。投機の再 forward・観測に使う。

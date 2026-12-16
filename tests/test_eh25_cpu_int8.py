@@ -16,6 +16,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_cpu_native import _case, _pack
 from vtrino_engine.backends.cpu import native
 from vtrino_engine.backends.reference.ops import ReferenceBackend
@@ -27,8 +28,7 @@ HERE = Path(__file__).parent
 
 @pytest.fixture(scope="module")
 def moe() -> Iterator[native.NativeMoE]:
-    if not Path(native.__file__).with_name(native.LIB_NAME).is_file():
-        native.build()
+    ensure_native_moe_lib()
     shared = native.NativeMoE.shared()
     yield shared
     shared.set_path(shared.auto_path)

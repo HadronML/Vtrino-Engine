@@ -16,6 +16,7 @@ boundary を見出しの直後に取れば、その位置までの token 列は�
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,8 @@ from vtrino_engine.model import Executor
 
 REPO_TEMPLATE = Path(__file__).parents[1] / "src" / "vtrino_engine" / "chat" / "assets" / "chat_template.jinja"
 FIXTURE_TEMPLATE = Path(__file__).parent / "fixtures" / "chat" / "chat_template.jinja"
-REAL_TOKENIZER = Path("/Users/brulee/Documents/Vtrino-PRouter-GPU-Eval-v1/tokenizer-snapshot-970c569/tokenizer.json")
+_REAL_TOKENIZER_ENV = os.environ.get("VTRINO_REAL_TOKENIZER")
+REAL_TOKENIZER = Path(_REAL_TOKENIZER_ENV) if _REAL_TOKENIZER_ENV else None
 IM_END = 248046
 THINK_END = 248069
 THINK_KW = {"enable_thinking": True, "reasoning_effort": "xhigh"}
@@ -76,10 +78,12 @@ def _turn2(first_content: str, user: str = "二問目") -> list[dict[str, Any]]:
 # ---- 1. 境界の位置（実 tokenizer と同梱 template） -----------------------------------------------
 
 
-@pytest.mark.skipif(not REAL_TOKENIZER.is_file(), reason="実 tokenizer（ローカルの配布 snapshot）が無い環境では skip")
+@pytest.mark.skipif(REAL_TOKENIZER is None or not REAL_TOKENIZER.is_file(),
+                    reason="実 tokenizer（VTRINO_REAL_TOKENIZER）が未指定または無い環境では skip")
 @pytest.mark.parametrize("case", ["thinking", "no-thinking", "tool-call"])
 def test_real_tokenizer_boundary_is_after_the_generation_heading(case: str) -> None:
     """実 tokenizer と同梱 template で、B = render(gen=False)＋見出し 3 token（思考あり・なし・tool 呼出し）。次の prompt の先頭と一致する。"""
+    assert REAL_TOKENIZER is not None
     tok = ChatTokenizer(REAL_TOKENIZER)
     tpl = ChatTemplate(REPO_TEMPLATE.read_text(encoding="utf-8"))
     kwargs = NO_THINK if case == "no-thinking" else THINK_KW

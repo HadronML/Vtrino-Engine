@@ -189,7 +189,7 @@ package managers. Each package remains subject to its own license:
     - huggingface-hub — Apache License 2.0
 
   Optional backend dependencies:
-    - torch (`cuda` extra)          — BSD 3-Clause License
+    - torch (`cuda`, `cpu` extras)  — BSD 3-Clause License
     - triton (with CUDA PyTorch)    — MIT License
     - fla-core (`cuda` extra)       — MIT License (see Section 6)
     - einops (`cuda` extra)         — MIT License

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from tests.conftest import ensure_native_moe_lib
 from vtrino_engine.backends.cpu.native import NativeMoE
 from vtrino_engine.backends.reference.ops import BF, bf
 from vtrino_engine.backends.torch_device.ram_handshake import RamHandshake
@@ -14,6 +15,7 @@ from vtrino_engine.routed.dynamic_types import LAYER_THRESHOLDS_14, DynamicPolic
 def test_ram_handshake_multi_layer_hint_encoding() -> None:
     """E-H35a: `_select_hint_ids` が L+1（素の ID）と L+2（`(layer<<9)|e`）を 1 回の hint へ正しくパックする。"""
     # NativeMoE の共有ライブラリがロードでき、ABI が整合することも確認する
+    ensure_native_moe_lib()
     moe = NativeMoE.shared()
     assert int(moe.lib.vt_abi_version()) >= 9
 
@@ -54,6 +56,7 @@ def test_c_worker_multi_layer_prefetch_reads_l1_and_l2(tmp_path) -> None:
     from tests.test_eh21_ram_handshake import _FileSource
     from vtrino_engine.backends.cpu import native
 
+    ensure_native_moe_lib()
     moe = NativeMoE.shared()
     hidden, inter, experts, n = 64, 32, 16, 2
     x, route, bank = _case(83, n, hidden, inter, experts)

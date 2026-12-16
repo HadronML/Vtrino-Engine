@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_eh21_ram_handshake import LAYERS, _case, _FileSource, _pack
 from vtrino_engine.backends.cpu import native
 from vtrino_engine.backends.torch_device.ram_handshake import RamHandshake
@@ -21,8 +22,7 @@ from vtrino_engine.errors import BlockError
 
 @pytest.fixture(scope="module")
 def moe() -> native.NativeMoE:
-    if not Path(native.__file__).with_name(native.LIB_NAME).is_file():
-        native.build()
+    ensure_native_moe_lib()
     return native.NativeMoE.shared()
 
 

@@ -8,8 +8,9 @@ import torch
 
 from vtrino_engine.backends.base import Sampling
 from vtrino_engine.backends.reference.state import FiniteGuard
+from vtrino_engine.backends.torch_device.speculative import decide_round_cuda
 from vtrino_engine.errors import BlockError
-from vtrino_engine.model.executor import _decide_round_cuda, _greedy_argmax_rows
+from vtrino_engine.model.executor import _greedy_argmax_rows
 from vtrino_engine.speculative import SparseDist, decide_round, decide_round_greedy_ids, decide_round_topk_rows
 
 
@@ -149,7 +150,7 @@ def test_decide_round_topk_rows_matches_decide_round() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_decide_round_cuda_matches_cpu_reference() -> None:
-    """CUDA の `_decide_round_cuda` が top_k=20（既定）・境界同点・top_k=0・penalty 付きで CPU 参照と一致する。"""
+    """CUDA の `decide_round_cuda` が top_k=20（既定）・境界同点・top_k=0・penalty 付きで CPU 参照と一致する。"""
     gen = torch.Generator(device="cuda").manual_seed(77)
     logits = torch.randn((4, 4096), generator=gen, device="cuda", dtype=torch.bfloat16)
     # 境界同点テスト用に行 1 に多数の同値を入れる
@@ -168,8 +169,27 @@ def test_decide_round_cuda_matches_cpu_reference() -> None:
         rows_cpu = mat.double().cpu().numpy()
         for seed in range(10):
             ref = decide_round(rows_cpu, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
-            got = _decide_round_cuda(mat, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
+            got = decide_round_cuda(mat, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
             assert got == ref, (policy, seed, got, ref)
+
+
+def test_decide_round_cuda_tensor_helper_matches_cpu_reference_on_cpu_tensors() -> None:
+    """`decide_round_cuda` 本体が CPU tensor 上でも CPU 参照と一致し、CPU backend の hook は None でフォールバックする。"""
+    from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
+
+    gen = torch.Generator().manual_seed(77)
+    logits = torch.randn((4, 256), generator=gen, dtype=torch.bfloat16)
+    histories: list[tuple[int, ...]] = [(3, 3, 7), (3, 3, 7, 10), (3, 3, 7, 10, 20), (3, 3, 7, 10, 20, 30)]
+    top0 = logits.argmax(dim=-1).tolist()
+    drafts = (int(top0[0]), int(top0[1]), int(top0[2]))
+    policy = Sampling(temperature=0.9, top_p=0.95, top_k=20, min_p=0.01, presence=0.2, frequency=0.1, repetition=1.05)
+    rows_cpu = logits.double().numpy()
+    for seed in range(5):
+        ref = decide_round(rows_cpu, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
+        got = decide_round_cuda(logits, drafts, policy=policy, histories=histories, rng=np.random.default_rng(seed))
+        assert got == ref
+    backend = TorchDeviceBackend("cpu")
+    assert backend.decide_speculative_round(logits, drafts, policy=policy, histories=histories, rng=np.random.default_rng(0)) is None
 
 
 def test_decide_round_topk_rows_soft_draft_q_exact_marginal_and_parity() -> None:

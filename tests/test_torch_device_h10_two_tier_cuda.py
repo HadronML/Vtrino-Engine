@@ -8,13 +8,12 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_torch_device_routed_fused import _expert, _route
 from vtrino_engine.backends.base import Route
 from vtrino_engine.backends.cpu import native
@@ -79,8 +78,7 @@ def test_mixed_fused_and_c_kernel_pairs_stay_within_the_c_kernel_tolerance(token
     from vtrino_engine.backends.torch_device.fused_routed_triton import combine_cuda, fused_pairs_cuda, make_device_index
 
     dev = _need_cuda()
-    if not Path(native.__file__).with_name(native.LIB_NAME).is_file():
-        native.build()
+    ensure_native_moe_lib()
     moe = native.NativeMoE.shared()
     x, ids, rw, experts = _bank(90 + tokens, 16, tokens)
     layout = layout_sequential(hidden=H, inter=I)

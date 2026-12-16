@@ -15,7 +15,7 @@ import math
 import sys
 import time
 import weakref
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -24,7 +24,7 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from vtrino_engine.backends.base import Capabilities, Geometry, Route
+from vtrino_engine.backends.base import Capabilities, Geometry, Route, Sampling
 from vtrino_engine.backends.cpu.native import NativeMoE
 from vtrino_engine.backends.cuda.staging import Stage, open_stage
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
@@ -67,10 +67,12 @@ from vtrino_engine.backends.torch_device.routed_fused import (
     plan_routed,
     subset_plan,
 )
+from vtrino_engine.backends.torch_device.speculative import decide_round_cuda, is_cuda_tensor
 from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic import SourceDynamicResident
 from vtrino_engine.routed.gpu_segment import GpuSegment, SegmentPolicy, TopUtilityPolicy
 from vtrino_engine.routed.resident import ResidentPool
+from vtrino_engine.speculative import RoundDecision, SparseDist
 
 # device 経路の staging 上限（tile あたりの expert 数）。§2.2 の 48 expert 二重 buffer（約 253MiB）を目安にする。
 DEVICE_TILE_EXPERTS = 48
@@ -3671,6 +3673,19 @@ class TorchDeviceBackend(ReferenceBackend):
             else:
                 out[p.key] = chunk.reshape(p.shape)
         return out
+
+    def decide_speculative_round(self, logits: TensorHandle, drafts: tuple[int, ...], *, policy: Sampling,
+                                 histories: list[tuple[int, ...]], rng: Any,
+                                 draft_q: Sequence[Any] | None = None) -> RoundDecision | None:
+        """CUDA 上で temperature > 0 の speculative sampling を実行する（非 CUDA・密 draft_q は None で CPU 経路へ）。"""
+        if not (policy.temperature > 0 and is_cuda_tensor(logits)):
+            return None
+        sparse_q: list[SparseDist] | None = None
+        if draft_q is not None:
+            if not all(isinstance(q, SparseDist) for q in draft_q):
+                return None
+            sparse_q = [q for q in draft_q if isinstance(q, SparseDist)]
+        return decide_round_cuda(logits, drafts, policy=policy, histories=histories, rng=rng, draft_q=sparse_q)
 
 
 __all__ = ["DEVICE_TILE_EXPERTS", "HOST_RESIDENT_SUFFIXES", "ROUTING_REQUESTS", "RoutedResult", "RoutingChoice", "TorchDeviceBackend", "WholeVerify",

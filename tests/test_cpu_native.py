@@ -23,6 +23,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.conftest import ensure_native_moe_lib
 from vtrino_engine.backends.base import Route
 from vtrino_engine.backends.cpu import native
 from vtrino_engine.backends.reference.ops import ReferenceBackend, bf, nvfp4_decode, nvfp4_encode, packed_linear
@@ -34,8 +35,7 @@ HERE = Path(__file__).parent
 @pytest.fixture(scope="module")
 def moe() -> Iterator[native.NativeMoE]:
     """process で共有する NativeMoE（既定の lib）。終了時に経路を自動値へ戻す（共有 instance の経路を後続へ漏らさない）。"""
-    if not Path(native.__file__).with_name(native.LIB_NAME).is_file():
-        native.build()
+    ensure_native_moe_lib()
     shared = native.NativeMoE.shared()
     yield shared
     shared.set_path(shared.auto_path)

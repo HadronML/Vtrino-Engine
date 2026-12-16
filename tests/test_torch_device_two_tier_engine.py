@@ -20,6 +20,7 @@ torch = pytest.importorskip("torch")
 
 from torch import Tensor
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_reference_loader import _write_distribution
 from vtrino_engine.backends.reference.ops import ReferenceBackend
 from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
@@ -119,6 +120,7 @@ def test_device_rows_are_only_the_segment_and_gpu_tier_bytes_leave_the_host(tmp_
 
 def test_the_c_kernel_ram_tier_runs_end_to_end_and_stays_close_to_the_emulation(tmp_path: Path) -> None:
     """RAM 段を C kernel（native）にした end-to-end。decode は two_tier、prefill は two_tier_staged。出力は模倣と近い（C の積和順の差）。"""
+    ensure_native_moe_lib()
     _, sha = _write_distribution(tmp_path, toy_geometry(), budget=BUDGET)
     _, emu_outs, _ = _run(tmp_path, sha, _two_tier(BUDGET // 2, "torch"))
     _, nat_outs, eng = _run(tmp_path, sha, _two_tier(BUDGET // 2, "native"))

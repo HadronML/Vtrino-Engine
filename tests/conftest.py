@@ -72,3 +72,34 @@ def byte_tokenizer(tmp_path_factory: pytest.TempPathFactory) -> Any:
     path = tmp_path_factory.mktemp("tok") / "tokenizer.json"
     build_byte_tokenizer(path)
     return ChatTokenizer(path)
+
+
+_NATIVE_BUILD_SKIP_REASON: str | None = None
+
+
+def ensure_native_moe_lib() -> None:
+    """C kernel の共有ライブラリが無ければ build し、compiler 不在や macOS SDK の tapi 破損時だけ skip する。"""
+    global _NATIVE_BUILD_SKIP_REASON
+    from pathlib import Path
+
+    from vtrino_engine.backends.cpu import native
+    from vtrino_engine.errors import BlockError
+
+    if Path(native.__file__).with_name(native.LIB_NAME).is_file():
+        return
+    if _NATIVE_BUILD_SKIP_REASON is not None:
+        pytest.skip(_NATIVE_BUILD_SKIP_REASON)
+    try:
+        native.build()
+    except FileNotFoundError as exc:
+        _NATIVE_BUILD_SKIP_REASON = f"C compiler not available to build {native.LIB_NAME}: {exc}"
+        pytest.skip(_NATIVE_BUILD_SKIP_REASON)
+    except BlockError as exc:
+        msg = str(exc)
+        if "tapi error" in msg or "No such file or directory" in msg:
+            _NATIVE_BUILD_SKIP_REASON = (
+                f"CPU native kernel build unavailable in this toolchain ({native.LIB_NAME}; "
+                "set SDKROOT on macOS or install a C compiler)"
+            )
+            pytest.skip(_NATIVE_BUILD_SKIP_REASON)
+        raise

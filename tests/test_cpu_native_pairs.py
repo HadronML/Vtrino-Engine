@@ -10,13 +10,13 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from pathlib import Path
 
 import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_cpu_native import _case, _pack, _paths
 from vtrino_engine.backends.cpu import native
 from vtrino_engine.errors import BlockError
@@ -25,8 +25,7 @@ from vtrino_engine.errors import BlockError
 @pytest.fixture(scope="module")
 def moe() -> Iterator[native.NativeMoE]:
     """共有の NativeMoE（lib が無ければ作る）。終了時に経路を自動値へ戻す。"""
-    if not Path(native.__file__).with_name(native.LIB_NAME).is_file():
-        native.build()
+    ensure_native_moe_lib()
     shared = native.NativeMoE.shared()
     yield shared
     shared.set_path(shared.auto_path)

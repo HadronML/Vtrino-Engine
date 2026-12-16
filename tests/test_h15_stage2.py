@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+from collections.abc import Iterator
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -26,10 +29,19 @@ from vtrino_engine.config.resolved import ResolvedExecutionPlan
 from vtrino_engine.dist.drafter_layout import PRODUCTION_DRAFTER_GEOMETRY, file_layout, logical_shapes, production_drafter_nvfp4_bytes
 from vtrino_engine.errors import BlockError
 
-# 学習側の正本（テストの oracle として読むだけ。V1-Flash は変更しない）
-_V1 = "/Users/brulee/Documents/Vtrino-V1-Flash/src"
-if _V1 not in sys.path:
-    sys.path.insert(0, _V1)
+
+@pytest.fixture
+def learning_src() -> Iterator[None]:
+    """学習側の正本（Vtrino-V1-Flash の src）を import できるようにする。場所は VTRINO_V1_FLASH_ROOT（未指定なら skip）。"""
+    root = os.environ.get("VTRINO_V1_FLASH_ROOT")
+    if not root:
+        pytest.skip("正本（Vtrino-V1-Flash）の場所が未指定（VTRINO_V1_FLASH_ROOT）")
+    src = str(Path(root) / "src")
+    sys.path.insert(0, src)
+    try:
+        yield
+    finally:
+        sys.path.remove(src)
 
 
 def test_default_speculative_block_is_4_provisional() -> None:
@@ -66,7 +78,7 @@ def test_8gb_target_is_its_own_design_value_not_an_alias() -> None:
     assert hw.gpu_total_bytes == 8 * 2**30 and hw.host_ram_bytes == 32_000_000_000
 
 
-def test_nvfp4_pack_unpack_is_bit_exact_to_the_qdq_reference() -> None:
+def test_nvfp4_pack_unpack_is_bit_exact_to_the_qdq_reference(learning_src: None) -> None:
     """学習側 QDQ の BF16 値を固定 global で詰め、戻すと BF16 と bit 一致する（判断 5 の受入れ）。"""
     from vtrino.analysis import nvfp4_reference as nv_ref  # 学習側の正本（テストの oracle）
 
@@ -79,7 +91,7 @@ def test_nvfp4_pack_unpack_is_bit_exact_to_the_qdq_reference() -> None:
     assert torch.equal(nvfp4_decode(data, block, global_), qdq)
 
 
-def test_nvfp4_quantize_matches_the_training_recipe_bit_for_bit() -> None:
+def test_nvfp4_quantize_matches_the_training_recipe_bit_for_bit(learning_src: None) -> None:
     """Engine の量子化（packed・scale・global）は学習側の recipe と bit 一致する（同じ規則の toy）。"""
     from vtrino.analysis import nvfp4_reference as nv_ref
 
@@ -128,7 +140,7 @@ def _training_qdq_reference(shape, base: dict[str, torch.Tensor], nvfp4: Drafter
     return DrafterWeights.from_logical(shape, tensors)
 
 
-def test_nvfp4_draft_matches_its_qdq_bf16_reference_on_toy() -> None:
+def test_nvfp4_draft_matches_its_qdq_bf16_reference_on_toy(learning_src: None) -> None:
     """NVFP4 で詰めた drafter の草案が、学習側 recipe の QDQ 値を持つ参照の草案と一致する（toy）。"""
     shape = drafter_shape(hidden=32, vocab=20)
     base = random_weights(shape)

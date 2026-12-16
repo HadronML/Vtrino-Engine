@@ -94,7 +94,8 @@ def test_engine_end_to_end_kv_in_host_ram_gives_the_same_tokens_and_routed_outpu
     _, sha = _write_distribution(root, toy_geometry(), budget=BUDGET)
 
     def backend(kv_host: bool) -> TorchDeviceBackend:
-        return TorchDeviceBackend("cpu", device_slots=True, gpu_slots=BUDGET // 2, qsa_resident=True, kv_host=kv_host)
+        return TorchDeviceBackend("cpu", device_slots=True, gpu_slots=BUDGET // 2, ram_tier_kernel="torch",
+                                  qsa_resident=True, kv_host=kv_host)
 
     dev_tokens, dev_outs, _ = _run(root, sha, backend(False))
     host_tokens, host_outs, eng = _run(root, sha, backend(True))
