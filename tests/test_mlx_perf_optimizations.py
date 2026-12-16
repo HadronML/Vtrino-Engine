@@ -1306,3 +1306,128 @@ def test_phase4_cnm_predictor_and_block_route_global_prefetch_ranking() -> None:
     assert len(cands) == 5
     # softmax 確率順（21≈0.95, 23≈1.0, 22≈0.88, 20≈0.117, 26≈0.119 > 25≈0.047 > 24≈0.026）に上位 5 件が選ばれる
     assert set(cands) == {20, 21, 22, 23, 26}
+
+
+@metal_only
+def test_phase6_fp8_verify_exact_bf16_and_place_weights_preverify() -> None:
+    """`fp8_verify_exact_bf16` と `place_weights` の起動時一括検証が厳密一致し、不正行列は従来どおり拒否される。"""
+    from vtrino_engine.backends.mlx import fp8_kernel as fk
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+
+    # 1. 全 254 有効 E4M3FN コード + 2 の冪 scale -> 0 (合格)
+    valid_codes = np.where((np.arange(256) & 127) == 127, 0, np.arange(256)).astype(np.uint8).reshape(1, 256)
+    c_ok = mx.array(valid_codes)
+    s_ok = mx.array(np.array([[0.5, 2.0]], dtype=np.float32)).astype(mx.bfloat16)
+    cu_ok = mx.contiguous(c_ok).view(mx.uint32)
+    f_ok = fk.fp8_verify_exact_bf16(cu_ok, s_ok, o=1, k=256)
+
+    # 2. E4M3 NaN (0x7F / 0xFF) -> 1 (不合格)
+    nan_codes = valid_codes.copy()
+    nan_codes[0, 127] = 0x7F
+    f_nan = fk.fp8_verify_exact_bf16(mx.contiguous(mx.array(nan_codes)).view(mx.uint32), s_ok, o=1, k=256)
+
+    # 3. 非有限 scale (inf) -> 1 (不合格)
+    s_inf = mx.array(np.array([[float("inf"), 1.0]], dtype=np.float32)).astype(mx.bfloat16)
+    f_inf = fk.fp8_verify_exact_bf16(cu_ok, s_inf, o=1, k=256)
+
+    # 4. BF16 で厳密表現不能な積 -> 1 (不合格)
+    s_inex = mx.array(np.array([[1.3359375, 1.0]], dtype=np.float32)).astype(mx.bfloat16)
+    f_inex = fk.fp8_verify_exact_bf16(cu_ok, s_inex, o=1, k=256)
+
+    mx.eval(f_ok, f_nan, f_inf, f_inex)
+    assert f_ok.item() == 0
+    assert f_nan.item() == 1
+    assert f_inf.item() == 1
+    assert f_inex.item() == 1
+
+    # 5. place_weights: 合格行列は事前登録され、不合格行列は未登録のまま linear で ValueError を送出する
+    b = MLXBackend()
+    raw_w = {
+        "ok.weight": valid_codes,
+        "ok.weight.scale": np.array([[0.5, 2.0]], dtype=np.float32),
+        "bad_nan.weight": nan_codes,
+        "bad_nan.weight.scale": np.array([[0.5, 2.0]], dtype=np.float32),
+        "bad_inex.weight": valid_codes,
+        "bad_inex.weight.scale": np.array([[1.3359375, 1.0]], dtype=np.float32),
+    }
+    # scale を BF16 で渡す
+    raw_w_bf: dict[str, Any] = {
+        k: (mx.array(v).astype(mx.bfloat16) if k.endswith(".scale") else mx.array(v))
+        for k, v in raw_w.items()
+    }
+    placed, _kept = b.place_weights(raw_w_bf)
+    assert "ok.weight" in b._exact_fp8
+    assert b._exact_fp8["ok.weight"][2] is not None
+    assert "bad_nan.weight" not in b._exact_fp8
+    assert "bad_inex.weight" not in b._exact_fp8
+
+    x = mx.ones((2, 256), dtype=mx.bfloat16)
+    y_ok = b.linear(x, placed, "ok.weight")
+    mx.eval(y_ok)
+    assert y_ok.shape == (2, 1)
+    with pytest.raises(ValueError, match="E4M3 NaN"):
+        b.linear(x, placed, "bad_nan.weight")
+    with pytest.raises(ValueError, match="cannot be represented exactly in BF16"):
+        b.linear(x, placed, "bad_inex.weight")
+
+
+@metal_only
+def test_phase6_cold_bulk_pool_loader_zero_copy_mx_empty() -> None:
+    """初回 `pool_loader`（recycled=False）が `mx.empty` ゼロコピー直接 pread で正しく全 slot を読み込み後始末する。"""
+    import struct
+
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+
+    hidden, inter, n_exp = 64, 32, 8
+    rng = np.random.default_rng(806)
+    raw_bytes: dict[tuple[int, int], bytes] = {}
+    spec: dict[str, Any] | None = None
+    for l_idx in range(2):
+        for e in range(n_exp):
+            parts: list[bytes] = []
+            offs: dict[str, int] = {}
+            cur = 0
+            for proj, (o_dim, i_dim) in (("gate", (inter, hidden)), ("up", (inter, hidden)), ("down", (hidden, inter))):
+                w = rng.integers(0, 256, size=(o_dim, i_dim // 2), dtype=np.uint8)
+                s = rng.integers(0, 120, size=(o_dim, i_dim // 16), dtype=np.uint8)
+                offs[proj + "_w"] = cur
+                parts.append(w.tobytes())
+                cur += w.nbytes
+                offs[proj + "_s"] = cur
+                parts.append(s.tobytes())
+                cur += s.nbytes
+                offs[proj + "_g"] = cur
+                parts.append(struct.pack("<f", 0.25))
+                cur += 4
+            raw_bytes[(l_idx, e)] = b"".join(parts)
+            if spec is None:
+                spec = {
+                    "w_shapes": {"gate": (inter, hidden // 8), "up": (inter, hidden // 8), "down": (hidden, inter // 8)},
+                    "s_shapes": {"gate": (inter, hidden // 16), "up": (inter, hidden // 16), "down": (hidden, inter // 16)},
+                    "off_wg": offs["gate_w"], "off_sg": offs["gate_s"],
+                    "off_wu": offs["up_w"], "off_su": offs["up_s"],
+                    "off_wd": offs["down_w"], "off_sd": offs["down_s"],
+                    "off_gg": offs["gate_g"], "off_gu": offs["up_g"], "off_gd": offs["down_g"],
+                    "total_bytes": cur,
+                }
+
+    def _get(layer: int, expert: int) -> dict[str, Any]:
+        raise AssertionError("should use direct read_raw_into")
+
+    def _read_raw_into(layer: int, expert: int, out: np.ndarray) -> None:
+        out[:] = np.frombuffer(raw_bytes[(layer, expert)], dtype=np.uint8)
+
+    assert spec is not None
+    _get.raw_blob_spec = spec  # type: ignore[attr-defined]
+    _get.read_raw_into = _read_raw_into  # type: ignore[attr-defined]
+
+    store = MLXDynamicStore(capacity=12, layers=2, experts=n_exp, get_expert=_get, block=1, read_workers=4)
+    pool0 = (tuple(range(6)), tuple(range(6)))
+    assert store.resident.pool_loader(None, pool0) == 12
+    # pool_loader 完了後に _bulk_mx_pool に余剰が残っていないこと
+    assert store._bulk_mx_pool.empty()
+    for l_idx in range(2):
+        for e in range(6):
+            blk = store.blocks[store.resident.slot_of((l_idx, e))]
+            assert blk is not None and blk.blob is not None
+            assert bytes(np.array(blk.blob).tobytes()) == raw_bytes[(l_idx, e)]

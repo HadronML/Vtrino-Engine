@@ -1746,6 +1746,72 @@ def cnm_predict_bf16(x: mx.array, weight: mx.array, *, streams: int, hidden: int
     return out
 
 
+_SOURCE_VERIFY_EXACT_BF16 = r"""
+    const uint tid = thread_position_in_grid.x;
+    const uint k4 = K >> 2;
+    const uint n4 = O * k4;
+    if (tid >= n4) return;
+    const uint row = tid / k4;
+    const uint col4 = tid - row * k4;
+    const uint ks = (K + 127u) >> 7;
+    const float s = float(scale[(row >> 7) * ks + (col4 >> 5)]);
+    if (!metal::isfinite(s)) {
+        atomic_store_explicit(bad, 1u, memory_order_relaxed);
+        return;
+    }
+    const uint packed = codes_u32[tid];
+    #pragma unroll
+    for (uint b = 0u; b < 4u; ++b) {
+        const uint c = (packed >> (b * 8u)) & 0xFFu;
+        const uint body = c & 0x7Fu;
+        if (body == 0x7Fu) {
+            atomic_store_explicit(bad, 1u, memory_order_relaxed);
+            return;
+        }
+        const uint exp = body >> 3;
+        const uint mant = body & 7u;
+        const float mag = (exp == 0u)
+            ? (float(mant) * 0.001953125f)
+            : metal::ldexp(1.0f + float(mant) * 0.125f, int(exp) - 7);
+        const float f = ((c & 0x80u) != 0u) ? -mag : mag;
+        const float v = f * s;
+        if (!(float(bfloat16_t(v)) == v)) {
+            atomic_store_explicit(bad, 1u, memory_order_relaxed);
+            return;
+        }
+    }
+"""
+
+_kernel_verify_exact: Any = None
+
+
+def fp8_verify_exact_bf16(codes_u32: mx.array, scale: mx.array, *, o: int, k: int) -> mx.array:
+    """FP8 重み全要素が非 NaN かつ BF16 で厳密表現可能かを 1-launch Metal カーネルで検査する（戻り値 uint32[1]: 0=合格, 1=不合格）。"""
+    global _kernel_verify_exact
+    if _kernel_verify_exact is None:
+        _kernel_verify_exact = mx.fast.metal_kernel(
+            name="vt_fp8_verify_exact_bf16",
+            input_names=["codes_u32", "scale"],
+            output_names=["bad"],
+            atomic_outputs=True,
+            source=_SOURCE_VERIFY_EXACT_BF16,
+        )
+    if k <= 0 or k % 4 != 0 or o <= 0:
+        raise ValueError("fp8_verify_exact_bf16: unsupported shape")
+    n4 = o * (k // 4)
+    grid_x = ((n4 + 255) // 256) * 256
+    out: mx.array = _kernel_verify_exact(
+        inputs=[codes_u32, mx.contiguous(scale)],
+        template=[("O", o), ("K", k)],
+        grid=(grid_x, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(1,)],
+        output_dtypes=[mx.uint32],
+        init_value=0,
+    )[0]
+    return out
+
+
 __all__ = [
     "MAX_TOKENS",
     "cnm_predict_bf16",
@@ -1759,6 +1825,7 @@ __all__ = [
     "fp8_linear_triple",
     "fp8_swiglu",
     "fp8_swiglu_with_gate",
+    "fp8_verify_exact_bf16",
     "group_rms_bf16",
     "supported",
 ]

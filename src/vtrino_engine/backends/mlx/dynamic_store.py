@@ -572,6 +572,24 @@ class _MLXDynamicResident(DynamicResident):
             layer, expert = keys[idx]
             raw_out[idx] = self._read_raw(layer, expert)
         elif len(missing_idx) >= 2:
+            if (self._in_bulk_pool and self._pack_blobs and self._raw_layout is not None
+                    and self._read_raw_into is not None and self._bulk_mx_pool is not None):
+                # 初回 bulk fill（recycled=False）でもメインスレッドで mx.empty 統一メモリを一括確保し、
+                # ワーカースレッドが 0 回 memcpy で直接 NVMe pread できるようにする（起動時 15 GiB memcpy 排除）。
+                deficit = len(missing_idx) - self._bulk_mx_pool.qsize()
+                if deficit > 0:
+                    sz = self._raw_layout.total_bytes
+                    fresh = [mx.empty((sz,), dtype=mx.uint8) for _ in range(deficit)]
+                    mx.eval(*fresh)
+                    for arr in fresh:
+                        try:
+                            mv = memoryview(arr)
+                            if not mv.readonly:
+                                view = np.asarray(mv)
+                                if view.dtype == np.uint8 and view.ndim == 1 and view.flags.writeable and view.flags.c_contiguous:
+                                    self._bulk_mx_pool.put((arr, view))
+                        except (BufferError, TypeError, ValueError):
+                            pass
             rk = self._record_key
             order = sorted(missing_idx, key=lambda i: rk(keys[i][0], keys[i][1])) if rk is not None else missing_idx
             futures = [(idx, pool.submit(self._read_raw, keys[idx][0], keys[idx][1])) for idx in order]

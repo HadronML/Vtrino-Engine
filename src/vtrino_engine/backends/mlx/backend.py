@@ -767,6 +767,28 @@ class MLXBackend:
                 mx.eval(arr)
                 placed[name] = arr
             del value
+        if mx.default_device().type == mx.DeviceType.gpu:
+            # 起動時に全 FP8 行列の非 NaN・BF16 厳密表現可能性と uint32 ビューを 1 回の mx.eval で一括検証・登録する
+            # （不合格の行列は未登録のまま残し、初回 linear/_dense_bf16 呼出時に従来通りの ValueError を送出する）。
+            verify_items: list[tuple[str, mx.array, mx.array, mx.array, mx.array]] = []
+            for name, arr in placed.items():
+                if not isinstance(arr, mx.array) or arr.dtype != U8 or arr.ndim != 2:
+                    continue
+                o_dim, k_dim = int(arr.shape[0]), int(arr.shape[1])
+                if o_dim <= 0 or k_dim <= 0 or k_dim % 4 != 0:
+                    continue
+                sc = placed.get(name + ".scale")
+                if (not isinstance(sc, mx.array) or sc.dtype != BF or sc.ndim != 2
+                        or tuple(sc.shape) != (-(-o_dim // q.BLOCK_FP8), -(-k_dim // q.BLOCK_FP8))):
+                    continue
+                cu32 = mx.contiguous(arr).view(mx.uint32)
+                flag = fk.fp8_verify_exact_bf16(cu32, sc, o=o_dim, k=k_dim)
+                verify_items.append((name, arr, sc, cu32, flag))
+            if verify_items:
+                mx.eval(*(it[3] for it in verify_items), *(it[4] for it in verify_items))
+                for name, arr, sc, cu32, flag in verify_items:
+                    if flag.item() == 0:
+                        self._exact_fp8[name] = (arr, sc, cu32)
         if release_source:
             mx.clear_cache()
         return placed, kept
