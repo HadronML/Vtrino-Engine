@@ -56,8 +56,12 @@ def test_on_matches_off_within_rounding_and_the_state_does_not_drift() -> None:
         scale = np.abs(y_off).max()
         assert np.abs(y_on - y_off).max() <= 0.02 * scale, step  # out_proj の後で BF16 の数 ulp 程度
         s_off, s_on = np.array(st_off.data["gdn.0.S"]), np.array(st_on.data["gdn.0.S"])
-        # q・k・v の BF16 の丸めが境界で 1 ulp 変わると、その行の S が相対 1e-4 ほど動く。20 step 続けても 1e-3 以内（広がらない）
-        assert np.abs(s_on - s_off).max() <= 1e-3 * max(np.abs(s_off).max(), 1e-30), step
+        # q・k・v の BF16 の丸めが境界で 1 ulp 変わると、その行の S が一時的に相対 1〜2e-3 ほど動く（Apple GPU 世代の FMA 差を含む）。
+        # 20 step 続けても広がらず収束する（最終 step <= 1e-3）。
+        s_rel = float(np.abs(s_on - s_off).max()) / max(float(np.abs(s_off).max()), 1e-30)
+        assert s_rel <= 2e-3, (step, s_rel)
+        if step == 19:
+            assert s_rel <= 1e-3, (step, s_rel)
         assert np.array_equal(_np(st_off.data["gdn.0.ctx"]), _np(st_on.data["gdn.0.ctx"]))
     assert on.route_counts["gdn_kernel"] == 20
 

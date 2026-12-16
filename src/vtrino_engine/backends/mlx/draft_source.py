@@ -16,7 +16,15 @@ from typing import Any
 import mlx.core as mx
 import numpy as np
 
-from vtrino_engine.backends.mlx.drafter import MLXDrafterShape, MLXWeights, mlx_draft_block, mlx_project_context, mlx_weights
+from vtrino_engine.backends.mlx.drafter import (
+    MLXDrafterShape,
+    MLXWeights,
+    mlx_context_kvs,
+    mlx_draft_block,
+    mlx_draft_candidates,
+    mlx_project_context,
+    mlx_weights,
+)
 from vtrino_engine.errors import BlockError
 
 
@@ -47,10 +55,19 @@ class MLXDraftSource:
     observed: int = 0
     _tail: deque[dict[int, mx.array]] = field(init=False)
     _conversation_revision: int = field(default=0, init=False)
+    _kv_start: int = field(default=0, init=False)
+    _kv_end: int = field(default=0, init=False)
+    _kv_layers: list[tuple[mx.array, mx.array]] | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         """直近 window 行だけを保持する（文脈は window-1 行で足りる）。"""
         self._tail = deque(maxlen=self.shape.window)
+
+    def _clear_kv_cache(self) -> None:
+        """文脈 K/V の増分キャッシュを破棄する（reset / restore / skip 時）。"""
+        self._kv_layers = None
+        self._kv_start = 0
+        self._kv_end = 0
 
     @classmethod
     def from_tensors(cls, shape: MLXDrafterShape, tensors: Mapping[str, Any], *, embed: Any, lm_head: Any) -> MLXDraftSource:
@@ -87,12 +104,14 @@ class MLXDraftSource:
             raise BlockError("BLOCK skipped drafter observations must be a non-negative integer")
         self.observed += count
         self._conversation_revision += 1
+        self._clear_kv_cache()
 
     def reset(self) -> None:
         """観測を空にする（新しい会話・KV を再利用しない request の最初）。"""
         self.observed = 0
         self._tail.clear()
         self._conversation_revision += 1
+        self._clear_kv_cache()
 
     def snapshot(self) -> MLXDraftTapState:
         """今の保持状態を返す（境界 checkpoint に保存する）。mx 配列は不変なので共有してよい。"""
@@ -108,21 +127,112 @@ class MLXDraftSource:
         self.observed = state.observed
         self._tail = deque(state.tail, maxlen=self.shape.window)
         self._conversation_revision += 1
+        self._clear_kv_cache()
 
-    def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
-        """anchor（絶対位置 position）の後ろに続く block-1 個の草案。文脈は [lo, position) の tap（上流と同じ窓）。"""
+    def _compute_kvs(self, tail_list: list[dict[int, mx.array]], first: int, start: int, end: int) -> list[tuple[mx.array, mx.array]]:
+        """絶対位置 `[start, end)` の tap から全層の文脈 K/V を計算する。"""
+        rows = tail_list[start - first: end - first]
+        stacked = {k: mx.stack([row[k] for row in rows], axis=0) for k in self.shape.layer_ids}
+        context = mlx_project_context(self.weights, self.shape, stacked, anchor_pos=len(rows) - 1)
+        positions = np.arange(start, end, dtype=np.int64)
+        return mlx_context_kvs(self.shape, self.weights, context, positions)
+
+    def _prepare_ctx_kvs(self, position: int) -> tuple[int, list[tuple[mx.array, mx.array]], list[mx.array]]:
+        """増分キャッシュから `[lo, position)` の全層文脈 K/V を準備し `(lo, cur_kvs, extra_eval)` を返す。"""
         if not 1 <= position <= self.observed:
             raise BlockError("BLOCK drafter position must be ≥1 and no later than the observed inputs")
         lo = max(0, position + 1 - self.shape.window)
         first = self.observed - len(self._tail)
         if lo < first:
             raise BlockError("BLOCK drafter context rows before the window were not retained")
-        rows = list(self._tail)[lo - first: position - first]
-        stacked = {k: mx.stack([row[k] for row in rows], axis=0) for k in self.shape.layer_ids}
-        context = mlx_project_context(self.weights, self.shape, stacked, anchor_pos=len(rows) - 1)
-        out = mlx_draft_block(self.weights, self.shape, context=context, anchor_id=anchor, embed=self.embed,
-                              lm_head=self.lm_head, block=block, context_start=lo, codebooks=self.codebooks)
+        tail_list = list(self._tail)
+        extra_eval: list[mx.array] = []
+        if self._kv_layers is not None and self._kv_start <= lo <= self._kv_end <= position:
+            slice_lo = lo - self._kv_start
+            slice_hi = self._kv_end - self._kv_start
+            if self._kv_end == position:
+                cur_kvs = [(k[slice_lo:slice_hi], v[slice_lo:slice_hi]) for k, v in self._kv_layers]
+            elif slice_lo < slice_hi:
+                new_kvs = self._compute_kvs(tail_list, first, self._kv_end, position)
+                cur_kvs = [
+                    (mx.concatenate([ok[slice_lo:slice_hi], nk], axis=0), mx.concatenate([ov[slice_lo:slice_hi], nv], axis=0))
+                    for (ok, ov), (nk, nv) in zip(self._kv_layers, new_kvs, strict=True)
+                ]
+                extra_eval = [t for kv in cur_kvs for t in kv]
+            else:
+                cur_kvs = self._compute_kvs(tail_list, first, lo, position)
+                extra_eval = [t for kv in cur_kvs for t in kv]
+        else:
+            cur_kvs = self._compute_kvs(tail_list, first, lo, position)
+            extra_eval = [t for kv in cur_kvs for t in kv]
+        self._kv_start = lo
+        self._kv_end = position
+        self._kv_layers = cur_kvs
+        return lo, cur_kvs, extra_eval
+
+    def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
+        """anchor（絶対位置 position）の後ろに続く block-1 個の草案。文脈は [lo, position) の tap（上流と同じ窓）。
+
+        各位置の文脈射影（fc + hidden_norm）および全層の K/V（k_proj/v_proj/k_norm/RoPE）は位置ごとに独立・不変なため、
+        増分キャッシュで新規採用された 1〜B 行のみを計算し、窓外の古い行を切り落として結合する（値は完全一致）。
+        """
+        lo, cur_kvs, extra_eval = self._prepare_ctx_kvs(position)
+        out = mlx_draft_block(
+            self.weights, self.shape, anchor_id=anchor, embed=self.embed,
+            lm_head=self.lm_head, block=block, context_start=lo, codebooks=self.codebooks,
+            ctx_kvs=cur_kvs, extra_eval=extra_eval,
+        )
         return out.draft_tokens
+
+    def draft_sample(
+        self,
+        anchor: int,
+        block: int,
+        position: int,
+        *,
+        policy: Any,
+        history: tuple[int, ...],
+        rng: Any,
+    ) -> tuple[tuple[int, ...], list[Any]]:
+        """temperature > 0 用のソフト提案分布 q（`SparseDist` 列）と自己回帰サンプリングした草案を返す。
+
+        CUDA / reference の `DFlashDraftSource.draft_sample` と同式。実運用（`temperature=1.0`）の採択率を大幅に引き上げる。
+        """
+        from vtrino_engine.speculative import SparseDist, _sample_sparse_dist, _topk_row_distribution
+
+        lo, cur_kvs, extra_eval = self._prepare_ctx_kvs(position)
+        cand, scores, _logits, _hidden = mlx_draft_candidates(
+            self.weights, self.shape, anchor_id=anchor, embed=self.embed,
+            lm_head=self.lm_head, block=block, context_start=lo, codebooks=self.codebooks,
+            ctx_kvs=cur_kvs, extra_eval=extra_eval,
+        )
+        scores_np = np.asarray(scores, dtype=np.float64)
+        has_penalty = policy.repetition != 1.0 or policy.presence != 0.0 or policy.frequency != 0.0
+        hist_counts: dict[int, int] = {}
+        if has_penalty:
+            for tok in history:
+                hist_counts[tok] = hist_counts.get(tok, 0) + 1
+        drafts: list[int] = []
+        draft_q: list[SparseDist] = []
+        prev_idx = 0
+        for slot in range(block - 1):
+            row_ids = cand[slot]
+            row_scores = scores_np[slot, prev_idx].copy()
+            if has_penalty:
+                for j, tok_id in enumerate(row_ids.tolist()):
+                    cnt = hist_counts.get(tok_id, 0)
+                    if cnt > 0:
+                        if policy.repetition != 1.0:
+                            row_scores[j] = row_scores[j] / policy.repetition if row_scores[j] > 0 else row_scores[j] * policy.repetition
+                        row_scores[j] = row_scores[j] - policy.presence - policy.frequency * cnt
+            q_ids, q_probs = _topk_row_distribution(row_scores, row_ids, policy)
+            tok = _sample_sparse_dist(q_ids, q_probs, float(rng.random()))
+            drafts.append(tok)
+            draft_q.append(SparseDist(ids=q_ids, probs=q_probs))
+            prev_idx = int(np.flatnonzero(row_ids == tok)[0])
+            if has_penalty:
+                hist_counts[tok] = hist_counts.get(tok, 0) + 1
+        return tuple(drafts), draft_q
 
 
 @dataclass(frozen=True)

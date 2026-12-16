@@ -49,5 +49,30 @@ def test_meminfo_and_vm_stat_parsers() -> None:
           "Pages active:                            100000.\nPages inactive:                           50000.\n"
           "Pages speculative:                         1000.\nPages purgeable:                           500.\n")
     assert macos_mem_available(vm) == (4000 + 50000 + 1000 + 500) * 16384
+    # 実機 vm_stat では active 側の clean file cache が File-backed pages に入る。
+    # anonymous/wired の実使用分は含めず、Pages free + File-backed pages で回収可能量を見積もる。
+    vm_with_file_cache = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                             1298000.\n"
+        "Pages active:                            310000.\n"
+        "Pages inactive:                          305000.\n"
+        "Pages speculative:                         3000.\n"
+        "Pages purgeable:                            500.\n"
+        "Anonymous pages:                          31000.\n"
+        "File-backed pages:                       595000.\n"
+    )
+    assert macos_mem_available(vm_with_file_cache) == (1_298_000 + 595_000) * 16384
+    # アプリが anonymous を大量使用している時は File-backed が小さく、空きは小さいまま（BLOCK 側）になる。
+    vm_heavy_apps = (
+        "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+        "Pages free:                              400000.\n"
+        "Pages active:                           1100000.\n"
+        "Pages inactive:                          200000.\n"
+        "Pages speculative:                         1000.\n"
+        "Pages purgeable:                           1000.\n"
+        "Anonymous pages:                        1150000.\n"
+        "File-backed pages:                       150000.\n"
+    )
+    assert macos_mem_available(vm_heavy_apps) == (400_000 + 200_000 + 1_000 + 1_000) * 16384
     with pytest.raises(ValueError):
         linux_mem_available("MemTotal: 1 kB\n")

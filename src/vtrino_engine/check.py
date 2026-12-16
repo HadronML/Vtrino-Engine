@@ -185,7 +185,7 @@ def _build_local_recommended(
         rec["pool_resident_all"] = settings.pool_resident_all
         rec["mlx_dynamic_block"] = 1
         rec["mlx_kernels"] = ["fp8", "gdn", "routed"]
-        rec["expert_prefetch"] = False
+        rec["expert_prefetch"] = True
     else:
         from vtrino_engine.config.placement import default_gpu_standin
 
@@ -580,7 +580,7 @@ def _print_local_text(result: dict[str, Any], *, verbose: bool = False) -> None:
         if rec["backend"] == "mlx":
             res_mode = "pool_resident_all=true" if rec.get("pool_resident_all") else "partial residency"
             print(f"  expert pool: {rec['resident_pool_slots']} / {rec['logical_pool_slots']} resident ({res_mode}, dynamic_block=1)")
-            print("  Metal kernels: fp8=on, gdn=on, routed=on, expert_prefetch=off")
+            print("  Metal kernels: fp8=on, gdn=on, routed=on, expert_prefetch=on")
         else:
             slots = int(rec.get("gpu_slots", 0))
             logical = int(rec["logical_pool_slots"])

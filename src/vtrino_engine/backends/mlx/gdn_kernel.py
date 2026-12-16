@@ -213,7 +213,89 @@ _SOLVE_TRIL_TG_SRC = r"""
     }
 """
 
+def _build_stage1_state_only_source() -> str:
+    """`gdn_advance_state` 用: 出力 `o_out` を省き、再帰状態 `s_out`（k ステップ後）だけを `gdn_fused` と bit 一致で更新する。"""
+    return f"""
+    const uint h = threadgroup_position_in_grid.x;
+    const uint tile = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint c4_local = tid & {_COLS4_PER - 1}u;
+    const uint col4 = tile * {_COLS4_PER}u + c4_local;
+    const uint chunk = tid / {_COLS4_PER}u;
+    const uint r0 = chunk * {_ROWS_PER}u;
+    const uint kh = h / (VH / KH);
+    const uint lane = tid & 31u, warp = tid >> 5u;
+    threadgroup float ks[128];
+    threadgroup float red[4];
+    threadgroup float4 part[128];
+    device float4* const s_out4 = (device float4*)s_out;
+    const device float4* s_in4 = (const device float4*)s_in;
+
+    float4 sc[{_ROWS_PER}];
+    const uint s_base4 = (h * 128u + r0) * 32u + col4;
+    for (uint r = 0; r < {_ROWS_PER}u; ++r) sc[r] = s_in4[s_base4 + r * 32u];
+
+    const uint ck = KH * 128u + kh * 128u + tid;
+    const float a_log = float(A_log[h]), dtb = float(dt_bias[h]);
+    const float EPS = consts[0];
+
+    for (uint t = 0; t < N; ++t) {{
+        float rk = 0.0f;
+        for (uint tap = 0; tap < 4u; ++tap) {{
+            uint r = t + tap;
+            float hk = r < 3u ? float(ctx[ck * 3u + r]) : float(proj[(r - 3u) * CH + ck]);
+            rk = rk + hk * float(conv_w[ck * 4u + tap]);
+        }}
+        float k = float(bfloat16_t(rk * (1.0f / (1.0f + metal::exp(-rk)))));
+        float sk = simd_sum(k * k);
+        if (lane == 0u) red[warp] = sk;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float nk = red[0] + red[1] + red[2] + red[3];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        ks[tid] = float(bfloat16_t(k * metal::rsqrt(nk + EPS)));
+        if (chunk == 0u) {{
+            float4 v4;
+            for (uint j = 0; j < 4u; ++j) {{
+                uint cv = 2u * KH * 128u + h * 128u + col4 * 4u + j;
+                float rv = 0.0f;
+                for (uint tap = 0; tap < 4u; ++tap) {{
+                    uint r = t + tap;
+                    float hv = r < 3u ? float(ctx[cv * 3u + r]) : float(proj[(r - 3u) * CH + cv]);
+                    rv = rv + hv * float(conv_w[cv * 4u + tap]);
+                }}
+                v4[j] = float(bfloat16_t(rv * (1.0f / (1.0f + metal::exp(-rv)))));
+            }}
+            part[c4_local] = v4;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 v_col = part[c4_local];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float ap_v = float(a_proj[t * VH + h]) + dtb;
+        float sp = ap_v > 20.0f ? ap_v : metal::log(1.0f + metal::exp(ap_v));
+        float g = -metal::exp(a_log) * sp;
+        float beta = 1.0f / (1.0f + metal::exp(-float(b_proj[t * VH + h])));
+        float dec = metal::exp(g);
+
+        float4 pred_p = float4(0.0f);
+        for (uint r = 0; r < {_ROWS_PER}u; ++r) pred_p += ks[r0 + r] * (dec * sc[r]);
+        part[chunk * {_COLS4_PER}u + c4_local] = pred_p;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float4 pred = float4(0.0f);
+        for (uint c = 0; c < {_CHUNKS}u; ++c) pred += part[c * {_COLS4_PER}u + c4_local];
+        float4 delta = beta * (v_col - pred);
+
+        for (uint r = 0; r < {_ROWS_PER}u; ++r) {{
+            sc[r] = dec * sc[r] + ks[r0 + r] * delta;
+        }}
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }}
+    for (uint r = 0; r < {_ROWS_PER}u; ++r) s_out4[s_base4 + r * 32u] = sc[r];
+"""
+
+
 _stage1_nocap: Any = None
+_stage1_state_only: Any = None
 _stage1_capture: dict[int, Any] = {}
 _stage2: Any = None
 _solve_tril_simd: Any = None
@@ -293,6 +375,32 @@ def gdn_fused(proj: mx.array, ctx: mx.array, conv_w: mx.array, a_proj: mx.array,
         output_shapes=[(n, vh * DIM)], output_dtypes=[mx.bfloat16],
     )[0]
     return y, s_out
+
+
+def gdn_advance_state(proj: mx.array, ctx: mx.array, conv_w: mx.array, a_proj: mx.array, b_proj: mx.array,
+                      a_log: mx.array, dt_bias: mx.array, s_in: mx.array, *, key_heads: int, eps: float) -> mx.array:
+    """部分採用（k < N）時の遅延状態復元: k ステップ後の `S` だけを `gdn_fused_capture` の `s[k-1]` と bit 一致で返す。"""
+    global _stage1_state_only
+    n, channels = proj.shape
+    vh = s_in.shape[0]
+    if not supported(n, s_in.shape[1], s_in.shape[2]) or channels != 2 * key_heads * DIM + vh * DIM:
+        raise ValueError("gdn_advance_state: unsupported shape")
+    if _stage1_state_only is None:
+        _stage1_state_only = mx.fast.metal_kernel(
+            name="vt_gdn_f4_t4_state_only",
+            input_names=["proj", "ctx", "conv_w", "a_proj", "b_proj", "A_log", "dt_bias", "s_in", "consts"],
+            output_names=["s_out"],
+            source=_build_stage1_state_only_source(),
+        )
+    consts = _get_consts(eps)
+    s_out: mx.array = _stage1_state_only(
+        inputs=[mx.contiguous(proj), mx.contiguous(ctx), mx.contiguous(conv_w), mx.contiguous(a_proj),
+                mx.contiguous(b_proj), a_log, dt_bias, mx.contiguous(s_in), consts],
+        template=[("N", n), ("CH", channels), ("VH", vh), ("KH", key_heads)],
+        grid=(vh * DIM, _TILES, 1), threadgroup=(DIM, 1, 1),
+        output_shapes=[tuple(s_in.shape)], output_dtypes=[mx.float32],
+    )[0]
+    return s_out
 
 
 def gdn_fused_capture(proj: mx.array, ctx: mx.array, conv_w: mx.array, a_proj: mx.array, b_proj: mx.array,

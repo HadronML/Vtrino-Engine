@@ -74,20 +74,31 @@ def linux_mem_available(meminfo: str) -> int:
 
 
 def macos_mem_available(vm_stat: str) -> int:
-    """vm_stat の free＋inactive＋speculative＋purgeable の page 数 × page の大きさ（E-H19 5。OS が回収できる分を含む目安）。"""
+    """vm_stat から OS がすぐ回収できる空き RAM の目安（bytes）を返す（E-H19 5）。
+
+    基本は `Pages free + Pages inactive + Pages speculative + Pages purgeable`。
+    実機の `vm_stat` に `File-backed pages` がある場合は、active 側にあるファイルキャッシュも
+    OS が回収できるため `Pages free + File-backed pages` と大きい方を採用する（`Pages free` と
+    `File-backed pages` は互いに素な物理ページ集合で、anonymous / wired / compressor の
+    実使用メモリを含まない）。
+    """
     import re
 
     head = re.search(r"page size of (\d+) bytes", vm_stat)
     if head is None:
         raise ValueError("vm_stat page size not found")
     page = int(head.group(1))
-    total = 0
+    counts: dict[str, int] = {}
     for key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
         m = re.search(rf"^{key}:\s+(\d+)\.", vm_stat, re.MULTILINE)
         if m is None:
             raise ValueError(f"vm_stat field not found: {key}")
-        total += int(m.group(1))
-    return total * page
+        counts[key] = int(m.group(1))
+    base = sum(counts.values())
+    file_backed = re.search(r"^File-backed pages:\s+(\d+)\.", vm_stat, re.MULTILINE)
+    if file_backed is not None:
+        base = max(base, counts["Pages free"] + int(file_backed.group(1)))
+    return base * page
 
 
 def _host_available_bytes() -> int | None:

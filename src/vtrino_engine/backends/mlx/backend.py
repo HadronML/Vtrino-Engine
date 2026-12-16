@@ -17,8 +17,12 @@ QSA の indexer・attention は query tile 単位で、score・gather の作業�
 
 from __future__ import annotations
 
+import contextlib
 import math
+import os
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
@@ -65,11 +69,76 @@ _DTYPE_NAMES = {"bfloat16": "BF16", "float32": "F32", "uint8": "U8", "int64": "I
 _MATERIALIZE = {"BF16": (np.uint16, BF), "F32": (np.float32, F32), "U8": (np.uint8, U8), "I64": (np.int64, I64)}
 
 
+@dataclass(slots=True)
+class _LazyGDNState:
+    """部分採用（k < N）時にのみ k ステップ後の GDN 状態 S を復元する遅延表現（全採用時は 0 コスト）。"""
+
+    proj: mx.array
+    conv_ctx: mx.array
+    conv_w: mx.array
+    a_proj: mx.array
+    b_proj: mx.array
+    a_log: mx.array
+    dt_bias: mx.array
+    s_in: mx.array
+    key_heads: int
+    eps: float
+
+
 def _metal_or_block() -> None:
     """既定の device が Metal GPU であることを検査する。CPU へ黙って落ちない。"""
     device = mx.default_device()
     if device.type != mx.DeviceType.gpu:
         raise BlockError(f"BLOCK MLX default device is not the GPU ({device}). CPU results do not count as MLX passes")
+
+
+def recommended_metal_wired_limit() -> int:
+    """Apple Silicon 統一メモリ上で macOS メモリ圧縮・スワップを防ぐ安全な Metal wired 上限（bytes）を返す。
+
+    環境変数 `VTRINO_MLX_WIRED_LIMIT_MB` が設定されていれば優先する（`0` で自動設定を無効化）。
+    32 GiB 機（recommended ≈ 24.96 GiB）では約 22.96 GiB となり、OS・Python・PLE 用に ~9 GiB の余白を残しつつ
+    モデル＋常駐 expert（~20.2 GiB）の全量を Metal wired として保持できる。
+    """
+    raw_env = os.environ.get("VTRINO_MLX_WIRED_LIMIT_MB")
+    if raw_env is not None:
+        raw_s = raw_env.strip()
+        if raw_s.isdigit():
+            return int(raw_s) * (2**20)
+    try:
+        info = mx.device_info()
+    except (RuntimeError, ValueError, OSError, AttributeError):
+        return 0
+    max_rec = int(info.get("max_recommended_working_set_size", 0) or 0)
+    mem_size = int(info.get("memory_size", 0) or 0)
+    if max_rec <= 0:
+        return 0
+    if mem_size >= 24 * (2**30):
+        return max(0, min(int(max_rec * 0.92), mem_size - 8 * (2**30)))
+    return max(0, int(max_rec * 0.85))
+
+
+def configure_metal_wired_limit(limit_bytes: int | None = None, *, force: bool = False) -> int:
+    """MLX Metal の wired memory 上限を設定し、有効な上限（bytes）を返す。
+
+    macOS 既定の wired_limit=0 のまま 19+ GiB の Metal バッファを確保すると、macOS VM が非ワイヤ重みを
+    大量圧縮・スワップして 10 倍以上の速度低下とメモリ圧迫クラッシュを起こす。
+    既に呼出側が非 0 の上限を設定済みなら（`force=False` かつ環境変数未指定時は）上書きしない。
+    """
+    set_wired = getattr(mx, "set_wired_limit", None)
+    if not callable(set_wired) or mx.default_device().type != mx.DeviceType.gpu:
+        return 0
+    explicit_env = os.environ.get("VTRINO_MLX_WIRED_LIMIT_MB") is not None
+    target = recommended_metal_wired_limit() if limit_bytes is None else max(0, int(limit_bytes))
+    try:
+        prev = int(set_wired(target))
+    except (RuntimeError, ValueError, OSError, AttributeError):
+        return 0
+    if prev > 0 and limit_bytes is None and not force and not explicit_env:
+        # 呼出側が先に設定した非 0 上限を尊重する
+        with contextlib.suppress(RuntimeError, ValueError, OSError, AttributeError):
+            set_wired(prev)
+        return prev
+    return target
 
 
 def as_mx(value: Any) -> mx.array:
@@ -374,6 +443,7 @@ class MLXBackend:
         出力が要素の 0.01〜0.12% で BF16 の 1 ulp ほど変わる（値が変わる）。prefill（9 行以上）は従来の経路。
         """
         _metal_or_block()
+        self.wired_limit_bytes: int = configure_metal_wired_limit()
         if type(dynamic_block) is not int or dynamic_block < 1:
             raise BlockError("BLOCK MLX dynamic_block must be a positive int")
         self.dynamic_block = dynamic_block
@@ -398,6 +468,15 @@ class MLXBackend:
         self._qsa_issued: dict[int, tuple[mx.array, tuple[int, ...], np.ndarray]] = {}
         # HC streams スカラー配列のキャッシュ（毎回の mx.array 確保を省く）
         self._streams_f_cache: dict[int, mx.array] = {}
+        # PLE table.global スカラー（GPU→CPU 同期を省くキャッシュ）と背景 N-gram 先読み
+        self._ple_global_cache: dict[str, tuple[Any, float]] = {}
+        self._ple_prefetch: dict[tuple[int, tuple[int, ...]], tuple[Future[np.ndarray], int, int, Any]] = {}
+        self._ple_pool: ThreadPoolExecutor | None = None
+        self.ple_prefetch_submitted: int = 0
+        self.ple_prefetch_hits: int = 0
+        # router logits の 1 回評価キャッシュ（route_block_layer と遅延 observe で共有し重複 GPU 同期を省く）
+        self._obs_logits_np: dict[int, tuple[mx.array, np.ndarray]] = {}
+        self.prefill_observe_gpu: bool = True
 
     # --- 能力・配置 ---------------------------------------------------------------------
 
@@ -825,6 +904,53 @@ class MLXBackend:
         st.conversation_writes += 1
         return self.linear(y_flat, weights, p + "out_proj.weight"), states
 
+    def gdn_rows_capture_deferred(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
+                                  cfg: Geometry) -> tuple[mx.array, list[dict[str, object]]]:
+        """検証 block 用の省帯域 GDN capture: forward 中は最終状態 S のみ 1 回書き出し、部分採用（k < N）時だけ k ステップ復元する。
+
+        N 個分の S（36 層 × 4 × 3.15 MiB = 453 MiB/step）の毎ステップ DRAM 書込み・バッファ確保を省く（数値は bit 一致）。
+        """
+        st = check_state(state)
+        a = as_mx(x)
+        n, kh, kd, vh, vd = a.shape[0], cfg.key_heads, cfg.key_dim, cfg.value_heads, cfg.value_dim
+        channels = 2 * kh * kd + vh * vd
+        conv_ctx0 = self._state_tensor(st, f"gdn.{layer}.ctx", (channels, cfg.conv_width - 1), BF)
+        if not (self.gdn_kernel and gk.supported(n, kd, vd) and conv_ctx0.shape[1] == 3 and cfg.conv_width == 4 and n > 1):
+            return self.gdn_rows_capture(x, weights, state, layer, cfg)
+        p = f"layers.{layer}.linear_attn."
+        recur0 = self._state_tensor(st, f"gdn.{layer}.S", (vh, kd, vd), F32)
+        proj = self.linear(a, weights, p + "in_proj_qkv.weight")
+        a_proj_raw = self.linear(a, weights, p + "in_proj_a.weight")
+        b_proj_raw = self.linear(a, weights, p + "in_proj_b.weight")
+        z_raw = self.linear(a, weights, p + "in_proj_z.weight")
+        a_log = _f(as_mx(weights[p + "A_log"]))
+        dt_bias = _f(as_mx(weights[p + "dt_bias"]))
+        norm_w = _f(as_mx(weights[p + "norm.weight"]))
+        conv_w_mx = as_mx(weights[p + "conv1d.weight"])
+        y_flat, s_end = gk.gdn_fused(
+            proj, conv_ctx0, conv_w_mx, a_proj_raw, b_proj_raw, z_raw,
+            a_log, dt_bias, norm_w, recur0, key_heads=kh, eps=cfg.eps,
+        )
+        hist_bf = mx.concatenate([conv_ctx0, proj.T], axis=1)
+        states: list[dict[str, object]] = []
+        ctx_t = conv_ctx0
+        for t in range(n):
+            ctx_t = mx.contiguous(hist_bf[:, t + 1:t + cfg.conv_width])
+            if t == n - 1:
+                s_entry: object = s_end
+            else:
+                s_entry = _LazyGDNState(
+                    proj=proj[:t + 1], conv_ctx=conv_ctx0, conv_w=conv_w_mx,
+                    a_proj=a_proj_raw[:t + 1], b_proj=b_proj_raw[:t + 1],
+                    a_log=a_log, dt_bias=dt_bias, s_in=recur0, key_heads=kh, eps=cfg.eps,
+                )
+            states.append({f"gdn.{layer}.ctx": ctx_t, f"gdn.{layer}.S": s_entry})
+        self.route_counts["gdn_kernel"] = self.route_counts.get("gdn_kernel", 0) + n
+        st.data[f"gdn.{layer}.ctx"] = ctx_t
+        st.data[f"gdn.{layer}.S"] = s_end
+        st.conversation_writes += 1
+        return self.linear(y_flat, weights, p + "out_proj.weight"), states
+
     # --- QSA ----------------------------------------------------------------------------
 
     def qsa_project(self, x: TensorHandle, weights: Mapping[str, TensorHandle], layer: int,
@@ -1094,6 +1220,55 @@ class MLXBackend:
         if arrs:
             mx.async_eval(*arrs)  # type: ignore[no-untyped-call]
 
+    def _ple_read_pool(self) -> ThreadPoolExecutor:
+        if self._ple_pool is None:
+            self._ple_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="vtrino-mlx-ple")
+        return self._ple_pool
+
+    def prefetch_ple_rows(
+        self,
+        tokens: tuple[int, ...],
+        weights: Mapping[str, TensorHandle],
+        state: StateHandle,
+        cfg: Geometry,
+    ) -> int:
+        """草案確定直後に 8 層の PLE N-gram 行を背景スレッドで並列 gather＋NaN 検査し、SSD ページフォルトを隠蔽する（値・state 不変）。"""
+        if not tokens:
+            return 0
+        st = check_state(state)
+        if len(self._ple_prefetch) > 32:
+            self._ple_prefetch.clear()
+        pool = self._ple_read_pool()
+        submitted = 0
+        for layer in cfg.ple_layers:
+            table = weights.get(f"layers.{layer}.ple.table")
+            if table is None or isinstance(table, mx.array):
+                continue
+            history = list(_as_list(st.data.get(f"ngram.{layer}.history", [cfg.eos] * (cfg.ngram_size - 1))))
+            per_tok: list[tuple[int, ...]] = []
+            all_ids_list: list[int] = []
+            for t in tokens:
+                rows_t, history = ngram_row_ids(cfg, (t,), history)
+                flat_t = tuple(int(v) for row in rows_t for v in row)
+                per_tok.append(flat_t)
+                all_ids_list.extend(flat_t)
+            all_key = (id(table), tuple(all_ids_list))
+            if all_key in self._ple_prefetch:
+                continue
+            ids_np = np.asarray(all_ids_list, dtype=np.int64)
+            fut = pool.submit(_gather_ple_u8_checked, table, ids_np)
+            total = len(all_ids_list)
+            self._ple_prefetch[all_key] = (fut, 0, total, table)
+            if len(tokens) > 1:
+                cursor = 0
+                for flat_t in per_tok:
+                    step = len(flat_t)
+                    self._ple_prefetch.setdefault((id(table), flat_t), (fut, cursor, cursor + step, table))
+                    cursor += step
+            self.ple_prefetch_submitted += 1
+            submitted += total
+        return submitted
+
     def ple(self, x: TensorHandle, tokens: tuple[int, ...], weights: Mapping[str, TensorHandle], state: StateHandle,
             layer: int, cfg: Geometry) -> mx.array:
         """PLE の残差加算（参照 ple と同じ式・状態）。N-gram 行は host の表から必要行だけ復元する。"""
@@ -1121,9 +1296,28 @@ class MLXBackend:
         st.data[hkey] = new_history
         st.conversation_writes += 1
         ids = np.array(rows, dtype=np.int64).reshape(n * heads)
-        table_rows = self.host_rows(weights[p + "table"], ids, "ple table")
-        table_global = float(as_np(weights[p + "table.global"]).reshape(-1)[0])
-        emb = (q.e4m3_decode(table_rows) * table_global).reshape(n, -1)
+        table = weights[p + "table"]
+        if isinstance(table, mx.array):
+            table_rows = self.host_rows(table, ids, "ple table")
+            decoded = q.e4m3_decode(table_rows)
+        else:
+            pref_hit = self._ple_prefetch.pop((id(table), tuple(int(v) for v in ids.tolist())), None)
+            if pref_hit is not None and pref_hit[3] is table:
+                fut, s0, s1, _tbl = pref_hit
+                raw_np = np.ascontiguousarray(fut.result()[s0:s1])
+                self.ple_prefetch_hits += 1
+            else:
+                raw_np = _gather_ple_u8_checked(table, ids)
+            # CPU 側で uint8・NaN 検査済みのため mx.from_fp8 で GPU→CPU 同期を完全に省く
+            decoded = mx.from_fp8(mx.array(raw_np), dtype=F32)
+        tg_obj = weights[p + "table.global"]
+        tg_hit = self._ple_global_cache.get(p)
+        if tg_hit is not None and tg_hit[0] is tg_obj:
+            table_global = tg_hit[1]
+        else:
+            table_global = float(as_np(tg_obj).reshape(-1)[0])
+            self._ple_global_cache[p] = (tg_obj, table_global)
+        emb = (decoded * table_global).reshape(n, -1)
         if emb.shape[1] != cfg.ple_dim:
             raise ValueError("PLE embedding width does not match ple_dim")
         emb_b = _bf(emb)
@@ -1163,17 +1357,96 @@ class MLXBackend:
 
     # --- routing・MoE ---------------------------------------------------------------------
 
+    def eval_router_logits(
+        self,
+        logits: TensorHandle,
+        pred_next: TensorHandle | None = None,
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """router logits（と任意で次層予測 logits）を 1 回の `mx.eval` で確定し、FP32 numpy を返す（重複同期を排除）。"""
+        lg_mx = as_mx(logits)
+        lg_f32 = _f(lg_mx) if lg_mx.dtype != F32 else lg_mx
+        if pred_next is not None:
+            pr_mx = as_mx(pred_next)
+            pr_f32 = _f(pr_mx) if pr_mx.dtype != F32 else pr_mx
+            mx.eval(lg_f32, pr_f32)
+            lg_np = np.array(lg_f32, dtype=np.float32, copy=False)
+            pr_np: np.ndarray | None = np.array(pr_f32, dtype=np.float32, copy=False)
+        else:
+            mx.eval(lg_f32)
+            lg_np = np.array(lg_f32, dtype=np.float32, copy=False)
+            pr_np = None
+        self._obs_logits_np[id(lg_mx)] = (lg_mx, lg_np)
+        return lg_np, pr_np
+
+    def clear_observed_logits(self) -> None:
+        """forward 末の観測処理後に router logits の numpy キャッシュを解放する。"""
+        self._obs_logits_np.clear()
+
     def observe(self, logits: TensorHandle) -> tuple[tuple[float, ...], ...]:
         """mask 前 logits の上位 10（同点は ID 昇順）だけを FP64 softmax して token ごとの質量にする（host の FP64）。"""
         a = as_np(logits).astype(np.float64)
         if a.ndim != 2 or a.shape[1] < 10:
             raise ValueError("observe requires [N,E] with E>=10")
-        top = np.argsort(-a, axis=-1, kind="stable")[:, :10]
-        vals = np.take_along_axis(a, top, axis=1)
-        e = np.exp(vals - vals.max(axis=1, keepdims=True))
-        mass = np.zeros_like(a)
-        np.put_along_axis(mass, top, e / e.sum(axis=1, keepdims=True), axis=1)
+        mass = _top10_mass_fp64(a)
         return tuple(tuple(float(v) for v in row) for row in mass.tolist())
+
+    def observe_logits_defer(self, logits: TensorHandle) -> mx.array:
+        """forward 中の層ごとの GPU 同期と Python float 化を避け、logits 参照だけを forward 末の `_flush_observe` へ遅延する。"""
+        a = as_mx(logits)
+        if a.ndim != 2 or a.shape[1] < 10:
+            raise ValueError("observe requires [N,E] with E>=10")
+        return a
+
+    def observe_mass_sum(self, logits: TensorHandle) -> tuple[str, mx.array]:
+        """prefill（N>8）用: forward 末で `[1, E]` FP64 へ直接集計するための遅延印（500 MB 中間確保と重複同期を防ぐ）。"""
+        a = as_mx(logits)
+        if a.ndim != 2 or a.shape[1] < 10:
+            raise ValueError("observe requires [N,E] with E>=10")
+        return ("sum", a)
+
+    def _resolve_obs_np(self, item: Any) -> np.ndarray:
+        hit = self._obs_logits_np.get(id(item))
+        if hit is not None and hit[0] is item:
+            return hit[1]
+        return as_np(item)
+
+    def observe_stack_host_array(self, items: list[Any]) -> np.ndarray:
+        """forward 末に全層分の遅延 logits から正確な FP64 top-10 mass（`[L, N, E]` または prefill 集計 `[L, 1, E]`）を一括計算する。"""
+        if not items:
+            return np.empty((0, 0, 0), dtype=np.float64)
+        if isinstance(items[0], tuple) and len(items[0]) == 2 and items[0][0] == "sum":
+            # prefill 集約経路: 各層を [1, E] FP64 へ直接加算（[L, N, E] の巨大確保を避ける）
+            l_cnt = len(items)
+            first = self._resolve_obs_np(items[0][1])
+            e_dim = int(first.shape[1])
+            out = np.zeros((l_cnt, 1, e_dim), dtype=np.float64)
+            for idx, (_tag, lg) in enumerate(items):
+                arr = first if idx == 0 else self._resolve_obs_np(lg)
+                a64 = arr.astype(np.float64, copy=False)
+                if not np.isfinite(a64).all():
+                    raise ValueError("observe logits must be finite")
+                top = _top10_stable_nd(a64)
+                vals = np.take_along_axis(a64, top, axis=-1)
+                e = np.exp(vals - vals.max(axis=-1, keepdims=True))
+                probs = e / e.sum(axis=-1, keepdims=True)
+                np.add.at(out[idx, 0], top.reshape(-1), probs.reshape(-1))
+            return out
+        # verify / decode 経路: 既に eval 済みの numpy logits を [L, N, E] に束ねて 1 回で FP64 top-10 mass 化
+        mats = [self._resolve_obs_np(it) for it in items]
+        stacked = np.stack(mats, axis=0).astype(np.float64, copy=False)
+        if not np.isfinite(stacked).all():
+            raise ValueError("observe logits must be finite")
+        return _top10_mass_fp64(stacked)
+
+    def observe_stack_host(self, items: list[Any]) -> list[np.ndarray]:
+        """`observe_stack_host_array` の層リスト版（`TwoPhasePool.observe` 互換）。"""
+        if not items:
+            return []
+        return list(self.observe_stack_host_array(items))
+
+    def logits_stack_host(self, logits: list[Any]) -> list[np.ndarray]:
+        """層ごとの router logits を FP32 numpy リストとして返す（キャッシュ済みの eval 結果を再利用）。"""
+        return [self._resolve_obs_np(lg).astype(np.float32, copy=False) for lg in logits]
 
     def route(self, logits: TensorHandle, allowed: tuple[int, ...]) -> Route:
         """許可集合の中から上位 10（同点は ID 昇順）を選び、その 10 個だけで softmax する（FP32）。"""
@@ -1211,6 +1484,47 @@ class MLXBackend:
         `experts` が常駐の層（`ResidentLayer`）なら MLX 常駐の置き場から `gather_qmm(mode="nvfp4")` で計算する
         （置き場の block ごとに 1 回ずつ。expert_map は恒等でなければ BLOCK）。それ以外は従来の経路（配布 dict）。
         """
+        return self._routed_moe_impl(x, route, experts, expert_map)
+
+    def routed_moe_split(
+        self,
+        x: TensorHandle,
+        route: Route,
+        experts: Mapping[int, Mapping[str, TensorHandle]] | ResidentLayer,
+        expert_map: Mapping[int, int],
+        *,
+        pending_experts: frozenset[int],
+        finish_pending: Callable[[], None],
+        extra_async: tuple[TensorHandle, ...] = (),
+    ) -> mx.array:
+        """常駐 expert 群（＋`extra_async`）を Metal GPU へ非同期先行投入し、裏で走る欠損 SSD 読込の完了後に残りを計算して合算する。
+
+        全 `(token, rank)` 寄与を元の logical ID 昇順 `(n, 10)` へ戻してから FP32 加算するため、同期実行と bit 一致する。
+        """
+        if not pending_experts:
+            finish_pending()
+            return self._routed_moe_impl(x, route, experts, expert_map)
+        return self._routed_moe_impl(
+            x,
+            route,
+            experts,
+            expert_map,
+            pending_experts=pending_experts,
+            finish_pending=finish_pending,
+            extra_async=extra_async,
+        )
+
+    def _routed_moe_impl(
+        self,
+        x: TensorHandle,
+        route: Route,
+        experts: Mapping[int, Mapping[str, TensorHandle]] | ResidentLayer,
+        expert_map: Mapping[int, int],
+        *,
+        pending_experts: frozenset[int] = frozenset(),
+        finish_pending: Callable[[], None] | None = None,
+        extra_async: tuple[TensorHandle, ...] = (),
+    ) -> mx.array:
         a = as_mx(x)
         ids = as_np(route.ids)
         rw = as_np(route.weights)
@@ -1220,7 +1534,14 @@ class MLXBackend:
         if bool((rw < 0).any()) or not np.allclose(rw.sum(-1), 1.0, atol=1e-6, rtol=0):
             raise ValueError("route weights are not normalized")
         if isinstance(experts, (ResidentLayer, MLXDynamicLayer)):
-            return self._routed_moe_resident(a, ids, rw, experts, expert_map)
+            return self._routed_moe_resident(
+                a, ids, rw, experts, expert_map,
+                pending_experts=pending_experts, finish_pending=finish_pending, extra_async=extra_async,
+            )
+        if finish_pending is not None:
+            if extra_async:
+                self.async_submit(*extra_async)
+            finish_pending()
         chosen = sorted({int(v) for v in ids.reshape(-1).tolist()})
         for e in chosen:
             if e not in expert_map or expert_map[e] not in experts or expert_map[e] < 0:
@@ -1242,8 +1563,206 @@ class MLXBackend:
             out = out.at[mx.array(rows.astype(np.int64))].add(contrib)
         return _bf(out)
 
-    def _routed_moe_resident(self, a: mx.array, ids: np.ndarray, rw: np.ndarray, layer: ResidentLayer | MLXDynamicLayer,
-                             expert_map: Mapping[int, int]) -> mx.array:
+    def _check_nk_blob(self, first_blk: Any) -> tuple[bool, bool]:
+        """`first_blk` が NVFP4 融合カーネル（および 1-blob 経路）に対応するか判定して `(use_nk, has_blob)` を返す。"""
+        if first_blk is None:
+            raise BlockError("BLOCK resident block is empty (pool miss)")
+        if first_blk.blob is not None and first_blk.blob_layout is not None:
+            lay0 = first_blk.blob_layout
+            inter_dim = lay0.w_shapes["gate"][0]
+            hidden_dim = lay0.w_shapes["down"][0]
+            ok = (
+                nk.supported(1, hidden_dim, inter_dim)
+                and lay0.w_shapes["gate"][1] * 8 == hidden_dim
+                and lay0.w_shapes["down"][1] * 8 == inter_dim
+            )
+            return ok, ok
+        inter_dim = int(first_blk.w["gate"].shape[1])
+        hidden_dim = int(first_blk.w["down"].shape[1])
+        return nk.supported(1, hidden_dim, inter_dim), False
+
+    def _dispatch_nk_subset(
+        self,
+        a_contig: mx.array,
+        slots: np.ndarray,
+        orig_idx: np.ndarray,
+        tok_all: np.ndarray,
+        rw_all: np.ndarray,
+        blocks_list: list[Any],
+        *,
+        has_blob: bool,
+        contribs: list[mx.array],
+        out_order_parts: list[np.ndarray],
+    ) -> None:
+        """指定サブセットの `(token, rank)` 対を slot 単位に束ね、NVFP4 融合カーネル（or big_spans GEMM）へ投入する。"""
+        if slots.size == 0:
+            return
+        order_s = np.argsort(slots, kind="stable")
+        slots_s = slots[order_s]
+        orig_s = orig_idx[order_s]
+        tok_np = tok_all[order_s]
+        rw_np = rw_all[order_s]
+        slots_list = slots_s.tolist()
+        max_k_m = nk.MAX_TOKENS
+        singles: list[int] = []
+        multi: list[tuple[int, int]] = []
+        big_spans: list[tuple[int, int]] = []
+        n_groups = 0
+        s0 = 0
+        total_s = len(slots_list)
+        while s0 < total_s:
+            cur = slots_list[s0]
+            s1 = s0 + 1
+            while s1 < total_s and slots_list[s1] == cur:
+                s1 += 1
+            m_e = s1 - s0
+            if m_e == 1:
+                singles.append(s0)
+            elif m_e <= max_k_m:
+                multi.append((s0, s1))
+            else:
+                big_spans.append((s0, s1))
+            n_groups += 1
+            s0 = s1
+        n_m1_batches = 0
+        n_var = 0
+        n_blob_batches = 0
+        if has_blob:
+            if singles and multi and len(singles) <= 4 and len(singles) + len(multi) <= nk.BLOB_MULTI_EXP:
+                for s_idx in singles:
+                    multi.append((s_idx, s_idx + 1))
+                singles = []
+            for pos in range(0, len(singles), nk.BLOB_MULTI_EXP):
+                group = singles[pos:pos + nk.BLOB_MULTI_EXP]
+                blk_list = [blocks_list[int(slots_s[idx])] for idx in group]
+                if any(blk is None for blk in blk_list):
+                    raise BlockError("BLOCK resident block is empty (pool miss)")
+                g_arr = np.asarray(group, dtype=np.intp)
+                contribs.append(nk.expert_ffn_weighted_blob_m1(
+                    a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]), blk_list))
+                out_order_parts.append(orig_s[g_arr])
+                n_m1_batches += 1
+                n_blob_batches += 1
+            if multi:
+                multi.sort(key=lambda sp: sp[1] - sp[0])
+                for pos in range(0, len(multi), nk.BLOB_MULTI_EXP):
+                    chunk = multi[pos:pos + nk.BLOB_MULTI_EXP]
+                    blks_c: list[Any] = []
+                    offs_c: list[int] = [0]
+                    tok_parts: list[np.ndarray] = []
+                    rw_parts: list[np.ndarray] = []
+                    max_m = 1
+                    for s0, s1 in chunk:
+                        blk = blocks_list[int(slots_s[s0])]
+                        if blk is None:
+                            raise BlockError("BLOCK resident block is empty (pool miss)")
+                        blks_c.append(blk)
+                        m_e = s1 - s0
+                        max_m = max(max_m, m_e)
+                        offs_c.append(offs_c[-1] + m_e)
+                        tok_parts.append(tok_np[s0:s1])
+                        rw_parts.append(rw_np[s0:s1])
+                        out_order_parts.append(orig_s[s0:s1])
+                    contribs.append(nk.expert_ffn_weighted_blob_batch(
+                        a_contig,
+                        mx.array(np.concatenate(tok_parts)),
+                        mx.array(np.concatenate(rw_parts)),
+                        mx.array(np.asarray(offs_c, dtype=np.uint32)),
+                        blks_c,
+                        max_m=max_m,
+                    ))
+                    n_var += 1
+                    n_blob_batches += 1
+        else:
+            n_x5 = len(singles) // nk.MULTI_EXP
+            for g_idx in range(n_x5):
+                group = singles[g_idx * nk.MULTI_EXP:(g_idx + 1) * nk.MULTI_EXP]
+                blk_list = [blocks_list[int(slots_s[idx])] for idx in group]
+                if any(blk is None for blk in blk_list):
+                    raise BlockError("BLOCK resident block is empty (pool miss)")
+                blk5 = (blk_list[0], blk_list[1], blk_list[2], blk_list[3], blk_list[4])
+                g_arr = np.asarray(group, dtype=np.intp)
+                contribs.append(nk.expert_ffn_weighted_x5(
+                    a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]), blk5))
+                out_order_parts.append(orig_s[g_arr])
+            n_m1_batches = n_x5
+            rem_spans: list[tuple[int, int]] = [(idx, idx + 1) for idx in singles[n_x5 * nk.MULTI_EXP:]]
+            if multi:
+                multi.sort(key=lambda sp: sp[1] - sp[0])
+                rem_spans.extend(multi)
+            for pos in range(0, len(rem_spans), nk.MULTI_EXP):
+                chunk = rem_spans[pos:pos + nk.MULTI_EXP]
+                if len(chunk) == 1:
+                    s0, s1 = chunk[0]
+                    blk = blocks_list[int(slots_s[s0])]
+                    if blk is None:
+                        raise BlockError("BLOCK resident block is empty (pool miss)")
+                    contribs.append(nk.expert_ffn_weighted(
+                        a_contig, mx.array(tok_np[s0:s1]), mx.array(rw_np[s0:s1]), blk))
+                    out_order_parts.append(orig_s[s0:s1])
+                else:
+                    blks_c = []
+                    offs_c = [0]
+                    tok_parts = []
+                    rw_parts = []
+                    max_m = 1
+                    for s0, s1 in chunk:
+                        blk = blocks_list[int(slots_s[s0])]
+                        if blk is None:
+                            raise BlockError("BLOCK resident block is empty (pool miss)")
+                        blks_c.append(blk)
+                        m_e = s1 - s0
+                        max_m = max(max_m, m_e)
+                        offs_c.append(offs_c[-1] + m_e)
+                        tok_parts.append(tok_np[s0:s1])
+                        rw_parts.append(rw_np[s0:s1])
+                        out_order_parts.append(orig_s[s0:s1])
+                    contribs.append(nk.expert_ffn_weighted_batch(
+                        a_contig,
+                        mx.array(np.concatenate(tok_parts)),
+                        mx.array(np.concatenate(rw_parts)),
+                        mx.array(np.asarray(offs_c, dtype=np.uint32)),
+                        blks_c,
+                        max_m=max_m,
+                    ))
+                    n_var += 1
+        for s0, s1 in big_spans:
+            blk = blocks_list[int(slots_s[s0])]
+            if blk is None:
+                raise BlockError("BLOCK resident block is empty (pool miss)")
+            xr = mx.take(a_contig, mx.array(tok_np[s0:s1].astype(np.int64)), axis=0)
+            wg = mx.dequantize(blk.w["gate"][0], blk.s["gate"][0], None, group_size=q.GROUP_FP4, bits=4,
+                               mode="nvfp4", global_scale=blk.g["gate"][0], dtype=BF)
+            wu = mx.dequantize(blk.w["up"][0], blk.s["up"][0], None, group_size=q.GROUP_FP4, bits=4,
+                               mode="nvfp4", global_scale=blk.g["up"][0], dtype=BF)
+            wd = mx.dequantize(blk.w["down"][0], blk.s["down"][0], None, group_size=q.GROUP_FP4, bits=4,
+                               mode="nvfp4", global_scale=blk.g["down"][0], dtype=BF)
+            mixed = _shared_swiglu_c(_bf(mx.matmul(xr, wg.T)), _bf(mx.matmul(xr, wu.T)))
+            down = _bf(mx.matmul(mixed, wd.T))
+            contribs.append(_f(down) * mx.array(rw_np[s0:s1])[:, None])
+            out_order_parts.append(orig_s[s0:s1])
+        self.route_counts["nvfp4_routed_kernel"] = self.route_counts.get("nvfp4_routed_kernel", 0) + n_groups
+        if n_m1_batches:
+            self.route_counts["nvfp4_routed_kernel_x5"] = self.route_counts.get("nvfp4_routed_kernel_x5", 0) + n_m1_batches
+        if n_var:
+            self.route_counts["nvfp4_routed_kernel_var"] = self.route_counts.get("nvfp4_routed_kernel_var", 0) + n_var
+        if n_blob_batches:
+            self.route_counts["nvfp4_routed_kernel_blob"] = self.route_counts.get("nvfp4_routed_kernel_blob", 0) + n_blob_batches
+        if big_spans:
+            self.route_counts["nvfp4_routed_deq_mm"] = self.route_counts.get("nvfp4_routed_deq_mm", 0) + len(big_spans)
+
+    def _routed_moe_resident(
+        self,
+        a: mx.array,
+        ids: np.ndarray,
+        rw: np.ndarray,
+        layer: ResidentLayer | MLXDynamicLayer,
+        expert_map: Mapping[int, int],
+        *,
+        pending_experts: frozenset[int] = frozenset(),
+        finish_pending: Callable[[], None] | None = None,
+        extra_async: tuple[TensorHandle, ...] = (),
+    ) -> mx.array:
         """常駐の置き場から選ばれた (token, expert) の対だけを gather_qmm で計算し、token ごとに logical ID 昇順で加算する。
 
         対は置き場の block ごとにまとめ、1 block 1 回の gather_qmm。結果は (token, 昇順の rank) の順へ戻してから
@@ -1267,181 +1786,81 @@ class MLXBackend:
             for e in np.unique(ids_s).tolist():
                 if expert_map.get(int(e)) != int(e):
                     raise BlockError("BLOCK expert_map must be the identity for the resident pool (the slot is the pool's map)")
-        slots = pool.slots_of(layer.layer, ids_s.reshape(-1))
+        ids_flat = ids_s.reshape(-1)
+        weights_flat = rw_s.reshape(-1)
+        contribs: list[mx.array] = []
+        out_order_parts: list[np.ndarray] = []
+        # 層内分割オーバーラップ経路（MLX block=1 + NVFP4 カーネル）: 常駐 expert 群と shared_expert を GPU へ非同期先行投入し、
+        # Metal 実行の裏で背景 SSD 読込の完了を待ってから欠損 1〜数個の expert を計算・合算する（数値は bit 完全一致）。
+        if pending_experts and finish_pending is not None and self.routed_kernel and pool.block == 1:
+            n_pend = len(pending_experts)
+            if n_pend == 1:
+                e0 = next(iter(pending_experts))
+                is_miss = ids_flat == e0
+            elif n_pend == 2:
+                it = iter(pending_experts)
+                is_miss = (ids_flat == next(it)) | (ids_flat == next(it))
+            elif n_pend == 3:
+                it = iter(pending_experts)
+                is_miss = (ids_flat == next(it)) | (ids_flat == next(it)) | (ids_flat == next(it))
+            else:
+                is_miss = np.isin(ids_flat, list(pending_experts))
+            res_idx = np.flatnonzero(~is_miss)
+            miss_idx = np.flatnonzero(is_miss)
+            if res_idx.size > 0 and miss_idx.size > 0:
+                res_slots = pool.slots_of(layer.layer, ids_flat[res_idx])
+                blocks_list = pool.blocks
+                use_nk, has_blob = self._check_nk_blob(blocks_list[int(res_slots[0])])
+                if use_nk:
+                    a_contig = mx.contiguous(a)
+                    tok_all = (np.arange(ids_flat.size, dtype=np.uint32) // 10).astype(np.uint32)
+                    rw_all = weights_flat.astype(np.float32)
+                    self._dispatch_nk_subset(
+                        a_contig, res_slots, res_idx, tok_all[res_idx], rw_all[res_idx],
+                        blocks_list, has_blob=has_blob, contribs=contribs, out_order_parts=out_order_parts,
+                    )
+                    # 常駐 routed_moe + shared_expert を直ちに Metal GPU へ非同期投入し、SSD 並列読込の完了待ちと重ねる
+                    async_arrs: list[mx.array] = [t for t in extra_async if isinstance(t, mx.array)]
+                    async_arrs.extend(contribs)
+                    if async_arrs:
+                        mx.async_eval(*async_arrs)  # type: ignore[no-untyped-call]
+                    finish_pending()
+                    blocks_list = pool.blocks
+                    miss_slots = pool.slots_of(layer.layer, ids_flat[miss_idx])
+                    self._dispatch_nk_subset(
+                        a_contig, miss_slots, miss_idx, tok_all[miss_idx], rw_all[miss_idx],
+                        blocks_list, has_blob=has_blob, contribs=contribs, out_order_parts=out_order_parts,
+                    )
+                    cat = contribs[0] if len(contribs) == 1 else mx.concatenate(contribs, axis=0)
+                    out_order = np.concatenate(out_order_parts)
+                    flat = mx.take(cat, mx.array(np.argsort(out_order).astype(np.int64)), axis=0).reshape(n, 10, -1)
+                    return _bf(mx.sum(flat, axis=1))
+            # 非分割フォールバック（全欠損・block!=1・カーネル非対応等）: shared_expert だけ非同期投入して完了待ち
+            if extra_async:
+                self.async_submit(*extra_async)
+            finish_pending()
+        elif finish_pending is not None:
+            if extra_async:
+                self.async_submit(*extra_async)
+            finish_pending()
+        slots = pool.slots_of(layer.layer, ids_flat)
         blocks = slots // pool.block
         local = (slots % pool.block).astype(np.uint32)
-        weights_flat = rw_s.reshape(-1)
         blocks_list = pool.blocks  # 層ごとに 1 回だけ flush 検査・参照する
-        contribs: list[mx.array] = []
         pair_index: list[np.ndarray] = []
         use_nk = (self.routed_kernel and pool.block == 1)
         has_blob = False
         if use_nk:
-            first_blk = blocks_list[int(blocks[0])]
-            if first_blk is None:
-                raise BlockError("BLOCK resident block is empty (pool miss)")
-            if first_blk.blob is not None and first_blk.blob_layout is not None:
-                lay0 = first_blk.blob_layout
-                inter_dim = lay0.w_shapes["gate"][0]
-                hidden_dim = lay0.w_shapes["down"][0]
-                use_nk = (
-                    nk.supported(1, hidden_dim, inter_dim)
-                    and lay0.w_shapes["gate"][1] * 8 == hidden_dim
-                    and lay0.w_shapes["down"][1] * 8 == inter_dim
-                )
-                has_blob = use_nk
-            else:
-                inter_dim = int(first_blk.w["gate"].shape[1])
-                hidden_dim = int(first_blk.w["down"].shape[1])
-                use_nk = nk.supported(1, hidden_dim, inter_dim)
+            use_nk, has_blob = self._check_nk_blob(blocks_list[int(blocks[0])])
         if use_nk:
-            order_s = np.argsort(slots, kind="stable")
-            slots_s = slots[order_s]
-            starts = np.flatnonzero(np.r_[True, slots_s[1:] != slots_s[:-1]])
-            ends = np.r_[starts[1:], len(slots_s)]
             a_contig = mx.contiguous(a)
-            tok_np = (order_s // 10).astype(np.uint32)
-            rw_np = weights_flat[order_s].astype(np.float32)
-            # 1〜MAX_TOKENS(=12) 行の expert は 1-blob 並列融合カーネルで処理し（M2 実測で m<=12 は deq+matmul より 1.8〜7.7x 高速）、
-            # prefill の人気 expert（m>12）のみ BF16 復元＋matmul（GEMM）へ回す
-            max_k_m = nk.MAX_TOKENS
-            singles: list[int] = []
-            multi: list[tuple[int, int]] = []
-            big_spans: list[tuple[int, int]] = []
-            for s0, s1 in zip(starts.tolist(), ends.tolist(), strict=True):
-                m_e = s1 - s0
-                if m_e == 1:
-                    singles.append(s0)
-                elif m_e <= max_k_m:
-                    multi.append((s0, s1))
-                else:
-                    big_spans.append((s0, s1))
-            out_order_parts: list[np.ndarray] = []
-            n_m1_batches = 0
-            n_var = 0
-            n_blob_batches = 0
-            if has_blob:
-                if len(singles) == 1 and multi:
-                    multi.append((singles[0], singles[0] + 1))
-                    singles = []
-                for pos in range(0, len(singles), nk.BLOB_MULTI_EXP):
-                    group = singles[pos:pos + nk.BLOB_MULTI_EXP]
-                    blk_list = [blocks_list[int(slots_s[idx])] for idx in group]
-                    if any(blk is None for blk in blk_list):
-                        raise BlockError("BLOCK resident block is empty (pool miss)")
-                    g_arr = np.asarray(group, dtype=np.intp)
-                    contribs.append(nk.expert_ffn_weighted_blob_m1(
-                        a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]), blk_list))
-                    out_order_parts.append(order_s[g_arr])
-                    n_m1_batches += 1
-                    n_blob_batches += 1
-                if multi:
-                    multi.sort(key=lambda sp: sp[1] - sp[0])
-                    for pos in range(0, len(multi), nk.BLOB_MULTI_EXP):
-                        chunk = multi[pos:pos + nk.BLOB_MULTI_EXP]
-                        blks_c: list[Any] = []
-                        offs_c: list[int] = [0]
-                        tok_parts: list[np.ndarray] = []
-                        rw_parts: list[np.ndarray] = []
-                        max_m = 1
-                        for s0, s1 in chunk:
-                            blk = blocks_list[int(slots_s[s0])]
-                            if blk is None:
-                                raise BlockError("BLOCK resident block is empty (pool miss)")
-                            blks_c.append(blk)
-                            m_e = s1 - s0
-                            max_m = max(max_m, m_e)
-                            offs_c.append(offs_c[-1] + m_e)
-                            tok_parts.append(tok_np[s0:s1])
-                            rw_parts.append(rw_np[s0:s1])
-                            out_order_parts.append(order_s[s0:s1])
-                        contribs.append(nk.expert_ffn_weighted_blob_batch(
-                            a_contig,
-                            mx.array(np.concatenate(tok_parts)),
-                            mx.array(np.concatenate(rw_parts)),
-                            mx.array(np.asarray(offs_c, dtype=np.uint32)),
-                            blks_c,
-                            max_m=max_m,
-                        ))
-                        n_var += 1
-                        n_blob_batches += 1
-            else:
-                n_x5 = len(singles) // nk.MULTI_EXP
-                for g_idx in range(n_x5):
-                    group = singles[g_idx * nk.MULTI_EXP:(g_idx + 1) * nk.MULTI_EXP]
-                    blk_list = [blocks_list[int(slots_s[idx])] for idx in group]
-                    if any(blk is None for blk in blk_list):
-                        raise BlockError("BLOCK resident block is empty (pool miss)")
-                    blk5 = (blk_list[0], blk_list[1], blk_list[2], blk_list[3], blk_list[4])
-                    g_arr = np.asarray(group, dtype=np.intp)
-                    contribs.append(nk.expert_ffn_weighted_x5(
-                        a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]), blk5))
-                    out_order_parts.append(order_s[g_arr])
-                n_m1_batches = n_x5
-                rem_spans: list[tuple[int, int]] = [(idx, idx + 1) for idx in singles[n_x5 * nk.MULTI_EXP:]]
-                if multi:
-                    multi.sort(key=lambda sp: sp[1] - sp[0])
-                    rem_spans.extend(multi)
-                for pos in range(0, len(rem_spans), nk.MULTI_EXP):
-                    chunk = rem_spans[pos:pos + nk.MULTI_EXP]
-                    if len(chunk) == 1:
-                        s0, s1 = chunk[0]
-                        blk = blocks_list[int(slots_s[s0])]
-                        if blk is None:
-                            raise BlockError("BLOCK resident block is empty (pool miss)")
-                        contribs.append(nk.expert_ffn_weighted(
-                            a_contig, mx.array(tok_np[s0:s1]), mx.array(rw_np[s0:s1]), blk))
-                        out_order_parts.append(order_s[s0:s1])
-                    else:
-                        blks_c = []
-                        offs_c = [0]
-                        tok_parts = []
-                        rw_parts = []
-                        max_m = 1
-                        for s0, s1 in chunk:
-                            blk = blocks_list[int(slots_s[s0])]
-                            if blk is None:
-                                raise BlockError("BLOCK resident block is empty (pool miss)")
-                            blks_c.append(blk)
-                            m_e = s1 - s0
-                            max_m = max(max_m, m_e)
-                            offs_c.append(offs_c[-1] + m_e)
-                            tok_parts.append(tok_np[s0:s1])
-                            rw_parts.append(rw_np[s0:s1])
-                            out_order_parts.append(order_s[s0:s1])
-                        contribs.append(nk.expert_ffn_weighted_batch(
-                            a_contig,
-                            mx.array(np.concatenate(tok_parts)),
-                            mx.array(np.concatenate(rw_parts)),
-                            mx.array(np.asarray(offs_c, dtype=np.uint32)),
-                            blks_c,
-                            max_m=max_m,
-                        ))
-                        n_var += 1
-            for s0, s1 in big_spans:
-                blk = blocks_list[int(slots_s[s0])]
-                if blk is None:
-                    raise BlockError("BLOCK resident block is empty (pool miss)")
-                xr = mx.take(a_contig, mx.array(tok_np[s0:s1].astype(np.int64)), axis=0)
-                wg = mx.dequantize(blk.w["gate"][0], blk.s["gate"][0], None, group_size=q.GROUP_FP4, bits=4,
-                                   mode="nvfp4", global_scale=blk.g["gate"][0], dtype=BF)
-                wu = mx.dequantize(blk.w["up"][0], blk.s["up"][0], None, group_size=q.GROUP_FP4, bits=4,
-                                   mode="nvfp4", global_scale=blk.g["up"][0], dtype=BF)
-                wd = mx.dequantize(blk.w["down"][0], blk.s["down"][0], None, group_size=q.GROUP_FP4, bits=4,
-                                   mode="nvfp4", global_scale=blk.g["down"][0], dtype=BF)
-                mixed = _shared_swiglu_c(_bf(mx.matmul(xr, wg.T)), _bf(mx.matmul(xr, wu.T)))
-                down = _bf(mx.matmul(mixed, wd.T))
-                contribs.append(_f(down) * mx.array(rw_np[s0:s1])[:, None])
-                out_order_parts.append(order_s[s0:s1])
-            self.route_counts["nvfp4_routed_kernel"] = self.route_counts.get("nvfp4_routed_kernel", 0) + len(starts)
-            if n_m1_batches:
-                self.route_counts["nvfp4_routed_kernel_x5"] = self.route_counts.get("nvfp4_routed_kernel_x5", 0) + n_m1_batches
-            if n_var:
-                self.route_counts["nvfp4_routed_kernel_var"] = self.route_counts.get("nvfp4_routed_kernel_var", 0) + n_var
-            if n_blob_batches:
-                self.route_counts["nvfp4_routed_kernel_blob"] = self.route_counts.get("nvfp4_routed_kernel_blob", 0) + n_blob_batches
-            if big_spans:
-                self.route_counts["nvfp4_routed_deq_mm"] = self.route_counts.get("nvfp4_routed_deq_mm", 0) + len(big_spans)
+            orig_idx = np.arange(ids_flat.size, dtype=np.intp)
+            tok_all = (orig_idx // 10).astype(np.uint32)
+            rw_all = weights_flat.astype(np.float32)
+            self._dispatch_nk_subset(
+                a_contig, slots, orig_idx, tok_all, rw_all,
+                blocks_list, has_blob=has_blob, contribs=contribs, out_order_parts=out_order_parts,
+            )
             cat = contribs[0] if len(contribs) == 1 else mx.concatenate(contribs, axis=0)
             if n == 1:
                 return _bf(mx.sum(cat, axis=0, keepdims=True))
@@ -1626,6 +2045,90 @@ class MLXBackend:
         index = int(np.searchsorted(np.cumsum(probs), uniform, side="right"))
         return int(order[min(index, len(order) - 1)])
 
+    def decide_speculative_round(
+        self,
+        logits: TensorHandle,
+        drafts: tuple[int, ...],
+        *,
+        policy: Sampling,
+        histories: list[tuple[int, ...]],
+        rng: Any,
+        draft_q: Any = None,
+    ) -> Any:
+        """Metal GPU 上で `temperature > 0` & `0 < top_k <= 4096` の speculative sampling を行う。
+
+        全語彙 `[B, V]`（約 8 MB）の CPU 転送と CPU argsort を省き、境界同点・NaN が無ければ `[B, K]` のみ host へ渡して
+        `decide_round_topk_rows`（FP64 exact）で採否・残差抽選する。非対応条件は None を返し CPU 経路へフォールバック。
+        """
+        from vtrino_engine.speculative import SparseDist, decide_round_topk_rows
+
+        if not (isinstance(logits, mx.array) and policy.temperature > 0):
+            return None
+        if not (0 < policy.top_k <= 4096):
+            return None
+        if not (0 < policy.top_p <= 1 and 0 <= policy.min_p <= 1 and policy.repetition > 0):
+            return None
+        sparse_q: list[SparseDist] | None = None
+        if draft_q is not None:
+            if not all(isinstance(q_i, SparseDist) for q_i in draft_q):
+                return None
+            sparse_q = list(draft_q)
+        t = logits[0] if logits.ndim == 3 else logits
+        if t.ndim != 2:
+            return None
+        n, vocab = int(t.shape[0]), int(t.shape[1])
+        if n != len(drafts) + 1 or len(histories) != n or vocab < 1:
+            return None
+        a = t.astype(F32)
+        has_penalty = policy.repetition != 1.0 or policy.presence != 0.0 or policy.frequency != 0.0
+        if has_penalty:
+            for hist in histories:
+                if any(type(tok) is not int or not 0 <= tok < vocab for tok in hist):
+                    return None
+            rows_mod: list[mx.array] = []
+            for i, hist in enumerate(histories):
+                row_i = a[i]
+                if hist:
+                    uniq_np, cnt_np = np.unique(np.asarray(hist, dtype=np.int64), return_counts=True)
+                    idx_u = mx.array(uniq_np)
+                    vals_u = row_i[idx_u]
+                    if policy.repetition != 1.0:
+                        vals_u = mx.where(vals_u > 0.0, vals_u / policy.repetition, vals_u * policy.repetition)
+                    if policy.presence != 0.0:
+                        vals_u = vals_u - policy.presence
+                    if policy.frequency != 0.0:
+                        vals_u = vals_u - policy.frequency * mx.array(cnt_np.astype(np.float32))
+                    row_i = row_i.at[idx_u].add(vals_u - row_i[idx_u])
+                rows_mod.append(row_i)
+            a = mx.stack(rows_mod, axis=0)
+        k = min(policy.top_k, vocab)
+        if k < vocab < (1 << 20):
+            v = a + 0.0
+            bits = v.view(U32)
+            neg = (bits >> 31) != 0
+            asc = mx.where(neg, mx.array(0xFFFFFFFF, dtype=U32) - bits, bits | mx.array(0x80000000, dtype=U32))
+            desc = mx.array(0xFFFFFFFF, dtype=U32) - asc
+            key = (desc.astype(U64) << 20) | mx.arange(vocab, dtype=U64)[None, :]
+            part_idx = mx.argpartition(key, k - 1, axis=-1)[:, :k]
+            part_vals = mx.take_along_axis(a, part_idx, axis=-1)
+            has_nan = mx.any(mx.isnan(a))
+            mx.eval(part_idx, part_vals, has_nan)
+            if bool(has_nan.item()):
+                return None
+            vals_np = np.array(part_vals, dtype=np.float64)
+            idxs_np = np.array(part_idx, dtype=np.int64)
+        else:
+            has_nan = mx.any(mx.isnan(a))
+            mx.eval(a, has_nan)
+            if bool(has_nan.item()):
+                return None
+            vals_np = np.array(a, dtype=np.float64)
+            idxs_np = np.broadcast_to(np.arange(vocab, dtype=np.int64)[None, :], (n, vocab)).copy()
+        return decide_round_topk_rows(
+            vals_np, idxs_np, vocab, drafts,
+            policy=policy, histories=histories, rng=rng, draft_q=sparse_q,
+        )
+
     # --- 状態・同期 --------------------------------------------------------------------------
 
     def new_state(self, cfg: Geometry, identity: str) -> MLXState:
@@ -1695,12 +2198,18 @@ class MLXBackend:
         return {k: clone_data(st.data[k]) for k in keys if k in st.data}
 
     def install_state(self, state: StateHandle, values: Mapping[str, object]) -> None:
-        """spec_state_capture 用: 採取済みの小状態を state へ反映する。"""
+        """spec_state_capture 用: 採取済みの小状態を state へ反映する（遅延 GDN 状態はここで k ステップ復元する）。"""
         st = check_state(state)
         if st.frozen:
             raise ValueError("cannot install state into a frozen checkpoint")
         for k, v in values.items():
-            st.data[k] = clone_data(v)
+            if isinstance(v, _LazyGDNState):
+                st.data[k] = gk.gdn_advance_state(
+                    v.proj, v.conv_ctx, v.conv_w, v.a_proj, v.b_proj,
+                    v.a_log, v.dt_bias, v.s_in, key_heads=v.key_heads, eps=v.eps,
+                )
+            else:
+                st.data[k] = clone_data(v)
         st.conversation_writes += 1
 
     def concat_rows(self, rows: list[TensorHandle]) -> mx.array:
@@ -1764,16 +2273,62 @@ class MLXBackend:
         from vtrino_engine.backends.mlx.dynamic_route import block_route as _numpy_block_route
 
         def route(logits: Any, resident: tuple[int, ...], used: tuple[int, ...], policy: Any, *, semantics: str,
-                  count_forced_in_used: bool) -> Any:
+                  count_forced_in_used: bool, resident_mask: np.ndarray | None = None) -> Any:
             """MLX の logits（BF16/FP32）を FP32 の numpy に写して block routing する（値は変えない）。"""
             raw = np.array(as_mx(logits).astype(F32)) if isinstance(logits, mx.array) else np.asarray(logits, dtype=np.float32)
             return _numpy_block_route(raw, resident, used, policy, semantics=semantics,
-                                      count_forced_in_used=count_forced_in_used)
+                                      count_forced_in_used=count_forced_in_used, resident_mask=resident_mask)
 
+        route._accepts_resident_mask = True  # type: ignore[attr-defined]
         return route
 
 
 # --- 内部 ---------------------------------------------------------------------------------
+
+
+def _gather_ple_u8_checked(table: Any, ids: np.ndarray) -> np.ndarray:
+    """host 上の PLE E4M3 テーブルから必要行を gather し、CPU 側で uint8・NaN 検査を完了する（thread 安全・GPU 同期なし）。"""
+    view = as_np(table) if not _is_torch_bf16(table) else None
+    if view is None or view.ndim != 2:
+        raise ValueError("ple table: invalid host table")
+    if ids.ndim != 1 or ids.size == 0 or int(ids.min()) < 0 or int(ids.max()) >= view.shape[0]:
+        raise ValueError("ple table: row ID out of range")
+    raw = np.ascontiguousarray(view[ids])
+    if raw.dtype != np.uint8:
+        raise ValueError("E4M3 code must be uint8")
+    if bool(((raw & 127) == 127).any()):
+        raise ValueError("E4M3 NaN code rejected")
+    return raw
+
+
+def _top10_stable_nd(a: np.ndarray) -> np.ndarray:
+    """末尾軸の上位 10（降順・同点は添字昇順）。argpartition＋境界同点フォールバックで stable argsort と完全一致。"""
+    n_cols = a.shape[-1]
+    if n_cols <= 16:
+        return np.argsort(-a, axis=-1, kind="stable")[..., :10]
+    cands = np.argpartition(-a, 10, axis=-1)[..., :10]
+    cand_vals = np.take_along_axis(a, cands, axis=-1)
+    idx_ord = np.argsort(cands, axis=-1)
+    cands_s = np.take_along_axis(cands, idx_ord, axis=-1)
+    vals_s = np.take_along_axis(cand_vals, idx_ord, axis=-1)
+    val_ord = np.argsort(-vals_s, axis=-1, kind="stable")
+    top = np.take_along_axis(cands_s, val_ord, axis=-1)
+    tenth_val = np.take_along_axis(vals_s, val_ord[..., 9:10], axis=-1)
+    tied = (a >= tenth_val).sum(axis=-1) != 10
+    if bool(tied.any()):
+        for loc in zip(*np.nonzero(tied), strict=True):
+            top[loc] = np.argsort(-a[loc], kind="stable")[:10]
+    return top
+
+
+def _top10_mass_fp64(a: np.ndarray) -> np.ndarray:
+    """末尾軸の上位 10（同点は ID 昇順）だけの FP64 softmax 質量を返す（`observe` と bit 一致）。"""
+    top = _top10_stable_nd(a)
+    vals = np.take_along_axis(a, top, axis=-1)
+    e = np.exp(vals - vals.max(axis=-1, keepdims=True))
+    mass = np.zeros_like(a)
+    np.put_along_axis(mass, top, e / e.sum(axis=-1, keepdims=True), axis=-1)
+    return mass
 
 
 def _is_torch_bf16(value: Any) -> bool:
@@ -1829,4 +2384,4 @@ def _as_list(value: object) -> list[int]:
     return [int(v) for v in value]  # type: ignore[attr-defined]
 
 
-__all__ = ["HOST_RESIDENT_SUFFIXES", "MLXBackend", "as_mx", "as_np"]
+__all__ = ["HOST_RESIDENT_SUFFIXES", "MLXBackend", "as_mx", "as_np", "configure_metal_wired_limit", "recommended_metal_wired_limit"]

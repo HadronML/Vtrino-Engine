@@ -125,14 +125,14 @@ def render(doc: dict[str, Any]) -> str:
     if mem:
         lines.append("memory  " + "  ".join(f"{k} {v / 2**30:.2f}GiB" for k, v in mem.items() if isinstance(v, (int, float))))
     lines.append("")
-    lines.append(f"{'request':<14}{'api':<10}{'status':<8}{'prompt':>8}{'out':>7}{'prefill':>9}{'decode':>8}{'ttft':>7}{'kv':>14}{'hit':>6}")
+    lines.append(f"{'request':<14}{'api':<10}{'status':<8}{'prompt':>8}{'out':>7}{'prefill':>9}{'decode':>8}{'ttft':>7} {'kv':>17}{'hit':>6}")
     for r in reversed(doc.get("recent", [])[-12:]):
         kv = r.get("kv_path") or "-"
         if r.get("kv_reused_tokens"):
             kv = f"{kv}+{r['kv_reused_tokens']}"
         lines.append(f"{r['request_id'][-12:]:<14}{r['api']:<10}{r['status']:<8}{r['prompt_tokens']:>8}{r['completion_tokens']:>7}"
                      f"{_fmt(_prefill_tps(r), '.1f'):>9}{_fmt(r.get('tokens_per_second'), '.1f'):>8}"
-                     f"{_fmt(r.get('first_delta_seconds'), '.1f'):>7}{kv:>14}"
+                     f"{_fmt(r.get('first_delta_seconds'), '.1f'):>7} {kv:>17}"
                      f"{_fmt(r.get('hit_rate'), '.2f'):>6}")
     return "\n".join(lines)
 

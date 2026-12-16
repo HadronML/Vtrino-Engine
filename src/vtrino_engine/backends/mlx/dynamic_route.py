@@ -21,11 +21,27 @@ from vtrino_engine.routed.dynamic_types import BlockRoute, DynamicPolicy, Dynami
 
 TOP_K = 10
 EXPERTS = 512
+_LANE_IDENTITY = np.arange(TOP_K, dtype=np.int64)
 
 
 def _top10(raw: np.ndarray) -> np.ndarray:
-    """mask 前 logit の上位 10（降順、同点は ID 昇順）。stable の argsort は同点を添字の昇順に保つ。"""
-    return np.argsort(-raw, axis=-1, kind="stable")[:, :TOP_K]
+    """mask 前 logit の上位 10（降順、同点は ID 昇順）。argpartition＋境界同点フォールバックで stable argsort と完全一致。"""
+    n_cols = raw.shape[-1]
+    if n_cols <= 16:
+        return np.argsort(-raw, axis=-1, kind="stable")[..., :TOP_K]
+    cands = np.argpartition(-raw, TOP_K, axis=-1)[..., :TOP_K]
+    cand_vals = np.take_along_axis(raw, cands, axis=-1)
+    idx_ord = np.argsort(cands, axis=-1)
+    cands_s = np.take_along_axis(cands, idx_ord, axis=-1)
+    vals_s = np.take_along_axis(cand_vals, idx_ord, axis=-1)
+    val_ord = np.argsort(-vals_s, axis=-1, kind="stable")
+    top = np.take_along_axis(cands_s, val_ord, axis=-1)
+    tenth_val = np.take_along_axis(vals_s, val_ord[..., TOP_K - 1:TOP_K], axis=-1)
+    tied = (raw >= tenth_val).sum(axis=-1) != TOP_K
+    if bool(tied.any()):
+        for loc in zip(*np.nonzero(tied), strict=True):
+            top[loc] = np.argsort(-raw[loc], kind="stable")[:TOP_K]
+    return top
 
 
 def _softmax(x: np.ndarray) -> np.ndarray:
@@ -47,7 +63,7 @@ def refill_select(x: np.ndarray, available: np.ndarray) -> tuple[np.ndarray, np.
         raise BlockError("BLOCK refill has no available expert for a token (the rescue must keep at least one)")
     neg = np.float32(-np.inf)
     masked = np.where(available, x, neg)
-    order = np.argsort(-masked, axis=1, kind="stable")[:, :TOP_K]  # 降順・同点は ID 昇順（torch の stable 降順と同じ）
+    order = _top10(masked)  # 降順・同点は ID 昇順（torch の stable 降順と同じ）
     usable = np.take_along_axis(available, order, axis=1)
     chosen = np.where(usable, np.take_along_axis(x, order, axis=1), neg)
     weights = np.where(usable, _softmax(chosen), np.float32(0.0)).astype(np.float32)
@@ -199,27 +215,44 @@ def prefill_route(raw: np.ndarray, resident: tuple[int, ...], policy: DynamicPol
 
 
 def block_route(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, ...], policy: DynamicPolicy, *,
-                semantics: str, count_forced_in_used: bool) -> BlockRoute:
+                semantics: str, count_forced_in_used: bool,
+                resident_mask: np.ndarray | None = None) -> BlockRoute:
     """検証 block の 1 層ぶん（numpy・MLX 経路）。torch 版 reference.dynamic_block_route.block_route と同じ式。
 
     決定は routed.dynamic_block.plan_block（numpy の正本）を使い、ここは ids・重み・捨てた mass を作るだけ。
     lane の順は元の top-10（降順・同点は ID 昇順）。raw は token×512 の mask 前 logit。
     refill は token j の使える集合 A_j = cache ∪ plan.visible[j] から選び直す。
     """
-    _check_inputs(raw, resident, used, "decode")
-    x = raw.astype(np.float32)
+    if resident_mask is not None:
+        if raw.ndim != 2 or raw.shape[1] != EXPERTS or not np.isfinite(raw).all():
+            raise BlockError("BLOCK dynamic routing logits must be a finite [N, 512] array")
+        if len(used) != raw.shape[0]:
+            raise BlockError("BLOCK used counts must have one entry per token")
+        res_mask = resident_mask
+    else:
+        _check_inputs(raw, resident, used, "decode")
+        res_mask = _resident_mask(resident)
+    x = raw.astype(np.float32, copy=False)
     before = _top10(x)
     original = _softmax(np.take_along_axis(x, before, axis=1))
     probability = np.take_along_axis(_softmax(x), before, axis=1)
-    lanes = before.astype(np.int64)
-    probs = probability.astype(np.float32)
-    order = np.empty(probs.shape, dtype=np.int64)
-    for j in range(probs.shape[0]):
-        order[j] = np.lexsort((lanes[j], -probs[j]))
+    lanes = before.astype(np.int64, copy=False)
+    probs = probability.astype(np.float32, copy=False)
+    # before は (-x, +id) 順なので probs も広義単調減少。隣接の厳密な同点が無ければ order は常に [0..9]
+    if bool((probs[:, :-1] > probs[:, 1:]).all()):
+        order = np.broadcast_to(_LANE_IDENTITY, probs.shape)
+    else:
+        order = np.empty(probs.shape, dtype=np.int64)
+        for j in range(probs.shape[0]):
+            if bool((probs[j, :-1] > probs[j, 1:]).all()):
+                order[j] = _LANE_IDENTITY
+            else:
+                order[j] = np.lexsort((lanes[j], -probs[j]))
     plan = plan_block(
-        lanes, probs, order, resident=frozenset(resident), used=used,
+        lanes, probs, order, resident=frozenset(), used=used,
         threshold=policy.threshold, token_cap=policy.token_cap, layer_cap=policy.layer_cap,
         semantics=semantics, count_forced_in_used=count_forced_in_used,
+        resident_mask=res_mask, trusted_inputs=True,
     )
     keep = plan.keep
     dropped = (original * ~keep).sum(axis=1)
@@ -234,16 +267,42 @@ def block_route(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, ...
             dropped=tuple(float(v) for v in dropped.tolist()),
         )
     n = x.shape[0]
-    available = np.repeat(_resident_mask(resident)[None, :], n, axis=0)
-    for j, seen in enumerate(plan.visible):
+    all_kept_list = [bool(v) for v in np.all(keep, axis=1)]
+    if all(all_kept_list):
+        # 全 token の元の top-10 がすべて利用可能集合 A_j に含まれるため refill 再ソートは不要（値は bit 一致）
+        used_rows = tuple(tuple(row) for row in lanes.tolist())
+        return block_route_from_plan(
+            plan, lanes=lanes, probs=probs, ids=lanes, weights=original.astype(np.float32),
+            dropped=tuple(float(v) for v in dropped.tolist()), used=used_rows,
+            refilled=(0,) * n,
+        )
+    need = np.asarray([j for j, ok in enumerate(all_kept_list) if not ok], dtype=np.intp)
+    avail_sub = np.repeat(res_mask[None, :], need.size, axis=0)
+    for k_i, j in enumerate(need.tolist()):
+        seen = plan.visible[j]
         if seen:
-            available[j, sorted(seen)] = True
-    ids, weights, usable = refill_select(x, available)
-    used_rows = tuple(tuple(int(e) for e, u in zip(ids[j].tolist(), usable[j].tolist(), strict=True) if u) for j in range(n))
+            avail_sub[k_i, list(seen)] = True
+    ids_sub, w_sub, usable_sub = refill_select(x[need], avail_sub)
+    if need.size == n:
+        ids, weights, usable = ids_sub, w_sub, usable_sub
+        ref_counts = refilled_counts(ids, usable, before)
+    else:
+        ids = lanes.copy()
+        weights = original.astype(np.float32).copy()
+        usable = np.ones((n, TOP_K), dtype=bool)
+        ids[need] = ids_sub
+        weights[need] = w_sub
+        usable[need] = usable_sub
+        ref_counts = np.zeros(n, dtype=np.int64)
+        ref_counts[need] = refilled_counts(ids_sub, usable_sub, before[need])
+    used_rows = tuple(
+        tuple(row) if all_kept_list[j] else tuple(int(e) for e, u in zip(ids[j].tolist(), usable[j].tolist(), strict=True) if u)
+        for j, row in enumerate(ids.tolist())
+    )
     return block_route_from_plan(
         plan, lanes=lanes, probs=probs, ids=ids, weights=weights,
         dropped=tuple(float(v) for v in dropped.tolist()), used=used_rows,
-        refilled=tuple(int(v) for v in refilled_counts(ids, usable, before).tolist()),
+        refilled=tuple(int(v) for v in ref_counts.tolist()),
     )
 
 

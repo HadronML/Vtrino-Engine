@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -24,16 +25,36 @@ Key = tuple[int, int]
 class ExpertPrefetcher:
     """(層, expert) の bytes を thread 群で先に読み、本番の読みの時に渡す。"""
 
-    def __init__(self, read: Callable[[int, int], Any], pool: ThreadPoolExecutor, *, max_inflight: int = 64) -> None:
+    def __init__(
+        self,
+        read: Callable[[int, int], Any],
+        pool: ThreadPoolExecutor,
+        *,
+        max_inflight: int = 64,
+        on_discard: Callable[[Any], None] | None = None,
+    ) -> None:
         """read は本番と同じ読み関数、pool は読みの thread 群（cache の並列読みと共有してよい）。"""
         if type(max_inflight) is not int or max_inflight < 1:
             raise BlockError("BLOCK prefetch max_inflight must be an integer ≥ 1")
         self._read = read
         self._pool = pool
         self.max_inflight = max_inflight
+        self._on_discard = on_discard
         self._inflight: dict[Key, Future[Any]] = {}
         self._lock = threading.Lock()
         self.stats = {"hinted": 0, "issued": 0, "used": 0, "wasted": 0, "failed": 0, "cancelled": 0, "skipped_full": 0}
+
+    def _recycle_done(self, future: Future[Any]) -> None:
+        cb = self._on_discard
+        if cb is None or future.cancelled():
+            return
+        with contextlib.suppress(Exception):
+            if future.exception() is None:
+                cb(future.result())
+
+    def _discard_future(self, future: Future[Any]) -> None:
+        if not future.cancel() and self._on_discard is not None:
+            future.add_done_callback(self._recycle_done)
 
     def hint(self, keys: Iterable[Key]) -> int:
         """keys の先読みを発行する（既に発行済みのものは飛ばす）。上限を超える分は発行しない。発行した件数を返す。"""
@@ -50,6 +71,17 @@ class ExpertPrefetcher:
                 issued += 1
         self.stats["issued"] += issued
         return issued
+
+    def take_future(self, layer: int, expert: int) -> Future[Any] | None:
+        """先読み中の Future を非ブロッキングに取り出す（未開始ならキャンセルして None、実行中・完了済みなら Future を返す）。"""
+        with self._lock:
+            future = self._inflight.pop((layer, expert), None)
+        if future is None:
+            return None
+        if future.cancel():
+            self.stats["cancelled"] += 1
+            return None
+        return future
 
     def take(self, layer: int, expert: int) -> Any | None:
         """先読み済みなら bytes を渡して手放す（読み途中なら終わりを待つ）。無い・失敗した時は None（呼出側が普通に読む）。"""
@@ -73,9 +105,9 @@ class ExpertPrefetcher:
     def drop_below(self, layer: int) -> None:
         """layer より前の層の先読みを捨てる（使われなかった分。読み途中のものは cancel を試み、走っていれば結果を捨てる）。"""
         with self._lock:
-            stale = [key for key in self._inflight if key[0] < layer]
-            for key in stale:
-                self._inflight.pop(key).cancel()
+            stale = [self._inflight.pop(key) for key in list(self._inflight) if key[0] < layer]
+        for future in stale:
+            self._discard_future(future)
         self.stats["wasted"] += len(stale)
 
     def clear(self) -> None:
@@ -84,7 +116,7 @@ class ExpertPrefetcher:
             stale = list(self._inflight.values())
             self._inflight.clear()
         for future in stale:
-            future.cancel()
+            self._discard_future(future)
         self.stats["wasted"] += len(stale)
 
     def pending(self) -> int:

@@ -244,10 +244,11 @@ def expert_pieces(layer: int, expert: int, record: ExpertRecord) -> list[ExpertP
     return out
 
 
-def _split_expert_numpy(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray) -> dict[str, np.ndarray]:
+def _split_expert_numpy(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray, *,
+                        pieces: list[ExpertPiece] | tuple[ExpertPiece, ...] | None = None) -> dict[str, np.ndarray]:
     """expert の連続 bytes を 9 つの numpy 配列へ直接切り出す（MLX 用。PyTorch を経由せず thread 安全）。"""
     out: dict[str, np.ndarray] = {}
-    for p in expert_pieces(layer, expert, record):
+    for p in (pieces if pieces is not None else expert_pieces(layer, expert, record)):
         chunk = raw[p.begin:p.begin + p.size]
         if p.dtype in ("U8", "F8_E4M3"):
             out[p.key] = chunk.reshape(p.shape)
@@ -386,15 +387,34 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     if dynamic_factory is not None:
         # 動的 cache の置き場は factory（MLX）が持つ。RAM の SourceDynamicResident と RoutedExperts は作らない（二重持ちを作らない）。
         # MLX 動的読込は PyTorch を経由せず numpy 配列へ直接切り出し、worker thread から安全に並列 pread できるようにする。
+        _pieces_cache: dict[tuple[int, int], tuple[ExpertPiece, ...]] = {}
+
+        def _cached_pieces(layer: int, expert: int, record: ExpertRecord) -> tuple[ExpertPiece, ...]:
+            key = (layer, expert)
+            hit = _pieces_cache.get(key)
+            if hit is not None:
+                return hit
+            built = tuple(expert_pieces(layer, expert, record))
+            _pieces_cache[key] = built
+            return built
+
         def get_dynamic_expert(layer: int, expert: int) -> dict[str, np.ndarray]:
             record = source.record(layer, expert)
-            return _split_expert_numpy(layer, expert, record, read_expert_array(source, layer, expert))
+            return _split_expert_numpy(layer, expert, record, read_expert_array(source, layer, expert),
+                                       pieces=_cached_pieces(layer, expert, record))
+
+        def _read_into_dict(layer: int, expert: int, buf: np.ndarray) -> dict[str, np.ndarray]:
+            """呼出側が用意した再利用バッファへ直接 pread し 9 tensor view を返す（即座にコピーする pack_expert_blob 専用）。"""
+            record = source.record(layer, expert)
+            source.read_into(layer, expert, buf)
+            return _split_expert_numpy(layer, expert, record, buf, pieces=_cached_pieces(layer, expert, record))
 
         def _record_key(layer: int, expert: int) -> tuple[str, int]:
             rec = source.record(layer, expert)
             return rec.file, rec.offset
 
         get_dynamic_expert.record_key = _record_key  # type: ignore[attr-defined]
+        get_dynamic_expert.read_into_dict = _read_into_dict  # type: ignore[attr-defined]
 
         if resident_slots is None:  # 上で検査済み
             raise BlockError("BLOCK a dynamic factory requires resident_slots (the cache capacity)")

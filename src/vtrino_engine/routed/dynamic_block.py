@@ -83,6 +83,8 @@ def plan_block(
     layer_cap: int,
     semantics: str,
     count_forced_in_used: bool,
+    resident_mask: NDArray[np.bool_] | None = None,
+    trusted_inputs: bool = False,
 ) -> BlockPlan:
     """1 層の検証 block の routing を決める。lanes・probs は token×10（lane は入力の順）、order は読込みの優先順。
 
@@ -94,58 +96,107 @@ def plan_block(
     if probs_a.dtype not in (np.float32, np.float64):
         raise BlockError("BLOCK verify probabilities must be float32 or float64")
     order_a = np.asarray(order, dtype=np.int64)
-    _check_inputs(lanes_a, probs_a, order_a, used, resident, semantics, token_cap, layer_cap)
+    if trusted_inputs:
+        if semantics not in SEMANTICS:
+            raise BlockError(f"BLOCK verify semantics must be union or causal: {semantics!r}")
+        if lanes_a.ndim != 2 or lanes_a.shape[1] != TOP or lanes_a.shape[0] < 1:
+            raise BlockError("BLOCK verify lanes must be a non-empty [tokens, 10] array")
+        if len(used) != lanes_a.shape[0] or type(token_cap) is not int or type(layer_cap) is not int or token_cap < 0 or layer_cap < 0:
+            raise BlockError("BLOCK verify caps or used counts invalid")
+    else:
+        _check_inputs(lanes_a, probs_a, order_a, used, resident, semantics, token_cap, layer_cap)
     n = lanes_a.shape[0]
-    res_lane = np.array([[int(e) in resident for e in row] for row in lanes_a], dtype=bool)
+    if resident_mask is not None:
+        res_lane = resident_mask[lanes_a]
+    else:
+        res_lane = np.array([[int(e) in resident for e in row] for row in lanes_a], dtype=bool)
     thr = probs_a.dtype.type(threshold)
     cand = (~res_lane) & (probs_a >= thr) & (probs_a > 0)
+
+    lanes_list: list[list[int]] = lanes_a.tolist()
+    order_list: list[list[int]] = order_a.tolist()
+    cand_list: list[list[bool]] = cand.tolist()
 
     per_token: list[list[int]] = []
     loaded: set[int] = set()  # 同じ層で既に読むと決まった expert（token 順に増える）
     for j in range(n):
         room = min(layer_cap, max(0, token_cap - used[j]))
         mine: list[int] = []
-        for k in order_a[j]:
-            if len(mine) >= room:
-                break
-            e = int(lanes_a[j, k])
-            if cand[j, k] and e not in loaded:
-                mine.append(e)
+        if room > 0:
+            lj = lanes_list[j]
+            cj = cand_list[j]
+            for k in order_list[j]:
+                if cj[k]:
+                    e = lj[k]
+                    if e not in loaded:
+                        mine.append(e)
+                        if len(mine) >= room:
+                            break
         per_token.append(mine)
-        loaded.update(mine)
+        if mine:
+            loaded.update(mine)
 
     forced = [False] * n
-    keep = np.zeros((n, TOP), dtype=bool)
+    keep = res_lane.copy()
     visible_of: list[frozenset[int]] = []
-    for j in range(n):
-        if semantics == "union":
-            visible = loaded  # block 中の全 token の読込み（救済で増えた分も後の token に見える）
+    if semantics == "union":
+        if loaded:
+            for j in range(n):
+                lj = lanes_list[j]
+                for k in range(TOP):
+                    if lj[k] in loaded:
+                        keep[j, k] = True
+        any_keep_list = [bool(v) for v in np.any(keep, axis=1)]
+        if all(any_keep_list):
+            vis_union = frozenset(loaded)
+            visible_of = [vis_union] * n
         else:
-            visible = {e for m in per_token[: j + 1] for e in m}
-        keep[j] = res_lane[j] | np.array([int(e) in visible for e in lanes_a[j]], dtype=bool)
-        # 救済: 候補が全て落ちた token は確率和にかかわらず top-1 を 1 個読む（学習側 block_replay の `if not kept:` と同じ）。
-        if not keep[j].any():
-            top_k = int(order_a[j, 0])
-            top = int(lanes_a[j, top_k])
-            per_token[j].append(top)
-            loaded.add(top)
-            forced[j] = True
-            keep[j, top_k] = True
-            visible = visible | {top}  # causal の集合は別物なので足す（union は loaded と同じ集合で既に入っている）
-        visible_of.append(frozenset(visible))  # refill の A_j（cache を除く読込みの部分）。keep[j] と同じ時点の見え方
+            for j in range(n):
+                lj = lanes_list[j]
+                if loaded:
+                    for k in range(TOP):
+                        if lj[k] in loaded:
+                            keep[j, k] = True
+                if not bool(keep[j].any()):
+                    top_k = order_list[j][0]
+                    top = lj[top_k]
+                    per_token[j].append(top)
+                    loaded.add(top)
+                    forced[j] = True
+                    keep[j, top_k] = True
+                visible_of.append(frozenset(loaded))
+    else:
+        cum_vis: set[int] = set()
+        for j in range(n):
+            if per_token[j]:
+                cum_vis.update(per_token[j])
+            if cum_vis:
+                lj = lanes_list[j]
+                for k in range(TOP):
+                    if lj[k] in cum_vis:
+                        keep[j, k] = True
+            if not bool(keep[j].any()):
+                top_k = order_list[j][0]
+                top = lanes_list[j][top_k]
+                per_token[j].append(top)
+                loaded.add(top)
+                cum_vis.add(top)
+                forced[j] = True
+                keep[j, top_k] = True
+            visible_of.append(frozenset(cum_vis))
 
     token_loads = tuple(tuple(m) for m in per_token)
     added = tuple(len(m) for m in per_token)
     used_out = tuple(used[j] + (added[j] if count_forced_in_used else added[j] - int(forced[j])) for j in range(n))
-    probs64 = probs_a.astype(np.float64)
+    probs64 = probs_a.astype(np.float64, copy=False)
     total = probs64.sum(axis=1)
-    # 確率和 0 の token（ゼロ埋めの行など）は保持率 0 と定義する。その token は読込みも使用もしない（forced は除く）。
+    kept_sum = (probs64 * keep).sum(axis=1)
     retention = tuple(
-        float(probs64[j][keep[j]].sum() / total[j]) if total[j] > 0 else 0.0 for j in range(n)
+        float(ks / tot) if tot > 0 else 0.0 for ks, tot in zip(kept_sum.tolist(), total.tolist(), strict=True)
     )
-    hits = tuple(int((res_lane[j] & keep[j]).sum()) for j in range(n))
-    misses = tuple(int((~res_lane[j]).sum()) for j in range(n))
-    kept = tuple(sorted({int(lanes_a[j, k]) for j in range(n) for k in range(TOP) if keep[j, k]}))
+    hits = tuple(int(v) for v in (res_lane & keep).sum(axis=1).tolist())
+    misses = tuple(int(v) for v in (~res_lane).sum(axis=1).tolist())
+    kept = tuple(sorted({int(e) for e in lanes_a[keep].tolist()}))
     return BlockPlan(keep=keep, forced=tuple(forced), token_loads=token_loads, loads=tuple(sorted(loaded)),
                      hits=hits, misses=misses, added=added, used_out=used_out, retention=retention, kept=kept,
                      visible=tuple(visible_of))

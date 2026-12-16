@@ -146,6 +146,7 @@ class DynamicRouting:
         self.async_copies = 0
         self._pending: list[Key] = []  # 発行済みで未完了の読込み（await_loads が完了させる）
         self._deferred_admit: tuple[int, frozenset[int], Any, Any] | None = None  # E-H42b: (layer, loads, finish_fn, cancel_fn)
+        self._deferred_reserve: tuple[int, frozenset[int], Any, Any] | None = None  # MLX verify 分割 overlap 用
         self.stats = DynamicStats()
         self._used: tuple[int, ...] = ()
         self._forward = DynamicStats()
@@ -211,7 +212,7 @@ class DynamicRouting:
         self._forward_evictions = self.resident.evictions
         self.stats.tokens += n
 
-    def prefetch_hint(self, layer: int, logits: Any, *, per_row: int = 4) -> int:
+    def prefetch_hint(self, layer: int, logits: Any, *, per_row: int = 4, threshold_scale: float = 1.0) -> int:
         """層 layer の読込みを予測して先読みを出す（E-H18 D2）。logits は予測の router の出力（FP64 の numpy [token, 512]）。
 
         各 token の上位 10 のうち、full-512 softmax の確率が閾値以上で、常駐にも予備にも無いものを、確率の高い順に per_row 個まで。
@@ -231,17 +232,31 @@ class DynamicRouting:
         shifted = rows - rows.max(axis=1, keepdims=True)
         probs = np.exp(shifted)
         probs /= probs.sum(axis=1, keepdims=True)
-        top = np.argsort(-rows, axis=1, kind="stable")[:, :TOP]
+        part = np.argpartition(-rows, TOP, axis=1)[:, :TOP]
+        part_vals = np.take_along_axis(rows, part, axis=1)
+        idx_ord = np.argsort(part, axis=1)
+        part_s = np.take_along_axis(part, idx_ord, axis=1)
+        vals_s = np.take_along_axis(part_vals, idx_ord, axis=1)
+        top = np.take_along_axis(part_s, np.argsort(-vals_s, axis=1, kind="stable"), axis=1)
         keys: list[Key] = []
         seen: set[Key] = set()
-        layer_thr = self.policy.threshold_for(layer)
+        layer_thr = self.policy.threshold_for(layer) * threshold_scale
+        flat_res = getattr(self.resident, "_flat_res", None)
+        reserve = getattr(self.resident, "_reserve", None)
+        base = layer * EXPERTS
         for r in range(rows.shape[0]):
             taken = 0
-            for e in top[r]:
+            for e_raw in top[r].tolist():
                 if taken >= per_row:
                     break
-                key = (layer, int(e))
-                if probs[r, e] < layer_thr or self.resident.present(key):
+                e = int(e_raw)
+                if probs[r, e] < layer_thr:
+                    continue
+                key = (layer, e)
+                if flat_res is not None and reserve is not None:
+                    if flat_res[base + e] or key in reserve:
+                        continue
+                elif self.resident.present(key):
                     continue
                 taken += 1
                 if key not in seen:
@@ -273,9 +288,9 @@ class DynamicRouting:
         keys: list[Key] = [(layer, e) for e in out.loads]
         if keys:
             begin_async = getattr(self.resident, "begin_admit_async", None)
-            if (defer_admit and phase == "prefill" and self.overlap_mode == "overlap" and callable(begin_async)
+            if (defer_admit and phase == "prefill" and callable(begin_async)
                     and getattr(self.resident, "_read_pool", None) is not None):
-                # E-H42b: Prefill の NVMe 読込を背景 thread で先行開始し、shared_expert＋常駐 routed_moe 計算と重ねる
+                # E-H42b / MLX prefill: NVMe 読込を背景 thread で先行開始し、shared_expert＋常駐 routed_moe 計算と重ねる
                 finish_fn, cancel_fn = begin_async(keys, protect=kept_resident)
                 self._deferred_admit = (layer, frozenset(out.loads), finish_fn, cancel_fn)
             else:
@@ -328,7 +343,7 @@ class DynamicRouting:
             raise BlockError("BLOCK verify routing is not configured for this dynamic routing")
         if self._block is not None:
             raise BlockError("BLOCK a verify block is already open (commit or discard it first)")
-        if self._pending:
+        if self._pending or self._deferred_reserve is not None:
             raise BlockError("BLOCK previous layer loads are not awaited (a verify block must not start mid-layer)")
         if type(size) is not int or size < 1:
             raise BlockError("BLOCK verify block size must be a positive integer")
@@ -349,7 +364,7 @@ class DynamicRouting:
             raise BlockError("BLOCK no verify block is open")
         return self._block.size
 
-    def route_block_layer(self, layer: int, inputs: Any) -> Any:
+    def route_block_layer(self, layer: int, inputs: Any, *, defer_reserve: bool = False) -> Any:
         """検証 block の 1 層ぶん。inputs は raw logits（token×512、mask 前）か、(lanes, probs) の組（token×10）。
 
         logits の時は routing 関数（torch の `block_route`）が lane と確率を作る。組の時はそのまま使う（検査用）。
@@ -359,16 +374,34 @@ class DynamicRouting:
         block = self._block
         if block is None:
             raise BlockError("BLOCK no verify block is open")
+        if self._deferred_reserve is not None:
+            raise BlockError("BLOCK previous layer deferred reserve is not finished")
         if layer != block.layers_done:
             raise BlockError(f"BLOCK verify layers must run in order: expected {block.layers_done}, got {layer}")
-        resident = tuple(self.resident.resident_ids(layer))
         route_fn = self._block_route_fn
         if route_fn is None:
             raise BlockError("BLOCK verify routing is not configured for this dynamic routing")
-        plan_out = route_fn(inputs, resident, block.used, self.policy.for_layer(layer), semantics=block.semantics,
-                            count_forced_in_used=block.count_forced_in_used)
-        loads = [(layer, e) for e in plan_out.loads if not self.resident.contains((layer, e))]
-        self.resident.reserve_keys(loads)
+        mask_fn = getattr(self.resident, "resident_mask", None)
+        if getattr(route_fn, "_accepts_resident_mask", False) and callable(mask_fn):
+            res_mask = mask_fn(layer)
+            plan_out = route_fn(
+                inputs, (), block.used, self.policy.for_layer(layer),
+                semantics=block.semantics, count_forced_in_used=block.count_forced_in_used,
+                resident_mask=res_mask,
+            )
+            loads = [(layer, e) for e in plan_out.loads if not res_mask[e]]
+        else:
+            resident = tuple(self.resident.resident_ids(layer))
+            plan_out = route_fn(inputs, resident, block.used, self.policy.for_layer(layer), semantics=block.semantics,
+                                count_forced_in_used=block.count_forced_in_used)
+            loads = [(layer, e) for e in plan_out.loads if not self.resident.contains((layer, e))]
+        if loads:
+            begin_async = getattr(self.resident, "begin_reserve_async", None)
+            if defer_reserve and callable(begin_async) and getattr(self.resident, "_read_pool", None) is not None:
+                finish_fn, cancel_fn = begin_async(loads)
+                self._deferred_reserve = (layer, frozenset(e for _l, e in loads), finish_fn, cancel_fn)
+            else:
+                self.resident.reserve_keys(loads)
         self._pending = list(loads)  # 予備の発行（device slot の copy）。await_block_loads が完了させる
         block.used = plan_out.used_out
         block.routes.append(plan_out)
@@ -376,6 +409,29 @@ class DynamicRouting:
         self.stats.add(layer, plan_out, loaded_bytes=len(loads) * self.expert_bytes)
         self._forward.add(layer, plan_out, loaded_bytes=len(loads) * self.expert_bytes)
         return plan_out
+
+    def pending_block_loads(self, layer: int) -> frozenset[int]:
+        """層 layer で背景読込中の verify block 欠損 expert ID 集合を返す（無ければ空集合）。"""
+        dr = self._deferred_reserve
+        if dr is not None and dr[0] == layer:
+            return dr[1]
+        return frozenset()
+
+    def finish_deferred_reserve(self) -> None:
+        """背景読込中の verify block 欠損 expert を完了して予備 slot へ登録する。"""
+        dr = self._deferred_reserve
+        if dr is None:
+            return
+        self._deferred_reserve = None
+        dr[2]()
+
+    def cancel_deferred_reserve(self) -> None:
+        """例外・破棄時に背景読込中の verify block 欠損 expert を安全にキャンセルする。"""
+        dr = self._deferred_reserve
+        if dr is not None:
+            self._deferred_reserve = None
+            dr[3]()
+            self._pending = []
 
     def block_layers(self) -> list[tuple[int, Any]]:
         """開いている block の層ごとの routing（層順）。検査・再生の観測に使う。"""
@@ -408,26 +464,34 @@ class DynamicRouting:
         installed = 0
         res = self.resident
         use_many = getattr(res, "use_cached_many", None)
-        for j in range(block.size):
-            for layer, route in enumerate(block.routes):
-                if j < accepted:
-                    used_j = route.used[j]
-                    if used_j:
-                        if use_many is not None:
-                            use_many(layer, used_j)
-                        else:
-                            for expert in used_j:
-                                res.use_cached((layer, int(expert)))
-                for expert in route.token_loads[j]:
-                    key = (layer, expert)
-                    if res.contains(key):
-                        continue
+        begin_rec = getattr(res, "begin_safe_recycle", None)
+        finish_rec = getattr(res, "finish_safe_recycle", None)
+        if callable(begin_rec):
+            begin_rec()
+        try:
+            for j in range(block.size):
+                for layer, route in enumerate(block.routes):
                     if j < accepted:
-                        res.install_reserved(key, at_head=False)
-                    else:
-                        res.install_reserved(key, at_head=True)
-                    installed += 1
-        self.resident.end_reserve()
+                        used_j = route.used[j]
+                        if used_j:
+                            if use_many is not None:
+                                use_many(layer, used_j)
+                            else:
+                                for expert in used_j:
+                                    res.use_cached((layer, int(expert)))
+                    for expert in route.token_loads[j]:
+                        key = (layer, expert)
+                        if res.contains(key):
+                            continue
+                        if j < accepted:
+                            res.install_reserved(key, at_head=False)
+                        else:
+                            res.install_reserved(key, at_head=True)
+                        installed += 1
+            self.resident.end_reserve()
+        finally:
+            if callable(finish_rec):
+                finish_rec()
         self._block = None
         return installed
 
@@ -438,6 +502,7 @@ class DynamicRouting:
         """
         if self._block is None:
             raise BlockError("BLOCK no verify block is open")
+        self.finish_deferred_reserve()
         if self.transfers is not None:
             self.transfers.await_all(host=self.overlap_mode == "sync")
         self._pending = []
@@ -446,7 +511,16 @@ class DynamicRouting:
         """開いている block を捨てる（予備は破棄し、cache は変えない）。"""
         if self._block is None:
             raise BlockError("BLOCK no verify block is open")
-        self.resident.end_reserve()
+        self.cancel_deferred_reserve()
+        begin_rec = getattr(self.resident, "begin_safe_recycle", None)
+        finish_rec = getattr(self.resident, "finish_safe_recycle", None)
+        if callable(begin_rec):
+            begin_rec()
+        try:
+            self.resident.end_reserve()
+        finally:
+            if callable(finish_rec):
+                finish_rec()
         self._block = None
 
     @property

@@ -788,7 +788,7 @@ def main_chat(argv: list[str]) -> int:
         settings_path=args.config,
         qsa_prefill_batched=is_cuda,
         malloc_policy="fixed-trim" if is_cuda else "default",
-        expert_prefetch=is_cuda,
+        expert_prefetch=(is_cuda or is_mlx),
         mlx_dynamic_block=1,
         spec_state_capture=(is_cuda or is_mlx),
         qsa_triton_attention=is_cuda,

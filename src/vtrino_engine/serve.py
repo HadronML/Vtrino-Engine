@@ -559,6 +559,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             mx.set_cache_limit(256 * 2**20)
             chosen = _mlx_backend(dynamic_block=mlx_dynamic_block, fp8_kernel=mlx_fp8_kernel,
                                   gdn_kernel=mlx_gdn_kernel, routed_kernel=mlx_routed_kernel, quiet=quiet_startup)
+            wired_b = int(getattr(chosen, "wired_limit_bytes", 0))
+            if wired_b > 0:
+                _info(f"vtrino serve: Metal wired_limit={wired_b / 2**30:.2f} GiB (prevents macOS weight compression/swap)")
             try:
                 plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,
                                          settings=settings, execution=engine_config.execution_plan)

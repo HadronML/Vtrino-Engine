@@ -540,7 +540,7 @@ class DeviceDynamicRouting(_core.DynamicRouting):
 
         return fn
 
-    def route_block_layer(self, layer: int, inputs: Any) -> Any:
+    def route_block_layer(self, layer: int, inputs: Any, *, defer_reserve: bool = False) -> Any:
         """検証 block の 1 層（device の routing）。戻りは routed_moe へ渡す ids・weights を持つ route。
 
         optimistic は compute ids・weights だけ（`_ComputeRoute`）、check は積み場のその層の view（ids・weights は `_step` の出力）。

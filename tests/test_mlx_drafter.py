@@ -97,7 +97,10 @@ def test_mlx_nvfp4_drafter_matches_same_fixture_qdq_reference(
     from vtrino_engine.dist.drafter_layout import is_linear
 
     # 群 A と同じ学習側正本。Engine の decoder を oracle として使い回さない。
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "Vtrino-V1-Flash" / "src"))
+    train_src = Path(__file__).resolve().parents[2] / "Vtrino-V1-Flash" / "src"
+    if not train_src.is_dir():
+        pytest.skip(f"training-side repo not present: {train_src}")
+    monkeypatch.syspath_prepend(str(train_src))
     from vtrino.analysis import nvfp4_reference as nv_ref
 
     meta = _meta()

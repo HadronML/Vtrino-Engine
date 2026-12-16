@@ -12,7 +12,7 @@ torch を読まない（MLX 経路へ持ち込まない方針）。dtype の規�
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -319,7 +319,7 @@ def _linear(x: mx.array, weights: MLXWeights, name: str) -> mx.array:
         if packed is not None:
             w_u32, scale, global_ = packed
             n = int(xf.shape[0])
-            if n <= 16:
+            if n <= 256:
                 from vtrino_engine.backends.mlx.nvfp4_moe_kernel import nvfp4_linear_f32
 
                 return nvfp4_linear_f32(xf, w_u32, scale, global_)
@@ -384,6 +384,16 @@ def _context_kv(shape: MLXDrafterShape, weights: MLXWeights, layer: int, context
     return _apply_rope(k, cos, sin), v
 
 
+def mlx_context_kvs(
+    shape: MLXDrafterShape,
+    weights: MLXWeights,
+    context: mx.array,
+    positions: np.ndarray,
+) -> list[tuple[mx.array, mx.array]]:
+    """全層の文脈 K/V を一括計算する（増分キャッシュの構築・追記用。位置ごとに独立）。"""
+    return [_context_kv(shape, weights, layer, context, positions) for layer in range(shape.layers)]
+
+
 def _mlp(weights: MLXWeights, layer: int, x: mx.array) -> mx.array:
     """SwiGLU（gate/up/down、bias なし）。"""
     p = f"layers.{layer}.mlp."
@@ -432,16 +442,35 @@ def _decoder_layer(shape: MLXDrafterShape, weights: MLXWeights, layer: int, posi
     return _conv_finish(shape, weights, layer, "mlp_conv", mlp, coef_m, block), residual
 
 
-def mlx_backbone_forward(shape: MLXDrafterShape, weights: MLXWeights, block_embeds: mx.array, context: mx.array,
-                         positions: np.ndarray) -> mx.array:
-    """backbone の forward。block_embeds [B, H]、context [ctx, H]（project 済み）、positions [ctx+B]。戻り [B, H]。"""
-    ctx, block = context.shape[0], block_embeds.shape[0]
+def mlx_backbone_forward(
+    shape: MLXDrafterShape,
+    weights: MLXWeights,
+    block_embeds: mx.array,
+    context: mx.array | None,
+    positions: np.ndarray,
+    *,
+    ctx_kvs: Sequence[tuple[mx.array, mx.array]] | None = None,
+) -> mx.array:
+    """backbone の forward。block_embeds [B, H]、context [ctx, H]（または事前計算済み `ctx_kvs`）、positions [ctx+B]。戻り [B, H]。"""
+    if ctx_kvs is not None:
+        if len(ctx_kvs) != shape.layers:
+            raise BlockError("BLOCK drafter ctx_kvs layer count mismatch")
+        ctx = int(ctx_kvs[0][0].shape[0])
+    else:
+        if context is None:
+            raise BlockError("BLOCK drafter needs either context or ctx_kvs")
+        ctx = context.shape[0]
+    block = block_embeds.shape[0]
     if block not in BLOCK_CHOICES or positions.shape != (ctx + block,):
         raise BlockError("BLOCK drafter block size (4 or 8) / positions must cover context and block")
     x = block_embeds
     residual: mx.array | None = None
     for layer in range(shape.layers):
-        ctx_kv = _context_kv(shape, weights, layer, context, positions[:ctx])
+        if ctx_kvs is not None:
+            ctx_kv = ctx_kvs[layer]
+        else:
+            assert context is not None
+            ctx_kv = _context_kv(shape, weights, layer, context, positions[:ctx])
         x, residual = _decoder_layer(shape, weights, layer, positions, x, ctx_kv, ctx, block, residual)
     total = x + residual if residual is not None else x
     return _rms(total, weights["norm.weight"], shape.eps)
@@ -460,40 +489,111 @@ def _greedy_path(scores: np.ndarray) -> np.ndarray:
     return np.stack(path, axis=1)
 
 
-def mlx_draft_block(weights: MLXWeights, shape: MLXDrafterShape, *, context: mx.array, anchor_id: int, embed: Any,
-                    lm_head: Any, block: int, context_start: int = 0,
-                    codebooks: tuple[np.ndarray, np.ndarray] | None = None) -> MLXDraftResult:
-    """1 block の草案（reference の draft_block と同じ式）。embed・lm_head は BF16 のまま掛ける。
+def _gpu_topk_stable_desc(
+    logits: mx.array,
+    top_k: int,
+    rank_hidden: mx.array,
+    extra_eval: Sequence[mx.array] = (),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """語彙次元が大きい時に Metal GPU 上で `(値降順, ID昇順)` 一意の uint64 鍵で `argpartition` し、`[B-1, V]` 転送を避ける。
 
-    E-H19: embed は BF16[V,H] の配列か「ID の列 → BF16 の行」の関数、lm_head は BF16[V,H] の配列か「BF16[N,H] → [N,V]」の関数
-    （target の重みを共有して丸ごとの複製を持たないため）。codebooks は selector の (predecessor, successor) の numpy
-    （None なら weights から読む）。
+    BF16 由来 logits の同点境界でも CPU フォールバックしない。NaN を含む場合のみ従来の `topk_stable_desc` へフォールバックし
+    あらゆる入力で bit 完全一致を保証する。
     """
+    vocab = int(logits.shape[1])
+    if mx.default_device().type == mx.DeviceType.gpu and max(top_k * 2, 1024) <= vocab < (1 << 20):
+        v = logits + 0.0
+        bits = v.view(mx.uint32)
+        neg = (bits >> 31) != 0
+        asc = mx.where(neg, mx.array(0xFFFFFFFF, dtype=mx.uint32) - bits, bits | mx.array(0x80000000, dtype=mx.uint32))
+        desc = mx.array(0xFFFFFFFF, dtype=mx.uint32) - asc
+        key = (desc.astype(mx.uint64) << 20) | mx.arange(vocab, dtype=mx.uint64)[None, :]
+        part_idx = mx.argpartition(key, top_k - 1, axis=-1)[:, :top_k]
+        part_vals = mx.take_along_axis(logits, part_idx, axis=-1)
+        has_nan = mx.any(mx.isnan(logits))
+        to_eval: list[mx.array] = [part_idx, part_vals, has_nan, rank_hidden]
+        if extra_eval:
+            to_eval.extend(extra_eval)
+        mx.eval(*to_eval)
+        if not bool(has_nan.item()):
+            idx_np = np.array(part_idx, dtype=np.int64)
+            val_np = np.array(part_vals, dtype=np.float32)
+            rows = idx_np.shape[0]
+            cand = np.empty((rows, top_k), dtype=np.int64)
+            unary = np.empty((rows, top_k), dtype=np.float32)
+            for r in range(rows):
+                order = np.lexsort((idx_np[r], -val_np[r]))
+                cand[r] = idx_np[r][order]
+                unary[r] = val_np[r][order]
+            return cand, unary, np.array(rank_hidden)
+    to_eval_fb: list[mx.array] = [logits, rank_hidden]
+    if extra_eval:
+        to_eval_fb.extend(extra_eval)
+    mx.eval(*to_eval_fb)
+    logits_np = np.array(logits)
+    cand = topk_stable_desc(logits_np, top_k)
+    unary = np.take_along_axis(logits_np, cand, axis=1)
+    return cand, unary, np.array(rank_hidden)
+
+
+def mlx_draft_candidates(
+    weights: MLXWeights,
+    shape: MLXDrafterShape,
+    *,
+    context: mx.array | None = None,
+    anchor_id: int,
+    embed: Any,
+    lm_head: Any,
+    block: int,
+    context_start: int = 0,
+    codebooks: tuple[np.ndarray, np.ndarray] | None = None,
+    ctx_kvs: Sequence[tuple[mx.array, mx.array]] | None = None,
+    extra_eval: Sequence[mx.array] = (),
+) -> tuple[np.ndarray, np.ndarray, mx.array, mx.array]:
+    """1 block の候補 ID・selector スコア行列 `[B-1, K, K]`・logits・pred_hidden を返す（`draft` と `draft_sample` 共通）。"""
     if block not in BLOCK_CHOICES:
         raise BlockError("BLOCK drafter block must be 4 or 8")
     if type(context_start) is not int or context_start < 0:
         raise BlockError("BLOCK drafter context_start must be a non-negative int")
     if not 0 <= anchor_id < shape.vocab:
         raise BlockError("BLOCK drafter anchor id outside vocabulary")
+    if ctx_kvs is None and context is None:
+        raise BlockError("BLOCK drafter needs either context or ctx_kvs")
     ids = mx.array(np.array((anchor_id,) + (shape.mask_id,) * (block - 1), dtype=np.int64))
     rows = embed(np.array(ids)) if callable(embed) else mx.take(embed, ids, axis=0)
     block_embeds = rows.astype(F32)
-    ctx = context.shape[0]
+    ctx = int(ctx_kvs[0][0].shape[0]) if ctx_kvs is not None else int(context.shape[0])  # type: ignore[union-attr]
     positions = np.arange(context_start, context_start + ctx + block, dtype=np.int64)
-    hidden = mlx_backbone_forward(shape, weights, block_embeds, context, positions)
+    hidden = mlx_backbone_forward(shape, weights, block_embeds, context, positions, ctx_kvs=ctx_kvs)
     pred_hidden = hidden[1:]
     rank_hidden = pred_hidden.astype(F32) @ weights["candidate_selector.hidden_projection.weight"].T
     if callable(lm_head):
         logits = lm_head(pred_hidden.astype(mx.bfloat16)).astype(F32)
     else:
         logits = (pred_hidden.astype(lm_head.dtype) @ lm_head.T).astype(F32)
-    logits_np = np.array(logits)
-    cand = topk_stable_desc(logits_np, shape.top_k)  # = argsort(-logits, stable)[:, :top_k]（E-H18 B、同じ結果を O(V) で）
-    unary = np.take_along_axis(logits_np, cand, axis=1)
-    scores = _selector_scores(anchor_id, cand, unary, np.array(rank_hidden),
+    cand, unary, rank_np = _gpu_topk_stable_desc(logits, shape.top_k, rank_hidden, extra_eval=extra_eval)
+    scores = _selector_scores(anchor_id, cand, unary, rank_np,
                               *(codebooks if codebooks is not None else
                                 (_host_copy(weights["candidate_selector.predecessor_codebook"]),
                                  _host_copy(weights["candidate_selector.successor_codebook"]))))
+    return cand, scores, logits, pred_hidden
+
+
+def mlx_draft_block(weights: MLXWeights, shape: MLXDrafterShape, *, context: mx.array | None = None, anchor_id: int, embed: Any,
+                    lm_head: Any, block: int, context_start: int = 0,
+                    codebooks: tuple[np.ndarray, np.ndarray] | None = None,
+                    ctx_kvs: Sequence[tuple[mx.array, mx.array]] | None = None,
+                    extra_eval: Sequence[mx.array] = ()) -> MLXDraftResult:
+    """1 block の草案（reference の draft_block と同じ式）。embed・lm_head は BF16 のまま掛ける。
+
+    E-H19: embed は BF16[V,H] の配列か「ID の列 → BF16 の行」の関数、lm_head は BF16[V,H] の配列か「BF16[N,H] → [N,V]」の関数
+    （target の重みを共有して丸ごとの複製を持たないため）。codebooks は selector の (predecessor, successor) の numpy
+    （None なら weights から読む）。
+    """
+    cand, scores, logits, pred_hidden = mlx_draft_candidates(
+        weights, shape, context=context, anchor_id=anchor_id, embed=embed, lm_head=lm_head,
+        block=block, context_start=context_start, codebooks=codebooks, ctx_kvs=ctx_kvs, extra_eval=extra_eval,
+    )
     idx = _greedy_path(scores[None])[0]
     tokens = tuple(int(cand[j, idx[j]]) for j in range(block - 1))
     return MLXDraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(int(v) for v in idx),
@@ -565,4 +665,4 @@ def _selector_scores(anchor: int, cand: np.ndarray, unary: np.ndarray, hidden: n
 
 
 __all__ = ["BLOCK_CHOICES", "MLXDraftResult", "MLXDrafterShape", "MLXPackedWeights", "MLXWeights", "mlx_backbone_forward",
-           "mlx_draft_block", "mlx_project_context", "mlx_weights"]
+           "mlx_context_kvs", "mlx_draft_block", "mlx_draft_candidates", "mlx_project_context", "mlx_weights"]

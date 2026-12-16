@@ -89,13 +89,38 @@ class _PhaseProfiler:
         dyn = getattr(self._eng, "dynamic", None)
         self._wrap(dyn, "route_layer", "prefill_route_load")
         self._wrap(dyn, "route_block_layer", "decode_route_load")
+        self._wrap(dyn, "finish_deferred_reserve", "decode_ssd_wait")
+        self._wrap(dyn, "finish_deferred_admit", "prefill_ssd_wait")
         self._wrap(dyn, "commit_block", "commit_block")
         self._wrap(Executor, "_dynamic_logits", "gpu_sync_logits")
         self._wrap(Executor, "_flush_observe", "flush_observe")
         ds = getattr(self._eng, "draft_source", None)
         self._wrap(ds, "draft", "drafter_draft")
+        self._wrap(ds, "draft_sample", "drafter_draft")
         self._wrap(ds, "observe_inputs", "drafter_observe")
         self._wrap(getattr(self._eng, "backend", None), "routed_moe", "routed_moe_dispatch")
+        self._wrap(getattr(self._eng, "backend", None), "routed_moe_split", "routed_moe_split")
+        # 定常ステップ計測（step 0 の pool_switch を除いた step 1..N の真の decode 速度）
+        self.steady_steps = 0
+        self.steady_tokens = 0
+        self.steady_start_s: float | None = None
+        self.steady_end_s: float | None = None
+        orig_spec = Executor.speculate_round
+        self._restores.append((Executor, "speculate_round", orig_spec))
+        step_idx = [0]
+
+        def wrapped_spec(exec_self: Any, *args: Any, **kwargs: Any) -> Any:
+            if step_idx[0] == 1 and self.steady_start_s is None:
+                self.steady_start_s = time.perf_counter()
+            res = orig_spec(exec_self, *args, **kwargs)
+            if step_idx[0] >= 1:
+                self.steady_steps += 1
+                self.steady_tokens += len(res.tokens)
+                self.steady_end_s = time.perf_counter()
+            step_idx[0] += 1
+            return res
+
+        Executor.speculate_round = wrapped_spec  # type: ignore[method-assign]
 
     def restore(self) -> None:
         for obj, attr, orig in reversed(self._restores):
@@ -208,6 +233,7 @@ class _OpProfiler:
         self._wrap(b, "qsa_index", "qsa")
         self._wrap(b, "qsa_attention", "qsa")
         self._wrap(b, "routed_moe", "routed_moe")
+        self._wrap(b, "routed_moe_split", "routed_moe")
         self._wrap(b, "shared_expert", "shared_expert")
         self._wrap_linear(b)
         self._wrap(b, "sample", "sample", sync=False, switch_to_decode_after=True)
@@ -327,25 +353,45 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     load_s = time.perf_counter() - t0
     _log_mem("after_load", load_s)
     messages = [{"role": "user", "content": args.prompt}]
+    sampling = (
+        GREEDY
+        if args.temperature <= 0.0
+        else Sampling(
+            temperature=float(args.temperature),
+            top_p=float(args.top_p),
+            top_k=int(args.top_k),
+            min_p=0.0,
+            presence=0.0,
+            frequency=0.0,
+            repetition=1.0,
+        )
+    )
     t1 = time.perf_counter()
-    eng.generate(messages, sampling=GREEDY, max_tokens=4, stop=(), request_id="warm")
+    eng.generate(messages, sampling=sampling, max_tokens=4, stop=(), request_id="warm", seed=42)
     mx.clear_cache()
     warm_s = time.perf_counter() - t1
     _log_mem("after_warm", warm_s)
     # on_delta は文字列の区切りでまとめて呼ばれることがあるので使わない。1 token と N token の 2 回の差で decode を出す。
     t2 = time.perf_counter()
-    eng.generate(messages, sampling=GREEDY, max_tokens=1, stop=(), request_id="bench-1")
+    eng.generate(messages, sampling=sampling, max_tokens=1, stop=(), request_id="bench-1", seed=42)
     one_s = time.perf_counter() - t2
     t3 = time.perf_counter()
     prof = _install_phase_profiler(eng) if args.profile else None
     try:
-        out = eng.generate(messages, sampling=GREEDY, max_tokens=args.tokens, stop=(), request_id="bench")
+        out = eng.generate(messages, sampling=sampling, max_tokens=args.tokens, stop=(), request_id="bench", seed=42)
     finally:
         if prof is not None:
             prof.restore()
     end = time.perf_counter()
     n = len(out.generated)
     decode_s = (end - t3) - one_s
+    steady_tok_s: float | None = None
+    steady_ms_step: float | None = None
+    if prof is not None and prof.steady_steps > 0 and prof.steady_start_s is not None and prof.steady_end_s is not None:
+        steady_elapsed = prof.steady_end_s - prof.steady_start_s
+        if steady_elapsed > 0:
+            steady_tok_s = round(prof.steady_tokens / steady_elapsed, 3)
+            steady_ms_step = round((steady_elapsed * 1000.0) / prof.steady_steps, 2)
     res_slots = getattr(getattr(eng, "residency", None), "capacity", None)
     dyn_doc = eng.dynamic.document() if eng.dynamic is not None else {}
     breakdown = prof.summary() if prof is not None else None
@@ -362,10 +408,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "fp8_kernel": args.fp8_kernel, "gdn_kernel": args.gdn_kernel, "routed_kernel": args.routed_kernel,
         "speculative": args.speculative,
         "spec_state_capture": bool(args.spec_state_capture), "expert_prefetch": bool(args.expert_prefetch),
-        "procedural": args.procedural, "cache_limit_mb": args.cache_limit_mb, "resident_slots": res_slots,
+        "procedural": args.procedural, "cache_limit_mb": args.cache_limit_mb,
+        "wired_limit_bytes": int(getattr(backend, "wired_limit_bytes", 0)),
+        "resident_slots": res_slots,
         "load_s": round(load_s, 2), "warm_s": round(warm_s, 2), "prompt_tokens": len(out.prompt_ids), "generated": n,
         "first_output_s": round(one_s, 3), "prefill_tok_per_s": round(len(out.prompt_ids) / one_s, 1),
         "decode_tok_per_s": None if n < 2 or decode_s <= 0 else round((n - 1) / decode_s, 3),
+        "steady_decode_tok_per_s": steady_tok_s,
+        "steady_ms_per_step": steady_ms_step,
+        "temperature": float(args.temperature),
         "total_s": round(end - t3, 3), "routes": routes_snapshot,
         "speculative_stats": out.speculative,
         "prefetch_stats": dyn_doc.get("prefetch_process_total"),
@@ -389,8 +440,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--speculative", choices=("auto", "off"), default="auto")
     p.add_argument("--spec-state-capture", action=argparse.BooleanOptionalAction, default=True,
                    help="部分採用時の再 forward を省く状態切替（既定 on）")
-    p.add_argument("--expert-prefetch", action=argparse.BooleanOptionalAction, default=False,
-                   help="次層 expert の並列先読み（MLX では既定 off、明示 --expert-prefetch で有効化）")
+    p.add_argument("--expert-prefetch", action=argparse.BooleanOptionalAction, default=True,
+                   help="次層 expert の並列先読み（既定 on）")
+    p.add_argument("--temperature", type=float, default=0.0, help="サンプリング温度（既定 0.0 = greedy）")
+    p.add_argument("--top-k", type=int, default=20, help="temperature > 0 時の top-k（既定 20）")
+    p.add_argument("--top-p", type=float, default=0.95, help="temperature > 0 時の top-p（既定 0.95）")
     p.add_argument("--profile", action=argparse.BooleanOptionalAction, default=True,
                    help="bench 実行時のフェーズ別時間内訳を出力する（既定 on）")
     p.add_argument("--profile-ops", action=argparse.BooleanOptionalAction, default=True,

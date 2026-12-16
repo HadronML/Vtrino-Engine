@@ -318,6 +318,14 @@ class DynamicResident:
         """(層, expert) が常駐しているか（予備は含まない）。"""
         return key in self._lru
 
+    def resident_mask(self, layer: int) -> np.ndarray:
+        """層の常駐 expert の bool 配列 `[experts]`（O(1) 参照。呼出側は書き換えないこと）。"""
+        if type(layer) is not int or not 0 <= layer < self.layers:
+            raise BlockError(f"BLOCK layer out of range: {layer}")
+        self._fresh()
+        base = layer * self.experts
+        return self._flat_res[base:base + self.experts]
+
     def resident_count(self) -> int:
         """常駐の件数（予備は含まない）。"""
         return len(self._lru)
@@ -375,15 +383,29 @@ class DynamicResident:
 
     # --- 更新 ---------------------------------------------------------------------------------
 
-    def _bulk_load(self, items: list[Key]) -> None:
+    def _before_bulk_evict(self, load_count: int) -> None:
+        """大量入替え（pool_loader / restore）の追い出し直前 hook（既定 no-op。MLX で Metal バッファ再利用に使用）。"""
+
+    def _after_bulk_evict(self, load_count: int) -> bool:
+        """追い出し完了後 hook。全件ゼロコピー再利用で読み込める場合は True を返す（既定 False）。"""
+        return False
+
+    def _after_bulk_load(self) -> None:
+        """大量入替え完了後の後片付け hook（既定 no-op）。"""
+
+    def _bulk_load(self, items: list[Key], *, recycled: bool = False) -> None:
         """大量読込（fill / pool_loader / restore）をバッチ単位で読み・配置する。
 
         `bulk_batch_size` / `on_bulk_batch` 設定時（MLX 統一メモリ）は小バッチごとにブロック反映＋一時配列解放を行い、
-        全件同時保持による +7〜8.5 GiB のピークスパイクを防ぐ。slot 割当順・LRU 順・数値は完全同一。
+        全件同時保持による +7〜8.5 GiB のピークスパイクを防ぐ。`recycled=True`（追い出し済み Metal バッファの
+        全件ゼロコピー再利用）時は追加割当・解放が 0 のため全件一括 `(file, offset)` 昇順スキャンで NVMe を飽和させる。
+        slot 割当順・LRU 順・数値は完全同一。
         """
+        if not items:
+            return
         step = self._bulk_batch_size
         on_batch = self._on_bulk_batch
-        if step is not None and step > 0 and len(items) > step:
+        if not recycled and step is not None and step > 0 and len(items) > step:
             for start in range(0, len(items), step):
                 chunk = items[start:start + step]
                 values = self._read_values(chunk)
@@ -397,7 +419,7 @@ class DynamicResident:
         for key, value in zip(items, values, strict=True):
             self._load(key, self._take_required(), value)
         del values
-        if on_batch is not None:
+        if not recycled and on_batch is not None:
             on_batch()
 
     def fill(self, keys: Iterable[Key]) -> None:
@@ -579,6 +601,57 @@ class DynamicResident:
             self._reserve[key] = slot
             self.loads += 1
             self.load_bytes += self.expert_bytes
+
+    def begin_reserve_async(self, keys: Iterable[Key]) -> tuple[Callable[[], None], Callable[[], None]]:
+        """検証 block の予備読込を背景 thread で先行開始し、常駐 expert の GPU 計算と重ねる（完了時は `reserve_keys` と一致）。"""
+        if self._reserve_limit is None:
+            raise BlockError("BLOCK reserve is not open")
+        items = list(keys)
+        if not items:
+            return (lambda: None), (lambda: None)
+        if len(set(items)) != len(items):
+            raise BlockError("BLOCK duplicate keys in one reserve request")
+        for key in items:
+            self._check_key(key)
+            if key in self._lru or key in self._reserve:
+                raise BlockError(f"BLOCK expert is already resident or reserved: {key}")
+        if len(self._reserve) + len(items) > self._reserve_limit:
+            raise BlockError(f"BLOCK reserve exceeds its limit ({self._reserve_limit} experts for this block)")
+        if len(self._lru) + len(self._reserve) + len(items) > self.physical_slots:
+            raise BlockError(f"BLOCK resident and reserved experts exceed the physical slots ({self.physical_slots})")
+        wait_vals, cancel_vals = self._begin_read_values_async(items)
+        done = False
+
+        def _finish() -> None:
+            nonlocal done
+            if done:
+                return
+            done = True
+            values = wait_vals()
+            if self._reserve_limit is None:
+                raise BlockError("BLOCK reserve is not open")
+            if len(self._reserve) + len(items) > self._reserve_limit:
+                raise BlockError(f"BLOCK reserve exceeds its limit ({self._reserve_limit} experts for this block)")
+            if len(self._lru) + len(self._reserve) + len(items) > self.physical_slots:
+                raise BlockError(f"BLOCK resident and reserved experts exceed the physical slots ({self.physical_slots})")
+            for key, value in zip(items, values, strict=True):
+                slot = self._take_required()
+                try:
+                    self._write(key, slot, value)
+                except BaseException:
+                    heapq.heappush(self._free, slot)
+                    raise
+                self._reserve[key] = slot
+                self.loads += 1
+                self.load_bytes += self.expert_bytes
+
+        def _cancel() -> None:
+            nonlocal done
+            if not done:
+                done = True
+                cancel_vals()
+
+        return _finish, _cancel
 
     def install_reserved(self, key: Key, *, at_head: bool) -> None:
         """予備の 1 件を常駐へ入れる（対応表の付け替えのみ・copy しない）。常駐が満杯なら LRU の先頭を追い出す。
@@ -807,12 +880,15 @@ class DynamicResident:
         self._in_bulk_pool = True
         if batch_table is not None:
             batch_table(True)
+        self._before_bulk_evict(len(to_load))
         try:
             self._make_room(len(to_load), protected=wanted)  # 先に追い出す（読み終えた値と追い出す値を同時に持たない: RAM の峰を増やさない）
-            if self._on_bulk_batch is not None:
+            recycled = self._after_bulk_evict(len(to_load))
+            if not recycled and self._on_bulk_batch is not None:
                 self._on_bulk_batch()  # 追い出しで空になったブロックを新読込前に解放する（MLX 統一メモリのスパイク防止）
-            self._bulk_load(to_load)
+            self._bulk_load(to_load, recycled=recycled)
         finally:
+            self._after_bulk_load()
             self._in_bulk_pool = False
             if batch_table is not None:
                 batch_table(False)
@@ -862,13 +938,19 @@ class DynamicResident:
         for key in target:
             self._check_key(key)
         keep = set(target)
-        for key in [k for k in self._lru if k not in keep]:
-            self._release(key)
-            self.evictions -= 1  # restore の解放は追い出し統計に数えない
+        evict_keys = [k for k in self._lru if k not in keep]
         missing = [key for key in target if key not in self._lru]
-        if self._on_bulk_batch is not None:
-            self._on_bulk_batch()
-        self._bulk_load(missing)
+        self._before_bulk_evict(len(missing))
+        try:
+            for key in evict_keys:
+                self._release(key)
+                self.evictions -= 1  # restore の解放は追い出し統計に数えない
+            recycled = self._after_bulk_evict(len(missing))
+            if not recycled and self._on_bulk_batch is not None:
+                self._on_bulk_batch()
+            self._bulk_load(missing, recycled=recycled)
+        finally:
+            self._after_bulk_load()
         self._reorder(target)
         self._settled()
 

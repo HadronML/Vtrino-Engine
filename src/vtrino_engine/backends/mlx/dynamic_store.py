@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import queue
+import threading
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -48,6 +50,7 @@ class _RawPackedBlob:
     buf: np.ndarray
     layout: ExpertBlobLayout
     g_f: dict[str, float]
+    mx_buf: mx.array | None = None
 
 
 @dataclass(slots=True)
@@ -66,7 +69,9 @@ class _MLXDynamicResident(DynamicResident):
     `ExpertPrefetcher` による次層先読みを安全に両立する。slot 割当・LRU 順・数値は 1 本読みと完全一致。
     """
 
-    READ_WORKERS = 8
+    READ_WORKERS = 12
+    _BLOB_POOL_MAX = 24
+    _MX_POOL_MAX = 64
 
     def __init__(
         self,
@@ -86,6 +91,13 @@ class _MLXDynamicResident(DynamicResident):
         read_workers: int = READ_WORKERS,
         record_key: RecordKeyFn | None = None,
         pack_blobs: bool = False,
+        blob_buf_pool: queue.SimpleQueue[np.ndarray] | None = None,
+        mx_buf_pool: queue.SimpleQueue[tuple[mx.array, np.ndarray]] | None = None,
+        bulk_mx_pool: queue.SimpleQueue[tuple[mx.array, np.ndarray]] | None = None,
+        begin_safe_recycle: Callable[[], None] | None = None,
+        finish_safe_recycle: Callable[[], None] | None = None,
+        finish_bulk_recycle: Callable[[int], int] | None = None,
+        end_bulk_recycle: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(
             capacity,
@@ -100,7 +112,18 @@ class _MLXDynamicResident(DynamicResident):
             on_bulk_batch=on_bulk_batch,
         )
         self._raw_getter = raw_getter
+        self._read_into_dict: Callable[[int, int, np.ndarray], Mapping[str, Any]] | None = getattr(
+            raw_getter, "read_into_dict", None
+        )
+        self._tls = threading.local()
         self._pack_blobs = pack_blobs
+        self._blob_buf_pool = blob_buf_pool
+        self._mx_buf_pool = mx_buf_pool
+        self._bulk_mx_pool = bulk_mx_pool
+        self.begin_safe_recycle = begin_safe_recycle
+        self.finish_safe_recycle = finish_safe_recycle
+        self._finish_bulk_recycle = finish_bulk_recycle
+        self._end_bulk_recycle = end_bulk_recycle
         self._to_arrays = to_arrays
         self._default_loader = loader
         self._record_key = record_key
@@ -108,19 +131,93 @@ class _MLXDynamicResident(DynamicResident):
         if read_workers > 1:
             self.set_parallel_reads(read_workers)
 
+    def _before_bulk_evict(self, load_count: int) -> None:
+        if (load_count > 0 and self._pack_blobs and self._loader is self._default_loader
+                and self.begin_safe_recycle is not None):
+            self.begin_safe_recycle()
+
+    def _after_bulk_evict(self, load_count: int) -> bool:
+        if (load_count > 0 and self._pack_blobs and self._loader is self._default_loader
+                and self._finish_bulk_recycle is not None):
+            recycled = self._finish_bulk_recycle(load_count)
+            return recycled >= load_count
+        return False
+
+    def _after_bulk_load(self) -> None:
+        if self._end_bulk_recycle is not None:
+            self._end_bulk_recycle()
+
+    def _borrow_mx_buf(self) -> tuple[mx.array, np.ndarray] | None:
+        bpool = self._bulk_mx_pool
+        if bpool is not None:
+            try:
+                return bpool.get_nowait()
+            except queue.Empty:
+                pass
+        pool = self._mx_buf_pool
+        if pool is None:
+            return None
+        try:
+            return pool.get_nowait()
+        except queue.Empty:
+            return None
+
+    def _borrow_blob_buf(self) -> np.ndarray | None:
+        pool = self._blob_buf_pool
+        if pool is None:
+            return None
+        try:
+            return pool.get_nowait()
+        except queue.Empty:
+            return None
+
+    def _on_discard_raw(self, raw: Any) -> None:
+        if not isinstance(raw, _RawPackedBlob):
+            return
+        if raw.mx_buf is not None:
+            if (self._mx_buf_pool is not None
+                    and raw.buf.flags.writeable
+                    and self._mx_buf_pool.qsize() < self._MX_POOL_MAX):
+                self._mx_buf_pool.put((raw.mx_buf, raw.buf))
+        elif (self._blob_buf_pool is not None
+              and raw.buf.flags.writeable
+              and self._blob_buf_pool.qsize() < self._BLOB_POOL_MAX):
+            self._blob_buf_pool.put(raw.buf)
+
     def _read_raw(self, layer: int, expert: int) -> Any:
-        raw = self._raw_getter(layer, expert)
         if self._pack_blobs:
-            buf, layout, g_f = pack_expert_blob(raw)
+            read_into = self._read_into_dict
+            if read_into is not None and self.expert_bytes > 0:
+                read_buf: np.ndarray | None = getattr(self._tls, "read_buf", None)
+                if read_buf is None or read_buf.shape != (self.expert_bytes,):
+                    read_buf = np.empty(self.expert_bytes, dtype=np.uint8)
+                    self._tls.read_buf = read_buf
+                raw = read_into(layer, expert, read_buf)
+            else:
+                raw = self._raw_getter(layer, expert)
+            mx_pair = self._borrow_mx_buf()
+            if mx_pair is not None:
+                mx_arr, np_view = mx_pair
+                buf, layout, g_f = pack_expert_blob(raw, out_buf=np_view)
+                if buf is np_view:
+                    return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f, mx_buf=mx_arr)
+                return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f)
+            out_buf = self._borrow_blob_buf()
+            buf, layout, g_f = pack_expert_blob(raw, out_buf=out_buf)
             return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f)
-        return raw
+        return self._raw_getter(layer, expert)
 
     def enable_prefetch(self, *, max_inflight: int = 32) -> ExpertPrefetcher:
         """先読み（E-H18 D2）を MLX 経路で有効化する。worker は numpy 読込のみ行い、Metal 配列は作らない（32 件 ≈ 88 MB 上限）。"""
         if self._read_pool is None:
             self.set_parallel_reads(self.READ_WORKERS)
         assert self._read_pool is not None
-        self.prefetcher = ExpertPrefetcher(self._read_raw, self._read_pool, max_inflight=max_inflight)
+        self.prefetcher = ExpertPrefetcher(
+            self._read_raw,
+            self._read_pool,
+            max_inflight=max_inflight,
+            on_discard=self._on_discard_raw if self._pack_blobs else None,
+        )
         return self.prefetcher
 
     def _take_or_read_raw(self, layer: int, expert: int) -> Any:
@@ -130,6 +227,68 @@ class _MLXDynamicResident(DynamicResident):
             if got is not None:
                 return got
         return self._read_raw(layer, expert)
+
+    def _begin_read_values_async(self, keys: list[Key]) -> tuple[Callable[[], list[Any]], Callable[[], None]]:
+        """MLX 用の非同期読込: worker thread は POSIX pread + CPU pack のみ行い、Metal 配列化はメインスレッドの wait 時に行う。
+
+        1 件だけの欠損でも背景スレッドへ投入し、メインスレッドの shared_expert + 常駐 routed_moe の Metal 実行と重ねる。
+        """
+        if not keys:
+            return list, (lambda: None)
+        if self._loader is not self._default_loader:
+            return super()._begin_read_values_async(keys)
+        pool = self._read_pool
+        if pool is None:
+            return (lambda: [self._to_arrays(self._take_or_read_raw(layer, expert)) for layer, expert in keys]), (lambda: None)
+        raw_out: list[Any] = [None] * len(keys)
+        pref_futures: list[tuple[int, Any]] = []
+        missing_idx: list[int] = []
+        prefetcher = self.prefetcher
+        for idx, (layer, expert) in enumerate(keys):
+            if prefetcher is not None:
+                pf = prefetcher.take_future(layer, expert)
+                if pf is not None:
+                    pref_futures.append((idx, pf))
+                    continue
+            missing_idx.append(idx)
+        rk = self._record_key
+        order = sorted(missing_idx, key=lambda i: rk(keys[i][0], keys[i][1])) if (rk is not None and len(missing_idx) >= 2) else missing_idx
+        futures = [(idx, pool.submit(self._read_raw, keys[idx][0], keys[idx][1])) for idx in order]
+
+        def _cancel() -> None:
+            for _, f in futures:
+                f.cancel()
+            for _, f in futures:
+                if not f.cancelled():
+                    f.exception()
+            for _, pf in pref_futures:
+                pf.cancel()
+
+        def _wait() -> list[Any]:
+            try:
+                for idx, pf in pref_futures:
+                    try:
+                        raw_out[idx] = pf.result()
+                        if prefetcher is not None:
+                            prefetcher.stats["used"] += 1
+                    except Exception:  # noqa: BLE001  先読み失敗は本番読みへフォールバック
+                        if prefetcher is not None:
+                            prefetcher.stats["failed"] += 1
+                        layer, expert = keys[idx]
+                        raw_out[idx] = self._read_raw(layer, expert)
+                for idx, f in futures:
+                    raw_out[idx] = f.result()
+            except BaseException:
+                _cancel()
+                raise
+            out: list[Any] = []
+            for idx, raw in enumerate(raw_out):
+                if raw is not None:
+                    raw_out[idx] = None
+                    out.append(self._to_arrays(raw))
+            return out
+
+        return _wait, _cancel
 
     def _read_values(self, keys: list[Key]) -> list[Any]:
         if not keys:
@@ -229,12 +388,18 @@ class MLXDynamicStore:
         self.get_expert = get_expert
         self.n_blocks = -(-self.physical_slots // block)
         self._blocks: list[_Block | None] = [None] * self.n_blocks
+        self._phys_slot: np.ndarray = np.full((layers, experts), -1, dtype=np.int64)
         self._dirty: dict[int, set[int]] = {}  # block → 未反映の slot（置いたが block をまだ作り直していない）
         self._vacated_blocks: set[int] = set()  # 追い出しがあった block（全 slot が空なら None 化して Metal メモリを解放）
         self.block_rebuilds = 0
         self._shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] | None = None
-        # M6 32GB 統一メモリ対策: pool_loader / fill 時に全件を一括読込せず max(block, 32) 件ごとに block 反映＋clear_cache する
-        # （旧 block 15.2 GiB + 未反映 2,500〜3,000 件 7〜8.5 GiB の二重保持スパイクを +0.1 GiB 程度へ圧縮）
+        self._blob_buf_pool: queue.SimpleQueue[np.ndarray] = queue.SimpleQueue()
+        self._mx_buf_pool: queue.SimpleQueue[tuple[mx.array, np.ndarray]] = queue.SimpleQueue()
+        self._bulk_mx_pool: queue.SimpleQueue[tuple[mx.array, np.ndarray]] = queue.SimpleQueue()
+        self._recycling_safe: bool = False
+        self._pending_recycle: list[mx.array] = []
+        # M6/M4 32GB 統一メモリ対策: pool_loader / fill 時に全件を一括読込せず max(block, 128) 件ごとに block 反映＋clear_cache する
+        # （旧 block 15.2 GiB + 未反映スパイクを ~0.35 GiB 以下に抑えつつ clear_cache 回数を 4 倍削減）
         record_key: RecordKeyFn | None = getattr(get_expert, "record_key", None)
         self.resident: DynamicResident = _MLXDynamicResident(
             capacity,
@@ -247,11 +412,18 @@ class MLXDynamicStore:
             vacate=self._vacate,
             reserve_slots=reserve_slots,
             expert_bytes=expert_bytes,
-            bulk_batch_size=max(block, 32),
+            bulk_batch_size=max(block, 128),
             on_bulk_batch=self._flush_bulk_batch,
             read_workers=read_workers,
             record_key=record_key,
             pack_blobs=(block == 1),
+            blob_buf_pool=self._blob_buf_pool if block == 1 else None,
+            mx_buf_pool=self._mx_buf_pool if block == 1 else None,
+            bulk_mx_pool=self._bulk_mx_pool if block == 1 else None,
+            begin_safe_recycle=self.begin_safe_recycle if block == 1 else None,
+            finish_safe_recycle=self.finish_safe_recycle if block == 1 else None,
+            finish_bulk_recycle=self.finish_bulk_recycle if block == 1 else None,
+            end_bulk_recycle=self.end_bulk_recycle if block == 1 else None,
         )
 
     def layer(self, layer: int) -> MLXDynamicLayer:
@@ -263,16 +435,19 @@ class MLXDynamicStore:
     def slots_of(self, layer: int, experts: np.ndarray) -> np.ndarray:
         """(層, expert の配列) の置き場 slot。常駐でも予備（検証 block 中の読込み）でもない expert が 1 つでもあれば BLOCK（黙って 0 にしない）。
 
-        物理 slot の対応表（`DynamicResident.slot_of`）は常駐と予備の両方を引く（E-F2c）。decode も block 規則なので、
-        forward 中に読んだ expert は予備にあり、block 末まで常駐にならない。
+        物理 slot の対応表（`DynamicResident.slot_of` と 1:1 同期する `_phys_slot`）は常駐と予備の両方を O(1) ベクトル引きする。
         """
-        slots = []
-        for e in experts.tolist():
-            try:
-                slots.append(self.resident.slot_of((layer, int(e))))
-            except BlockError as exc:
-                raise BlockError(f"BLOCK routed expert is not resident (dynamic cache miss): layer={layer} expert={e}") from exc
-        return np.asarray(slots, dtype=np.int64)
+        if not 0 <= layer < self.layers:
+            raise BlockError("BLOCK layer out of range")
+        if experts.size == 0:
+            return np.empty(0, dtype=np.int64)
+        if int(experts.min()) < 0 or int(experts.max()) >= self.experts:
+            raise BlockError(f"BLOCK routed expert out of range: layer={layer}")
+        slots: np.ndarray = self._phys_slot[layer, experts]
+        if bool((slots < 0).any()):
+            bad = int(experts[slots < 0][0])
+            raise BlockError(f"BLOCK routed expert is not resident (dynamic cache miss): layer={layer} expert={bad}")
+        return np.array(slots, dtype=np.int64, copy=False)
 
     @property
     def blocks(self) -> list[_Block | None]:
@@ -310,8 +485,8 @@ class MLXDynamicStore:
                     continue
                 val = self.resident.slot_value(b)
                 if isinstance(val, _MLXPackedBlob):
+                    # val.blob は mx.array(buf) で既に実体化済み（計算グラフ無し）のため mx.eval 同期を省く
                     blk = _Block.from_blob(val.blob, val.layout, val.g_f)
-                    to_eval.append(val.blob)
                 else:
                     w: dict[str, mx.array] = {}
                     s: dict[str, mx.array] = {}
@@ -358,8 +533,12 @@ class MLXDynamicStore:
         if self.block == 1:
             if isinstance(raw, _RawPackedBlob):
                 buf, layout, g_f = raw.buf, raw.layout, raw.g_f
+                mx_ready = raw.mx_buf
+                from_pool = mx_ready is None
             else:
                 buf, layout, g_f = pack_expert_blob(raw)
+                mx_ready = None
+                from_pool = False
             shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
                 proj: (layout.w_shapes[proj], layout.s_shapes[proj]) for proj in PROJS
             }
@@ -367,7 +546,13 @@ class MLXDynamicStore:
                 self._shapes = shapes
             elif shapes != self._shapes:
                 raise BlockError("BLOCK dynamic expert shape differs from the store")
-            return _MLXPackedBlob(blob=mx.array(buf), layout=layout, g_f=g_f)
+            if mx_ready is not None:
+                # ワーカースレッドが再利用済み Metal 統一メモリバッファへゼロコピー書込み済み
+                return _MLXPackedBlob(blob=mx_ready, layout=layout, g_f=g_f)
+            blob_arr = mx.array(buf)
+            if from_pool and buf.flags.writeable and self._blob_buf_pool.qsize() < _MLXDynamicResident._BLOB_POOL_MAX:
+                self._blob_buf_pool.put(buf)
+            return _MLXPackedBlob(blob=blob_arr, layout=layout, g_f=g_f)
         arrays = expert_arrays(raw)
         shapes = {proj: (tuple(w.shape), tuple(s.shape)) for proj, (w, s, _g) in arrays.items()}
         if self._shapes is None:
@@ -376,20 +561,110 @@ class MLXDynamicStore:
             raise BlockError("BLOCK dynamic expert shape differs from the store")
         return arrays
 
+    def begin_safe_recycle(self) -> None:
+        """commit_block / discard_block / pool_loader / restore 境界で追い出された Metal blob バッファの再利用回収を開始する。"""
+        if self._dirty:
+            self.flush()
+        self._recycling_safe = True
+
+    def finish_safe_recycle(self) -> None:
+        """GPU 完了を 1 回同期してから、回収済み Metal 統一メモリバッファを worker のゼロコピー再利用プールへ渡す。"""
+        self._recycling_safe = False
+        if not self._pending_recycle:
+            return
+        pending, self._pending_recycle = self._pending_recycle, []
+        mx.synchronize()
+        cap = _MLXDynamicResident._MX_POOL_MAX
+        for arr in pending:
+            if self._mx_buf_pool.qsize() >= cap:
+                break
+            try:
+                mv = memoryview(arr)
+                if not mv.readonly:
+                    view = np.asarray(mv)
+                    if view.dtype == np.uint8 and view.ndim == 1 and view.flags.writeable and view.flags.c_contiguous:
+                        self._mx_buf_pool.put((arr, view))
+            except (BufferError, TypeError, ValueError):
+                pass
+
+    def finish_bulk_recycle(self, limit: int) -> int:
+        """大量入替え（pool_loader / restore）で追い出した既ワイヤ済み Metal バッファを最大 `limit` 本ゼロコピー再利用へ回す。
+
+        既存 MTLBuffer を解放・再割当しないことで macOS Metal の MTLResidencySet 再ワイヤ停止（4〜7 秒）と
+        mx.array メモリコピーを丸ごと省く。余剰バッファは即座に解放してメモリ上限を守る。
+        """
+        self._recycling_safe = False
+        if not self._pending_recycle:
+            return 0
+        pending, self._pending_recycle = self._pending_recycle, []
+        mx.synchronize()
+        count = 0
+        dropped = False
+        for arr in pending:
+            if count >= limit:
+                dropped = True
+                break
+            try:
+                mv = memoryview(arr)
+                if not mv.readonly:
+                    view = np.asarray(mv)
+                    if view.dtype == np.uint8 and view.ndim == 1 and view.flags.writeable and view.flags.c_contiguous:
+                        self._bulk_mx_pool.put((arr, view))
+                        count += 1
+                        continue
+            except (BufferError, TypeError, ValueError):
+                pass
+            dropped = True
+        del pending
+        if dropped or self._vacated_blocks:
+            self.flush()
+            if dropped:
+                mx.clear_cache()
+        return count
+
+    def end_bulk_recycle(self) -> None:
+        """大量入替えの終了時に未消費の bulk 再利用バッファを上限内に収めて解放し、未反映 block を確定する。"""
+        self._recycling_safe = False
+        self._pending_recycle.clear()
+        cap = _MLXDynamicResident._MX_POOL_MAX
+        freed = False
+        while True:
+            try:
+                item = self._bulk_mx_pool.get_nowait()
+            except queue.Empty:
+                break
+            if self._mx_buf_pool.qsize() < cap:
+                self._mx_buf_pool.put(item)
+            else:
+                freed = True
+        if self._dirty or self._vacated_blocks:
+            self.flush()
+        if freed:
+            mx.clear_cache()
+
     def _read(self, layer: int, expert: int) -> Any:
         """配布の expert を nvfp4 の形で読む。寸法は最初の expert で決め、以後は一致を検査する。"""
         return self._convert_arrays(self.get_expert(layer, expert))
 
     def _place(self, slot: int, layer: int, expert: int) -> None:
         """slot に expert を置いた印だけを付ける（block の作り直しは `blocks` を読む時にまとめて行う）。"""
-        del layer, expert
         self.resident.slot_value(slot)  # 値の無い slot への place は BLOCK（従来どおり即時に検査する）
+        self._phys_slot[layer, expert] = slot
         self._dirty.setdefault(slot // self.block, set()).add(slot)
 
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
         """追い出した slot の所属 block を記録する（全 slot が空になった block は flush 時に None 化して Metal メモリを解放）。"""
-        del layer, expert
-        self._vacated_blocks.add(slot // self.block)
+        if self._phys_slot[layer, expert] == slot:
+            self._phys_slot[layer, expert] = -1
+        b = slot // self.block
+        if self._recycling_safe and self.block == 1:
+            self._dirty.pop(b, None)
+            old = self._blocks[b]
+            if old is not None and old.blob is not None and old.blob.dtype == mx.uint8 and old.blob.ndim == 1:
+                self._blocks[b] = None
+                self._pending_recycle.append(old.blob)
+                return
+        self._vacated_blocks.add(b)
 
     def _block_rows(self, b: int, fresh: dict[int, Arrays], live: set[int]) -> dict[int, Arrays]:
         """block b の行。今使われている slot のうち、未反映でないものは旧 block から切り出して引き継ぎ（同じ bit）、

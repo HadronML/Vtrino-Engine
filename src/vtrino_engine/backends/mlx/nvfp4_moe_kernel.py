@@ -138,8 +138,9 @@ _SRC_DOWN_WEIGHTED = r"""
 
 _SRC_LINEAR_F32 = r"""
     uint tid = thread_position_in_threadgroup.x;
-    uint sub_lane = tid & 3u;
-    uint row = threadgroup_position_in_grid.y * ROWS + (tid >> 2u);
+    uint sub_lane = tid & (LANES - 1u);
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid / LANES);
+    uint N = (uint)x_shape[0];
     uint t0 = threadgroup_position_in_grid.z * BT;
     if (row >= O || t0 >= N) return;
 
@@ -151,7 +152,7 @@ _SRC_LINEAR_F32 = r"""
     auto rw = (const device uint2*)(w + (ulong)row * (K >> 3));
     auto rs = s + (ulong)row * (K >> 4);
     uint ng = K >> 4;
-    for (uint g = sub_lane; g < ng; g += 4u) {
+    for (uint g = sub_lane; g < ng; g += LANES) {
         uint k = g << 4;
         uint2 p = rw[g];
         float mult = E4M3_LUT[uint(rs[g])] * gl;
@@ -184,8 +185,10 @@ _SRC_LINEAR_F32 = r"""
     for (uint ti = 0; ti < BT; ++ti) {
         uint t = t0 + ti;
         float v = acc[ti];
-        v += simd_shuffle_xor(v, 1);
-        v += simd_shuffle_xor(v, 2);
+        if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+        if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+        if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+        if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
         if (sub_lane == 0u && t < N) out[(ulong)t * O + row] = v;
     }
 """
@@ -994,11 +997,15 @@ def expert_ffn_weighted_blob_batch(
 
 
 def nvfp4_linear_f32(x: mx.array, w_u32: mx.array, scale: mx.array, g_scale: mx.array) -> mx.array:
-    """FP32[N, K] × NVFP4[O, K]ᵀ（`nvfp4_decode` と同じ BF16 重み丸め）→ FP32[N, O]（BF16 全展開なし）。"""
+    """FP32[N, K] × NVFP4[O, K]ᵀ（`nvfp4_decode` と同じ BF16 重み丸め）→ FP32[N, O]（BF16 全展開なし）。
+
+    N は実行時 `x_shape[0]` で受け（PSO 再コンパイルを廃止）、BT は `{1, 2, 4, 8}` へ丸め、
+    `K >= 1024` では 16 lane/row（128B キャッシュライン整合）で Apple Silicon の実効帯域を引き出す。
+    """
     global _k_lin
     if _k_lin is None:
         _k_lin = mx.fast.metal_kernel(
-            name="vt_nvfp4_linear_f32_s4",
+            name="vt_nvfp4_linear_f32_v2",
             input_names=["x", "w", "s", "g_scale"],
             output_names=["out"],
             source=_SRC_LINEAR_F32,
@@ -1008,11 +1015,13 @@ def nvfp4_linear_f32(x: mx.array, w_u32: mx.array, scale: mx.array, g_scale: mx.
     o = int(w_u32.shape[0])
     if n < 1 or k < 16 or k % 16 != 0:
         raise ValueError("nvfp4_linear_f32: unsupported shape")
-    bt = min(8, n)
+    bt = 1 if n == 1 else (2 if n == 2 else (4 if n <= 4 else 8))
+    lanes = 16 if k >= 1024 else 4
+    rows_per_group = 128 // lanes
     out: mx.array = _k_lin(
         inputs=[mx.contiguous(x.astype(mx.float32)), w_u32, scale, mx.contiguous(g_scale.astype(mx.float32)).reshape(1)],
-        template=[("N", n), ("O", o), ("K", k), ("BT", bt), ("ROWS", LIN_ROWS_PER_GROUP)],
-        grid=(128, -(-o // LIN_ROWS_PER_GROUP), -(-n // bt)),
+        template=[("O", o), ("K", k), ("BT", bt), ("LANES", lanes), ("ROWS", rows_per_group)],
+        grid=(128, -(-o // rows_per_group), -(-n // bt)),
         threadgroup=(128, 1, 1),
         output_shapes=[(n, o)],
         output_dtypes=[mx.float32],

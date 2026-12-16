@@ -68,8 +68,16 @@ class ExpertBlobLayout:
         raise KeyError(proj)
 
 
-def pack_expert_blob(expert: Mapping[str, Any]) -> tuple[np.ndarray, ExpertBlobLayout, dict[str, float]]:
-    """1 expert（gate/up/down）を単一連続 `uint8` バッファ（16B 整合）＋ layout ＋ global_scale 辞書へ詰める（CPU 専用）。"""
+def pack_expert_blob(
+    expert: Mapping[str, Any],
+    *,
+    out_buf: np.ndarray | None = None,
+) -> tuple[np.ndarray, ExpertBlobLayout, dict[str, float]]:
+    """1 expert（gate/up/down）を単一連続 `uint8` バッファ（16B 整合）＋ layout ＋ global_scale 辞書へ詰める（CPU 専用）。
+
+    `out_buf` に事前確保済みの `uint8[total_bytes]` を渡すと、macOS 大規模 malloc のページフォールトと
+    2.76 MB ゼロ埋めを省いて再利用できる（整合パディングの数 byte だけを明示的に 0 埋めし bit 完全一致を保つ）。
+    """
     parts: dict[str, tuple[np.ndarray, np.ndarray, float]] = {}
     w_shapes: dict[str, tuple[int, int]] = {}
     s_shapes: dict[str, tuple[int, int]] = {}
@@ -100,18 +108,35 @@ def pack_expert_blob(expert: Mapping[str, Any]) -> tuple[np.ndarray, ExpertBlobL
     off_g = _align16(off_sd + parts["down"][1].nbytes)
     total_bytes = _align16(off_g + 12)
 
-    buf = np.zeros(total_bytes, dtype=np.uint8)
+    if (
+        out_buf is not None
+        and out_buf.dtype == np.uint8
+        and out_buf.shape == (total_bytes,)
+        and out_buf.flags.c_contiguous
+        and out_buf.flags.writeable
+    ):
+        buf = out_buf
+    else:
+        buf = np.empty(total_bytes, dtype=np.uint8)
     g_f: dict[str, float] = {}
-    for proj, off_w, off_s, gi in (
-        ("gate", off_wg, off_sg, 0),
-        ("up", off_wu, off_su, 1),
-        ("down", off_wd, off_sd, 2),
+    for proj, off_w, off_s, next_off, gi in (
+        ("gate", off_wg, off_sg, off_wu, 0),
+        ("up", off_wu, off_su, off_wd, 1),
+        ("down", off_wd, off_sd, off_g, 2),
     ):
         d_arr, s_arr, sc = parts[proj]
-        buf[off_w:off_w + d_arr.nbytes] = d_arr.reshape(-1)
-        buf[off_s:off_s + s_arr.nbytes] = s_arr.reshape(-1)
+        end_w = off_w + d_arr.nbytes
+        buf[off_w:end_w] = d_arr.reshape(-1)
+        if end_w < off_s:
+            buf[end_w:off_s] = 0
+        end_s = off_s + s_arr.nbytes
+        buf[off_s:end_s] = s_arr.reshape(-1)
+        if end_s < next_off:
+            buf[end_s:next_off] = 0
         buf[off_g + gi * 4:off_g + (gi + 1) * 4].view(np.float32)[0] = np.float32(sc)
         g_f[proj] = sc
+    if off_g + 12 < total_bytes:
+        buf[off_g + 12:total_bytes] = 0
 
     layout = ExpertBlobLayout(
         w_shapes=w_shapes,

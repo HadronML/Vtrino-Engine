@@ -80,7 +80,24 @@ class _RoundCheckpoint:
 def _greedy_argmax_rows(logits: TensorHandle) -> tuple[int, list[int]] | None:
     """E-H33: penalty なし greedy 用の device 上 argmax（[B, V] の host 転送を B 個の整数に縮める）。非対応型は None。"""
     if type(logits).__module__.startswith("mlx."):
-        return None
+        import mlx.core as mx
+
+        t_mx: Any = logits
+        if t_mx.ndim == 3:
+            t_mx = t_mx[0]
+        if t_mx.ndim != 2:
+            raise BlockError("BLOCK verify logits must be [positions, vocab]")
+        vocab = int(t_mx.shape[1])
+        if vocab < 1:
+            raise BlockError("BLOCK distribution needs a 1-D logits row")
+        t_f32 = t_mx.astype(mx.float32)
+        top_ids = mx.argmax(t_f32, axis=-1)
+        has_nan = mx.any(mx.isnan(t_f32))
+        mx.eval(top_ids, has_nan)
+        if bool(has_nan.item()):
+            return None  # NaN は CPU 参照経路の検査へ委ねる
+        ids_raw: Any = top_ids.tolist()
+        return vocab, [int(v) for v in ids_raw]
     argmax = getattr(logits, "argmax", None)
     detach = getattr(logits, "detach", None)
     shape = getattr(logits, "shape", None)
@@ -247,11 +264,12 @@ class Executor:
 
         observe の値（上位 10 の FP64 mass）と RequestFlow へ渡す順序（層順）は変えない。取り出しを forward の末尾へ移すだけ。
         mass を読む処理は forward の途中に無い（pool.allowed は mass を読まず、decode の決定は forward 開始時）ため、
-        末尾の取り出しで routing は変わらない。backend が `observe_mass` を持たない（MLX など）時は即時のまま。
+        末尾の取り出しで routing は変わらない。backend が遅延 observe を持たない時は即時のまま。
         """
         b = self.backend
         observe_mass = getattr(b, "observe_mass", None)
-        if observe_mass is None:
+        observe_defer = getattr(b, "observe_logits_defer", None)
+        if observe_mass is None and observe_defer is None:
             self.pool.observe(layer, b.observe(logits))  # 即時（tuple を返す backend）。値と順序は従来どおり
             if self.observer is not None:
                 self.observer(layer, logits)
@@ -260,7 +278,12 @@ class Executor:
         if getattr(b, "prefill_observe_gpu", False) and callable(observe_sum) and getattr(logits, "shape", (0,))[0] > 8:
             self._pending_observe.append((layer, observe_sum(logits), logits))
             return
-        self._pending_observe.append((layer, observe_mass(logits), logits))
+        if callable(observe_mass):
+            deferred: Any = observe_mass(logits)
+        else:
+            assert callable(observe_defer)
+            deferred = observe_defer(logits)
+        self._pending_observe.append((layer, deferred, logits))
 
     def _flush_finite(self) -> None:
         """backend が遅延した有限検査を持つ時だけ、forward の終わりに 1 回で判定する（CPU 参照は no-op）。"""
@@ -276,39 +299,44 @@ class Executor:
         pending, self._pending_observe = self._pending_observe, []
         if not pending:
             return
-        layers = [layer for layer, _, _ in pending]
-        if layers != sorted(layers) or len(set(layers)) != len(layers):
-            raise BlockError("BLOCK deferred observations must be unique and in layer order")
-        # E-H36b: 検証 forward で全 48 層の mass が揃っている場合は、GPU 計算済み mass の一括 D2H だけで
-        # pool と RequestFlow の両方を更新し、logits 重複 D2H ＋ 48 層 CPU argsort（~5.0 ms/step）を丸ごと省く。
-        obs_owner = getattr(self.observer, "__self__", None)
-        batch_obs = getattr(obs_owner, "observe_verify_mass_all", None) if obs_owner is not None else None
-        stack_arr = getattr(self.backend, "observe_stack_host_array", None)
-        if (callable(batch_obs) and callable(stack_arr) and len(pending) == self.cfg.layers
-                and layers == list(range(self.cfg.layers))):
-            mass_arr = stack_arr([mass for _, mass, _ in pending])
-            if batch_obs(mass_arr):
-                self.pool.observe_all(mass_arr, checked_finite=True)
+        clear_obs = getattr(self.backend, "clear_observed_logits", None)
+        try:
+            layers = [layer for layer, _, _ in pending]
+            if layers != sorted(layers) or len(set(layers)) != len(layers):
+                raise BlockError("BLOCK deferred observations must be unique and in layer order")
+            # E-H36b: 検証 forward で全 48 層の mass が揃っている場合は、GPU 計算済み mass の一括 D2H だけで
+            # pool と RequestFlow の両方を更新し、logits 重複 D2H ＋ 48 層 CPU argsort（~5.0 ms/step）を丸ごと省く。
+            obs_owner = getattr(self.observer, "__self__", None)
+            batch_obs = getattr(obs_owner, "observe_verify_mass_all", None) if obs_owner is not None else None
+            stack_arr = getattr(self.backend, "observe_stack_host_array", None)
+            if (callable(batch_obs) and callable(stack_arr) and len(pending) == self.cfg.layers
+                    and layers == list(range(self.cfg.layers))):
+                mass_arr = stack_arr([mass for _, mass, _ in pending])
+                if batch_obs(mass_arr):
+                    self.pool.observe_all(mass_arr, checked_finite=True)
+                    return
+                for layer, rows in enumerate(mass_arr):
+                    self.pool.observe(layer, rows)
+                to_host = getattr(self.backend, "logits_stack_host", None)
+                logits_host = (to_host([lg for _, _, lg in pending]) if self.observer is not None and callable(to_host)
+                               else [lg for _, _, lg in pending])
+                if self.observer is not None:
+                    for (layer, _, _), logits in zip(pending, logits_host, strict=True):
+                        self.observer(layer, logits)
                 return
-            for layer, rows in enumerate(mass_arr):
-                self.pool.observe(layer, rows)
+            stack = getattr(self.backend, "observe_stack_host")  # noqa: B009  # deferred を作った backend（observe_mass を持つ）だけが通る
+            host = stack([mass for _, mass, _ in pending])  # forward の終わりの 1 回だけの取り出し
+            # E-H20: observer（P2T の観測）へ渡す logits も 1 回で host へ移す（層ごとの .cpu() は層ごとに同期していた。値は同じ FP32）
             to_host = getattr(self.backend, "logits_stack_host", None)
             logits_host = (to_host([lg for _, _, lg in pending]) if self.observer is not None and callable(to_host)
                            else [lg for _, _, lg in pending])
-            if self.observer is not None:
-                for (layer, _, _), logits in zip(pending, logits_host, strict=True):
+            for (layer, _, _logits), rows, logits in zip(pending, host, logits_host, strict=True):
+                self.pool.observe(layer, rows)
+                if self.observer is not None:
                     self.observer(layer, logits)
-            return
-        stack = getattr(self.backend, "observe_stack_host")  # noqa: B009  # deferred を作った backend（observe_mass を持つ）だけが通る
-        host = stack([mass for _, mass, _ in pending])  # forward の終わりの 1 回だけの取り出し
-        # E-H20: observer（P2T の観測）へ渡す logits も 1 回で host へ移す（層ごとの .cpu() は層ごとに同期していた。値は同じ FP32）
-        to_host = getattr(self.backend, "logits_stack_host", None)
-        logits_host = (to_host([lg for _, _, lg in pending]) if self.observer is not None and callable(to_host)
-                       else [lg for _, _, lg in pending])
-        for (layer, _, _logits), rows, logits in zip(pending, host, logits_host, strict=True):
-            self.pool.observe(layer, rows)
-            if self.observer is not None:
-                self.observer(layer, logits)
+        finally:
+            if callable(clear_obs):
+                clear_obs()
 
     def forward(self, tokens: tuple[int, ...], *, phase: Phase, last_only: bool = False) -> StepResult:
         """forwardの実行中は長期印を操作できず、失敗した会話の印は全失効する。"""
@@ -434,9 +462,55 @@ class Executor:
             can_defer = (self.dynamic.overlap_mode == "overlap" and self._phase == "prefill"
                          and callable(defer_check) and bool(defer_check(mixed_m)))
             dyn_logits = self._dynamic_logits(logits)
+            routed_split = getattr(b, "routed_moe_split", None)
             async_submit = getattr(b, "async_submit", None)
+            eval_router = getattr(b, "eval_router_logits", None)
+            if self.dynamic.overlap_mode != "overlap" and callable(routed_split):
+                # MLX 経路: 1 回の mx.eval で logits を確定後、直ちに shared_expert を GPU 投入しつつ背景 SSD 読込＋常駐 routed_moe を重ねる
+                can_mlx_defer = self._phase == "prefill" and callable(getattr(self.dynamic, "pending_prefill_loads", None))
+                pred_mx: TensorHandle | None = None
+                if (self.prefetch and self._phase == "decode" and layer + 1 < cfg.layers
+                        and getattr(self.dynamic.resident, "prefetcher", None) is not None):
+                    pred_mx = b.linear(mixed_m, w, f"layers.{layer + 1}.mlp.gate.weight")
+                if callable(eval_router):
+                    dyn_logits, pred_np = eval_router(logits, pred_mx)
+                else:
+                    dyn_logits = self._dynamic_logits(logits)
+                    pred_np = None
+                shared = b.shared_expert(mixed_m, w, p + "mlp.")
+                if callable(async_submit):
+                    async_submit(shared)
+                route = (self.dynamic.route_layer(layer, dyn_logits, self._phase, defer_admit=True)
+                         if can_mlx_defer else self.dynamic.route_layer(layer, dyn_logits, self._phase))
+                if pred_np is not None:
+                    self.dynamic.prefetch_hint(layer + 1, pred_np, per_row=2)
+                elif self.prefetch and self._phase == "decode":
+                    self._prefetch_next(layer, mixed_m)
+                try:
+                    pending = self.dynamic.pending_prefill_loads(layer) if can_mlx_defer else frozenset()
+                    if pending:
+                        routed = routed_split(
+                            mixed_m, route, self.experts[layer], self._identity(layer),
+                            pending_experts=pending,
+                            finish_pending=self.dynamic.finish_deferred_admit,
+                            extra_async=(),
+                        )
+                    else:
+                        routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
+                    if can_mlx_defer:
+                        self.dynamic.await_loads()
+                except BaseException:
+                    cancel = getattr(self.dynamic, "cancel_deferred_admit", None)
+                    if callable(cancel):
+                        cancel()
+                    raise
+                moe = b.add(routed, shared)
+                h_out = b.hc_combine(h, moe, inj_m, cfg)
+                if callable(async_submit):
+                    async_submit(h_out)
+                return h_out
             if self.dynamic.overlap_mode != "overlap" and callable(async_submit):
-                # MLX 経路: logits 確定直後に shared_expert を GPU へ非同期投入し、CPU の routing・SSD 並列読込と重ねる
+                # MLX 経路（分割未対応バックエンド向け）: logits 確定直後に shared_expert を GPU へ非同期投入
                 shared = b.shared_expert(mixed_m, w, p + "mlp.")
                 async_submit(shared)
                 route = self.dynamic.route_layer(layer, dyn_logits, self._phase)
@@ -861,7 +935,7 @@ class Executor:
             core = b.qsa_attention(q, gate, selection, self.state, layer, positions, cfg)
             attn = b.linear(core, w, p + "self_attn.o_proj.weight")
         elif rowwise:
-            batched = getattr(b, "gdn_rows_capture", None)
+            batched = getattr(b, "gdn_rows_capture_deferred", None) or getattr(b, "gdn_rows_capture", None)
             got = batched(mixed_a, w, self.state, layer, cfg) if callable(batched) else None
             if got is not None:  # E-H20: 射影は全行で 1 回、再帰だけ行ごと（backend が対応する時だけ）
                 assert self._capture is not None
@@ -883,10 +957,56 @@ class Executor:
         mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
         logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
         self._defer_observe(layer, logits)
+        routed_split = getattr(b, "routed_moe_split", None)
         async_submit = getattr(b, "async_submit", None)
+        eval_router = getattr(b, "eval_router_logits", None)
         shared: TensorHandle | None = None
+        if callable(routed_split) and callable(getattr(self.dynamic, "pending_block_loads", None)):
+            # MLX 経路: 1 回の mx.eval で logits（＋任意で次層予測）を確定後、直ちに shared_expert を GPU 投入し、
+            # routing・欠損 SSD 読込・常駐 routed_moe を並列に重ねる（重複 GPU 同期ゼロ）
+            pred_mx_v: TensorHandle | None = None
+            if (self.prefetch and layer + 1 < cfg.layers
+                    and getattr(self.dynamic.resident, "prefetcher", None) is not None):
+                pred_mx_v = b.linear(mixed_m, w, f"layers.{layer + 1}.mlp.gate.weight")
+            if callable(eval_router):
+                dyn_logits, pred_np_v = eval_router(logits, pred_mx_v)
+            else:
+                dyn_logits = self._dynamic_logits(logits)
+                pred_np_v = None
+            shared = b.shared_expert(mixed_m, w, p + "mlp.")
+            if callable(async_submit):
+                async_submit(shared)
+            routed_block = self.dynamic.route_block_layer(layer, dyn_logits, defer_reserve=True)
+            if pred_np_v is not None:
+                self.dynamic.prefetch_hint(layer + 1, pred_np_v, per_row=2)
+            elif self.prefetch:
+                self._prefetch_next(layer, mixed_m)
+            try:
+                pending = self.dynamic.pending_block_loads(layer)
+                route = Route(ids=routed_block.ids, weights=routed_block.weights)
+                if pending:
+                    routed = routed_split(
+                        mixed_m, route, self.experts[layer], self._identity(layer),
+                        pending_experts=pending,
+                        finish_pending=self.dynamic.finish_deferred_reserve,
+                        extra_async=(),
+                    )
+                else:
+                    self.dynamic.await_block_loads()
+                    routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
+                self.dynamic.await_block_loads()
+            except BaseException:
+                cancel = getattr(self.dynamic, "cancel_deferred_reserve", None)
+                if callable(cancel):
+                    cancel()
+                raise
+            moe = b.add(routed, shared)
+            h_out = b.hc_combine(h, moe, inj_m, cfg)
+            if callable(async_submit):
+                async_submit(h_out)
+            return h_out
         if callable(async_submit):
-            # MLX 経路: logits を host へ確定させた直後に shared_expert を GPU へ非同期投入し、SSD 並列読込と重ねる
+            # MLX 経路（非分割）: logits を host へ確定させた直後に shared_expert を GPU へ非同期投入し、SSD 並列読込と重ねる
             dyn_logits = self._dynamic_logits(logits)
             shared = b.shared_expert(mixed_m, w, p + "mlp.")
             async_submit(shared)
