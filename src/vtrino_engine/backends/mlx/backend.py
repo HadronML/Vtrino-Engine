@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -49,6 +50,22 @@ I64 = mx.int64
 I32 = mx.int32
 U32 = mx.uint32
 U64 = mx.uint64
+_SHARED_PLE_POOL: ThreadPoolExecutor | None = None
+_SHARED_PLE_LOCK = threading.Lock()
+
+
+def _shared_ple_pool() -> ThreadPoolExecutor:
+    global _SHARED_PLE_POOL
+    pool = _SHARED_PLE_POOL
+    if pool is None:
+        with _SHARED_PLE_LOCK:
+            pool = _SHARED_PLE_POOL
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="vtrino-mlx-ple")
+                _SHARED_PLE_POOL = pool
+    return pool
+
+
 # MLX backend の差し込み口の語彙（Metal kernel 用）。未登録は参照の式を使う。
 KNOWN_MLX_HOOKS: frozenset[str] = frozenset({"linear_fp8_metal"})
 # 配布の host 常駐（行だけ引いて MLX へ送る）。N-gram 表（memmap）と embedding。
@@ -225,6 +242,17 @@ def _l2_rows(x: mx.array, eps: float) -> mx.array:
 
 
 _ROPE_INV_CACHE: dict[tuple[int, float], np.ndarray] = {}
+_TOK_ALL_CACHE: dict[int, np.ndarray] = {}
+_ORIG_IDX_CACHE: dict[int, np.ndarray] = {}
+_ROW_IDX_CACHE: dict[int, np.ndarray] = {}
+
+
+def _qsa_w_bucket(w: int, max_w: int) -> int:
+    """QSA attention の `@mx.compile` 毎ステップ再コンパイルを防ぐため幅 w を段階バケットへ切り上げる。"""
+    for cap in (64, 128, 256, 512, 1024, 2048):
+        if w <= cap:
+            return min(cap, max_w)
+    return min(w, max_w)
 
 
 def _neox_rope(x: mx.array, positions: tuple[int, ...], rotary: int, theta: float) -> mx.array:
@@ -401,23 +429,22 @@ def _shared_scale_c(down: mx.array, scalar_gate: mx.array) -> mx.array:
 @mx.compile
 def _qsa_tile_attn_c(
     qtile: mx.array,
-    k_buf: mx.array,
-    v_buf: mx.array,
-    vs_buf: mx.array,
-    vg_buf: mx.array,
-    idx_mx: mx.array,
+    k_raw: mx.array,
+    v_raw: mx.array,
+    vs_raw: mx.array,
+    vg_raw: mx.array,
     valid_mx: mx.array,
     scale_arr: mx.array,
     inv_sqrt_d: mx.array,
 ) -> mx.array:
-    """QSA attention 1 tile の KV 復元＋softmax＋V 集約の融合版（`qsa_attention` と bit 一致）。"""
+    """QSA attention 1 tile の KV 復元＋softmax＋V 集約の融合版（`qsa_attention` と bit 一致）。
+
+    `mx.take(k_buf/v_buf, idx_mx)` を外へ出して `kv_len` 依存を断ち、バケット化した幅 `w` だけで
+    コンパイルをキャッシュすることで decode 毎ステップの `@mx.compile` 再トレースを排除する。
+    """
     t_len, kvh, grp, d = qtile.shape
-    k = (mx.from_fp8(mx.take(k_buf, idx_mx, axis=0), dtype=F32) * scale_arr).astype(BF).astype(F32)
-    v = q.nvfp4_decode_trusted(
-        mx.take(v_buf, idx_mx, axis=0),
-        mx.take(vs_buf, idx_mx, axis=0),
-        mx.take(vg_buf, idx_mx, axis=0),
-    ).astype(F32)
+    k = (mx.from_fp8(k_raw, dtype=F32) * scale_arr).astype(BF).astype(F32)
+    v = q.nvfp4_decode_trusted(v_raw, vs_raw, vg_raw).astype(F32)
     k_t = mx.transpose(k, (0, 2, 3, 1))
     logits = mx.matmul(qtile.astype(F32), k_t) * inv_sqrt_d
     logits = mx.where(valid_mx[:, None, None, :], logits, mx.array(-np.inf, dtype=F32))
@@ -470,8 +497,7 @@ class MLXBackend:
         self._streams_f_cache: dict[int, mx.array] = {}
         # PLE table.global スカラー（GPU→CPU 同期を省くキャッシュ）と背景 N-gram 先読み
         self._ple_global_cache: dict[str, tuple[Any, float]] = {}
-        self._ple_prefetch: dict[tuple[int, tuple[int, ...]], tuple[Future[np.ndarray], int, int, Any]] = {}
-        self._ple_pool: ThreadPoolExecutor | None = None
+        self._ple_prefetch: dict[tuple[int, tuple[int, ...]], tuple[list[Future[np.ndarray]], int, int, Any]] = {}
         self.ple_prefetch_submitted: int = 0
         self.ple_prefetch_hits: int = 0
         # router logits の 1 回評価キャッシュ（route_block_layer と遅延 observe で共有し重複 GPU 同期を省く）
@@ -1166,13 +1192,18 @@ class MLXBackend:
             sel_mx = issued[0]
             for t0 in range(0, n, QSA_ATTN_TILE):
                 t1 = min(n, t0 + QSA_ATTN_TILE)
-                w = int(counts[t0:t1].max())
+                w_raw = int(counts[t0:t1].max())
+                w = w_raw if multi_tile else _qsa_w_bucket(w_raw, width - 1)
                 valid_mx = mx.array(np.arange(w, dtype=np.int64)[None, :] < counts[t0:t1, None])
                 ids_mx = mx.where(valid_mx, sel_mx[t0:t1, :w], mx.array(0, dtype=I32))
                 qtile = qt[t0:t1].reshape(t1 - t0, cfg.kv_heads, group, d)
                 tile_out = _qsa_tile_attn_c(
-                    qtile, k_buf, v_buf, vs_buf, vg_buf,
-                    ids_mx, valid_mx, scale_arr, inv_sqrt_d,
+                    qtile,
+                    mx.take(k_buf, ids_mx, axis=0),
+                    mx.take(v_buf, ids_mx, axis=0),
+                    mx.take(vs_buf, ids_mx, axis=0),
+                    mx.take(vg_buf, ids_mx, axis=0),
+                    valid_mx, scale_arr, inv_sqrt_d,
                 )
                 if multi_tile:
                     mx.eval(tile_out)
@@ -1199,10 +1230,15 @@ class MLXBackend:
                 ids = np.where(valid[t0:t1, :w], body[t0:t1, :w], 0)
                 if int(ids.min()) < 0 or int(ids.max()) >= kv_len:
                     raise ValueError("KV gather ID out of range")
+                ids_mx = mx.array(ids.astype(np.int64))
                 qtile = qt[t0:t1].reshape(t1 - t0, cfg.kv_heads, group, d)
                 tile_out = _qsa_tile_attn_c(
-                    qtile, k_buf, v_buf, vs_buf, vg_buf,
-                    mx.array(ids.astype(np.int64)), mx.array(valid[t0:t1, :w]), scale_arr, inv_sqrt_d,
+                    qtile,
+                    mx.take(k_buf, ids_mx, axis=0),
+                    mx.take(v_buf, ids_mx, axis=0),
+                    mx.take(vs_buf, ids_mx, axis=0),
+                    mx.take(vg_buf, ids_mx, axis=0),
+                    mx.array(valid[t0:t1, :w]), scale_arr, inv_sqrt_d,
                 )
                 if multi_tile:
                     # prefill の複数 tile 時だけ中間解放のため評価する（decode/verify の単一 tile では不要な同期を避ける）
@@ -1221,9 +1257,7 @@ class MLXBackend:
             mx.async_eval(*arrs)  # type: ignore[no-untyped-call]
 
     def _ple_read_pool(self) -> ThreadPoolExecutor:
-        if self._ple_pool is None:
-            self._ple_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="vtrino-mlx-ple")
-        return self._ple_pool
+        return _shared_ple_pool()
 
     def prefetch_ple_rows(
         self,
@@ -1256,14 +1290,19 @@ class MLXBackend:
             if all_key in self._ple_prefetch:
                 continue
             ids_np = np.asarray(all_ids_list, dtype=np.int64)
-            fut = pool.submit(_gather_ple_u8_checked, table, ids_np)
             total = len(all_ids_list)
-            self._ple_prefetch[all_key] = (fut, 0, total, table)
+            if total >= 16:
+                n_chunks = min(8, total)
+                chunks = [c for c in np.array_split(ids_np, n_chunks) if c.size > 0]
+                futs = [pool.submit(_gather_ple_u8_checked, table, c) for c in chunks]
+            else:
+                futs = [pool.submit(_gather_ple_u8_checked, table, ids_np)]
+            self._ple_prefetch[all_key] = (futs, 0, total, table)
             if len(tokens) > 1:
                 cursor = 0
                 for flat_t in per_tok:
                     step = len(flat_t)
-                    self._ple_prefetch.setdefault((id(table), flat_t), (fut, cursor, cursor + step, table))
+                    self._ple_prefetch.setdefault((id(table), flat_t), (futs, cursor, cursor + step, table))
                     cursor += step
             self.ple_prefetch_submitted += 1
             submitted += total
@@ -1303,9 +1342,15 @@ class MLXBackend:
         else:
             pref_hit = self._ple_prefetch.pop((id(table), tuple(int(v) for v in ids.tolist())), None)
             if pref_hit is not None and pref_hit[3] is table:
-                fut, s0, s1, _tbl = pref_hit
-                raw_np = np.ascontiguousarray(fut.result()[s0:s1])
+                futs, s0, s1, _tbl = pref_hit
+                joined = futs[0].result() if len(futs) == 1 else np.concatenate([f.result() for f in futs], axis=0)
+                raw_np = np.ascontiguousarray(joined[s0:s1])
                 self.ple_prefetch_hits += 1
+            elif ids.size >= 16:
+                pool = self._ple_read_pool()
+                chunks = [c for c in np.array_split(ids, min(8, int(ids.size))) if c.size > 0]
+                futs = [pool.submit(_gather_ple_u8_checked, table, c) for c in chunks]
+                raw_np = np.concatenate([f.result() for f in futs], axis=0)
             else:
                 raw_np = _gather_ple_u8_checked(table, ids)
             # CPU 側で uint8・NaN 検査済みのため mx.from_fp8 で GPU→CPU 同期を完全に省く
@@ -1431,9 +1476,11 @@ class MLXBackend:
                 probs = e / e.sum(axis=-1, keepdims=True)
                 np.add.at(out[idx, 0], top.reshape(-1), probs.reshape(-1))
             return out
-        # verify / decode 経路: 既に eval 済みの numpy logits を [L, N, E] に束ねて 1 回で FP64 top-10 mass 化
+        # verify / decode 経路: 既に eval 済みの numpy logits を [L, N, E] に束ね、FP32 のまま順序決定後に上位 10 のみ FP64 化
         mats = [self._resolve_obs_np(it) for it in items]
-        stacked = np.stack(mats, axis=0).astype(np.float64, copy=False)
+        stacked = np.stack(mats, axis=0)
+        if stacked.dtype not in (np.float32, np.float64):
+            stacked = stacked.astype(np.float64)
         if not np.isfinite(stacked).all():
             raise ValueError("observe logits must be finite")
         return _top10_mass_fp64(stacked)
@@ -1496,6 +1543,7 @@ class MLXBackend:
         pending_experts: frozenset[int],
         finish_pending: Callable[[], None],
         extra_async: tuple[TensorHandle, ...] = (),
+        on_after_resident_submit: Callable[[], None] | None = None,
     ) -> mx.array:
         """常駐 expert 群（＋`extra_async`）を Metal GPU へ非同期先行投入し、裏で走る欠損 SSD 読込の完了後に残りを計算して合算する。
 
@@ -1503,7 +1551,10 @@ class MLXBackend:
         """
         if not pending_experts:
             finish_pending()
-            return self._routed_moe_impl(x, route, experts, expert_map)
+            out = self._routed_moe_impl(x, route, experts, expert_map)
+            if on_after_resident_submit is not None:
+                on_after_resident_submit()
+            return out
         return self._routed_moe_impl(
             x,
             route,
@@ -1512,6 +1563,7 @@ class MLXBackend:
             pending_experts=pending_experts,
             finish_pending=finish_pending,
             extra_async=extra_async,
+            on_after_resident_submit=on_after_resident_submit,
         )
 
     def _routed_moe_impl(
@@ -1524,6 +1576,7 @@ class MLXBackend:
         pending_experts: frozenset[int] = frozenset(),
         finish_pending: Callable[[], None] | None = None,
         extra_async: tuple[TensorHandle, ...] = (),
+        on_after_resident_submit: Callable[[], None] | None = None,
     ) -> mx.array:
         a = as_mx(x)
         ids = as_np(route.ids)
@@ -1536,11 +1589,14 @@ class MLXBackend:
         if isinstance(experts, (ResidentLayer, MLXDynamicLayer)):
             return self._routed_moe_resident(
                 a, ids, rw, experts, expert_map,
-                pending_experts=pending_experts, finish_pending=finish_pending, extra_async=extra_async,
+                pending_experts=pending_experts, finish_pending=finish_pending,
+                extra_async=extra_async, on_after_resident_submit=on_after_resident_submit,
             )
         if finish_pending is not None:
             if extra_async:
                 self.async_submit(*extra_async)
+            if on_after_resident_submit is not None:
+                on_after_resident_submit()
             finish_pending()
         chosen = sorted({int(v) for v in ids.reshape(-1).tolist()})
         for e in chosen:
@@ -1610,12 +1666,22 @@ class MLXBackend:
         n_groups = 0
         s0 = 0
         total_s = len(slots_list)
+        max_m_all = 0
+        offs_all: list[int] = [0]
+        blks_all: list[Any] = []
         while s0 < total_s:
             cur = slots_list[s0]
             s1 = s0 + 1
             while s1 < total_s and slots_list[s1] == cur:
                 s1 += 1
             m_e = s1 - s0
+            max_m_all = max(max_m_all, m_e)
+            if has_blob:
+                blk = blocks_list[cur]
+                if blk is None:
+                    raise BlockError("BLOCK resident block is empty (pool miss)")
+                blks_all.append(blk)
+                offs_all.append(s1)
             if m_e == 1:
                 singles.append(s0)
             elif m_e <= max_k_m:
@@ -1628,13 +1694,29 @@ class MLXBackend:
         n_var = 0
         n_blob_batches = 0
         if has_blob:
-            if singles and multi and len(singles) <= 4 and len(singles) + len(multi) <= nk.BLOB_MULTI_EXP:
-                for s_idx in singles:
-                    multi.append((s_idx, s_idx + 1))
+            if not big_spans and n_groups <= nk.BLOB_MULTI_EXP and max_m_all <= 4:
+                # 高速単発経路（B≤4 層の 99%+）: 既に slots 昇順の tok_np/rw_np/orig_s をスライス・結合ゼロで直接投入
+                if max_m_all == 1:
+                    contribs.append(nk.expert_ffn_weighted_blob_m1(
+                        a_contig, mx.array(tok_np), mx.array(rw_np), blks_all))
+                    n_m1_batches = 1
+                else:
+                    contribs.append(nk.expert_ffn_weighted_blob_batch(
+                        a_contig,
+                        mx.array(tok_np),
+                        mx.array(rw_np),
+                        mx.array(np.asarray(offs_all, dtype=np.uint32)),
+                        blks_all,
+                        max_m=max_m_all,
+                    ))
+                    n_var = 1
+                out_order_parts.append(orig_s)
+                n_blob_batches = 1
                 singles = []
+                multi = []
             for pos in range(0, len(singles), nk.BLOB_MULTI_EXP):
                 group = singles[pos:pos + nk.BLOB_MULTI_EXP]
-                blk_list = [blocks_list[int(slots_s[idx])] for idx in group]
+                blk_list = [blocks_list[slots_list[idx]] for idx in group]
                 if any(blk is None for blk in blk_list):
                     raise BlockError("BLOCK resident block is empty (pool miss)")
                 g_arr = np.asarray(group, dtype=np.intp)
@@ -1653,7 +1735,7 @@ class MLXBackend:
                     rw_parts: list[np.ndarray] = []
                     max_m = 1
                     for s0, s1 in chunk:
-                        blk = blocks_list[int(slots_s[s0])]
+                        blk = blocks_list[slots_list[s0]]
                         if blk is None:
                             raise BlockError("BLOCK resident block is empty (pool miss)")
                         blks_c.append(blk)
@@ -1762,6 +1844,7 @@ class MLXBackend:
         pending_experts: frozenset[int] = frozenset(),
         finish_pending: Callable[[], None] | None = None,
         extra_async: tuple[TensorHandle, ...] = (),
+        on_after_resident_submit: Callable[[], None] | None = None,
     ) -> mx.array:
         """常駐の置き場から選ばれた (token, expert) の対だけを gather_qmm で計算し、token ごとに logical ID 昇順で加算する。
 
@@ -1771,15 +1854,20 @@ class MLXBackend:
         pool = layer.pool
         n = a.shape[0]
         srt = np.argsort(ids, axis=1, kind="stable")
-        ids_s = np.take_along_axis(ids, srt, axis=1)
-        rw_s = np.take_along_axis(rw, srt, axis=1)
-        # 動的 routing の filler（重み 0 の lane）は残した最初の lane の ID を指すため、同じ ID が重複しうる。
-        # 重複の検査は重み > 0 の lane だけで行う。重み 0 の lane を一意な負の値に置換してから行ごとに並べ、隣接を比べる。
-        unique_neg = -(np.arange(ids_s.shape[1], dtype=np.int64)[None, :] + 1)
-        keyed = np.where(rw_s > 0, ids_s, np.broadcast_to(unique_neg, ids_s.shape))
-        keyed.sort(axis=1)
-        if bool((np.diff(keyed, axis=1) == 0).any()):
-            raise ValueError("routed top-10 has a repeated expert (among live lanes)")
+        r_idx = _ROW_IDX_CACHE.get(n)
+        if r_idx is None:
+            r_idx = np.arange(n, dtype=np.intp)[:, None]
+            if n <= 32:
+                _ROW_IDX_CACHE[n] = r_idx
+        ids_s = ids[r_idx, srt]
+        rw_s = rw[r_idx, srt]
+        # ids_s は行ごとに昇順済み。隣接同値が無ければ重複検査を丸ごと省ける（99%+ の通常層でゼロオーバーヘッド）。
+        if bool((ids_s[:, 1:] == ids_s[:, :-1]).any()):
+            unique_neg = -(np.arange(ids_s.shape[1], dtype=np.int64)[None, :] + 1)
+            keyed = np.where(rw_s > 0, ids_s, np.broadcast_to(unique_neg, ids_s.shape))
+            keyed.sort(axis=1)
+            if bool((np.diff(keyed, axis=1) == 0).any()):
+                raise ValueError("routed top-10 has a repeated expert (among live lanes)")
         n_experts = len(layer)
         if not (type(expert_map).__name__ == "IdentityMap" and len(expert_map) == n_experts
                 and 0 <= int(ids_s.min()) and int(ids_s.max()) < n_experts):
@@ -1790,6 +1878,34 @@ class MLXBackend:
         weights_flat = rw_s.reshape(-1)
         contribs: list[mx.array] = []
         out_order_parts: list[np.ndarray] = []
+
+        def _combine_contribs(n_tok: int) -> mx.array:
+            if 1 <= len(contribs) <= 4 and n_tok <= nk.MAX_TOKENS and int(contribs[0].shape[1]) % 16 == 0:
+                total_p = n_tok * 10
+                buf_arr = np.empty(total_p, dtype=np.uint32)
+                row_arr = np.empty(total_p, dtype=np.uint32)
+                p_idx = 0
+                for ci, c_arr in enumerate(contribs):
+                    c_len = int(c_arr.shape[0])
+                    if c_len == len(out_order_parts[p_idx]):
+                        orig = out_order_parts[p_idx]
+                        p_idx += 1
+                    else:
+                        sub_parts: list[np.ndarray] = []
+                        acc_len = 0
+                        while acc_len < c_len:
+                            sub_parts.append(out_order_parts[p_idx])
+                            acc_len += len(out_order_parts[p_idx])
+                            p_idx += 1
+                        orig = np.concatenate(sub_parts)
+                    buf_arr[orig] = ci
+                    row_arr[orig] = np.arange(c_len, dtype=np.uint32)
+                return nk.moe_gather_sum_bf16(contribs, mx.array(buf_arr), mx.array(row_arr), n_tok)
+            cat = contribs[0] if len(contribs) == 1 else mx.concatenate(contribs, axis=0)
+            out_order = np.concatenate(out_order_parts)
+            flat = mx.take(cat, mx.array(np.argsort(out_order).astype(np.int64)), axis=0).reshape(n_tok, 10, -1)
+            return _bf(mx.sum(flat, axis=1))
+
         # 層内分割オーバーラップ経路（MLX block=1 + NVFP4 カーネル）: 常駐 expert 群と shared_expert を GPU へ非同期先行投入し、
         # Metal 実行の裏で背景 SSD 読込の完了を待ってから欠損 1〜数個の expert を計算・合算する（数値は bit 完全一致）。
         if pending_experts and finish_pending is not None and self.routed_kernel and pool.block == 1:
@@ -1813,8 +1929,12 @@ class MLXBackend:
                 use_nk, has_blob = self._check_nk_blob(blocks_list[int(res_slots[0])])
                 if use_nk:
                     a_contig = mx.contiguous(a)
-                    tok_all = (np.arange(ids_flat.size, dtype=np.uint32) // 10).astype(np.uint32)
-                    rw_all = weights_flat.astype(np.float32)
+                    tok_all = _TOK_ALL_CACHE.get(n)
+                    if tok_all is None:
+                        tok_all = (np.arange(ids_flat.size, dtype=np.uint32) // 10).astype(np.uint32)
+                        if n <= 16:
+                            _TOK_ALL_CACHE[n] = tok_all
+                    rw_all = weights_flat.astype(np.float32, copy=False)
                     self._dispatch_nk_subset(
                         a_contig, res_slots, res_idx, tok_all[res_idx], rw_all[res_idx],
                         blocks_list, has_blob=has_blob, contribs=contribs, out_order_parts=out_order_parts,
@@ -1824,6 +1944,8 @@ class MLXBackend:
                     async_arrs.extend(contribs)
                     if async_arrs:
                         mx.async_eval(*async_arrs)  # type: ignore[no-untyped-call]
+                    if on_after_resident_submit is not None:
+                        on_after_resident_submit()
                     finish_pending()
                     blocks_list = pool.blocks
                     miss_slots = pool.slots_of(layer.layer, ids_flat[miss_idx])
@@ -1831,17 +1953,18 @@ class MLXBackend:
                         a_contig, miss_slots, miss_idx, tok_all[miss_idx], rw_all[miss_idx],
                         blocks_list, has_blob=has_blob, contribs=contribs, out_order_parts=out_order_parts,
                     )
-                    cat = contribs[0] if len(contribs) == 1 else mx.concatenate(contribs, axis=0)
-                    out_order = np.concatenate(out_order_parts)
-                    flat = mx.take(cat, mx.array(np.argsort(out_order).astype(np.int64)), axis=0).reshape(n, 10, -1)
-                    return _bf(mx.sum(flat, axis=1))
+                    return _combine_contribs(n)
             # 非分割フォールバック（全欠損・block!=1・カーネル非対応等）: shared_expert だけ非同期投入して完了待ち
             if extra_async:
                 self.async_submit(*extra_async)
+            if on_after_resident_submit is not None:
+                on_after_resident_submit()
             finish_pending()
         elif finish_pending is not None:
             if extra_async:
                 self.async_submit(*extra_async)
+            if on_after_resident_submit is not None:
+                on_after_resident_submit()
             finish_pending()
         slots = pool.slots_of(layer.layer, ids_flat)
         blocks = slots // pool.block
@@ -1854,19 +1977,22 @@ class MLXBackend:
             use_nk, has_blob = self._check_nk_blob(blocks_list[int(blocks[0])])
         if use_nk:
             a_contig = mx.contiguous(a)
-            orig_idx = np.arange(ids_flat.size, dtype=np.intp)
-            tok_all = (orig_idx // 10).astype(np.uint32)
-            rw_all = weights_flat.astype(np.float32)
+            orig_idx = _ORIG_IDX_CACHE.get(n)
+            if orig_idx is None:
+                orig_idx = np.arange(ids_flat.size, dtype=np.intp)
+                if n <= 16:
+                    _ORIG_IDX_CACHE[n] = orig_idx
+            tok_all = _TOK_ALL_CACHE.get(n)
+            if tok_all is None:
+                tok_all = (orig_idx // 10).astype(np.uint32)
+                if n <= 16:
+                    _TOK_ALL_CACHE[n] = tok_all
+            rw_all = weights_flat.astype(np.float32, copy=False)
             self._dispatch_nk_subset(
                 a_contig, slots, orig_idx, tok_all, rw_all,
                 blocks_list, has_blob=has_blob, contribs=contribs, out_order_parts=out_order_parts,
             )
-            cat = contribs[0] if len(contribs) == 1 else mx.concatenate(contribs, axis=0)
-            if n == 1:
-                return _bf(mx.sum(cat, axis=0, keepdims=True))
-            out_order = np.concatenate(out_order_parts)
-            flat = mx.take(cat, mx.array(np.argsort(out_order).astype(np.int64)), axis=0).reshape(n, 10, -1)
-            return _bf(mx.sum(flat, axis=1))
+            return _combine_contribs(n)
         else:
             for b in np.unique(blocks).tolist():
                 sel0 = np.nonzero(blocks == b)[0]
@@ -2079,8 +2205,19 @@ class MLXBackend:
         n, vocab = int(t.shape[0]), int(t.shape[1])
         if n != len(drafts) + 1 or len(histories) != n or vocab < 1:
             return None
-        a = t.astype(F32)
         has_penalty = policy.repetition != 1.0 or policy.presence != 0.0 or policy.frequency != 0.0
+        k = min(policy.top_k, vocab)
+        if not has_penalty:
+            from vtrino_engine.backends.mlx import topk_kernel as tk
+
+            fast = tk.topk_exact_rows(t, k)
+            if fast is not None:
+                idxs_np, vals_f32 = fast
+                return decide_round_topk_rows(
+                    vals_f32.astype(np.float64), idxs_np, vocab, drafts,
+                    policy=policy, histories=histories, rng=rng, draft_q=sparse_q,
+                )
+        a = t.astype(F32)
         if has_penalty:
             for hist in histories:
                 if any(type(tok) is not int or not 0 <= tok < vocab for tok in hist):
@@ -2101,7 +2238,15 @@ class MLXBackend:
                     row_i = row_i.at[idx_u].add(vals_u - row_i[idx_u])
                 rows_mod.append(row_i)
             a = mx.stack(rows_mod, axis=0)
-        k = min(policy.top_k, vocab)
+            from vtrino_engine.backends.mlx import topk_kernel as tk
+
+            fast_p = tk.topk_exact_rows(a, k)
+            if fast_p is not None:
+                idxs_np, vals_f32 = fast_p
+                return decide_round_topk_rows(
+                    vals_f32.astype(np.float64), idxs_np, vocab, drafts,
+                    policy=policy, histories=histories, rng=rng, draft_q=sparse_q,
+                )
         if k < vocab < (1 << 20):
             v = a + 0.0
             bits = v.view(U32)
@@ -2306,15 +2451,14 @@ def _top10_stable_nd(a: np.ndarray) -> np.ndarray:
     n_cols = a.shape[-1]
     if n_cols <= 16:
         return np.argsort(-a, axis=-1, kind="stable")[..., :10]
-    cands = np.argpartition(-a, 10, axis=-1)[..., :10]
+    cands = np.argpartition(a, -10, axis=-1)[..., -10:]
     cand_vals = np.take_along_axis(a, cands, axis=-1)
-    idx_ord = np.argsort(cands, axis=-1)
-    cands_s = np.take_along_axis(cands, idx_ord, axis=-1)
-    vals_s = np.take_along_axis(cand_vals, idx_ord, axis=-1)
-    val_ord = np.argsort(-vals_s, axis=-1, kind="stable")
-    top = np.take_along_axis(cands_s, val_ord, axis=-1)
-    tenth_val = np.take_along_axis(vals_s, val_ord[..., 9:10], axis=-1)
-    tied = (a >= tenth_val).sum(axis=-1) != 10
+    val_ord = np.argsort(-cand_vals, axis=-1)
+    top_vals = np.take_along_axis(cand_vals, val_ord, axis=-1)
+    top = np.take_along_axis(cands, val_ord, axis=-1)
+    strict_inner = (top_vals[..., :-1] > top_vals[..., 1:]).all(axis=-1)
+    tenth_unique = (a >= top_vals[..., 9:10]).sum(axis=-1) == 10
+    tied = ~(strict_inner & tenth_unique)
     if bool(tied.any()):
         for loc in zip(*np.nonzero(tied), strict=True):
             top[loc] = np.argsort(-a[loc], kind="stable")[:10]
@@ -2323,10 +2467,12 @@ def _top10_stable_nd(a: np.ndarray) -> np.ndarray:
 
 def _top10_mass_fp64(a: np.ndarray) -> np.ndarray:
     """末尾軸の上位 10（同点は ID 昇順）だけの FP64 softmax 質量を返す（`observe` と bit 一致）。"""
+    # IEEE-754 の FP32→FP64 変換は厳密単調（同点含む全順序を保存）なため、上位 10 の選択は入力精度のまま行い
+    # 選ばれた 10 要素のみ FP64 で exp・正規化する（全 512 列の FP64 複製を省き 3 倍高速・bit 完全一致）。
     top = _top10_stable_nd(a)
-    vals = np.take_along_axis(a, top, axis=-1)
+    vals = np.take_along_axis(a, top, axis=-1).astype(np.float64, copy=False)
     e = np.exp(vals - vals.max(axis=-1, keepdims=True))
-    mass = np.zeros_like(a)
+    mass = np.zeros(a.shape, dtype=np.float64)
     np.put_along_axis(mass, top, e / e.sum(axis=-1, keepdims=True), axis=-1)
     return mass
 

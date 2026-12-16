@@ -49,17 +49,24 @@ class DynamicStats:
 
     def add(self, layer: int, out: Any, *, loaded_bytes: int) -> None:
         """1 層ぶんの結果を加える（token ごとの値は tuple で届く）。"""
-        self.loads += len(out.loads)
+        n_loads = len(out.loads)
+        self.loads += n_loads
         self.load_bytes += loaded_bytes
-        self.forced += sum(1 for f in out.forced if f)
+        self.forced += sum(out.forced)
         self.hits += sum(out.hits)
         self.misses += sum(out.misses)
         self.dropped_mass += sum(out.dropped)
         self.refilled += sum(out.refilled)
-        self.per_layer_loads[layer] += len(out.loads)
-        if not self.per_token_loads:
-            self.per_token_loads = [0] * len(out.added)
-        self.per_token_loads = [a + b for a, b in zip(self.per_token_loads, out.added, strict=True)]
+        self.per_layer_loads[layer] += n_loads
+        added = out.added
+        ptl = self.per_token_loads
+        if not ptl:
+            self.per_token_loads = list(added)
+        else:
+            if len(ptl) != len(added):
+                raise ValueError("per_token_loads length mismatch")
+            for idx, val in enumerate(added):
+                ptl[idx] += val
 
     def document(self) -> dict[str, Any]:
         """request の結果（x_vtrino）と log に出す数値（英語 log の元）。
@@ -131,6 +138,8 @@ class DynamicRouting:
             raise BlockError("BLOCK verify routing function must be callable")
         self.resident = resident
         self.policy = policy
+        self._cached_policy: DynamicPolicy | None = policy
+        self._layer_policies: tuple[DynamicPolicy, ...] = tuple(policy.for_layer(l_idx) for l_idx in range(LAYERS))
         self._route_fn = route_fn
         self._block_route_fn = block_route_fn
         self._block: _OpenBlock | None = None
@@ -226,32 +235,32 @@ class DynamicRouting:
             prefetcher.clear()  # 新しい forward（層が戻った）: 前の forward の使われなかった先読みを捨てる
         self._prefetch_last = layer
         prefetcher.drop_below(layer)
-        rows = np.asarray(logits, dtype=np.float64)
+        rows = np.asarray(logits, dtype=np.float32)
         if rows.ndim != 2 or rows.shape[1] != EXPERTS:
             raise BlockError("BLOCK prefetch logits must be [tokens, 512]")
-        shifted = rows - rows.max(axis=1, keepdims=True)
-        probs = np.exp(shifted)
-        probs /= probs.sum(axis=1, keepdims=True)
-        part = np.argpartition(-rows, TOP, axis=1)[:, :TOP]
-        part_vals = np.take_along_axis(rows, part, axis=1)
-        idx_ord = np.argsort(part, axis=1)
-        part_s = np.take_along_axis(part, idx_ord, axis=1)
-        vals_s = np.take_along_axis(part_vals, idx_ord, axis=1)
-        top = np.take_along_axis(part_s, np.argsort(-vals_s, axis=1, kind="stable"), axis=1)
+        r_idx = np.arange(rows.shape[0], dtype=np.intp)[:, None]
+        part = np.argpartition(rows, -TOP, axis=1)[:, -TOP:]
+        part_vals = rows[r_idx, part]
+        row_max = part_vals.max(axis=1, keepdims=True)
+        exp_sum = np.exp(rows - row_max).sum(axis=1, keepdims=True)
+        part_probs = np.exp(part_vals - row_max) / exp_sum
+        ord_desc = np.argsort(-part_vals, axis=1)
+        top = part[r_idx, ord_desc]
+        top_probs = part_probs[r_idx, ord_desc]
         keys: list[Key] = []
         seen: set[Key] = set()
         layer_thr = self.policy.threshold_for(layer) * threshold_scale
         flat_res = getattr(self.resident, "_flat_res", None)
         reserve = getattr(self.resident, "_reserve", None)
         base = layer * EXPERTS
+        top_list = top.tolist()
+        prob_list = top_probs.tolist()
         for r in range(rows.shape[0]):
             taken = 0
-            for e_raw in top[r].tolist():
-                if taken >= per_row:
+            for e_raw, prob_v in zip(top_list[r], prob_list[r], strict=True):
+                if taken >= per_row or prob_v < layer_thr:
                     break
                 e = int(e_raw)
-                if probs[r, e] < layer_thr:
-                    continue
                 key = (layer, e)
                 if flat_res is not None and reserve is not None:
                     if flat_res[base + e] or key in reserve:
@@ -263,6 +272,12 @@ class DynamicRouting:
                     seen.add(key)
                     keys.append(key)
         return int(prefetcher.hint(keys))
+
+    def _policy_for(self, layer: int) -> DynamicPolicy:
+        if self._cached_policy is not self.policy:
+            self._cached_policy = self.policy
+            self._layer_policies = tuple(self.policy.for_layer(l_idx) for l_idx in range(LAYERS))
+        return self._layer_policies[layer]
 
     def route_layer(self, layer: int, logits: Any, phase: Phase, *, defer_admit: bool = False) -> Route:
         """1 層の routing と読込み。戻りは既存の routed_moe に渡す Route（ids・weights）。
@@ -278,11 +293,12 @@ class DynamicRouting:
         if self._pending or self._deferred_admit is not None:
             raise BlockError("BLOCK previous layer loads are not awaited (the next layer must not start before the wait)")
         resident = tuple(self.resident.resident_ids(layer))
+        layer_policy = self._policy_for(layer)
         if phase == "decode":
-            out = self._route_fn(logits, resident, self._used, self.policy.for_layer(layer), phase="decode")
+            out = self._route_fn(logits, resident, self._used, layer_policy, phase="decode")
             self._used = out.used_out
         else:
-            out = self._route_fn(logits, resident, (0,) * logits.shape[0], self.policy.for_layer(layer), phase="prefill")
+            out = self._route_fn(logits, resident, (0,) * logits.shape[0], layer_policy, phase="prefill")
         kept_resident: list[Key] = [(layer, e) for e in out.kept if self.resident.contains((layer, e))]
         self.resident.touch(kept_resident)
         keys: list[Key] = [(layer, e) for e in out.loads]
@@ -382,17 +398,18 @@ class DynamicRouting:
         if route_fn is None:
             raise BlockError("BLOCK verify routing is not configured for this dynamic routing")
         mask_fn = getattr(self.resident, "resident_mask", None)
+        layer_policy = self._policy_for(layer)
         if getattr(route_fn, "_accepts_resident_mask", False) and callable(mask_fn):
             res_mask = mask_fn(layer)
             plan_out = route_fn(
-                inputs, (), block.used, self.policy.for_layer(layer),
+                inputs, (), block.used, layer_policy,
                 semantics=block.semantics, count_forced_in_used=block.count_forced_in_used,
                 resident_mask=res_mask,
             )
             loads = [(layer, e) for e in plan_out.loads if not res_mask[e]]
         else:
             resident = tuple(self.resident.resident_ids(layer))
-            plan_out = route_fn(inputs, resident, block.used, self.policy.for_layer(layer), semantics=block.semantics,
+            plan_out = route_fn(inputs, resident, block.used, layer_policy, semantics=block.semantics,
                                 count_forced_in_used=block.count_forced_in_used)
             loads = [(layer, e) for e in plan_out.loads if not self.resident.contains((layer, e))]
         if loads:

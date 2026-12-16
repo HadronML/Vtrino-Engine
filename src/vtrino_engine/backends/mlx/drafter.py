@@ -255,19 +255,26 @@ class MLXDraftResult:
 
 
 def _rms(x: mx.array, weight: mx.array, eps: float) -> mx.array:
-    """RMSNorm（FP32 で正規化し weight を掛け、入力の dtype へ戻す）。reference の _rms と同じ。"""
-    x32 = x.astype(F32)
-    out = x32 * mx.rsqrt(mx.mean(x32 * x32, axis=-1, keepdims=True) + eps)
-    return (out * weight.astype(F32)).astype(x.dtype)
+    """RMSNorm（FP32 で正規化し weight を掛け、入力の dtype へ戻す）。`mx.fast.rms_norm` で融合実行。"""
+    return mx.fast.rms_norm(x.astype(F32), weight.astype(F32), eps).astype(x.dtype)
+
+
+_DRAFTER_ROPE_INV_CACHE: dict[tuple[int, float], np.ndarray] = {}
+_DRAFTER_CONV_KEEP_CACHE: dict[tuple[int, int, int], mx.array] = {}
 
 
 def _rope_cos_sin(positions: np.ndarray, head_dim: int, theta: float) -> tuple[mx.array, mx.array]:
     """neox 形式の cos/sin（FP32）。reference の _rope_cos_sin と同じ式。"""
-    half = head_dim // 2
-    inv = np.float32(1.0) / (np.float32(theta) ** (np.arange(0, half, dtype=np.float32) / np.float32(half)))
+    key = (head_dim, theta)
+    inv = _DRAFTER_ROPE_INV_CACHE.get(key)
+    if inv is None:
+        half = head_dim // 2
+        inv = np.float32(1.0) / (np.float32(theta) ** (np.arange(0, half, dtype=np.float32) / np.float32(half)))
+        _DRAFTER_ROPE_INV_CACHE[key] = inv
     angles = positions.astype(np.float32)[:, None] * inv[None, :]
     emb = np.concatenate([angles, angles], axis=-1)
-    return mx.cos(mx.array(emb)), mx.sin(mx.array(emb))
+    emb_mx = mx.array(emb)
+    return mx.cos(emb_mx), mx.sin(emb_mx)
 
 
 def _apply_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
@@ -302,29 +309,45 @@ def _grouped_conv(hidden: mx.array, delta: mx.array, base: mx.array, block: int,
     blocks = hidden.reshape(n, groups, group)
     coefficients = base.reshape(1, taps, groups, group) + delta[..., None]
     out = coefficients[:, 0] * blocks
-    position = np.arange(n) % block
     for tap in range(1, taps):
         shifted = mx.concatenate([mx.zeros((tap, groups, group), dtype=blocks.dtype), blocks[:-tap]], axis=0)
-        keep = mx.array((position >= tap).reshape(-1, 1, 1))
+        ckey = (n, block, tap)
+        keep = _DRAFTER_CONV_KEEP_CACHE.get(ckey)
+        if keep is None:
+            keep = mx.array(((np.arange(n) % block) >= tap).reshape(-1, 1, 1))
+            if len(_DRAFTER_CONV_KEEP_CACHE) < 32:
+                _DRAFTER_CONV_KEEP_CACHE[ckey] = keep
         shifted = mx.where(keep, shifted, mx.zeros_like(shifted))
         out = out + coefficients[:, tap] * shifted
     return out.reshape(n, h)
 
 
 def _linear(x: mx.array, weights: MLXWeights, name: str) -> mx.array:
-    """drafter 用の線形射影 `x.astype(F32) @ W.T`。NVFP4 常駐重みは BF16 全展開せず Metal カーネルで直接計算する。"""
-    xf = x.astype(F32)
+    """drafter 用の線形射影 `x @ W.T`。NVFP4 常駐重みは BF16 全展開せず直接計算する。
+
+    実寸ドラフター（`O*K >= 262144`）では MLX 組み込み NVFP4 `quantized_matmul`（BF16 入力・約 2 倍高速）を使い、
+    小規模テストフィクスチャでは FP32 参照一致の `nvfp4_linear_f32` を維持する。
+    """
     if isinstance(weights, MLXPackedWeights) and mx.default_device().type == mx.DeviceType.gpu:
         packed = weights.nvfp4_packed(name)
         if packed is not None:
             w_u32, scale, global_ = packed
+            o_dim, k_packed = int(w_u32.shape[0]), int(w_u32.shape[1])
+            if o_dim * (k_packed * 8) >= 262_144:
+                return (
+                    mx.quantized_matmul(
+                        x.astype(mx.bfloat16), w_u32, scale,
+                        transpose=True, group_size=16, bits=4, mode="nvfp4",
+                    ).astype(F32) * global_
+                )
+            xf = x.astype(F32)
             n = int(xf.shape[0])
             if n <= 256:
                 from vtrino_engine.backends.mlx.nvfp4_moe_kernel import nvfp4_linear_f32
 
                 return nvfp4_linear_f32(xf, w_u32, scale, global_)
             return mx.quantized_matmul(xf, w_u32, scale, transpose=True, group_size=16, bits=4, mode="nvfp4") * global_
-    return xf @ weights[name].T
+    return x.astype(F32) @ weights[name].T
 
 
 def mlx_project_context(weights: MLXWeights, shape: MLXDrafterShape, taps: Mapping[int, mx.array], *,
@@ -347,13 +370,14 @@ def mlx_project_context(weights: MLXWeights, shape: MLXDrafterShape, taps: Mappi
 
 
 def _attention(shape: MLXDrafterShape, weights: MLXWeights, layer: int, x: mx.array, ctx_kv: tuple[mx.array, mx.array],
-               positions: np.ndarray, ctx: int, block: int) -> mx.array:
+               positions: np.ndarray, ctx: int, block: int,
+               *, cos_sin: tuple[mx.array, mx.array] | None = None, mask: mx.array | None = None) -> mx.array:
     """self_attn（block の query・文脈＋block の key/value）。reference の _attention と同じ順。"""
     p = f"layers.{layer}.self_attn."
     n = x.shape[0]
     q = _linear(x, weights, p + "q_proj.weight").astype(x.dtype).reshape(n, shape.heads, shape.head_dim)
     q = _rms(q, weights[p + "q_norm.weight"], shape.eps)
-    cos, sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta)
+    cos, sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta) if cos_sin is None else cos_sin
     q = _apply_rope(q, cos, sin)
     k_blk = _linear(x, weights, p + "k_proj.weight").astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
     k_blk = _rms(k_blk, weights[p + "k_norm.weight"], shape.eps)
@@ -361,12 +385,19 @@ def _attention(shape: MLXDrafterShape, weights: MLXWeights, layer: int, x: mx.ar
     v_blk = _linear(x, weights, p + "v_proj.weight").astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
     k = mx.concatenate([ctx_kv[0], k_blk], axis=0)
     v = mx.concatenate([ctx_kv[1], v_blk], axis=0)
+    mask_mx = _block_mask(n, block, shape.window, ctx) if mask is None else mask
+    if mx.default_device().type == mx.DeviceType.gpu:
+        qt = mx.transpose(q.astype(F32), (1, 0, 2))[None]
+        kt = mx.transpose(k.astype(F32), (1, 0, 2))[None]
+        vt = mx.transpose(v.astype(F32), (1, 0, 2))[None]
+        out_sdpa = mx.fast.scaled_dot_product_attention(qt, kt, vt, scale=shape.head_dim ** -0.5, mask=mask_mx)[0]
+        flat = mx.transpose(out_sdpa, (1, 0, 2)).reshape(n, shape.heads * shape.head_dim).astype(x.dtype)
+        return _linear(flat, weights, p + "o_proj.weight").astype(x.dtype)
     rep = shape.heads // shape.kv_heads
     k = mx.repeat(k, rep, axis=1).astype(F32)
     v = mx.repeat(v, rep, axis=1).astype(F32)
-    mask = _block_mask(n, block, shape.window, ctx)
     scores = mx.einsum("qhd,khd->hqk", q.astype(F32), k) / math.sqrt(shape.head_dim)
-    scores = mx.where(mask[None], scores, mx.array(-np.inf, dtype=F32))
+    scores = mx.where(mask_mx[None], scores, mx.array(-np.inf, dtype=F32))
     probs = mx.softmax(scores, axis=-1)
     out = mx.einsum("hqk,khd->qhd", probs, v)
     flat = out.reshape(n, shape.heads * shape.head_dim).astype(x.dtype)
@@ -374,13 +405,13 @@ def _attention(shape: MLXDrafterShape, weights: MLXWeights, layer: int, x: mx.ar
 
 
 def _context_kv(shape: MLXDrafterShape, weights: MLXWeights, layer: int, context: mx.array,
-                positions: np.ndarray) -> tuple[mx.array, mx.array]:
+                positions: np.ndarray, *, cos_sin: tuple[mx.array, mx.array] | None = None) -> tuple[mx.array, mx.array]:
     """文脈の K/V（層ごと）。reference の _context_kv と同じ: k_proj → k_norm → RoPE、v_proj。"""
     p = f"layers.{layer}.self_attn."
     k = _linear(context, weights, p + "k_proj.weight").astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
     k = _rms(k, weights[p + "k_norm.weight"], shape.eps)
     v = _linear(context, weights, p + "v_proj.weight").astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
-    cos, sin = _rope_cos_sin(positions, shape.head_dim, shape.rope_theta)
+    cos, sin = _rope_cos_sin(positions, shape.head_dim, shape.rope_theta) if cos_sin is None else cos_sin
     return _apply_rope(k, cos, sin), v
 
 
@@ -391,7 +422,8 @@ def mlx_context_kvs(
     positions: np.ndarray,
 ) -> list[tuple[mx.array, mx.array]]:
     """全層の文脈 K/V を一括計算する（増分キャッシュの構築・追記用。位置ごとに独立）。"""
-    return [_context_kv(shape, weights, layer, context, positions) for layer in range(shape.layers)]
+    cos_sin = _rope_cos_sin(positions, shape.head_dim, shape.rope_theta)
+    return [_context_kv(shape, weights, layer, context, positions, cos_sin=cos_sin) for layer in range(shape.layers)]
 
 
 def _mlp(weights: MLXWeights, layer: int, x: mx.array) -> mx.array:
@@ -423,7 +455,8 @@ def _conv_finish(shape: MLXDrafterShape, weights: MLXWeights, layer: int, name: 
 
 def _decoder_layer(shape: MLXDrafterShape, weights: MLXWeights, layer: int, positions: np.ndarray, x: mx.array,
                    ctx_kv: tuple[mx.array, mx.array], ctx: int, block: int,
-                   residual: mx.array | None) -> tuple[mx.array, mx.array]:
+                   residual: mx.array | None, *, cos_sin: tuple[mx.array, mx.array] | None = None,
+                   mask: mx.array | None = None) -> tuple[mx.array, mx.array]:
     """1 層。reference の _decoder_layer の残差融合の順序をそのまま書く。"""
     p = f"layers.{layer}."
     if residual is None:
@@ -433,7 +466,7 @@ def _decoder_layer(shape: MLXDrafterShape, weights: MLXWeights, layer: int, posi
         residual = x + residual
         x = _rms(residual, weights[p + "input_layernorm.weight"], shape.eps)
     conv, coef = _conv(shape, weights, layer, "attention_conv", x, block)
-    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block)
+    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block, cos_sin=cos_sin, mask=mask)
     attn = _conv_finish(shape, weights, layer, "attention_conv", attn_out, coef, block)
     residual = attn + residual
     x = _rms(residual, weights[p + "post_attention_layernorm.weight"], shape.eps)
@@ -465,13 +498,18 @@ def mlx_backbone_forward(
         raise BlockError("BLOCK drafter block size (4 or 8) / positions must cover context and block")
     x = block_embeds
     residual: mx.array | None = None
+    blk_cos_sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta)
+    blk_mask = _block_mask(block, block, shape.window, ctx)
+    ctx_cos_sin = _rope_cos_sin(positions[:ctx], shape.head_dim, shape.rope_theta) if ctx_kvs is None else None
     for layer in range(shape.layers):
         if ctx_kvs is not None:
             ctx_kv = ctx_kvs[layer]
         else:
             assert context is not None
-            ctx_kv = _context_kv(shape, weights, layer, context, positions[:ctx])
-        x, residual = _decoder_layer(shape, weights, layer, positions, x, ctx_kv, ctx, block, residual)
+            ctx_kv = _context_kv(shape, weights, layer, context, positions[:ctx], cos_sin=ctx_cos_sin)
+        x, residual = _decoder_layer(
+            shape, weights, layer, positions, x, ctx_kv, ctx, block, residual, cos_sin=blk_cos_sin, mask=blk_mask,
+        )
     total = x + residual if residual is not None else x
     return _rms(total, weights["norm.weight"], shape.eps)
 
@@ -495,22 +533,35 @@ def _gpu_topk_stable_desc(
     rank_hidden: mx.array,
     extra_eval: Sequence[mx.array] = (),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """語彙次元が大きい時に Metal GPU 上で `(値降順, ID昇順)` 一意の uint64 鍵で `argpartition` し、`[B-1, V]` 転送を避ける。
+    """語彙次元が大きい時に Metal GPU 上で 2-pass 厳密 top-k（または uint64 `argpartition`）を行い `[B-1, V]` 転送を避ける。
 
-    BF16 由来 logits の同点境界でも CPU フォールバックしない。NaN を含む場合のみ従来の `topk_stable_desc` へフォールバックし
-    あらゆる入力で bit 完全一致を保証する。
+    BF16/FP32 どちらの logits でも 1 回の GPU 同期で `(cand, unary, rank_np)` を確定し、
+    NaN や大量同点オーバーフロー時は従来の厳密経路へフォールバックして bit 完全一致を保証する。
     """
-    vocab = int(logits.shape[1])
+    from vtrino_engine.backends.mlx import topk_kernel as tk
+
+    n_rows, vocab = int(logits.shape[0]), int(logits.shape[1])
+    if tk.supported(n_rows, vocab, top_k, logits.dtype):
+        out_val, out_idx, counts, has_nan = tk.build_topk_candidates(logits, top_k)
+        to_eval_2p: list[mx.array] = [out_val, out_idx, counts, has_nan, rank_hidden]
+        if extra_eval:
+            to_eval_2p.extend(extra_eval)
+        mx.eval(*to_eval_2p)
+        fast = tk.finalize_topk_candidates(out_val, out_idx, counts, has_nan, top_k)
+        if fast is not None:
+            cand, unary = fast
+            return cand, unary, np.array(rank_hidden)
+    logits_f32 = logits if logits.dtype == F32 else logits.astype(F32)
     if mx.default_device().type == mx.DeviceType.gpu and max(top_k * 2, 1024) <= vocab < (1 << 20):
-        v = logits + 0.0
+        v = logits_f32 + 0.0
         bits = v.view(mx.uint32)
         neg = (bits >> 31) != 0
         asc = mx.where(neg, mx.array(0xFFFFFFFF, dtype=mx.uint32) - bits, bits | mx.array(0x80000000, dtype=mx.uint32))
         desc = mx.array(0xFFFFFFFF, dtype=mx.uint32) - asc
         key = (desc.astype(mx.uint64) << 20) | mx.arange(vocab, dtype=mx.uint64)[None, :]
         part_idx = mx.argpartition(key, top_k - 1, axis=-1)[:, :top_k]
-        part_vals = mx.take_along_axis(logits, part_idx, axis=-1)
-        has_nan = mx.any(mx.isnan(logits))
+        part_vals = mx.take_along_axis(logits_f32, part_idx, axis=-1)
+        has_nan = mx.any(mx.isnan(logits_f32))
         to_eval: list[mx.array] = [part_idx, part_vals, has_nan, rank_hidden]
         if extra_eval:
             to_eval.extend(extra_eval)
@@ -526,14 +577,123 @@ def _gpu_topk_stable_desc(
                 cand[r] = idx_np[r][order]
                 unary[r] = val_np[r][order]
             return cand, unary, np.array(rank_hidden)
-    to_eval_fb: list[mx.array] = [logits, rank_hidden]
+    to_eval_fb: list[mx.array] = [logits_f32, rank_hidden]
     if extra_eval:
         to_eval_fb.extend(extra_eval)
     mx.eval(*to_eval_fb)
-    logits_np = np.array(logits)
+    logits_np = np.array(logits_f32)
     cand = topk_stable_desc(logits_np, top_k)
     unary = np.take_along_axis(logits_np, cand, axis=1)
     return cand, unary, np.array(rank_hidden)
+
+
+def mlx_begin_draft_step(
+    weights: MLXWeights,
+    shape: MLXDrafterShape,
+    *,
+    context: mx.array | None = None,
+    anchor_id: int,
+    embed: Any,
+    lm_head: Any,
+    block: int,
+    context_start: int = 0,
+    ctx_kvs: Sequence[tuple[mx.array, mx.array]] | None = None,
+    extra_eval: Sequence[mx.array] = (),
+) -> tuple[list[mx.array], Any]:
+    """backbone + lm_head + 2-pass top-k の遅延 MLX グラフを構築し `(to_eval, finalize_fn)` を返す。
+
+    `begin_draft_async` が `mx.async_eval(*to_eval)` で GPU 実行を先行投入し、CPU 側の `commit_block` /
+    トークンデコードと drafter 計算を並列化する（同期実行と数値は完全一致）。
+    """
+    from vtrino_engine.backends.mlx import topk_kernel as tk
+
+    if block not in BLOCK_CHOICES:
+        raise BlockError("BLOCK drafter block must be 4 or 8")
+    if type(context_start) is not int or context_start < 0:
+        raise BlockError("BLOCK drafter context_start must be a non-negative int")
+    if not 0 <= anchor_id < shape.vocab:
+        raise BlockError("BLOCK drafter anchor id outside vocabulary")
+    if ctx_kvs is None and context is None:
+        raise BlockError("BLOCK drafter needs either context or ctx_kvs")
+    ids_np = np.array((anchor_id,) + (shape.mask_id,) * (block - 1), dtype=np.int64)
+    rows = embed(ids_np) if callable(embed) else mx.take(embed, mx.array(ids_np), axis=0)
+    block_embeds = rows.astype(F32)
+    ctx = int(ctx_kvs[0][0].shape[0]) if ctx_kvs is not None else int(context.shape[0])  # type: ignore[union-attr]
+    positions = np.arange(context_start, context_start + ctx + block, dtype=np.int64)
+    hidden = mlx_backbone_forward(shape, weights, block_embeds, context, positions, ctx_kvs=ctx_kvs)
+    pred_hidden = hidden[1:]
+    rank_hidden = pred_hidden.astype(F32) @ weights["candidate_selector.hidden_projection.weight"].T
+    if callable(lm_head):
+        logits_raw = lm_head(pred_hidden.astype(mx.bfloat16))
+    else:
+        logits_raw = pred_hidden.astype(lm_head.dtype) @ lm_head.T
+    n_rows, vocab = int(logits_raw.shape[0]), int(logits_raw.shape[1])
+    if tk.supported(n_rows, vocab, shape.top_k, logits_raw.dtype):
+        out_val, out_idx, counts, has_nan = tk.build_topk_candidates(logits_raw, shape.top_k)
+        to_eval: list[mx.array] = [out_val, out_idx, counts, has_nan, rank_hidden]
+        if extra_eval:
+            to_eval.extend(extra_eval)
+
+        def _finalize_2p() -> tuple[np.ndarray, np.ndarray, np.ndarray, mx.array, mx.array]:
+            mx.eval(*to_eval)
+            fast = tk.finalize_topk_candidates(out_val, out_idx, counts, has_nan, shape.top_k)
+            if fast is not None:
+                cand, unary = fast
+                rank_np = np.array(rank_hidden)
+            else:
+                cand, unary, rank_np = _gpu_topk_stable_desc(logits_raw, shape.top_k, rank_hidden)
+            logits_f32 = logits_raw if logits_raw.dtype == F32 else logits_raw.astype(F32)
+            return cand, unary, rank_np, logits_f32, pred_hidden
+
+        return to_eval, _finalize_2p
+
+    to_eval_fb: list[mx.array] = [logits_raw, rank_hidden]
+    if extra_eval:
+        to_eval_fb.extend(extra_eval)
+
+    def _finalize_fb() -> tuple[np.ndarray, np.ndarray, np.ndarray, mx.array, mx.array]:
+        cand, unary, rank_np = _gpu_topk_stable_desc(logits_raw, shape.top_k, rank_hidden, extra_eval=extra_eval)
+        logits_f32 = logits_raw if logits_raw.dtype == F32 else logits_raw.astype(F32)
+        return cand, unary, rank_np, logits_f32, pred_hidden
+
+    return to_eval_fb, _finalize_fb
+
+
+def mlx_draft_step_inputs(
+    weights: MLXWeights,
+    shape: MLXDrafterShape,
+    *,
+    context: mx.array | None = None,
+    anchor_id: int,
+    embed: Any,
+    lm_head: Any,
+    block: int,
+    context_start: int = 0,
+    ctx_kvs: Sequence[tuple[mx.array, mx.array]] | None = None,
+    extra_eval: Sequence[mx.array] = (),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, mx.array, mx.array]:
+    """backbone + lm_head + GPU top-k までを実行し `(cand, unary, rank_np, logits_f32, pred_hidden)` を返す。"""
+    _to_eval, finalize = mlx_begin_draft_step(
+        weights, shape, context=context, anchor_id=anchor_id, embed=embed, lm_head=lm_head,
+        block=block, context_start=context_start, ctx_kvs=ctx_kvs, extra_eval=extra_eval,
+    )
+    out: tuple[np.ndarray, np.ndarray, np.ndarray, mx.array, mx.array] = finalize()
+    return out
+
+
+def selector_row_scores(
+    prev_tok: int,
+    cand_row: np.ndarray,
+    unary_row: np.ndarray,
+    hidden_row: np.ndarray,
+    pred_table: np.ndarray,
+    succ_table: np.ndarray,
+) -> np.ndarray:
+    """1 スロット・1 直前トークン分だけの selector スコア `[K]` を計算する（全 `[K, K]` 行列を作らず 64 倍省力化）。"""
+    pred_vec = _decode_codebook_rows(pred_table, np.asarray(prev_tok, dtype=np.int64))  # [r]
+    succ_mat = _decode_codebook_rows(succ_table, cand_row)  # [K, r]
+    out: np.ndarray = unary_row + succ_mat @ (pred_vec * hidden_row)
+    return out
 
 
 def mlx_draft_candidates(
@@ -550,28 +710,11 @@ def mlx_draft_candidates(
     ctx_kvs: Sequence[tuple[mx.array, mx.array]] | None = None,
     extra_eval: Sequence[mx.array] = (),
 ) -> tuple[np.ndarray, np.ndarray, mx.array, mx.array]:
-    """1 block の候補 ID・selector スコア行列 `[B-1, K, K]`・logits・pred_hidden を返す（`draft` と `draft_sample` 共通）。"""
-    if block not in BLOCK_CHOICES:
-        raise BlockError("BLOCK drafter block must be 4 or 8")
-    if type(context_start) is not int or context_start < 0:
-        raise BlockError("BLOCK drafter context_start must be a non-negative int")
-    if not 0 <= anchor_id < shape.vocab:
-        raise BlockError("BLOCK drafter anchor id outside vocabulary")
-    if ctx_kvs is None and context is None:
-        raise BlockError("BLOCK drafter needs either context or ctx_kvs")
-    ids = mx.array(np.array((anchor_id,) + (shape.mask_id,) * (block - 1), dtype=np.int64))
-    rows = embed(np.array(ids)) if callable(embed) else mx.take(embed, ids, axis=0)
-    block_embeds = rows.astype(F32)
-    ctx = int(ctx_kvs[0][0].shape[0]) if ctx_kvs is not None else int(context.shape[0])  # type: ignore[union-attr]
-    positions = np.arange(context_start, context_start + ctx + block, dtype=np.int64)
-    hidden = mlx_backbone_forward(shape, weights, block_embeds, context, positions, ctx_kvs=ctx_kvs)
-    pred_hidden = hidden[1:]
-    rank_hidden = pred_hidden.astype(F32) @ weights["candidate_selector.hidden_projection.weight"].T
-    if callable(lm_head):
-        logits = lm_head(pred_hidden.astype(mx.bfloat16)).astype(F32)
-    else:
-        logits = (pred_hidden.astype(lm_head.dtype) @ lm_head.T).astype(F32)
-    cand, unary, rank_np = _gpu_topk_stable_desc(logits, shape.top_k, rank_hidden, extra_eval=extra_eval)
+    """1 block の候補 ID・selector スコア行列 `[B-1, K, K]`・logits・pred_hidden を返す。"""
+    cand, unary, rank_np, logits, pred_hidden = mlx_draft_step_inputs(
+        weights, shape, context=context, anchor_id=anchor_id, embed=embed, lm_head=lm_head,
+        block=block, context_start=context_start, ctx_kvs=ctx_kvs, extra_eval=extra_eval,
+    )
     scores = _selector_scores(anchor_id, cand, unary, rank_np,
                               *(codebooks if codebooks is not None else
                                 (_host_copy(weights["candidate_selector.predecessor_codebook"]),
@@ -590,13 +733,27 @@ def mlx_draft_block(weights: MLXWeights, shape: MLXDrafterShape, *, context: mx.
     （target の重みを共有して丸ごとの複製を持たないため）。codebooks は selector の (predecessor, successor) の numpy
     （None なら weights から読む）。
     """
-    cand, scores, logits, pred_hidden = mlx_draft_candidates(
+    cand, unary, rank_np, logits, pred_hidden = mlx_draft_step_inputs(
         weights, shape, context=context, anchor_id=anchor_id, embed=embed, lm_head=lm_head,
-        block=block, context_start=context_start, codebooks=codebooks, ctx_kvs=ctx_kvs, extra_eval=extra_eval,
+        block=block, context_start=context_start, ctx_kvs=ctx_kvs, extra_eval=extra_eval,
     )
-    idx = _greedy_path(scores[None])[0]
-    tokens = tuple(int(cand[j, idx[j]]) for j in range(block - 1))
-    return MLXDraftResult(draft_tokens=tokens, candidate_ids=cand, path_indices=tuple(int(v) for v in idx),
+    pred_tbl, succ_tbl = (
+        codebooks if codebooks is not None else (
+            _host_copy(weights["candidate_selector.predecessor_codebook"]),
+            _host_copy(weights["candidate_selector.successor_codebook"]),
+        )
+    )
+    prev_tok = anchor_id
+    path_idx: list[int] = []
+    tokens_list: list[int] = []
+    for slot in range(block - 1):
+        row_scores = selector_row_scores(prev_tok, cand[slot], unary[slot], rank_np[slot], pred_tbl, succ_tbl)
+        best = int(row_scores.argmax())
+        tok = int(cand[slot, best])
+        path_idx.append(best)
+        tokens_list.append(tok)
+        prev_tok = tok
+    return MLXDraftResult(draft_tokens=tuple(tokens_list), candidate_ids=cand, path_indices=tuple(path_idx),
                           logits=logits, hidden=pred_hidden)
 
 
@@ -665,4 +822,5 @@ def _selector_scores(anchor: int, cand: np.ndarray, unary: np.ndarray, hidden: n
 
 
 __all__ = ["BLOCK_CHOICES", "MLXDraftResult", "MLXDrafterShape", "MLXPackedWeights", "MLXWeights", "mlx_backbone_forward",
-           "mlx_context_kvs", "mlx_draft_block", "mlx_draft_candidates", "mlx_project_context", "mlx_weights"]
+           "mlx_begin_draft_step", "mlx_context_kvs", "mlx_draft_block", "mlx_draft_candidates", "mlx_draft_step_inputs",
+           "mlx_project_context", "mlx_weights", "selector_row_scores"]

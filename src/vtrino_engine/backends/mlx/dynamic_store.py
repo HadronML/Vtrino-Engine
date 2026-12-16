@@ -17,15 +17,21 @@
 
 from __future__ import annotations
 
+import collections
+import math
 import queue
+import struct
 import threading
+import weakref
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
 
 import mlx.core as mx
 import numpy as np
 
+from vtrino_engine.backends.mlx import quant as q
 from vtrino_engine.backends.mlx.resident import (
     PROJS,
     RESIDENT_BLOCK,
@@ -41,6 +47,201 @@ from vtrino_engine.routed.prefetch import ExpertPrefetcher
 ExpertGetter = Callable[[int, int], Mapping[str, Any]]
 Arrays = dict[str, tuple[mx.array, mx.array, mx.array]]
 RecordKeyFn = Callable[[int, int], tuple[str, int]]
+ReadRawIntoFn = Callable[[int, int, np.ndarray], None]
+
+
+class _PriorityPoolState:
+    """ワーカーから参照される共有キュー状態（`_PriorityReadPool` への強参照を持たず GC 回収を妨げない）。"""
+
+    __slots__ = ("active_demand", "active_prefetch", "closed", "cond", "demand_q", "max_prefetch", "prefetch_q")
+
+    def __init__(self, max_prefetch: int) -> None:
+        self.cond = threading.Condition()
+        self.demand_q: collections.deque[tuple[Future[Any], Callable[..., Any], tuple[Any, ...]]] = collections.deque()
+        self.prefetch_q: collections.deque[tuple[Future[Any], Callable[..., Any], tuple[Any, ...]]] = collections.deque()
+        self.active_demand = 0
+        self.active_prefetch = 0
+        self.max_prefetch = max_prefetch
+        self.closed = False
+
+
+def _shutdown_pool_state(state: _PriorityPoolState) -> None:
+    with state.cond:
+        state.closed = True
+        state.cond.notify_all()
+
+
+def _priority_pool_worker(state: _PriorityPoolState) -> None:
+    while True:
+        is_pref = False
+        fut: Future[Any] | None = None
+        fn: Callable[..., Any] | None = None
+        args: tuple[Any, ...] = ()
+        with state.cond:
+            while True:
+                if state.demand_q:
+                    cand_fut, cand_fn, cand_args = state.demand_q.popleft()
+                    if not cand_fut.set_running_or_notify_cancel():
+                        cand_fut = cand_fn = cand_args = None  # type: ignore[assignment]
+                        continue
+                    fut, fn, args = cand_fut, cand_fn, cand_args
+                    cand_fut = cand_fn = cand_args = None  # type: ignore[assignment]
+                    is_pref = False
+                    state.active_demand += 1
+                    break
+                if (state.prefetch_q and state.active_demand == 0
+                        and state.active_prefetch < state.max_prefetch):
+                    cand_fut, cand_fn, cand_args = state.prefetch_q.popleft()
+                    if not cand_fut.set_running_or_notify_cancel():
+                        cand_fut = cand_fn = cand_args = None  # type: ignore[assignment]
+                        continue
+                    fut, fn, args = cand_fut, cand_fn, cand_args
+                    cand_fut = cand_fn = cand_args = None  # type: ignore[assignment]
+                    is_pref = True
+                    state.active_prefetch += 1
+                    break
+                if state.closed:
+                    return
+                state.cond.wait()
+        res: Any = None
+        try:
+            assert fut is not None and fn is not None
+            try:
+                res = fn(*args)
+            except BaseException as exc:  # noqa: BLE001  Future 契約どおり呼出元へ例外を伝搬
+                fut.set_exception(exc)
+            else:
+                fut.set_result(res)
+        finally:
+            # 待機フレームに bound method / 配列参照を残さず GC・fd 回収を妨げない
+            fut = None
+            fn = None
+            args = ()
+            res = None
+            with state.cond:
+                if is_pref:
+                    state.active_prefetch -= 1
+                    state.cond.notify()
+                else:
+                    state.active_demand -= 1
+                    if state.active_demand == 0 and state.prefetch_q:
+                        state.cond.notify_all()
+
+
+class _PriorityReadPool:
+    """需要欠損（priority=0）を投機先読み（priority=1）より常に優先する NVMe 読込スレッドプール。
+
+    先読みの同時実行数を `max(1, max_workers // 2)` に制限し、需要欠損の実行中は新規先読みを抑止して
+    NVMe 帯域競合を防ぐ。ワーカーは遅延起動し `_PriorityPoolState` のみを保持、GC 時に `weakref.finalize` で終了する。
+    """
+
+    def __init__(self, max_workers: int, *, thread_name_prefix: str = "vtrino-mlx-read") -> None:
+        self._max_workers = max(1, int(max_workers))
+        self._prefix = thread_name_prefix
+        self._state = _PriorityPoolState(max(1, self._max_workers // 2))
+        self._threads: list[threading.Thread] = []
+        self._spawn_lock = threading.Lock()
+        self._finalizer = weakref.finalize(self, _shutdown_pool_state, self._state)
+
+    def _maybe_spawn_worker(self) -> None:
+        if len(self._threads) >= self._max_workers:
+            return
+        with self._spawn_lock:
+            idx = len(self._threads)
+            if idx >= self._max_workers or self._state.closed:
+                return
+            t = threading.Thread(
+                target=_priority_pool_worker,
+                args=(self._state,),
+                name=f"{self._prefix}-{idx}",
+                daemon=True,
+            )
+            t.start()
+            self._threads.append(t)
+
+    @property
+    def _max_prefetch(self) -> int:
+        return self._state.max_prefetch
+
+    @_max_prefetch.setter
+    def _max_prefetch(self, value: int) -> None:
+        self._state.max_prefetch = max(1, int(value))
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any) -> Future[Any]:
+        """需要欠損（高優先）のタスクを投入する。"""
+        fut: Future[Any] = Future()
+        st = self._state
+        with st.cond:
+            if st.closed:
+                raise RuntimeError("priority read pool is shut down")
+            st.demand_q.append((fut, fn, args))
+            st.cond.notify()
+        self._maybe_spawn_worker()
+        return fut
+
+    def submit_prefetch(self, fn: Callable[..., Any], /, *args: Any) -> Future[Any]:
+        """投機先読み（低優先・需要欠損の実行中は抑止して NVMe 帯域競合を防ぐ）を投入する。"""
+        fut: Future[Any] = Future()
+        st = self._state
+        with st.cond:
+            if st.closed:
+                raise RuntimeError("priority read pool is shut down")
+            st.prefetch_q.append((fut, fn, args))
+            if st.active_demand == 0 and st.active_prefetch < st.max_prefetch:
+                st.cond.notify()
+        self._maybe_spawn_worker()
+        return fut
+
+    def shutdown(self, wait: bool = True) -> None:
+        _shutdown_pool_state(self._state)
+        if wait:
+            for t in self._threads:
+                t.join()
+
+
+class _PrefetchPoolAdapter:
+    """`ExpertPrefetcher` へ渡す低優先 submit アダプタ。"""
+
+    def __init__(self, pool: _PriorityReadPool) -> None:
+        self._pool = pool
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]:
+        if kwargs:
+            return self._pool.submit_prefetch(lambda: fn(*args, **kwargs))
+        return self._pool.submit_prefetch(fn, *args)
+
+
+def _validate_raw_globals(buf: np.ndarray, layout: ExpertBlobLayout) -> dict[str, float]:
+    """ディスクから直接読み込んだ生 blob の 3 つの FP32 global_scale を検査し `g_f` 辞書を返す。"""
+    off_gg, off_gu, off_gd = layout.g_offsets()
+    g_f: dict[str, float] = {}
+    div = np.float32(q.NVFP4_GLOBAL_DIVISOR)
+    for proj, goff in (("gate", off_gg), ("up", off_gu), ("down", off_gd)):
+        gl_val = struct.unpack_from("<f", buf, goff)[0]
+        if not math.isfinite(gl_val) or gl_val <= 0.0:
+            raise BlockError("BLOCK NVFP4 global must be a finite positive FP32 scalar")
+        g_f[proj] = float(np.float32(gl_val) * div)
+    return g_f
+
+
+def _layout_from_raw_spec(spec: Mapping[str, Any]) -> ExpertBlobLayout:
+    """`loader._detect_raw_blob_spec` が返した配置辞書から `ExpertBlobLayout(g_is_raw=True)` を構築する。"""
+    return ExpertBlobLayout(
+        w_shapes={k: (int(v[0]), int(v[1])) for k, v in spec["w_shapes"].items()},
+        s_shapes={k: (int(v[0]), int(v[1])) for k, v in spec["s_shapes"].items()},
+        off_wg=int(spec["off_wg"]),
+        off_sg=int(spec["off_sg"]),
+        off_wu=int(spec["off_wu"]),
+        off_su=int(spec["off_su"]),
+        off_wd=int(spec["off_wd"]),
+        off_sd=int(spec["off_sd"]),
+        off_g=int(spec["off_gg"]),
+        total_bytes=int(spec["total_bytes"]),
+        off_gg=int(spec["off_gg"]),
+        off_gu=int(spec["off_gu"]),
+        off_gd=int(spec["off_gd"]),
+        g_is_raw=True,
+    )
 
 
 @dataclass(slots=True)
@@ -70,8 +271,9 @@ class _MLXDynamicResident(DynamicResident):
     """
 
     READ_WORKERS = 12
-    _BLOB_POOL_MAX = 24
-    _MX_POOL_MAX = 64
+    _BLOB_POOL_MAX = 48
+    _MX_POOL_MAX = 160
+    _MX_DEMAND_RESERVE = 32
 
     def __init__(
         self,
@@ -91,6 +293,8 @@ class _MLXDynamicResident(DynamicResident):
         read_workers: int = READ_WORKERS,
         record_key: RecordKeyFn | None = None,
         pack_blobs: bool = False,
+        raw_layout: ExpertBlobLayout | None = None,
+        read_raw_into: ReadRawIntoFn | None = None,
         blob_buf_pool: queue.SimpleQueue[np.ndarray] | None = None,
         mx_buf_pool: queue.SimpleQueue[tuple[mx.array, np.ndarray]] | None = None,
         bulk_mx_pool: queue.SimpleQueue[tuple[mx.array, np.ndarray]] | None = None,
@@ -115,6 +319,8 @@ class _MLXDynamicResident(DynamicResident):
         self._read_into_dict: Callable[[int, int, np.ndarray], Mapping[str, Any]] | None = getattr(
             raw_getter, "read_into_dict", None
         )
+        self._raw_layout = raw_layout
+        self._read_raw_into = read_raw_into
         self._tls = threading.local()
         self._pack_blobs = pack_blobs
         self._blob_buf_pool = blob_buf_pool
@@ -130,6 +336,17 @@ class _MLXDynamicResident(DynamicResident):
         self.prefetcher: ExpertPrefetcher | None = None
         if read_workers > 1:
             self.set_parallel_reads(read_workers)
+
+    def set_parallel_reads(self, workers: int) -> None:
+        """MLX 用の優先度付き並列読込プールを設定する（需要欠損が先読みを常に優先）。"""
+        if type(workers) is not int or workers < 1:
+            raise BlockError("BLOCK read workers must be an integer ≥ 1")
+        if self._read_pool is not None:
+            self._read_pool.shutdown(wait=True)
+            self._read_pool = None
+        self.read_workers = workers
+        if workers > 1:
+            self._read_pool = _PriorityReadPool(workers, thread_name_prefix="vtrino-mlx-read")  # type: ignore[assignment]
 
     def _before_bulk_evict(self, load_count: int) -> None:
         if (load_count > 0 and self._pack_blobs and self._loader is self._default_loader
@@ -147,15 +364,18 @@ class _MLXDynamicResident(DynamicResident):
         if self._end_bulk_recycle is not None:
             self._end_bulk_recycle()
 
-    def _borrow_mx_buf(self) -> tuple[mx.array, np.ndarray] | None:
-        bpool = self._bulk_mx_pool
-        if bpool is not None:
-            try:
-                return bpool.get_nowait()
-            except queue.Empty:
-                pass
+    def _borrow_mx_buf(self, *, reserve_floor: int = 0) -> tuple[mx.array, np.ndarray] | None:
+        if reserve_floor <= 0:
+            bpool = self._bulk_mx_pool
+            if bpool is not None:
+                try:
+                    return bpool.get_nowait()
+                except queue.Empty:
+                    pass
         pool = self._mx_buf_pool
         if pool is None:
+            return None
+        if reserve_floor > 0 and pool.qsize() <= reserve_floor:
             return None
         try:
             return pool.get_nowait()
@@ -184,8 +404,26 @@ class _MLXDynamicResident(DynamicResident):
               and self._blob_buf_pool.qsize() < self._BLOB_POOL_MAX):
             self._blob_buf_pool.put(raw.buf)
 
-    def _read_raw(self, layer: int, expert: int) -> Any:
+    def _read_raw(self, layer: int, expert: int, *, is_prefetch: bool = False) -> Any:
         if self._pack_blobs:
+            reserve_floor = self._MX_DEMAND_RESERVE if is_prefetch else 0
+            raw_layout = self._raw_layout
+            read_raw_into = self._read_raw_into
+            if raw_layout is not None and read_raw_into is not None:
+                # ゼロコピー直接 pread 経路: NVMe から既ワイヤ済み Metal 統一メモリバッファへ 0 回 memcpy で直接読込
+                mx_pair = self._borrow_mx_buf(reserve_floor=reserve_floor)
+                if mx_pair is not None:
+                    mx_arr, np_view = mx_pair
+                    if np_view.shape == (raw_layout.total_bytes,):
+                        read_raw_into(layer, expert, np_view)
+                        g_f = _validate_raw_globals(np_view, raw_layout)
+                        return _RawPackedBlob(buf=np_view, layout=raw_layout, g_f=g_f, mx_buf=mx_arr)
+                out_buf = self._borrow_blob_buf()
+                if out_buf is None or out_buf.shape != (raw_layout.total_bytes,):
+                    out_buf = np.empty(raw_layout.total_bytes, dtype=np.uint8)
+                read_raw_into(layer, expert, out_buf)
+                g_f = _validate_raw_globals(out_buf, raw_layout)
+                return _RawPackedBlob(buf=out_buf, layout=raw_layout, g_f=g_f)
             read_into = self._read_into_dict
             if read_into is not None and self.expert_bytes > 0:
                 read_buf: np.ndarray | None = getattr(self._tls, "read_buf", None)
@@ -195,7 +433,7 @@ class _MLXDynamicResident(DynamicResident):
                 raw = read_into(layer, expert, read_buf)
             else:
                 raw = self._raw_getter(layer, expert)
-            mx_pair = self._borrow_mx_buf()
+            mx_pair = self._borrow_mx_buf(reserve_floor=reserve_floor)
             if mx_pair is not None:
                 mx_arr, np_view = mx_pair
                 buf, layout, g_f = pack_expert_blob(raw, out_buf=np_view)
@@ -207,14 +445,22 @@ class _MLXDynamicResident(DynamicResident):
             return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f)
         return self._raw_getter(layer, expert)
 
+    def _read_raw_prefetch(self, layer: int, expert: int) -> Any:
+        return self._read_raw(layer, expert, is_prefetch=True)
+
     def enable_prefetch(self, *, max_inflight: int = 32) -> ExpertPrefetcher:
-        """先読み（E-H18 D2）を MLX 経路で有効化する。worker は numpy 読込のみ行い、Metal 配列は作らない（32 件 ≈ 88 MB 上限）。"""
+        """先読み（E-H18 D2）を MLX 経路で有効化する。低優先キューと需要予約枠で本番読込を妨げない。"""
         if self._read_pool is None:
             self.set_parallel_reads(self.READ_WORKERS)
         assert self._read_pool is not None
+        pool_for_pref: Any = (
+            _PrefetchPoolAdapter(self._read_pool)
+            if isinstance(self._read_pool, _PriorityReadPool)
+            else self._read_pool
+        )
         self.prefetcher = ExpertPrefetcher(
-            self._read_raw,
-            self._read_pool,
+            self._read_raw_prefetch,
+            pool_for_pref,
             max_inflight=max_inflight,
             on_discard=self._on_discard_raw if self._pack_blobs else None,
         )
@@ -401,7 +647,15 @@ class MLXDynamicStore:
         # M6/M4 32GB 統一メモリ対策: pool_loader / fill 時に全件を一括読込せず max(block, 128) 件ごとに block 反映＋clear_cache する
         # （旧 block 15.2 GiB + 未反映スパイクを ~0.35 GiB 以下に抑えつつ clear_cache 回数を 4 倍削減）
         record_key: RecordKeyFn | None = getattr(get_expert, "record_key", None)
-        self.resident: DynamicResident = _MLXDynamicResident(
+        raw_spec: Mapping[str, Any] | None = getattr(get_expert, "raw_blob_spec", None)
+        read_raw_into: ReadRawIntoFn | None = getattr(get_expert, "read_raw_into", None)
+        self._raw_layout: ExpertBlobLayout | None = (
+            _layout_from_raw_spec(raw_spec)
+            if (block == 1 and raw_spec is not None and callable(read_raw_into))
+            else None
+        )
+        self._read_raw_into: ReadRawIntoFn | None = read_raw_into if self._raw_layout is not None else None
+        self._mlx_resident = _MLXDynamicResident(
             capacity,
             layers,
             experts,
@@ -417,6 +671,8 @@ class MLXDynamicStore:
             read_workers=read_workers,
             record_key=record_key,
             pack_blobs=(block == 1),
+            raw_layout=self._raw_layout,
+            read_raw_into=self._read_raw_into,
             blob_buf_pool=self._blob_buf_pool if block == 1 else None,
             mx_buf_pool=self._mx_buf_pool if block == 1 else None,
             bulk_mx_pool=self._bulk_mx_pool if block == 1 else None,
@@ -425,6 +681,7 @@ class MLXDynamicStore:
             finish_bulk_recycle=self.finish_bulk_recycle if block == 1 else None,
             end_bulk_recycle=self.end_bulk_recycle if block == 1 else None,
         )
+        self.resident: DynamicResident = self._mlx_resident
 
     def layer(self, layer: int) -> MLXDynamicLayer:
         """層の expert の view（Executor の `experts[layer]` に渡す）。計算は `routed_moe` が置き場から行う（ResidentLayer と同じ口）。"""
@@ -644,6 +901,8 @@ class MLXDynamicStore:
 
     def _read(self, layer: int, expert: int) -> Any:
         """配布の expert を nvfp4 の形で読む。寸法は最初の expert で決め、以後は一致を検査する。"""
+        if self.block == 1 and self._raw_layout is not None and self._read_raw_into is not None:
+            return self._convert_arrays(self._mlx_resident._read_raw(layer, expert))
         return self._convert_arrays(self.get_expert(layer, expert))
 
     def _place(self, slot: int, layer: int, expert: int) -> None:

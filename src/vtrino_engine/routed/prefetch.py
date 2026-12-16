@@ -14,12 +14,16 @@ from __future__ import annotations
 import contextlib
 import threading
 from collections.abc import Callable, Iterable
-from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Any
+from concurrent.futures import Future
+from typing import Any, Protocol
 
 from vtrino_engine.errors import BlockError
 
 Key = tuple[int, int]
+
+
+class _ReadPool(Protocol):
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future[Any]: ...
 
 
 class ExpertPrefetcher:
@@ -28,7 +32,7 @@ class ExpertPrefetcher:
     def __init__(
         self,
         read: Callable[[int, int], Any],
-        pool: ThreadPoolExecutor,
+        pool: _ReadPool,
         *,
         max_inflight: int = 64,
         on_discard: Callable[[Any], None] | None = None,

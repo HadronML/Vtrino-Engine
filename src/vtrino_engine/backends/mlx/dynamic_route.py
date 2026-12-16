@@ -22,26 +22,54 @@ from vtrino_engine.routed.dynamic_types import BlockRoute, DynamicPolicy, Dynami
 TOP_K = 10
 EXPERTS = 512
 _LANE_IDENTITY = np.arange(TOP_K, dtype=np.int64)
+_ROW_IDX_CACHE: dict[int, np.ndarray] = {}
+
+
+def _row_idx(n: int) -> np.ndarray:
+    hit = _ROW_IDX_CACHE.get(n)
+    if hit is None:
+        hit = np.arange(n, dtype=np.intp)[:, None]
+        if n <= 32:
+            _ROW_IDX_CACHE[n] = hit
+    return hit
+
+
+def _top10_with_vals(raw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """mask 前 logit の上位 10 の `(ids, vals)`（降順・同点は ID 昇順）。stable argsort と完全一致。"""
+    n_cols = raw.shape[-1]
+    if raw.ndim == 2:
+        r = _row_idx(raw.shape[0])
+        if n_cols <= 16:
+            top = np.argsort(-raw, axis=-1, kind="stable")[:, :TOP_K]
+            return top, raw[r, top]
+        cands = np.argpartition(raw, -TOP_K, axis=-1)[:, -TOP_K:]
+        cand_vals = raw[r, cands]
+        val_ord = np.argsort(-cand_vals, axis=-1)
+        top_vals = cand_vals[r, val_ord]
+        top = cands[r, val_ord]
+    else:
+        if n_cols <= 16:
+            top = np.argsort(-raw, axis=-1, kind="stable")[..., :TOP_K]
+            return top, np.take_along_axis(raw, top, axis=-1)
+        cands = np.argpartition(raw, -TOP_K, axis=-1)[..., -TOP_K:]
+        cand_vals = np.take_along_axis(raw, cands, axis=-1)
+        val_ord = np.argsort(-cand_vals, axis=-1)
+        top_vals = np.take_along_axis(cand_vals, val_ord, axis=-1)
+        top = np.take_along_axis(cands, val_ord, axis=-1)
+    strict_inner = (top_vals[..., :-1] > top_vals[..., 1:]).all(axis=-1)
+    tenth_unique = (raw >= top_vals[..., TOP_K - 1:TOP_K]).sum(axis=-1) == TOP_K
+    tied = ~(strict_inner & tenth_unique)
+    if bool(tied.any()):
+        for loc in zip(*np.nonzero(tied), strict=True):
+            exact = np.argsort(-raw[loc], kind="stable")[:TOP_K]
+            top[loc] = exact
+            top_vals[loc] = raw[loc][exact]
+    return top, top_vals
 
 
 def _top10(raw: np.ndarray) -> np.ndarray:
     """mask 前 logit の上位 10（降順、同点は ID 昇順）。argpartition＋境界同点フォールバックで stable argsort と完全一致。"""
-    n_cols = raw.shape[-1]
-    if n_cols <= 16:
-        return np.argsort(-raw, axis=-1, kind="stable")[..., :TOP_K]
-    cands = np.argpartition(-raw, TOP_K, axis=-1)[..., :TOP_K]
-    cand_vals = np.take_along_axis(raw, cands, axis=-1)
-    idx_ord = np.argsort(cands, axis=-1)
-    cands_s = np.take_along_axis(cands, idx_ord, axis=-1)
-    vals_s = np.take_along_axis(cand_vals, idx_ord, axis=-1)
-    val_ord = np.argsort(-vals_s, axis=-1, kind="stable")
-    top = np.take_along_axis(cands_s, val_ord, axis=-1)
-    tenth_val = np.take_along_axis(vals_s, val_ord[..., TOP_K - 1:TOP_K], axis=-1)
-    tied = (raw >= tenth_val).sum(axis=-1) != TOP_K
-    if bool(tied.any()):
-        for loc in zip(*np.nonzero(tied), strict=True):
-            top[loc] = np.argsort(-raw[loc], kind="stable")[:TOP_K]
-    return top
+    return _top10_with_vals(raw)[0]
 
 
 def _softmax(x: np.ndarray) -> np.ndarray:
@@ -63,9 +91,12 @@ def refill_select(x: np.ndarray, available: np.ndarray) -> tuple[np.ndarray, np.
         raise BlockError("BLOCK refill has no available expert for a token (the rescue must keep at least one)")
     neg = np.float32(-np.inf)
     masked = np.where(available, x, neg)
-    order = _top10(masked)  # 降順・同点は ID 昇順（torch の stable 降順と同じ）
-    usable = np.take_along_axis(available, order, axis=1)
-    chosen = np.where(usable, np.take_along_axis(x, order, axis=1), neg)
+    order, top_vals = _top10_with_vals(masked)  # 降順・同点は ID 昇順（torch の stable 降順と同じ）
+    usable = available[_row_idx(x.shape[0]), order]
+    if bool(usable.all()):
+        weights = _softmax(top_vals).astype(np.float32, copy=False)
+        return order.astype(np.int64, copy=False), weights, usable
+    chosen = np.where(usable, top_vals, neg)
     weights = np.where(usable, _softmax(chosen), np.float32(0.0)).astype(np.float32)
     filler = np.argmax(available.astype(np.int32), axis=1)[:, None].repeat(TOP_K, axis=1)
     ids = np.where(usable, order, filler).astype(np.int64)
@@ -233,9 +264,12 @@ def block_route(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, ...
         _check_inputs(raw, resident, used, "decode")
         res_mask = _resident_mask(resident)
     x = raw.astype(np.float32, copy=False)
-    before = _top10(x)
-    original = _softmax(np.take_along_axis(x, before, axis=1))
-    probability = np.take_along_axis(_softmax(x), before, axis=1)
+    before, top_vals = _top10_with_vals(x)
+    row_max = top_vals[:, :1]
+    e_top = np.exp(top_vals - row_max)
+    original = e_top / e_top.sum(axis=-1, keepdims=True)
+    e_all_sum = np.exp(x - row_max).sum(axis=-1, keepdims=True)
+    probability = e_top / e_all_sum
     lanes = before.astype(np.int64, copy=False)
     probs = probability.astype(np.float32, copy=False)
     # before は (-x, +id) 順なので probs も広義単調減少。隣接の厳密な同点が無ければ order は常に [0..9]

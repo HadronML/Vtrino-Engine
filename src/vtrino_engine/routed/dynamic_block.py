@@ -146,7 +146,7 @@ def plan_block(
                 for k in range(TOP):
                     if lj[k] in loaded:
                         keep[j, k] = True
-        any_keep_list = [bool(v) for v in np.any(keep, axis=1)]
+        any_keep_list: list[bool] = np.any(keep, axis=1).tolist()
         if all(any_keep_list):
             vis_union = frozenset(loaded)
             visible_of = [vis_union] * n
@@ -194,9 +194,9 @@ def plan_block(
     retention = tuple(
         float(ks / tot) if tot > 0 else 0.0 for ks, tot in zip(kept_sum.tolist(), total.tolist(), strict=True)
     )
-    hits = tuple(int(v) for v in (res_lane & keep).sum(axis=1).tolist())
-    misses = tuple(int(v) for v in (~res_lane).sum(axis=1).tolist())
-    kept = tuple(sorted({int(e) for e in lanes_a[keep].tolist()}))
+    hits = tuple((res_lane & keep).sum(axis=1).tolist())
+    misses = tuple((~res_lane).sum(axis=1).tolist())
+    kept = tuple(sorted(set(lanes_a[keep].tolist())))
     return BlockPlan(keep=keep, forced=tuple(forced), token_loads=token_loads, loads=tuple(sorted(loaded)),
                      hits=hits, misses=misses, added=added, used_out=used_out, retention=retention, kept=kept,
                      visible=tuple(visible_of))
@@ -216,8 +216,13 @@ def block_route_from_plan(plan: BlockPlan, *, lanes: NDArray[Any], probs: NDArra
     probs_a = np.asarray(probs, dtype=np.float64)
     keep = plan.keep
     n = lanes_a.shape[0]
+    lanes_t = tuple(tuple(row) for row in lanes_a.tolist())
+    probs_t = tuple(tuple(row) for row in probs_a.tolist())
+    keep_t = tuple(tuple(row) for row in keep.tolist())
     used_rows = used if used is not None else tuple(
-        tuple(int(lanes_a[j, k]) for k in range(TOP) if keep[j, k]) for j in range(n))
+        tuple(e for e, ok in zip(lrow, krow, strict=True) if ok)
+        for lrow, krow in zip(lanes_t, keep_t, strict=True)
+    )
     refilled_rows = refilled if refilled is not None else (0,) * n
     if len(used_rows) != n or len(refilled_rows) != n or any(not row for row in used_rows):
         raise BlockError("BLOCK verify route must use at least one expert per token")
@@ -234,9 +239,9 @@ def block_route_from_plan(plan: BlockPlan, *, lanes: NDArray[Any], probs: NDArra
         used_out=plan.used_out,
         refilled=refilled_rows,
         token_loads=plan.token_loads,
-        lanes=tuple(tuple(int(e) for e in row) for row in lanes_a),
-        lane_probs=tuple(tuple(float(p) for p in row) for row in probs_a),
-        keep=tuple(tuple(bool(v) for v in row) for row in keep),
+        lanes=lanes_t,
+        lane_probs=probs_t,
+        keep=keep_t,
         retention=plan.retention,
         used=used_rows,
     )

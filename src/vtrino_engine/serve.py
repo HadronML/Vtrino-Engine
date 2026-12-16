@@ -579,6 +579,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                                           config=engine_config,
                                           expert_cache_bytes=expert_cache_bytes, backend=chosen,
                                           verified=verified)
+        if backend == "mlx":
+            import mlx.core as mx
+
+            mx.clear_cache()
     except (BlockError, OSError, ValueError) as exc:
         print(f"{exc}", file=sys.stderr)
         return 2

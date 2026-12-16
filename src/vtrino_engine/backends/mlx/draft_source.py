@@ -19,11 +19,13 @@ import numpy as np
 from vtrino_engine.backends.mlx.drafter import (
     MLXDrafterShape,
     MLXWeights,
+    _host_copy,
+    mlx_begin_draft_step,
     mlx_context_kvs,
-    mlx_draft_block,
-    mlx_draft_candidates,
+    mlx_draft_step_inputs,
     mlx_project_context,
     mlx_weights,
+    selector_row_scores,
 )
 from vtrino_engine.errors import BlockError
 
@@ -58,16 +60,18 @@ class MLXDraftSource:
     _kv_start: int = field(default=0, init=False)
     _kv_end: int = field(default=0, init=False)
     _kv_layers: list[tuple[mx.array, mx.array]] | None = field(default=None, init=False)
+    _pending_draft: tuple[tuple[int, int, int], Any] | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         """直近 window 行だけを保持する（文脈は window-1 行で足りる）。"""
         self._tail = deque(maxlen=self.shape.window)
 
     def _clear_kv_cache(self) -> None:
-        """文脈 K/V の増分キャッシュを破棄する（reset / restore / skip 時）。"""
+        """文脈 K/V の増分キャッシュと未消費の先読みドラフトを破棄する（reset / restore / skip 時）。"""
         self._kv_layers = None
         self._kv_start = 0
         self._kv_end = 0
+        self._pending_draft = None
 
     @classmethod
     def from_tensors(cls, shape: MLXDrafterShape, tensors: Mapping[str, Any], *, embed: Any, lm_head: Any) -> MLXDraftSource:
@@ -85,6 +89,7 @@ class MLXDraftSource:
 
     def observe_inputs(self, taps: Sequence[Mapping[int, Any]]) -> None:
         """入力の tap を位置の順に追加する。各行は層 → [H]（BF16 へ揃える）。"""
+        self._pending_draft = None
         for row in taps:
             if set(row) != set(self.shape.layer_ids):
                 raise BlockError("BLOCK drafter tap set must match the configured tap layers")
@@ -170,19 +175,60 @@ class MLXDraftSource:
         self._kv_layers = cur_kvs
         return lo, cur_kvs, extra_eval
 
+    def begin_draft_async(self, anchor: int, block: int, position: int) -> bool:
+        """`commit_verify` の直前に drafter backbone + lm_head + top-k を GPU へ非同期先行投入する（値は完全一致）。"""
+        if mx.default_device().type != mx.DeviceType.gpu:
+            return False
+        lo, cur_kvs, extra_eval = self._prepare_ctx_kvs(position)
+        to_eval, finalize = mlx_begin_draft_step(
+            self.weights, self.shape, anchor_id=anchor, embed=self.embed,
+            lm_head=self.lm_head, block=block, context_start=lo,
+            ctx_kvs=cur_kvs, extra_eval=extra_eval,
+        )
+        mx.async_eval(*to_eval)  # type: ignore[no-untyped-call]
+        self._pending_draft = ((anchor, block, position), finalize)
+        return True
+
+    def _consume_draft_step_inputs(
+        self,
+        anchor: int,
+        block: int,
+        position: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, mx.array, mx.array]:
+        pending = self._pending_draft
+        self._pending_draft = None
+        if pending is not None and pending[0] == (anchor, block, position):
+            out_p: tuple[np.ndarray, np.ndarray, np.ndarray, mx.array, mx.array] = pending[1]()
+            return out_p
+        lo, cur_kvs, extra_eval = self._prepare_ctx_kvs(position)
+        return mlx_draft_step_inputs(
+            self.weights, self.shape, anchor_id=anchor, embed=self.embed,
+            lm_head=self.lm_head, block=block, context_start=lo,
+            ctx_kvs=cur_kvs, extra_eval=extra_eval,
+        )
+
     def draft(self, anchor: int, block: int, position: int) -> tuple[int, ...]:
         """anchor（絶対位置 position）の後ろに続く block-1 個の草案。文脈は [lo, position) の tap（上流と同じ窓）。
 
         各位置の文脈射影（fc + hidden_norm）および全層の K/V（k_proj/v_proj/k_norm/RoPE）は位置ごとに独立・不変なため、
         増分キャッシュで新規採用された 1〜B 行のみを計算し、窓外の古い行を切り落として結合する（値は完全一致）。
         """
-        lo, cur_kvs, extra_eval = self._prepare_ctx_kvs(position)
-        out = mlx_draft_block(
-            self.weights, self.shape, anchor_id=anchor, embed=self.embed,
-            lm_head=self.lm_head, block=block, context_start=lo, codebooks=self.codebooks,
-            ctx_kvs=cur_kvs, extra_eval=extra_eval,
+        cand, unary, rank_np, _logits, _hidden = self._consume_draft_step_inputs(anchor, block, position)
+        pred_tbl, succ_tbl = (
+            self.codebooks if self.codebooks is not None else (
+                _host_copy(self.weights["candidate_selector.predecessor_codebook"]),
+                _host_copy(self.weights["candidate_selector.successor_codebook"]),
+            )
         )
-        return out.draft_tokens
+        prev_tok = anchor
+        tokens_list: list[int] = []
+        for slot in range(block - 1):
+            row_scores = selector_row_scores(prev_tok, cand[slot], unary[slot], rank_np[slot], pred_tbl, succ_tbl)
+            best = int(row_scores.argmax())
+            tok = int(cand[slot, best])
+            tokens_list.append(tok)
+            prev_tok = tok
+        return tuple(tokens_list)
 
     def draft_sample(
         self,
@@ -200,13 +246,13 @@ class MLXDraftSource:
         """
         from vtrino_engine.speculative import SparseDist, _sample_sparse_dist, _topk_row_distribution
 
-        lo, cur_kvs, extra_eval = self._prepare_ctx_kvs(position)
-        cand, scores, _logits, _hidden = mlx_draft_candidates(
-            self.weights, self.shape, anchor_id=anchor, embed=self.embed,
-            lm_head=self.lm_head, block=block, context_start=lo, codebooks=self.codebooks,
-            ctx_kvs=cur_kvs, extra_eval=extra_eval,
+        cand, unary, rank_np, _logits, _hidden = self._consume_draft_step_inputs(anchor, block, position)
+        pred_tbl, succ_tbl = (
+            self.codebooks if self.codebooks is not None else (
+                _host_copy(self.weights["candidate_selector.predecessor_codebook"]),
+                _host_copy(self.weights["candidate_selector.successor_codebook"]),
+            )
         )
-        scores_np = np.asarray(scores, dtype=np.float64)
         has_penalty = policy.repetition != 1.0 or policy.presence != 0.0 or policy.frequency != 0.0
         hist_counts: dict[int, int] = {}
         if has_penalty:
@@ -214,10 +260,12 @@ class MLXDraftSource:
                 hist_counts[tok] = hist_counts.get(tok, 0) + 1
         drafts: list[int] = []
         draft_q: list[SparseDist] = []
-        prev_idx = 0
+        prev_tok = anchor
         for slot in range(block - 1):
             row_ids = cand[slot]
-            row_scores = scores_np[slot, prev_idx].copy()
+            row_scores = selector_row_scores(
+                prev_tok, row_ids, unary[slot], rank_np[slot], pred_tbl, succ_tbl,
+            ).astype(np.float64)
             if has_penalty:
                 for j, tok_id in enumerate(row_ids.tolist()):
                     cnt = hist_counts.get(tok_id, 0)
@@ -229,7 +277,7 @@ class MLXDraftSource:
             tok = _sample_sparse_dist(q_ids, q_probs, float(rng.random()))
             drafts.append(tok)
             draft_q.append(SparseDist(ids=q_ids, probs=q_probs))
-            prev_idx = int(np.flatnonzero(row_ids == tok)[0])
+            prev_tok = tok
             if has_penalty:
                 hist_counts[tok] = hist_counts.get(tok, 0) + 1
         return tuple(drafts), draft_q

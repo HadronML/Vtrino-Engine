@@ -244,6 +244,73 @@ def expert_pieces(layer: int, expert: int, record: ExpertRecord) -> list[ExpertP
     return out
 
 
+def _detect_raw_blob_spec(source: Any, layers: int, experts: int) -> dict[str, Any] | None:
+    """全 (layer, expert) が MLX 1-blob ゼロコピー pread 互換の同一オンディスク配置なら配置辞書を返す。"""
+    if layers < 1 or experts < 1 or not callable(getattr(source, "read_into", None)):
+        return None
+    rec0 = source.record(0, 0)
+    try:
+        pieces0 = expert_pieces(0, 0, rec0)
+    except BlockError:
+        return None
+    by_key = {p.key: p for p in pieces0}
+    w_shapes: dict[str, tuple[int, int]] = {}
+    s_shapes: dict[str, tuple[int, int]] = {}
+    offs: dict[str, int] = {}
+    for proj in ("gate", "up", "down"):
+        pw = by_key.get(proj)
+        ps = by_key.get(proj + ".scale")
+        pg = by_key.get(proj + ".global")
+        if pw is None or ps is None or pg is None:
+            return None
+        if pw.dtype != "U8" or len(pw.shape) != 2 or pw.shape[1] % 4 != 0:
+            return None
+        out_dim, half = int(pw.shape[0]), int(pw.shape[1])
+        if ps.dtype != "F8_E4M3" or ps.shape != (out_dim, half * 2 // 16):
+            return None
+        if pg.dtype != "F32" or pg.size != 4:
+            return None
+        if pw.size != out_dim * half or ps.size != out_dim * (half * 2 // 16):
+            return None
+        w_shapes[proj] = (out_dim, half // 4)
+        s_shapes[proj] = (out_dim, int(ps.shape[1]))
+        offs[proj + "_w"] = pw.begin
+        offs[proj + "_s"] = ps.begin
+        offs[proj + "_g"] = pg.begin
+    if (offs["gate_w"] % 8 != 0 or offs["up_w"] % 4 != 0 or offs["down_w"] % 8 != 0
+            or offs["gate_g"] % 4 != 0 or offs["up_g"] % 4 != 0 or offs["down_g"] % 4 != 0):
+        return None
+    total_bytes = int(rec0.size)
+    prefix0 = f"{PREFIX}layers.0.mlp.experts.0."
+    if any(not t.name.startswith(prefix0) for t in rec0.tensors):
+        return None
+    expected_meta = tuple((t.offset - rec0.offset, t.size, t.dtype, t.shape) for t in rec0.tensors)
+    expected_suffix = tuple(t.name.removeprefix(prefix0) for t in rec0.tensors)
+    for layer in range(layers):
+        for expert in range(experts):
+            rec = source.record(layer, expert)
+            if rec.size != total_bytes or len(rec.tensors) != 9:
+                return None
+            pre = f"{PREFIX}layers.{layer}.mlp.experts.{expert}."
+            for t, (rel, sz, dt, sh), suf in zip(rec.tensors, expected_meta, expected_suffix, strict=True):
+                if (t.offset - rec.offset) != rel or t.size != sz or t.dtype != dt or t.shape != sh or t.name != pre + suf:
+                    return None
+    return {
+        "w_shapes": w_shapes,
+        "s_shapes": s_shapes,
+        "off_wg": offs["gate_w"],
+        "off_sg": offs["gate_s"],
+        "off_wu": offs["up_w"],
+        "off_su": offs["up_s"],
+        "off_wd": offs["down_w"],
+        "off_sd": offs["down_s"],
+        "off_gg": offs["gate_g"],
+        "off_gu": offs["up_g"],
+        "off_gd": offs["down_g"],
+        "total_bytes": total_bytes,
+    }
+
+
 def _split_expert_numpy(layer: int, expert: int, record: ExpertRecord, raw: np.ndarray, *,
                         pieces: list[ExpertPiece] | tuple[ExpertPiece, ...] | None = None) -> dict[str, np.ndarray]:
     """expert の連続 bytes を 9 つの numpy 配列へ直接切り出す（MLX 用。PyTorch を経由せず thread 安全）。"""
@@ -422,6 +489,10 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
         sizes = {source.record(layer, expert).size for layer in range(cfg.layers) for expert in range(cfg.experts)}
         if len(sizes) != 1:
             raise BlockError("BLOCK routed expert bytes differ per expert (do not fit the dynamic cache)")
+        raw_blob_spec = _detect_raw_blob_spec(source, cfg.layers, cfg.experts)
+        if raw_blob_spec is not None:
+            get_dynamic_expert.raw_blob_spec = raw_blob_spec  # type: ignore[attr-defined]
+            get_dynamic_expert.read_raw_into = source.read_into  # type: ignore[attr-defined]
         store_obj = dynamic_factory(SharedStore(slots=resident_slots, layers=cfg.layers, experts=cfg.experts, min_k=cfg.top_k, reserve=reserve_slots),
                                     get_dynamic_expert, sizes.pop())
         resident = store_obj.resident  # 動的置き場の LRU（DynamicResident）。値は factory の置き場が持つ。

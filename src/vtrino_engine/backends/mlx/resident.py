@@ -44,7 +44,12 @@ def _align16(n: int) -> int:
 
 @dataclass(frozen=True)
 class ExpertBlobLayout:
-    """block=1 単一 Metal バッファ（1-blob-per-expert）の配置情報。"""
+    """block=1 単一 Metal バッファ（1-blob-per-expert）の配置情報。
+
+    `g_is_raw=False`（`pack_expert_blob` 生成）は `off_g` 末尾に `gl * 2688` を 3 連格納する。
+    `g_is_raw=True`（配布 safetensors からの直接ゼロコピー pread）はディスク上の生 `weight_scale_2`（`gl`）を
+    `off_gg` / `off_gu` / `off_gd` の位置で直接参照し、CPU メモリコピーを 0 にする。
+    """
 
     w_shapes: dict[str, tuple[int, int]]
     s_shapes: dict[str, tuple[int, int]]
@@ -56,6 +61,10 @@ class ExpertBlobLayout:
     off_sd: int
     off_g: int
     total_bytes: int
+    off_gg: int = -1
+    off_gu: int = -1
+    off_gd: int = -1
+    g_is_raw: bool = False
 
     def proj_offsets(self, proj: str) -> tuple[int, int, int]:
         """proj（gate/up/down）の (w_offset, s_offset, g_index) を返す。"""
@@ -65,6 +74,24 @@ class ExpertBlobLayout:
             return self.off_wu, self.off_su, 1
         if proj == "down":
             return self.off_wd, self.off_sd, 2
+        raise KeyError(proj)
+
+    def g_offsets(self) -> tuple[int, int, int]:
+        """(gate, up, down) の FP32 global_scale バイトオフセットを返す。"""
+        gg = self.off_gg if self.off_gg >= 0 else self.off_g
+        gu = self.off_gu if self.off_gu >= 0 else self.off_g + 4
+        gd = self.off_gd if self.off_gd >= 0 else self.off_g + 8
+        return gg, gu, gd
+
+    def g_offset(self, proj: str) -> int:
+        """指定 proj の FP32 global_scale バイトオフセットを返す。"""
+        gg, gu, gd = self.g_offsets()
+        if proj == "gate":
+            return gg
+        if proj == "up":
+            return gu
+        if proj == "down":
+            return gd
         raise KeyError(proj)
 
 
@@ -208,14 +235,18 @@ class _Block:
         s: dict[str, mx.array] = {}
         g: dict[str, mx.array] = {}
         for proj in PROJS:
-            off_w, off_s, gi = lay.proj_offsets(proj)
+            off_w, off_s, _gi = lay.proj_offsets(proj)
             ws = lay.w_shapes[proj]
             ss = lay.s_shapes[proj]
             wn = ws[0] * ws[1] * 4
             sn = ss[0] * ss[1]
             w[proj] = blob[off_w:off_w + wn].view(mx.uint32).reshape((1,) + ws)
             s[proj] = blob[off_s:off_s + sn].reshape((1,) + ss)
-            g[proj] = blob[lay.off_g + gi * 4:lay.off_g + (gi + 1) * 4].view(mx.float32)
+            goff = lay.g_offset(proj)
+            g_arr = blob[goff:goff + 4].view(mx.float32)
+            if lay.g_is_raw:
+                g_arr = g_arr * mx.array(q.NVFP4_GLOBAL_DIVISOR, dtype=mx.float32)
+            g[proj] = g_arr
         mx.eval(*w.values(), *s.values(), *g.values())
         self._w, self._s, self._g = w, s, g
 

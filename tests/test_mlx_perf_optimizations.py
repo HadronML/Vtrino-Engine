@@ -412,3 +412,295 @@ def test_mlx_bulk_pool_loader_and_restore_zero_copy_recycle() -> None:
     # 縮小 restore（20 -> 4 件）: 空いた block は None になって解放される
     store.resident.restore(((0, 0), (0, 1), (1, 0), (1, 1)))
     assert sum(1 for blk in store._blocks if blk is not None) == 4
+
+
+@metal_only
+def test_mlx_topk_kernel_exact_ties_nan_and_overflow() -> None:
+    """2-pass Metal top-k は BF16/FP32 の同点境界で安定降順と完全一致し、NaN・CAP 超過時は安全に None へ落ちる。"""
+    from vtrino_engine.backends.mlx import topk_kernel as tk
+
+    rng = np.random.default_rng(101)
+    vocab, k = 4096, 32
+    raw = (rng.standard_normal((4, vocab)) * 2.0).astype(np.float32)
+    # 全行に k 位境界を跨ぐ大量同点を埋め込む
+    raw[0, 100:160] = 3.5
+    raw[1, 500:580] = 2.0
+    raw[2, 2000:2020] = 4.0
+    for dtype in (mx.bfloat16, mx.float32):
+        arr = mx.array(raw).astype(dtype)
+        arr_f32 = np.array(arr.astype(mx.float32))
+        got = tk.topk_exact_rows(arr, k)
+        assert got is not None
+        cand, vals = got
+        for r in range(4):
+            want_idx = np.argsort(-arr_f32[r], kind="stable")[:k]
+            assert np.array_equal(cand[r], want_idx)
+            assert np.array_equal(vals[r], arr_f32[r, want_idx])
+
+    # NaN 混入時は None を返してフォールバックへ委ねる
+    nan_raw = raw.copy()
+    nan_raw[2, 1234] = np.nan
+    assert tk.topk_exact_rows(mx.array(nan_raw), k) is None
+
+    # CAP 超の大量同点（> 1024 件が最大値）は None を返してフォールバックへ委ねる
+    ovf_raw = raw.copy()
+    ovf_raw[0, : tk.CAP + 64] = 99.0
+    assert tk.topk_exact_rows(mx.array(ovf_raw), k) is None
+
+
+@metal_only
+def test_mlx_nvfp4_blob_var4_raw_layout_and_gather_sum_bit_exact() -> None:
+    """生オンディスク配置（4B 整合 `up` + `g_is_raw=True`）・`VAR4` スカラー展開・`moe_gather_sum_bf16` が参照と一致する。"""
+    import struct
+
+    from vtrino_engine.backends.mlx import nvfp4_moe_kernel as nk
+    from vtrino_engine.backends.mlx import quant as q
+    from vtrino_engine.backends.mlx.resident import ExpertBlobLayout, _Block, pack_expert_blob
+
+    rng = np.random.default_rng(202)
+    hidden, inter = 64, 32
+    blks_packed: list[_Block] = []
+    blks_raw: list[_Block] = []
+    for _ in range(6):
+        raw: dict[str, np.ndarray] = {}
+        parts_bytes: list[bytes] = []
+        offs: dict[str, int] = {}
+        cur = 0
+        for proj, (o_dim, i_dim) in (("gate", (inter, hidden)), ("up", (inter, hidden)), ("down", (hidden, inter))):
+            w = rng.integers(0, 256, size=(o_dim, i_dim // 2), dtype=np.uint8)
+            s = rng.integers(0, 120, size=(o_dim, i_dim // 16), dtype=np.uint8)
+            g = np.array([float(rng.uniform(0.05, 0.4))], dtype=np.float32)
+            raw[proj], raw[proj + ".scale"], raw[proj + ".global"] = w, s, g
+            offs[proj + "_w"] = cur
+            parts_bytes.append(w.tobytes())
+            cur += w.nbytes
+            offs[proj + "_s"] = cur
+            parts_bytes.append(s.tobytes())
+            cur += s.nbytes
+            offs[proj + "_g"] = cur
+            parts_bytes.append(struct.pack("<f", float(g[0])))
+            cur += 4
+        # gate=0 (%8=0), up=%4=0 (非8B整合), down=%8=0 を検証
+        assert offs["gate_w"] % 8 == 0 and offs["up_w"] % 8 == 4 and offs["down_w"] % 8 == 0
+        p_buf, p_lay, p_gf = pack_expert_blob(raw)
+        blks_packed.append(_Block.from_blob(mx.array(p_buf), p_lay, p_gf))
+        raw_lay = ExpertBlobLayout(
+            w_shapes=p_lay.w_shapes,
+            s_shapes=p_lay.s_shapes,
+            off_wg=offs["gate_w"], off_sg=offs["gate_s"],
+            off_wu=offs["up_w"], off_su=offs["up_s"],
+            off_wd=offs["down_w"], off_sd=offs["down_s"],
+            off_g=offs["gate_g"], total_bytes=cur,
+            off_gg=offs["gate_g"], off_gu=offs["up_g"], off_gd=offs["down_g"],
+            g_is_raw=True,
+        )
+        raw_np = np.frombuffer(b"".join(parts_bytes), dtype=np.uint8).copy()
+        blks_raw.append(_Block.from_blob(mx.array(raw_np), raw_lay, p_gf))
+        # _materialize_views が raw global_scale に NVFP4_GLOBAL_DIVISOR を正しく適用する
+        for proj in ("gate", "up", "down"):
+            assert np.array_equal(np.array(blks_raw[-1].w[proj]), np.array(blks_packed[-1].w[proj]))
+            assert np.array_equal(np.array(blks_raw[-1].s[proj]), np.array(blks_packed[-1].s[proj]))
+            np.testing.assert_allclose(
+                np.array(blks_raw[-1].g[proj]),
+                np.array(raw[proj + ".global"]) * np.float32(q.NVFP4_GLOBAL_DIVISOR),
+                rtol=1e-6, atol=0.0,
+            )
+
+    x = mx.array((rng.standard_normal((4, hidden)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    # m = [1, 2, 3, 4, 1, 2] 混在の VAR4 カーネルが 1 expert ずつ計算した参照と一致する
+    ms = [1, 2, 3, 4, 1, 2]
+    offs_list = [0]
+    tok_list: list[int] = []
+    for m_e in ms:
+        offs_list.append(offs_list[-1] + m_e)
+        tok_list.extend(range(m_e))
+    tok_mx = mx.array(np.asarray(tok_list, dtype=np.uint32))
+    rw_mx = mx.array(rng.uniform(0.05, 0.2, size=len(tok_list)).astype(np.float32))
+    offs_mx = mx.array(np.asarray(offs_list, dtype=np.uint32))
+    out_packed = nk.expert_ffn_weighted_blob_batch(x, tok_mx, rw_mx, offs_mx, blks_packed, max_m=4)
+    out_raw = nk.expert_ffn_weighted_blob_batch(x, tok_mx, rw_mx, offs_mx, blks_raw, max_m=4)
+    ref_parts = [
+        nk.expert_ffn_weighted(x, tok_mx[offs_list[i]:offs_list[i + 1]], rw_mx[offs_list[i]:offs_list[i + 1]], blks_packed[i])
+        for i in range(len(ms))
+    ]
+    ref_cat = mx.concatenate(ref_parts, axis=0)
+    mx.eval(out_packed, out_raw, ref_cat)
+    assert np.array_equal(np.array(out_packed), np.array(ref_cat))
+    # G_RAW=1 は 2688 往復丸めを省くため最大 1 BF16 ulp 内で完全整合
+    np.testing.assert_allclose(np.array(out_raw), np.array(ref_cat), rtol=1e-2, atol=1e-3)
+
+    # moe_gather_sum_bf16 が逐次 FP32 加算→BF16 丸めと bit 完全一致する
+    c0 = mx.array(rng.standard_normal((24, hidden)).astype(np.float32))
+    c1 = mx.array(rng.standard_normal((16, hidden)).astype(np.float32))
+    buf_id = rng.integers(0, 2, size=40, dtype=np.uint32)
+    row_id = np.array([rng.integers(0, 24 if b == 0 else 16) for b in buf_id], dtype=np.uint32)
+    got_sum = nk.moe_gather_sum_bf16([c0, c1], mx.array(buf_id), mx.array(row_id), 4)
+    c0_np, c1_np = np.array(c0), np.array(c1)
+    want_f32 = np.zeros((4, hidden), dtype=np.float32)
+    for t in range(4):
+        for r in range(10):
+            idx = t * 10 + r
+            want_f32[t] += c0_np[row_id[idx]] if buf_id[idx] == 0 else c1_np[row_id[idx]]
+    want_bf = mx.array(want_f32).astype(mx.bfloat16)
+    mx.eval(got_sum, want_bf)
+    assert np.array_equal(np.array(got_sum.astype(mx.float32)), np.array(want_bf.astype(mx.float32)))
+
+
+@metal_only
+def test_mlx_priority_read_pool_raw_pread_and_demand_buffer_reserve() -> None:
+    """`_PriorityReadPool` の需要優先・先読み予約枠・直接ゼロコピー `read_raw_into`・不正 global 拒否を検証する。"""
+    import struct
+    import threading
+
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore, _PriorityReadPool
+    from vtrino_engine.errors import BlockError
+
+    pool = _PriorityReadPool(max_workers=4)
+    started = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+    lock = threading.Lock()
+
+    def _demand_blocker() -> str:
+        started.set()
+        release.wait(timeout=5.0)
+        with lock:
+            order.append("demand")
+        return "d"
+
+    def _pref_task() -> str:
+        with lock:
+            order.append("prefetch")
+        return "p"
+
+    f_d = pool.submit(_demand_blocker)
+    assert started.wait(timeout=5.0)
+    f_p = pool.submit_prefetch(_pref_task)
+    # 需要欠損の実行中は新規先読みが開始されない（NVMe 帯域競合の抑止）
+    assert not f_p.done()
+    release.set()
+    assert f_d.result(timeout=5.0) == "d"
+    assert f_p.result(timeout=5.0) == "p"
+    assert order == ["demand", "prefetch"]
+    pool.shutdown(wait=True)
+
+    # 直接ゼロコピー raw_blob_spec + read_raw_into と不正 global_scale 拒否
+    hidden, inter = 64, 32
+    rng = np.random.default_rng(303)
+    raw_bytes_map: dict[tuple[int, int], bytes] = {}
+    spec: dict[str, Any] | None = None
+    for e in range(4):
+        parts: list[bytes] = []
+        offs: dict[str, int] = {}
+        cur = 0
+        for proj, (o_dim, i_dim) in (("gate", (inter, hidden)), ("up", (inter, hidden)), ("down", (hidden, inter))):
+            w = rng.integers(0, 256, size=(o_dim, i_dim // 2), dtype=np.uint8)
+            s = rng.integers(0, 120, size=(o_dim, i_dim // 16), dtype=np.uint8)
+            g_val = -1.0 if e == 3 else 0.25
+            offs[proj + "_w"] = cur
+            parts.append(w.tobytes())
+            cur += w.nbytes
+            offs[proj + "_s"] = cur
+            parts.append(s.tobytes())
+            cur += s.nbytes
+            offs[proj + "_g"] = cur
+            parts.append(struct.pack("<f", g_val))
+            cur += 4
+        raw_bytes_map[(0, e)] = b"".join(parts)
+        if spec is None:
+            spec = {
+                "w_shapes": {"gate": (inter, hidden // 8), "up": (inter, hidden // 8), "down": (hidden, inter // 8)},
+                "s_shapes": {"gate": (inter, hidden // 16), "up": (inter, hidden // 16), "down": (hidden, inter // 16)},
+                "off_wg": offs["gate_w"], "off_sg": offs["gate_s"],
+                "off_wu": offs["up_w"], "off_su": offs["up_s"],
+                "off_wd": offs["down_w"], "off_sd": offs["down_s"],
+                "off_gg": offs["gate_g"], "off_gu": offs["up_g"], "off_gd": offs["down_g"],
+                "total_bytes": cur,
+            }
+
+    def _get_expert(layer: int, expert: int) -> dict[str, Any]:
+        raise AssertionError("direct read_raw_into path should bypass dict getter")
+
+    def _read_raw_into(layer: int, expert: int, out: np.ndarray) -> None:
+        out[:] = np.frombuffer(raw_bytes_map[(layer, expert)], dtype=np.uint8)
+
+    assert spec is not None
+    _get_expert.raw_blob_spec = spec  # type: ignore[attr-defined]
+    _get_expert.read_raw_into = _read_raw_into  # type: ignore[attr-defined]
+
+    store = MLXDynamicStore(capacity=3, layers=1, experts=4, get_expert=_get_expert, block=1, read_workers=2)
+    store.resident.fill([(0, 0), (0, 1), (0, 2)])
+    assert store._blocks[0] is not None and store._blocks[0].blob_layout is not None
+    assert store._blocks[0].blob_layout.g_is_raw is True
+    # 不正 global (<= 0) は BlockError で拒否される
+    with pytest.raises(BlockError, match="positive FP32 scalar"):
+        store.resident.admit((0, 3))
+
+
+@metal_only
+def test_mlx_draft_source_begin_draft_async_and_qsa_bucketed_parity() -> None:
+    """`MLXDraftSource.begin_draft_async` とバケット化 `qsa_attention` が同期経路と完全一致する。"""
+    import torch
+
+    from tests.dflash2_dist_support import drafter_shape, random_weights
+    from vtrino_engine.backends.base import Geometry, Sampling
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.backends.mlx.draft_source import MLXDraftSource
+    from vtrino_engine.backends.reference.drafter_nvfp4 import file_tensors
+    from vtrino_engine.backends.reference.synthetic import synthetic_model
+
+    shape = drafter_shape(hidden=16, vocab=64)
+    named = random_weights(shape)
+    rng = np.random.default_rng(404)
+    embed = (rng.standard_normal((64, 16)) * 0.2).astype(np.float32)
+    lm_head = (rng.standard_normal((64, 16)) * 0.2).astype(np.float32)
+
+    def _to_mx(v: Any) -> Any:
+        assert isinstance(v, torch.Tensor)
+        if v.dtype == torch.bfloat16:
+            return mx.array(v.float().numpy()).astype(mx.bfloat16)
+        if v.dtype == torch.uint8:
+            return mx.array(v.numpy()).astype(mx.uint8)
+        return mx.array(v.float().numpy()).astype(mx.float32)
+
+    packed = {k: _to_mx(v) for k, (_dt, v) in file_tensors(named).items()}
+    src_sync = MLXDraftSource.from_tensors(shape, packed, embed=embed, lm_head=lm_head)
+    src_async = MLXDraftSource.from_tensors(shape, packed, embed=embed, lm_head=lm_head)
+    taps = [{k: mx.array((rng.standard_normal(16) * 0.5).astype(np.float32)).astype(mx.bfloat16) for k in shape.layer_ids} for _ in range(5)]
+    src_sync.observe_inputs(taps)
+    src_async.observe_inputs(taps)
+
+    assert src_async.begin_draft_async(anchor=7, block=4, position=5) is True
+    assert src_async.draft(anchor=7, block=4, position=5) == src_sync.draft(anchor=7, block=4, position=5)
+
+    pol = Sampling(temperature=1.0, top_k=10, top_p=0.95, min_p=0.0, presence=0.0, frequency=0.0, repetition=1.0)
+    assert src_async.begin_draft_async(anchor=9, block=4, position=5) is True
+    d_a, q_a = src_async.draft_sample(anchor=9, block=4, position=5, policy=pol, history=(1, 9), rng=np.random.default_rng(13))
+    d_s, q_s = src_sync.draft_sample(anchor=9, block=4, position=5, policy=pol, history=(1, 9), rng=np.random.default_rng(13))
+    assert d_a == d_s
+    for qa, qs in zip(q_a, q_s, strict=True):
+        assert np.array_equal(qa.ids, qs.ids)
+        assert np.array_equal(qa.probs, qs.probs)
+
+    # バケット化 QSA attention が未バケット参照経路（_qsa_issued 無し）と bit 完全一致する
+    cfg = Geometry.toy()
+    model = synthetic_model(cfg)
+    b = MLXBackend()
+    weights, _ = b.place_weights(model.weights)
+    st = b.new_state(cfg, "qsa-bucket")
+    qsa_layer = next(l_idx for l_idx in range(cfg.layers) if cfg.is_qsa(l_idx))
+    k_scale = model.kv_scale[qsa_layer]
+    x_pre = mx.array((rng.standard_normal((12, cfg.hidden)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+    _q0, k0, v0, _g0 = b.qsa_project(x_pre, weights, qsa_layer, tuple(range(12)), cfg)
+    b.kv_append(st, qsa_layer, k0, v0, k_scale=k_scale)
+    b.qsa_index(x_pre, weights, st, qsa_layer, tuple(range(12)), cfg)
+    x_step = mx.array((rng.standard_normal((4, cfg.hidden)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+    pos = (12, 13, 14, 15)
+    qs_, ks_, vs_, gs_ = b.qsa_project(x_step, weights, qsa_layer, pos, cfg)
+    b.kv_append(st, qsa_layer, ks_, vs_, k_scale=k_scale)
+    sel = b.qsa_index(x_step, weights, st, qsa_layer, pos, cfg)
+    y_bucket = b.qsa_attention(qs_, gs_, sel, st, qsa_layer, pos, cfg)
+    b._qsa_issued.clear()
+    y_exact = b.qsa_attention(qs_, gs_, sel, st, qsa_layer, pos, cfg)
+    mx.eval(y_bucket, y_exact)
+    assert np.array_equal(np.array(y_bucket.astype(mx.float32)), np.array(y_exact.astype(mx.float32)))

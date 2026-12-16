@@ -482,10 +482,21 @@ class Executor:
                     async_submit(shared)
                 route = (self.dynamic.route_layer(layer, dyn_logits, self._phase, defer_admit=True)
                          if can_mlx_defer else self.dynamic.route_layer(layer, dyn_logits, self._phase))
+                do_pref: Callable[[], None] | None = None
                 if pred_np is not None:
-                    self.dynamic.prefetch_hint(layer + 1, pred_np, per_row=2)
+                    _dyn_ref = self.dynamic
+                    _pred_np_ref = pred_np
+
+                    def _do_pref() -> None:
+                        _dyn_ref.prefetch_hint(layer + 1, _pred_np_ref, per_row=3)
+
+                    do_pref = _do_pref
                 elif self.prefetch and self._phase == "decode":
-                    self._prefetch_next(layer, mixed_m)
+                    def _do_pref_fb() -> None:
+                        self._prefetch_next(layer, mixed_m)
+
+                    do_pref = _do_pref_fb
+                do_pref_ran = False
                 try:
                     pending = self.dynamic.pending_prefill_loads(layer) if can_mlx_defer else frozenset()
                     if pending:
@@ -494,7 +505,9 @@ class Executor:
                             pending_experts=pending,
                             finish_pending=self.dynamic.finish_deferred_admit,
                             extra_async=(),
+                            on_after_resident_submit=do_pref,
                         )
+                        do_pref_ran = True
                     else:
                         routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
                     if can_mlx_defer:
@@ -508,6 +521,8 @@ class Executor:
                 h_out = b.hc_combine(h, moe, inj_m, cfg)
                 if callable(async_submit):
                     async_submit(h_out)
+                if not do_pref_ran and do_pref is not None:
+                    do_pref()
                 return h_out
             if self.dynamic.overlap_mode != "overlap" and callable(async_submit):
                 # MLX 経路（分割未対応バックエンド向け）: logits 確定直後に shared_expert を GPU へ非同期投入
@@ -977,10 +992,21 @@ class Executor:
             if callable(async_submit):
                 async_submit(shared)
             routed_block = self.dynamic.route_block_layer(layer, dyn_logits, defer_reserve=True)
+            do_pref_v: Callable[[], None] | None = None
             if pred_np_v is not None:
-                self.dynamic.prefetch_hint(layer + 1, pred_np_v, per_row=2)
+                _dyn_ref_v = self.dynamic
+                _pred_np_v_ref = pred_np_v
+
+                def _do_pref_v() -> None:
+                    _dyn_ref_v.prefetch_hint(layer + 1, _pred_np_v_ref, per_row=3)
+
+                do_pref_v = _do_pref_v
             elif self.prefetch:
-                self._prefetch_next(layer, mixed_m)
+                def _do_pref_v_fb() -> None:
+                    self._prefetch_next(layer, mixed_m)
+
+                do_pref_v = _do_pref_v_fb
+            do_pref_v_ran = False
             try:
                 pending = self.dynamic.pending_block_loads(layer)
                 route = Route(ids=routed_block.ids, weights=routed_block.weights)
@@ -990,7 +1016,9 @@ class Executor:
                         pending_experts=pending,
                         finish_pending=self.dynamic.finish_deferred_reserve,
                         extra_async=(),
+                        on_after_resident_submit=do_pref_v,
                     )
+                    do_pref_v_ran = True
                 else:
                     self.dynamic.await_block_loads()
                     routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
@@ -1004,6 +1032,8 @@ class Executor:
             h_out = b.hc_combine(h, moe, inj_m, cfg)
             if callable(async_submit):
                 async_submit(h_out)
+            if not do_pref_v_ran and do_pref_v is not None:
+                do_pref_v()
             return h_out
         if callable(async_submit):
             # MLX 経路（非分割）: logits を host へ確定させた直後に shared_expert を GPU へ非同期投入し、SSD 並列読込と重ねる
