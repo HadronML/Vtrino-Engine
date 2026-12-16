@@ -87,6 +87,16 @@ _MATERIALIZE = {"BF16": (np.uint16, BF), "F32": (np.float32, F32), "U8": (np.uin
 
 
 @dataclass(slots=True)
+class _LazyGDNCtx:
+    """部分採用（k < N）時にのみ k ステップ後の GDN conv 文脈 ctx を切り出す遅延表現（全採用時は 0 コスト）。"""
+
+    conv_ctx0: mx.array
+    proj: mx.array
+    step_end: int
+    conv_width: int
+
+
+@dataclass(slots=True)
 class _LazyGDNState:
     """部分採用（k < N）時にのみ k ステップ後の GDN 状態 S を復元する遅延表現（全採用時は 0 コスト）。"""
 
@@ -245,6 +255,7 @@ _ROPE_INV_CACHE: dict[tuple[int, float], np.ndarray] = {}
 _TOK_ALL_CACHE: dict[int, np.ndarray] = {}
 _ORIG_IDX_CACHE: dict[int, np.ndarray] = {}
 _ROW_IDX_CACHE: dict[int, np.ndarray] = {}
+_ARANGE_U32_CACHE: dict[int, np.ndarray] = {}
 
 
 def _qsa_w_bucket(w: int, max_w: int) -> int:
@@ -502,6 +513,11 @@ class MLXBackend:
         self.ple_prefetch_hits: int = 0
         # router logits の 1 回評価キャッシュ（route_block_layer と遅延 observe で共有し重複 GPU 同期を省く）
         self._obs_logits_np: dict[int, tuple[mx.array, np.ndarray]] = {}
+        self._obs_top10: dict[int, tuple[mx.array, np.ndarray, np.ndarray, int]] = {}
+        # GDN の小さな定数重み（A_log / dt_bias / norm.weight）の FP32 キャッシュ（毎ステップ 108 回の astype を排除）
+        self._f32_weight_cache: dict[str, tuple[mx.array, mx.array]] = {}
+        # 小さな BF16 ペア重み（GDN in_proj_a + in_proj_b）の結合キャッシュ（毎ステップ 36 launch 削減）
+        self._bf16_pair_cache: dict[tuple[str, str], tuple[mx.array, mx.array, mx.array, int]] = {}
         self.prefill_observe_gpu: bool = True
 
     # --- 能力・配置 ---------------------------------------------------------------------
@@ -751,12 +767,21 @@ class MLXBackend:
         if streams_f is None:
             streams_f = mx.array(float(cfg.streams), dtype=F32)
             self._streams_f_cache[cfg.streams] = streams_f
-        # 既定 on の fp8_kernel（E-H18 B）では、検査済みの FP8 down+SiLU / up+sigmoid+stream平均 を融合カーネルで実行
+        # 既定 on の fp8_kernel（E-H18 B）では、検査済みの FP8 down+SiLU（非 final は inject も 1 launch 融合）と up+sigmoid+stream平均 を実行
         use_fused = self.fp8_kernel and 1 <= n <= fk.MAX_TOKENS
         dn_fp8 = self._verified_fp8(weights, prefix + "down") if use_fused else None
+        injection: mx.array | None = None
         if dn_fp8 is not None and dn_fp8[2] is not None and width % 16 == 0 and int(dn_fp8[0].shape[1]) == width:
             self.route_counts["fp8_kernel_hc"] = self.route_counts.get("fp8_kernel_hc", 0) + 1
-            s1 = fk.fp8_hc_down_silu(normed, dn_fp8[2], dn_fp8[1], o=int(dn_fp8[0].shape[0]), k=width, streams=cfg.streams)
+            inj_w = weights.get(prefix + "inject") if not final else None
+            if (not final and isinstance(inj_w, mx.array) and inj_w.dtype == BF
+                    and tuple(inj_w.shape) == (cfg.streams, width) and (prefix + "inject.scale") not in weights):
+                s1, injection = fk.fp8_hc_down_silu_inject(
+                    normed, dn_fp8[2], dn_fp8[1], inj_w,
+                    o=int(dn_fp8[0].shape[0]), k=width, streams=cfg.streams,
+                )
+            else:
+                s1 = fk.fp8_hc_down_silu(normed, dn_fp8[2], dn_fp8[1], o=int(dn_fp8[0].shape[0]), k=width, streams=cfg.streams)
         else:
             s1 = _hc_down_silu_c(self._matmul_f32(normed, weights, prefix + "down", route="fp8_kernel_hc"), streams_f)
         up_fp8 = self._verified_fp8(weights, prefix + "up") if use_fused else None
@@ -770,7 +795,8 @@ class MLXBackend:
             mixed = _hc_mix_post_c(mix_pre.reshape(n, cfg.streams, cfg.hidden), normed.reshape(n, cfg.streams, cfg.hidden))
         if final:
             return mixed, None
-        injection = _hc_inject_c(normed, self._dense_bf16(weights, prefix + "inject"), streams_f)
+        if injection is None:
+            injection = _hc_inject_c(normed, self._dense_bf16(weights, prefix + "inject"), streams_f)
         return mixed, injection
 
     def hc_combine(self, stream: TensorHandle, sub: TensorHandle, injection: TensorHandle | None,
@@ -810,6 +836,84 @@ class MLXBackend:
             raise ValueError(f"{key}: state shape/dtype mismatch")
         return value
 
+    def _f32_weight(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
+        """小さな定数重みの FP32 キャッシュを返す（同一配列 object のときは astype を繰り返さない）。"""
+        raw = as_mx(weights[name])
+        if raw.dtype == F32:
+            return raw
+        hit = self._f32_weight_cache.get(name)
+        if hit is not None and hit[0] is raw:
+            return hit[1]
+        val = _f(raw)
+        mx.eval(val)
+        self._f32_weight_cache[name] = (raw, val)
+        return val
+
+    def _linear_pair(
+        self,
+        a: mx.array,
+        weights: Mapping[str, TensorHandle],
+        n1: str,
+        n2: str,
+    ) -> tuple[mx.array, mx.array]:
+        """同一入力 BF16[N,K] に対する 2 本の線形を、検査済み FP8（または小型 BF16 ペア）なら 1 launch で融合する。"""
+        if (a.dtype == BF and a.ndim == 2
+                and self.hooks.resolve("linear_fp8_metal") != "registered"):
+            if (self.fp8_kernel and 1 <= int(a.shape[0]) <= fk.MAX_TOKENS and int(a.shape[1]) % 16 == 0):
+                f1 = self._verified_fp8(weights, n1)
+                f2 = self._verified_fp8(weights, n2)
+                k = int(a.shape[1])
+                if (f1 is not None and f2 is not None and f1[2] is not None and f2[2] is not None
+                        and int(f1[0].shape[1]) == k and int(f2[0].shape[1]) == k):
+                    self.route_counts["fp8_kernel"] = self.route_counts.get("fp8_kernel", 0) + 2
+                    return fk.fp8_linear_pair(
+                        a, f1[2], f1[1], f2[2], f2[1],
+                        o1=int(f1[0].shape[0]), o2=int(f2[0].shape[0]), k=k,
+                    )
+            if (n1 + ".scale") not in weights and (n2 + ".scale") not in weights:
+                w1, w2 = as_mx(weights[n1]), as_mx(weights[n2])
+                if (w1.dtype == BF and w2.dtype == BF and w1.ndim == 2 and w2.ndim == 2
+                        and w1.shape[1] == w2.shape[1] == a.shape[1]
+                        and int(w1.shape[0]) + int(w2.shape[0]) <= 256):
+                    pkey = (n1, n2)
+                    hit = self._bf16_pair_cache.get(pkey)
+                    if hit is not None and hit[0] is w1 and hit[1] is w2:
+                        w12, o1 = hit[2], hit[3]
+                    else:
+                        o1 = int(w1.shape[0])
+                        w12 = mx.concatenate([w1, w2], axis=0)
+                        mx.eval(w12)
+                        self._bf16_pair_cache[pkey] = (w1, w2, w12, o1)
+                    y12 = mx.matmul(a, w12.T)
+                    return y12[:, :o1], y12[:, o1:]
+        return self.linear(a, weights, n1), self.linear(a, weights, n2)
+
+    def _linear_triple(
+        self,
+        a: mx.array,
+        weights: Mapping[str, TensorHandle],
+        n1: str,
+        n2: str,
+        n3: str,
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """同一入力 BF16[N,K] に対する 3 本の線形を、検査済み FP8 なら重みコピー無し 1 launch で融合する。"""
+        if (self.fp8_kernel and a.dtype == BF and a.ndim == 2
+                and 1 <= int(a.shape[0]) <= fk.MAX_TOKENS and int(a.shape[1]) % 16 == 0
+                and self.hooks.resolve("linear_fp8_metal") != "registered"):
+            f1 = self._verified_fp8(weights, n1)
+            f2 = self._verified_fp8(weights, n2)
+            f3 = self._verified_fp8(weights, n3)
+            k = int(a.shape[1])
+            if (f1 is not None and f2 is not None and f3 is not None
+                    and f1[2] is not None and f2[2] is not None and f3[2] is not None
+                    and int(f1[0].shape[1]) == k and int(f2[0].shape[1]) == k and int(f3[0].shape[1]) == k):
+                self.route_counts["fp8_kernel"] = self.route_counts.get("fp8_kernel", 0) + 3
+                return fk.fp8_linear_triple(
+                    a, f1[2], f1[1], f2[2], f2[1], f3[2], f3[1],
+                    o1=int(f1[0].shape[0]), o2=int(f2[0].shape[0]), o3=int(f3[0].shape[0]), k=k,
+                )
+        return self.linear(a, weights, n1), self.linear(a, weights, n2), self.linear(a, weights, n3)
+
     def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
             cfg: Geometry) -> mx.array:
         """GDN 層の forward（conv4・L2・gate/beta・FP32 再帰 S・RMS・sigmoid(z)）。参照 gdn と同じ数式。
@@ -823,20 +927,27 @@ class MLXBackend:
         channels = 2 * kh * kd + vh * vd
         conv_ctx = self._state_tensor(st, f"gdn.{layer}.ctx", (channels, cfg.conv_width - 1), BF)
         recur = self._state_tensor(st, f"gdn.{layer}.S", (vh, kd, vd), F32)
-        proj = self.linear(a, weights, p + "in_proj_qkv.weight")
         if self.gdn_kernel and gk.supported(n, kd, vd) and conv_ctx.shape[1] == 3 and cfg.conv_width == 4:
             # 実験（既定 off、E-H18 B 段 4）: conv〜再帰〜RMSNorm×sigmoid(z) を 1 kernel で（加算の順が違い値は bit 一致しない）
+            proj, z_raw_g = self._linear_pair(a, weights, p + "in_proj_qkv.weight", p + "in_proj_z.weight")
+            a_proj_g, b_proj_g = self._linear_pair(a, weights, p + "in_proj_a.weight", p + "in_proj_b.weight")
             self.route_counts["gdn_kernel"] = self.route_counts.get("gdn_kernel", 0) + 1
-            new_ctx = mx.contiguous(mx.concatenate([conv_ctx, proj.T], axis=1)[:, -(cfg.conv_width - 1):])
+            new_ctx = (
+                mx.contiguous(proj[n - (cfg.conv_width - 1):].T)
+                if n >= cfg.conv_width - 1
+                else mx.contiguous(mx.concatenate([conv_ctx, proj.T], axis=1)[:, -(cfg.conv_width - 1):])
+            )
             y, state_s = gk.gdn_fused(
-                proj, conv_ctx, as_mx(weights[p + "conv1d.weight"]), self.linear(a, weights, p + "in_proj_a.weight"),
-                self.linear(a, weights, p + "in_proj_b.weight"), self.linear(a, weights, p + "in_proj_z.weight"),
-                _f(as_mx(weights[p + "A_log"])), _f(as_mx(weights[p + "dt_bias"])), _f(as_mx(weights[p + "norm.weight"])),
+                proj, conv_ctx, as_mx(weights[p + "conv1d.weight"]), a_proj_g,
+                b_proj_g, z_raw_g,
+                self._f32_weight(weights, p + "A_log"), self._f32_weight(weights, p + "dt_bias"),
+                self._f32_weight(weights, p + "norm.weight"),
                 recur, key_heads=kh, eps=cfg.eps)
             st.data[f"gdn.{layer}.ctx"] = new_ctx
             st.data[f"gdn.{layer}.S"] = state_s
             st.conversation_writes += 1
             return self.linear(y, weights, p + "out_proj.weight")
+        proj = self.linear(a, weights, p + "in_proj_qkv.weight")
         hist = mx.concatenate([_f(conv_ctx).T, _f(proj)], axis=0)
         conv_w = _f(as_mx(weights[p + "conv1d.weight"]))
         raw = mx.zeros((n, channels), dtype=F32)
@@ -878,10 +989,9 @@ class MLXBackend:
         channels = 2 * kh * kd + vh * vd
         conv_ctx = self._state_tensor(st, f"gdn.{layer}.ctx", (channels, cfg.conv_width - 1), BF)
         recur = self._state_tensor(st, f"gdn.{layer}.S", (vh, kd, vd), F32)
-        proj = self.linear(a, weights, p + "in_proj_qkv.weight")
+        proj, z_raw = self._linear_pair(a, weights, p + "in_proj_qkv.weight", p + "in_proj_z.weight")
         a_proj_raw = self.linear(a, weights, p + "in_proj_a.weight")
         b_proj_raw = self.linear(a, weights, p + "in_proj_b.weight")
-        z_raw = self.linear(a, weights, p + "in_proj_z.weight")
         a_log = _f(as_mx(weights[p + "A_log"]))
         dt_bias = _f(as_mx(weights[p + "dt_bias"]))
         norm_w = _f(as_mx(weights[p + "norm.weight"]))
@@ -945,34 +1055,37 @@ class MLXBackend:
             return self.gdn_rows_capture(x, weights, state, layer, cfg)
         p = f"layers.{layer}.linear_attn."
         recur0 = self._state_tensor(st, f"gdn.{layer}.S", (vh, kd, vd), F32)
-        proj = self.linear(a, weights, p + "in_proj_qkv.weight")
-        a_proj_raw = self.linear(a, weights, p + "in_proj_a.weight")
-        b_proj_raw = self.linear(a, weights, p + "in_proj_b.weight")
-        z_raw = self.linear(a, weights, p + "in_proj_z.weight")
-        a_log = _f(as_mx(weights[p + "A_log"]))
-        dt_bias = _f(as_mx(weights[p + "dt_bias"]))
-        norm_w = _f(as_mx(weights[p + "norm.weight"]))
+        proj, z_raw = self._linear_pair(a, weights, p + "in_proj_qkv.weight", p + "in_proj_z.weight")
+        a_proj_raw, b_proj_raw = self._linear_pair(a, weights, p + "in_proj_a.weight", p + "in_proj_b.weight")
+        a_log = self._f32_weight(weights, p + "A_log")
+        dt_bias = self._f32_weight(weights, p + "dt_bias")
+        norm_w = self._f32_weight(weights, p + "norm.weight")
         conv_w_mx = as_mx(weights[p + "conv1d.weight"])
         y_flat, s_end = gk.gdn_fused(
             proj, conv_ctx0, conv_w_mx, a_proj_raw, b_proj_raw, z_raw,
             a_log, dt_bias, norm_w, recur0, key_heads=kh, eps=cfg.eps,
         )
-        hist_bf = mx.concatenate([conv_ctx0, proj.T], axis=1)
+        ctx_width = cfg.conv_width - 1
+        ctx_end = (
+            mx.contiguous(proj[n - ctx_width:].T)
+            if n >= ctx_width
+            else mx.contiguous(mx.concatenate([conv_ctx0, proj.T], axis=1)[:, -ctx_width:])
+        )
         states: list[dict[str, object]] = []
-        ctx_t = conv_ctx0
         for t in range(n):
-            ctx_t = mx.contiguous(hist_bf[:, t + 1:t + cfg.conv_width])
             if t == n - 1:
+                ctx_entry: object = ctx_end
                 s_entry: object = s_end
             else:
+                ctx_entry = _LazyGDNCtx(conv_ctx0=conv_ctx0, proj=proj, step_end=t + 1, conv_width=cfg.conv_width)
                 s_entry = _LazyGDNState(
                     proj=proj[:t + 1], conv_ctx=conv_ctx0, conv_w=conv_w_mx,
                     a_proj=a_proj_raw[:t + 1], b_proj=b_proj_raw[:t + 1],
                     a_log=a_log, dt_bias=dt_bias, s_in=recur0, key_heads=kh, eps=cfg.eps,
                 )
-            states.append({f"gdn.{layer}.ctx": ctx_t, f"gdn.{layer}.S": s_entry})
+            states.append({f"gdn.{layer}.ctx": ctx_entry, f"gdn.{layer}.S": s_entry})
         self.route_counts["gdn_kernel"] = self.route_counts.get("gdn_kernel", 0) + n
-        st.data[f"gdn.{layer}.ctx"] = ctx_t
+        st.data[f"gdn.{layer}.ctx"] = ctx_end
         st.data[f"gdn.{layer}.S"] = s_end
         st.conversation_writes += 1
         return self.linear(y_flat, weights, p + "out_proj.weight"), states
@@ -985,10 +1098,13 @@ class MLXBackend:
         a = as_mx(x)
         p = f"layers.{layer}.self_attn."
         n, qh, kvh, d = a.shape[0], cfg.query_heads, cfg.kv_heads, cfg.head_dim
-        pairs = self.linear(a, weights, p + "q_proj.weight").reshape(n, qh, 2, d)
+        q_flat, k_flat, v_flat = self._linear_triple(
+            a, weights, p + "q_proj.weight", p + "k_proj.weight", p + "v_proj.weight",
+        )
+        pairs = q_flat.reshape(n, qh, 2, d)
         raw_q, gate = pairs[:, :, 0], pairs[:, :, 1]
-        raw_k = self.linear(a, weights, p + "k_proj.weight").reshape(n, kvh, d)
-        v = self.linear(a, weights, p + "v_proj.weight").reshape(n, kvh, d)
+        raw_k = k_flat.reshape(n, kvh, d)
+        v = v_flat.reshape(n, kvh, d)
         q_norm = as_mx(weights[p + "q_norm.weight"])
         k_norm = as_mx(weights[p + "k_norm.weight"])
         qo = _neox_rope(_gemma_norm(raw_q, q_norm, cfg.eps), positions, cfg.rotary_dim, cfg.theta)
@@ -1423,9 +1539,53 @@ class MLXBackend:
         self._obs_logits_np[id(lg_mx)] = (lg_mx, lg_np)
         return lg_np, pr_np
 
+    def eval_verify_route(
+        self,
+        logits: TensorHandle,
+        res_mask_all: mx.array,
+        layer: int,
+        used: tuple[int, ...],
+        *,
+        threshold: float,
+        token_cap: int,
+        layer_cap: int,
+        semantics: str,
+        count_forced_in_used: bool,
+        selection: str,
+        pred_next: TensorHandle | None = None,
+        threshold_next: float = 0.0,
+    ) -> tuple[Any, list[int]] | None:
+        """Metal GPU 上で `block_route`＋次層先読み候補抽出を 1 回の `mx.eval` で完結させる（境界・非対応時は None）。"""
+        from vtrino_engine.backends.mlx import block_route_kernel as brk
+
+        lg_mx = as_mx(logits)
+        if lg_mx.ndim != 2 or not brk.supported(int(lg_mx.shape[0]), int(lg_mx.shape[1]), lg_mx.dtype, selection):
+            return None
+        pr_mx = as_mx(pred_next) if pred_next is not None else None
+        res_next = res_mask_all[layer + 1] if (pr_mx is not None and layer + 1 < int(res_mask_all.shape[0])) else None
+        got = brk.run_block_route_metal(
+            lg_mx,
+            res_mask_all[layer],
+            used,
+            threshold=threshold,
+            token_cap=token_cap,
+            layer_cap=layer_cap,
+            semantics=semantics,
+            count_forced_in_used=count_forced_in_used,
+            pred_logits=pr_mx,
+            res_mask_next_mx=res_next,
+            threshold_next=threshold_next,
+        )
+        if got is None:
+            return None
+        block_route_out, lanes_i64, topv_f32, pred_cands = got
+        self._obs_top10[id(lg_mx)] = (lg_mx, lanes_i64, topv_f32, int(lg_mx.shape[1]))
+        return block_route_out, pred_cands
+
     def clear_observed_logits(self) -> None:
         """forward 末の観測処理後に router logits の numpy キャッシュを解放する。"""
         self._obs_logits_np.clear()
+        self._obs_top10.clear()
 
     def observe(self, logits: TensorHandle) -> tuple[tuple[float, ...], ...]:
         """mask 前 logits の上位 10（同点は ID 昇順）だけを FP64 softmax して token ごとの質量にする（host の FP64）。"""
@@ -1476,7 +1636,48 @@ class MLXBackend:
                 probs = e / e.sum(axis=-1, keepdims=True)
                 np.add.at(out[idx, 0], top.reshape(-1), probs.reshape(-1))
             return out
-        # verify / decode 経路: 既に eval 済みの numpy logits を [L, N, E] に束ね、FP32 のまま順序決定後に上位 10 のみ FP64 化
+        # verify / decode 経路: Metal GPU block_route で既に確定済みの top-10 (lanes, topv) を優先利用し、
+        # フォールバック層のみキャッシュ済み numpy logits から計算（余分な GPU 同期ゼロ）
+        if self._obs_top10:
+            hits_top: list[tuple[np.ndarray, np.ndarray, int] | None] = []
+            n_hits = 0
+            for it in items:
+                entry = self._obs_top10.get(id(it))
+                if entry is not None and entry[0] is it:
+                    hits_top.append((entry[1], entry[2], entry[3]))
+                    n_hits += 1
+                else:
+                    hits_top.append(None)
+            if n_hits == len(items):
+                first_hit = hits_top[0]
+                assert first_hit is not None
+                e_dim = first_hit[2]
+                lanes_s = np.stack([h[0] for h in hits_top if h is not None], axis=0)
+                vals_64 = np.stack([h[1] for h in hits_top if h is not None], axis=0).astype(np.float64)
+                e_exp = np.exp(vals_64 - vals_64[..., :1])
+                probs_64 = e_exp / e_exp.sum(axis=-1, keepdims=True)
+                out = np.zeros(lanes_s.shape[:-1] + (e_dim,), dtype=np.float64)
+                np.put_along_axis(out, lanes_s, probs_64, axis=-1)
+                return out
+            if n_hits > 0:
+                first_hit = next(h for h in hits_top if h is not None)
+                n_tok, e_dim = int(first_hit[0].shape[0]), first_hit[2]
+                out = np.zeros((len(items), n_tok, e_dim), dtype=np.float64)
+                for idx, (it, hit) in enumerate(zip(items, hits_top, strict=True)):
+                    if hit is not None:
+                        lanes_l, topv_l, _ = hit
+                        v64 = topv_l.astype(np.float64)
+                        e_exp = np.exp(v64 - v64[:, :1])
+                        p64 = e_exp / e_exp.sum(axis=-1, keepdims=True)
+                        np.put_along_axis(out[idx], lanes_l, p64, axis=-1)
+                    else:
+                        arr = self._resolve_obs_np(it)
+                        a64 = arr.astype(np.float64, copy=False)
+                        if not np.isfinite(a64).all():
+                            raise ValueError("observe logits must be finite")
+                        out[idx] = _top10_mass_fp64(a64)
+                return out
+        # 既に eval 済みの numpy logits を [L, N, E] に束ね、FP32 のまま順序決定後に上位 10 のみ FP64 化
         mats = [self._resolve_obs_np(it) for it in items]
         stacked = np.stack(mats, axis=0)
         if stacked.dtype not in (np.float32, np.float64):
@@ -1566,6 +1767,47 @@ class MLXBackend:
             on_after_resident_submit=on_after_resident_submit,
         )
 
+    def routed_moe_split_combine(
+        self,
+        x: TensorHandle,
+        route: Route,
+        experts: Mapping[int, Mapping[str, TensorHandle]] | ResidentLayer,
+        expert_map: Mapping[int, int],
+        *,
+        shared: TensorHandle,
+        stream: TensorHandle,
+        injection: TensorHandle | None,
+        cfg: Geometry,
+        pending_experts: frozenset[int] = frozenset(),
+        finish_pending: Callable[[], None] | None = None,
+        extra_async: tuple[TensorHandle, ...] = (),
+        on_after_resident_submit: Callable[[], None] | None = None,
+    ) -> mx.array:
+        """`routed_moe(_split)` + `add(routed, shared)` + `hc_combine(stream, moe, injection)` を 1 カーネル融合で実行する（bit 一致）。"""
+        s_mx = as_mx(stream)
+        sh_mx = as_mx(shared)
+        n = int(s_mx.shape[0])
+        coef = mx.ones((n, cfg.streams), dtype=F32) if injection is None else as_mx(injection)
+        hc_fuse = (sh_mx, s_mx, coef, cfg.streams)
+        if not pending_experts:
+            if finish_pending is not None:
+                finish_pending()
+            out = self._routed_moe_impl(x, route, experts, expert_map, hc_fuse=hc_fuse)
+            if on_after_resident_submit is not None:
+                on_after_resident_submit()
+            return out
+        return self._routed_moe_impl(
+            x,
+            route,
+            experts,
+            expert_map,
+            pending_experts=pending_experts,
+            finish_pending=finish_pending,
+            extra_async=extra_async,
+            on_after_resident_submit=on_after_resident_submit,
+            hc_fuse=hc_fuse,
+        )
+
     def _routed_moe_impl(
         self,
         x: TensorHandle,
@@ -1577,6 +1819,7 @@ class MLXBackend:
         finish_pending: Callable[[], None] | None = None,
         extra_async: tuple[TensorHandle, ...] = (),
         on_after_resident_submit: Callable[[], None] | None = None,
+        hc_fuse: tuple[mx.array, mx.array, mx.array, int] | None = None,
     ) -> mx.array:
         a = as_mx(x)
         ids = as_np(route.ids)
@@ -1584,13 +1827,17 @@ class MLXBackend:
         n = a.shape[0]
         if ids.dtype != np.int64 or ids.shape != (n, 10) or rw.shape != ids.shape or rw.dtype != np.float32:
             raise ValueError("invalid route dtype/shape")
-        if bool((rw < 0).any()) or not np.allclose(rw.sum(-1), 1.0, atol=1e-6, rtol=0):
+        if bool((rw < 0).any()):
+            raise ValueError("route weights are not normalized")
+        rw_sum = rw.sum(axis=-1)
+        if not bool(((rw_sum >= 1.0 - 1e-6) & (rw_sum <= 1.0 + 1e-6)).all()):
             raise ValueError("route weights are not normalized")
         if isinstance(experts, (ResidentLayer, MLXDynamicLayer)):
             return self._routed_moe_resident(
                 a, ids, rw, experts, expert_map,
                 pending_experts=pending_experts, finish_pending=finish_pending,
                 extra_async=extra_async, on_after_resident_submit=on_after_resident_submit,
+                hc_fuse=hc_fuse,
             )
         if finish_pending is not None:
             if extra_async:
@@ -1617,7 +1864,11 @@ class MLXBackend:
             down = self._routed_proj(mixed, w, "down")
             contrib = _f(down) * mx.array(weight)[:, None]
             out = out.at[mx.array(rows.astype(np.int64))].add(contrib)
-        return _bf(out)
+        routed_bf = _bf(out)
+        if hc_fuse is not None:
+            sh_mx, s_mx, coef, _streams = hc_fuse
+            return _hc_combine_c(s_mx, _bf(_f(routed_bf) + _f(sh_mx)), coef)
+        return routed_bf
 
     def _check_nk_blob(self, first_blk: Any) -> tuple[bool, bool]:
         """`first_blk` が NVFP4 融合カーネル（および 1-blob 経路）に対応するか判定して `(use_nk, has_blob)` を返す。"""
@@ -1845,6 +2096,7 @@ class MLXBackend:
         finish_pending: Callable[[], None] | None = None,
         extra_async: tuple[TensorHandle, ...] = (),
         on_after_resident_submit: Callable[[], None] | None = None,
+        hc_fuse: tuple[mx.array, mx.array, mx.array, int] | None = None,
     ) -> mx.array:
         """常駐の置き場から選ばれた (token, expert) の対だけを gather_qmm で計算し、token ごとに logical ID 昇順で加算する。
 
@@ -1899,12 +2151,26 @@ class MLXBackend:
                             p_idx += 1
                         orig = np.concatenate(sub_parts)
                     buf_arr[orig] = ci
-                    row_arr[orig] = np.arange(c_len, dtype=np.uint32)
+                    ar = _ARANGE_U32_CACHE.get(c_len)
+                    if ar is None:
+                        ar = np.arange(c_len, dtype=np.uint32)
+                        if c_len <= 128:
+                            _ARANGE_U32_CACHE[c_len] = ar
+                    row_arr[orig] = ar
+                if hc_fuse is not None:
+                    sh_mx, s_mx, coef, streams = hc_fuse
+                    return nk.moe_gather_sum_hc_combine(
+                        contribs, mx.array(buf_arr), mx.array(row_arr), sh_mx, s_mx, coef, n_tok, streams,
+                    )
                 return nk.moe_gather_sum_bf16(contribs, mx.array(buf_arr), mx.array(row_arr), n_tok)
             cat = contribs[0] if len(contribs) == 1 else mx.concatenate(contribs, axis=0)
             out_order = np.concatenate(out_order_parts)
             flat = mx.take(cat, mx.array(np.argsort(out_order).astype(np.int64)), axis=0).reshape(n_tok, 10, -1)
-            return _bf(mx.sum(flat, axis=1))
+            routed_bf = _bf(mx.sum(flat, axis=1))
+            if hc_fuse is not None:
+                sh_mx, s_mx, coef, _streams = hc_fuse
+                return _hc_combine_c(s_mx, _bf(_f(routed_bf) + _f(sh_mx)), coef)
+            return routed_bf
 
         # 層内分割オーバーラップ経路（MLX block=1 + NVFP4 カーネル）: 常駐 expert 群と shared_expert を GPU へ非同期先行投入し、
         # Metal 実行の裏で背景 SSD 読込の完了を待ってから欠損 1〜数個の expert を計算・合算する（数値は bit 完全一致）。
@@ -2018,7 +2284,11 @@ class MLXBackend:
         acc = flat[:, 0]
         for k in range(1, 10):
             acc = acc + flat[:, k]
-        return _bf(acc)
+        routed_bf = _bf(acc)
+        if hc_fuse is not None:
+            sh_mx, s_mx, coef, _streams = hc_fuse
+            return _hc_combine_c(s_mx, _bf(_f(routed_bf) + _f(sh_mx)), coef)
+        return routed_bf
 
     def _gather_proj(self, x: mx.array, blk: Any, proj: str, rhs: mx.array) -> mx.array:
         """常駐 block の1射影（nvfp4・per-slot global）を gather_qmm で計算する。出力は BF16（参照 packed_linear と同じ丸め）。
@@ -2049,24 +2319,44 @@ class MLXBackend:
         a = as_mx(x)
         g_name = prefix + "shared_expert.gate_proj.weight"
         u_name = prefix + "shared_expert.up_proj.weight"
+        d_name = prefix + "shared_expert.down_proj.weight"
+        sg_name = prefix + "shared_expert_gate.weight"
         mixed: mx.array | None = None
         if (self.fp8_kernel and a.dtype == BF and a.ndim == 2
-                and 1 <= int(a.shape[0]) <= fk.MAX_TOKENS and int(a.shape[1]) % 16 == 0):
+                and 1 <= int(a.shape[0]) <= fk.MAX_TOKENS and int(a.shape[1]) % 16 == 0
+                and self.hooks.resolve("linear_fp8_metal") != "registered"):
             g_fp8 = self._verified_fp8(weights, g_name)
             u_fp8 = self._verified_fp8(weights, u_name)
             if (g_fp8 is not None and u_fp8 is not None and g_fp8[2] is not None and u_fp8[2] is not None
                     and g_fp8[0].shape == u_fp8[0].shape and int(g_fp8[0].shape[1]) == int(a.shape[1])):
+                d_fp8 = self._verified_fp8(weights, d_name)
+                sg_w = weights.get(sg_name)
+                inter_o = int(g_fp8[0].shape[0])
+                if (d_fp8 is not None and d_fp8[2] is not None and inter_o % 16 == 0
+                        and int(d_fp8[0].shape[1]) == inter_o
+                        and isinstance(sg_w, mx.array) and sg_w.dtype == BF
+                        and tuple(sg_w.shape) == (1, int(a.shape[1])) and (sg_name + ".scale") not in weights):
+                    self.route_counts["fp8_kernel_swiglu"] = self.route_counts.get("fp8_kernel_swiglu", 0) + 1
+                    self.route_counts["fp8_kernel"] = self.route_counts.get("fp8_kernel", 0) + 1
+                    mixed, gate_sig = fk.fp8_swiglu_with_gate(
+                        a, g_fp8[2], g_fp8[1], u_fp8[2], u_fp8[1], sg_w,
+                        o=inter_o, k=int(a.shape[1]),
+                    )
+                    return fk.fp8_linear_gated(
+                        mixed, d_fp8[2], d_fp8[1], gate_sig,
+                        o=int(d_fp8[0].shape[0]), k=inter_o,
+                    )
                 self.route_counts["fp8_kernel_swiglu"] = self.route_counts.get("fp8_kernel_swiglu", 0) + 1
                 mixed = fk.fp8_swiglu(
                     a, g_fp8[2], g_fp8[1], u_fp8[2], u_fp8[1],
-                    o=int(g_fp8[0].shape[0]), k=int(a.shape[1]),
+                    o=inter_o, k=int(a.shape[1]),
                 )
         if mixed is None:
             gate = self.linear(a, weights, g_name)
             up = self.linear(a, weights, u_name)
             mixed = _shared_swiglu_c(gate, up)
-        down = self.linear(mixed, weights, prefix + "shared_expert.down_proj.weight")
-        scalar_gate = self.linear(a, weights, prefix + "shared_expert_gate.weight")
+        down = self.linear(mixed, weights, d_name)
+        scalar_gate = self.linear(a, weights, sg_name)
         return _shared_scale_c(down, scalar_gate)
 
     # --- KV --------------------------------------------------------------------------------
@@ -2348,7 +2638,14 @@ class MLXBackend:
         if st.frozen:
             raise ValueError("cannot install state into a frozen checkpoint")
         for k, v in values.items():
-            if isinstance(v, _LazyGDNState):
+            if isinstance(v, _LazyGDNCtx):
+                ctx_w = v.conv_width - 1
+                if v.step_end >= ctx_w:
+                    st.data[k] = mx.contiguous(v.proj[v.step_end - ctx_w:v.step_end].T)
+                else:
+                    need_old = ctx_w - v.step_end
+                    st.data[k] = mx.contiguous(mx.concatenate([v.conv_ctx0[:, -need_old:], v.proj[:v.step_end].T], axis=1))
+            elif isinstance(v, _LazyGDNState):
                 st.data[k] = gk.gdn_advance_state(
                     v.proj, v.conv_ctx, v.conv_w, v.a_proj, v.b_proj,
                     v.a_log, v.dt_bias, v.s_in, key_heads=v.key_heads, eps=v.eps,

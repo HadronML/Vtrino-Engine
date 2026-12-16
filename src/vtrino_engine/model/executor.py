@@ -616,6 +616,10 @@ class Executor:
         if self._end_verify_reads():
             self._pending_observe = []
             raise _VerifyRedo
+        # MLX 経路: lm_head（~6 ms）と taps を直ちに GPU へ非同期投入し、CPU 側の _flush_observe（~4.3 ms）と並列実行する
+        async_submit_v = getattr(b, "async_submit", None)
+        if callable(async_submit_v) and self._pending_observe:
+            async_submit_v(logits, *taps.values())
         self._flush_observe()  # 検証 forward の観測も forward の終わりに層順で取り出す（採用分の数え方は decode 側の accept_verify）
         self._verify_tokens = len(tokens)
         self._verify_positions = positions
@@ -716,6 +720,9 @@ class Executor:
             prefetch_ch = getattr(self.dynamic, "prefetch_commit_host", None)
             if callable(prefetch_ch):
                 prefetch_ch()
+            mark_synced = getattr(self.dynamic.resident, "mark_recycle_gpu_synced", None)
+            if callable(mark_synced):
+                mark_synced()
             on_before_commit(tokens, taps)
         installed = self.commit_verify(k)
         return SpecRound(tokens=tokens, accepted=min(decision.accepted, len(tokens) - 1), logits=verify.logits,
@@ -975,66 +982,126 @@ class Executor:
         routed_split = getattr(b, "routed_moe_split", None)
         async_submit = getattr(b, "async_submit", None)
         eval_router = getattr(b, "eval_router_logits", None)
+        eval_verify_route = getattr(b, "eval_verify_route", None)
         shared: TensorHandle | None = None
         if callable(routed_split) and callable(getattr(self.dynamic, "pending_block_loads", None)):
-            # MLX 経路: 1 回の mx.eval で logits（＋任意で次層予測）を確定後、直ちに shared_expert を GPU 投入し、
-            # routing・欠損 SSD 読込・常駐 routed_moe を並列に重ねる（重複 GPU 同期ゼロ）
+            # MLX 経路: Metal GPU 上で block_route＋次層先読み候補を 1 回の mx.eval で完結させ、
+            # 欠損 SSD 読込・常駐 routed_moe・shared_expert を並列に重ねる（境界条件は CPU 厳密経路へ自動フォールバック）
             pred_mx_v: TensorHandle | None = None
-            if (self.prefetch and layer + 1 < cfg.layers
-                    and getattr(self.dynamic.resident, "prefetcher", None) is not None):
+            has_pref_v = (
+                self.prefetch and layer + 1 < cfg.layers
+                and getattr(self.dynamic.resident, "prefetcher", None) is not None
+            )
+            if has_pref_v:
                 pred_mx_v = b.linear(mixed_m, w, f"layers.{layer + 1}.mlp.gate.weight")
-            if callable(eval_router):
-                dyn_logits, pred_np_v = eval_router(logits, pred_mx_v)
-            else:
-                dyn_logits = self._dynamic_logits(logits)
-                pred_np_v = None
-            shared = b.shared_expert(mixed_m, w, p + "mlp.")
-            if callable(async_submit):
-                async_submit(shared)
-            routed_block = self.dynamic.route_block_layer(layer, dyn_logits, defer_reserve=True)
+            gpu_routed: tuple[Any, list[int]] | None = None
+            layer_experts = self.experts[layer]
+            layer_pool = getattr(layer_experts, "pool", None)
+            mask_gpu_fn = getattr(layer_pool, "resident_mask_gpu", None)
+            route_precomp_fn = getattr(self.dynamic, "route_block_layer_precomputed", None)
+            if callable(eval_verify_route) and callable(mask_gpu_fn) and callable(route_precomp_fn):
+                pol_l = self.dynamic.policy_for(layer)
+                thr_next = float(self.dynamic.policy_for(layer + 1).threshold) if has_pref_v else 0.0
+                gpu_routed = eval_verify_route(
+                    logits,
+                    mask_gpu_fn(),
+                    layer,
+                    self.dynamic.block_used(),
+                    threshold=pol_l.threshold,
+                    token_cap=pol_l.token_cap,
+                    layer_cap=pol_l.layer_cap,
+                    semantics=self.dynamic.block_semantics(),
+                    count_forced_in_used=self.dynamic.block_count_forced(),
+                    selection=pol_l.selection,
+                    pred_next=pred_mx_v,
+                    threshold_next=thr_next,
+                )
             do_pref_v: Callable[[], None] | None = None
-            if pred_np_v is not None:
-                _dyn_ref_v = self.dynamic
-                _pred_np_v_ref = pred_np_v
+            shared = b.shared_expert(mixed_m, w, p + "mlp.")
+            if gpu_routed is not None and callable(route_precomp_fn):
+                precomp_route, pred_cands_v = gpu_routed
+                routed_block = route_precomp_fn(layer, precomp_route, defer_reserve=True)
+                if has_pref_v:
+                    _dyn_ref_g = self.dynamic
+                    _cands_ref_g = pred_cands_v
 
-                def _do_pref_v() -> None:
-                    _dyn_ref_v.prefetch_hint(layer + 1, _pred_np_v_ref, per_row=3)
+                    def _do_pref_gpu() -> None:
+                        _dyn_ref_g.prefetch_candidates(layer + 1, _cands_ref_g)
 
-                do_pref_v = _do_pref_v
-            elif self.prefetch:
-                def _do_pref_v_fb() -> None:
-                    self._prefetch_next(layer, mixed_m)
+                    do_pref_v = _do_pref_gpu
+                extra_async_v: tuple[TensorHandle, ...] = (shared,)
+            else:
+                if callable(eval_router):
+                    dyn_logits, pred_np_v = eval_router(logits, pred_mx_v)
+                else:
+                    dyn_logits = self._dynamic_logits(logits)
+                    pred_np_v = None
+                if callable(async_submit):
+                    async_submit(shared)
+                routed_block = self.dynamic.route_block_layer(layer, dyn_logits, defer_reserve=True)
+                if pred_np_v is not None:
+                    _dyn_ref_v = self.dynamic
+                    _pred_np_v_ref = pred_np_v
 
-                do_pref_v = _do_pref_v_fb
+                    def _do_pref_v() -> None:
+                        _dyn_ref_v.prefetch_hint(layer + 1, _pred_np_v_ref, per_row=3)
+
+                    do_pref_v = _do_pref_v
+                elif self.prefetch:
+                    def _do_pref_v_fb() -> None:
+                        self._prefetch_next(layer, mixed_m)
+
+                    do_pref_v = _do_pref_v_fb
+                extra_async_v = ()
+            routed_split_combine = getattr(b, "routed_moe_split_combine", None)
             do_pref_v_ran = False
+            h_fused: TensorHandle | None = None
             try:
                 pending = self.dynamic.pending_block_loads(layer)
                 route = Route(ids=routed_block.ids, weights=routed_block.weights)
-                if pending:
+                if callable(routed_split_combine):
+                    if pending:
+                        h_fused = routed_split_combine(
+                            mixed_m, route, layer_experts, self._identity(layer),
+                            shared=shared, stream=h, injection=inj_m, cfg=cfg,
+                            pending_experts=pending,
+                            finish_pending=self.dynamic.finish_deferred_reserve,
+                            extra_async=extra_async_v,
+                            on_after_resident_submit=do_pref_v,
+                        )
+                        do_pref_v_ran = True
+                    else:
+                        self.dynamic.await_block_loads()
+                        h_fused = routed_split_combine(
+                            mixed_m, route, layer_experts, self._identity(layer),
+                            shared=shared, stream=h, injection=inj_m, cfg=cfg,
+                        )
+                elif pending:
                     routed = routed_split(
-                        mixed_m, route, self.experts[layer], self._identity(layer),
+                        mixed_m, route, layer_experts, self._identity(layer),
                         pending_experts=pending,
                         finish_pending=self.dynamic.finish_deferred_reserve,
-                        extra_async=(),
+                        extra_async=extra_async_v,
                         on_after_resident_submit=do_pref_v,
                     )
                     do_pref_v_ran = True
                 else:
                     self.dynamic.await_block_loads()
-                    routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
+                    routed = b.routed_moe(mixed_m, route, layer_experts, self._identity(layer))
                 self.dynamic.await_block_loads()
             except BaseException:
                 cancel = getattr(self.dynamic, "cancel_deferred_reserve", None)
                 if callable(cancel):
                     cancel()
                 raise
-            moe = b.add(routed, shared)
-            h_out = b.hc_combine(h, moe, inj_m, cfg)
+            if h_fused is None:
+                moe = b.add(routed, shared)
+                h_fused = b.hc_combine(h, moe, inj_m, cfg)
             if callable(async_submit):
-                async_submit(h_out)
+                async_submit(h_fused)
             if not do_pref_v_ran and do_pref_v is not None:
                 do_pref_v()
-            return h_out
+            return h_fused
         if callable(async_submit):
             # MLX 経路（非分割）: logits を host へ確定させた直後に shared_expert を GPU へ非同期投入し、SSD 並列読込と重ねる
             dyn_logits = self._dynamic_logits(logits)

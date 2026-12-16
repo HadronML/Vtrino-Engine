@@ -108,16 +108,65 @@ class MLXPackedWeights(Mapping[str, mx.array]):
         bf16_raw: dict[str, mx.array],
         dense: dict[str, mx.array],
     ) -> None:
-        self._nvfp4 = nvfp4
-        self._nvfp4_u32: dict[str, tuple[mx.array, mx.array, mx.array]] = {
-            k: (mx.contiguous(d).view(mx.uint32), s, g) for k, (d, s, g) in nvfp4.items()
-        }
+        self._nvfp4: dict[str, tuple[mx.array, mx.array, mx.array]] = dict(nvfp4)
+        self._nvfp4_u32: dict[str, tuple[mx.array, mx.array, mx.array]] = {}
+        self._fused_qkv: dict[int, tuple[mx.array, mx.array, int, int, int, mx.array, mx.array, mx.array]] = {}
+        self._fused_gu: dict[int, tuple[mx.array, mx.array, int, mx.array, mx.array]] = {}
+        fused_names: set[str] = set()
+        to_eval: list[mx.array] = []
+        # 実寸ドラフターでは層ごとの (q,k,v) と (gate,up) を 1 本の連続 NVFP4 配列へ結合し、
+        # 個別参照はゼロコピーのスライス view で保持する（追加メモリ 0・起動回数半減・値完全一致）
+        layer_idx = 0
+        while f"layers.{layer_idx}.self_attn.q_proj.weight" in self._nvfp4:
+            p_a = f"layers.{layer_idx}.self_attn."
+            qn, kn, vn = p_a + "q_proj.weight", p_a + "k_proj.weight", p_a + "v_proj.weight"
+            if qn in self._nvfp4 and kn in self._nvfp4 and vn in self._nvfp4:
+                dq, sq, gq = self._nvfp4[qn]
+                dk, sk, gk = self._nvfp4[kn]
+                dv, sv, gv = self._nvfp4[vn]
+                if (dq.ndim == 2 and dk.ndim == 2 and dv.ndim == 2
+                        and dq.shape[1] == dk.shape[1] == dv.shape[1]
+                        and min(int(dq.shape[0]), int(dk.shape[0]), int(dv.shape[0])) * int(dq.shape[1]) * 2 >= 262_144):
+                    oq, ok, ov = int(dq.shape[0]), int(dk.shape[0]), int(dv.shape[0])
+                    d_qkv_u8 = mx.concatenate([mx.contiguous(dq), mx.contiguous(dk), mx.contiguous(dv)], axis=0)
+                    s_qkv = mx.concatenate([mx.contiguous(sq), mx.contiguous(sk), mx.contiguous(sv)], axis=0)
+                    d_qkv_u32 = d_qkv_u8.view(mx.uint32)
+                    self._fused_qkv[layer_idx] = (d_qkv_u32, s_qkv, oq, ok, ov, gq, gk, gv)
+                    self._nvfp4[qn] = (d_qkv_u8[:oq], s_qkv[:oq], gq)
+                    self._nvfp4[kn] = (d_qkv_u8[oq:oq + ok], s_qkv[oq:oq + ok], gk)
+                    self._nvfp4[vn] = (d_qkv_u8[oq + ok:], s_qkv[oq + ok:], gv)
+                    self._nvfp4_u32[qn] = (d_qkv_u32[:oq], s_qkv[:oq], gq)
+                    self._nvfp4_u32[kn] = (d_qkv_u32[oq:oq + ok], s_qkv[oq:oq + ok], gk)
+                    self._nvfp4_u32[vn] = (d_qkv_u32[oq + ok:], s_qkv[oq + ok:], gv)
+                    fused_names.update((qn, kn, vn))
+                    to_eval.extend((d_qkv_u8, d_qkv_u32, s_qkv, gq, gk, gv))
+            p_m = f"layers.{layer_idx}.mlp."
+            gn, un = p_m + "gate_proj.weight", p_m + "up_proj.weight"
+            if gn in self._nvfp4 and un in self._nvfp4:
+                dg, sg, gg = self._nvfp4[gn]
+                du, su, gu = self._nvfp4[un]
+                if (dg.ndim == 2 and du.ndim == 2 and dg.shape[1] == du.shape[1]
+                        and int(dg.shape[0]) * int(dg.shape[1]) * 2 >= 262_144):
+                    og = int(dg.shape[0])
+                    d_gu_u8 = mx.concatenate([mx.contiguous(dg), mx.contiguous(du)], axis=0)
+                    s_gu = mx.concatenate([mx.contiguous(sg), mx.contiguous(su)], axis=0)
+                    d_gu_u32 = d_gu_u8.view(mx.uint32)
+                    self._fused_gu[layer_idx] = (d_gu_u32, s_gu, og, gg, gu)
+                    self._nvfp4[gn] = (d_gu_u8[:og], s_gu[:og], gg)
+                    self._nvfp4[un] = (d_gu_u8[og:], s_gu[og:], gu)
+                    self._nvfp4_u32[gn] = (d_gu_u32[:og], s_gu[:og], gg)
+                    self._nvfp4_u32[un] = (d_gu_u32[og:], s_gu[og:], gu)
+                    fused_names.update((gn, un))
+                    to_eval.extend((d_gu_u8, d_gu_u32, s_gu, gg, gu))
+            layer_idx += 1
+        for k, (d, s, g) in self._nvfp4.items():
+            if k not in fused_names:
+                d_u32 = mx.contiguous(d).view(mx.uint32)
+                self._nvfp4_u32[k] = (d_u32, s, g)
+                to_eval.extend((d_u32, s, g))
         self._bf16_raw = bf16_raw
         self._dense = dense
         # 別スレッド（vtrino serve の生成ワーカー等）から参照しても MLX のスレッド別ストリーム例外が出ないよう実体化する
-        to_eval: list[mx.array] = []
-        for d_u32, s, g in self._nvfp4_u32.values():
-            to_eval.extend((d_u32, s, g))
         to_eval.extend(self._bf16_raw.values())
         to_eval.extend(self._dense.values())
         if to_eval:
@@ -126,6 +175,14 @@ class MLXPackedWeights(Mapping[str, mx.array]):
     def nvfp4_packed(self, name: str) -> tuple[mx.array, mx.array, mx.array] | None:
         """NVFP4 線形重みを `(uint32[O, K//8], scale uint8[O, K//16], global FP32[1])` で返す（非対象なら None）。"""
         return self._nvfp4_u32.get(name)
+
+    def fused_qkv(self, layer: int) -> tuple[mx.array, mx.array, int, int, int, mx.array, mx.array, mx.array] | None:
+        """層 layer の結合済み QKV NVFP4 重み `(w_u32, s, oq, ok, ov, gq, gk, gv)` を返す。"""
+        return self._fused_qkv.get(layer)
+
+    def fused_gu(self, layer: int) -> tuple[mx.array, mx.array, int, mx.array, mx.array] | None:
+        """層 layer の結合済み Gate+Up NVFP4 重み `(w_u32, s, og, gg, gu)` を返す。"""
+        return self._fused_gu.get(layer)
 
     def __getitem__(self, name: str) -> mx.array:
         if name in self._nvfp4:
@@ -254,13 +311,21 @@ class MLXDraftResult:
     hidden: mx.array
 
 
+@mx.compile
+def _rms_f32_c(x: mx.array, weight: mx.array, eps: float) -> mx.array:
+    return mx.fast.rms_norm(x.astype(F32), weight.astype(F32), eps)
+
+
 def _rms(x: mx.array, weight: mx.array, eps: float) -> mx.array:
     """RMSNorm（FP32 で正規化し weight を掛け、入力の dtype へ戻す）。`mx.fast.rms_norm` で融合実行。"""
-    return mx.fast.rms_norm(x.astype(F32), weight.astype(F32), eps).astype(x.dtype)
+    if x.dtype == F32:
+        return _rms_f32_c(x, weight, eps)
+    return _rms_f32_c(x, weight, eps).astype(x.dtype)
 
 
 _DRAFTER_ROPE_INV_CACHE: dict[tuple[int, float], np.ndarray] = {}
 _DRAFTER_CONV_KEEP_CACHE: dict[tuple[int, int, int], mx.array] = {}
+_DRAFTER_MASK_CACHE: dict[tuple[int, int, int, int], mx.array] = {}
 
 
 def _rope_cos_sin(positions: np.ndarray, head_dim: int, theta: float) -> tuple[mx.array, mx.array]:
@@ -277,16 +342,26 @@ def _rope_cos_sin(positions: np.ndarray, head_dim: int, theta: float) -> tuple[m
     return mx.cos(emb_mx), mx.sin(emb_mx)
 
 
-def _apply_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
-    """x [N, heads, head_dim] に neox RoPE（FP32 計算・dtype 復元）。"""
+@mx.compile
+def _apply_rope_f32_c(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
     half = x.shape[-1] // 2
     x32 = x.astype(F32)
     rotated = mx.concatenate([-x32[..., half:], x32[..., :half]], axis=-1)
-    return (x32 * cos[:, None, :] + rotated * sin[:, None, :]).astype(x.dtype)
+    return x32 * cos[:, None, :] + rotated * sin[:, None, :]
+
+
+def _apply_rope(x: mx.array, cos: mx.array, sin: mx.array) -> mx.array:
+    """x [N, heads, head_dim] に neox RoPE（FP32 計算・dtype 復元）。"""
+    out = _apply_rope_f32_c(x, cos, sin)
+    return out if x.dtype == F32 else out.astype(x.dtype)
 
 
 def _block_mask(n: int, block: int, window: int, ctx: int) -> mx.array:
     """query の可視マスク（True が可視）。block 内は双方向。文脈は block 先頭より前の直近 (window-1) 位置だけ。"""
+    mkey = (n, block, window, ctx)
+    hit = _DRAFTER_MASK_CACHE.get(mkey)
+    if hit is not None:
+        return hit
     q = np.arange(n)
     k = np.arange(ctx + n)
     block_of_q = q // block
@@ -295,7 +370,60 @@ def _block_mask(n: int, block: int, window: int, ctx: int) -> mx.array:
     block_start = ctx + block_of_q * block
     lo = block_start[:, None] - (window - 1)
     in_ctx = (k[None, :] < ctx) & (k[None, :] >= lo)
-    return mx.array(in_block | in_ctx)
+    out = mx.array(in_block | in_ctx)
+    if len(_DRAFTER_MASK_CACHE) < 128:
+        _DRAFTER_MASK_CACHE[mkey] = out
+    return out
+
+
+@mx.compile
+def _grouped_conv_t2_c(hidden: mx.array, delta: mx.array, base: mx.array, keep: mx.array) -> mx.array:
+    """`taps=2` の GroupedConv を 1 融合グラフで実行する（`_grouped_conv` と bit 一致）。"""
+    n, groups, group = delta.shape[0], delta.shape[2], hidden.shape[1] // delta.shape[2]
+    blocks = hidden.reshape(n, groups, group)
+    coefficients = base.reshape(1, 2, groups, group) + delta[..., None]
+    out = coefficients[:, 0] * blocks
+    shifted = mx.concatenate([mx.zeros((1, groups, group), dtype=blocks.dtype), blocks[:-1]], axis=0)
+    shifted = mx.where(keep, shifted, mx.zeros_like(shifted))
+    return (out + coefficients[:, 1] * shifted).reshape(n, groups * group)
+
+
+@mx.compile
+def _swiglu_fused_gu_c(gu_raw: mx.array, gg: mx.array, gu: mx.array, og: int) -> mx.array:
+    gate = gu_raw[:, :og] * gg
+    up = gu_raw[:, og:] * gu
+    return (gate * mx.sigmoid(gate)) * up
+
+
+@mx.compile
+def _qkv_post_c(
+    qkv_raw: mx.array,
+    gq: mx.array,
+    gk: mx.array,
+    gv: mx.array,
+    q_norm_w: mx.array,
+    k_norm_w: mx.array,
+    cos: mx.array,
+    sin: mx.array,
+    oq: int,
+    ok: int,
+    heads: int,
+    kv_heads: int,
+    head_dim: int,
+    eps: float,
+) -> tuple[mx.array, mx.array, mx.array]:
+    n = qkv_raw.shape[0]
+    q = (qkv_raw[:, :oq] * gq).reshape(n, heads, head_dim)
+    k = (qkv_raw[:, oq:oq + ok] * gk).reshape(n, kv_heads, head_dim)
+    v = (qkv_raw[:, oq + ok:] * gv).reshape(n, kv_heads, head_dim)
+    q = mx.fast.rms_norm(q, q_norm_w, eps)
+    k = mx.fast.rms_norm(k, k_norm_w, eps)
+    half = head_dim // 2
+    q_rot = mx.concatenate([-q[..., half:], q[..., :half]], axis=-1)
+    k_rot = mx.concatenate([-k[..., half:], k[..., :half]], axis=-1)
+    q = q * cos[:, None, :] + q_rot * sin[:, None, :]
+    k = k * cos[:, None, :] + k_rot * sin[:, None, :]
+    return q, k, v
 
 
 def _grouped_conv(hidden: mx.array, delta: mx.array, base: mx.array, block: int, groups: int, group: int,
@@ -306,6 +434,14 @@ def _grouped_conv(hidden: mx.array, delta: mx.array, base: mx.array, block: int,
         raise BlockError("BLOCK grouped conv shape")
     if n % block:
         raise BlockError("BLOCK grouped conv length must be a multiple of block")
+    if taps == 2:
+        ckey = (n, block, 1)
+        keep = _DRAFTER_CONV_KEEP_CACHE.get(ckey)
+        if keep is None:
+            keep = mx.array(((np.arange(n) % block) >= 1).reshape(-1, 1, 1))
+            if len(_DRAFTER_CONV_KEEP_CACHE) < 32:
+                _DRAFTER_CONV_KEEP_CACHE[ckey] = keep
+        return _grouped_conv_t2_c(hidden, delta, base, keep)
     blocks = hidden.reshape(n, groups, group)
     coefficients = base.reshape(1, taps, groups, group) + delta[..., None]
     out = coefficients[:, 0] * blocks
@@ -371,28 +507,42 @@ def mlx_project_context(weights: MLXWeights, shape: MLXDrafterShape, taps: Mappi
 
 def _attention(shape: MLXDrafterShape, weights: MLXWeights, layer: int, x: mx.array, ctx_kv: tuple[mx.array, mx.array],
                positions: np.ndarray, ctx: int, block: int,
-               *, cos_sin: tuple[mx.array, mx.array] | None = None, mask: mx.array | None = None) -> mx.array:
+               *, cos_sin: tuple[mx.array, mx.array] | None = None, mask: mx.array | None = None,
+               all_visible: bool = False) -> mx.array:
     """self_attn（block の query・文脈＋block の key/value）。reference の _attention と同じ順。"""
     p = f"layers.{layer}.self_attn."
     n = x.shape[0]
-    q = _linear(x, weights, p + "q_proj.weight").astype(x.dtype).reshape(n, shape.heads, shape.head_dim)
-    q = _rms(q, weights[p + "q_norm.weight"], shape.eps)
     cos, sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta) if cos_sin is None else cos_sin
-    q = _apply_rope(q, cos, sin)
-    k_blk = _linear(x, weights, p + "k_proj.weight").astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
-    k_blk = _rms(k_blk, weights[p + "k_norm.weight"], shape.eps)
-    k_blk = _apply_rope(k_blk, cos, sin)
-    v_blk = _linear(x, weights, p + "v_proj.weight").astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
+    fqkv = weights.fused_qkv(layer) if isinstance(weights, MLXPackedWeights) and mx.default_device().type == mx.DeviceType.gpu else None
+    if fqkv is not None and x.dtype == F32:
+        w_qkv, s_qkv, oq, ok, _ov, gq, gk, gv = fqkv
+        qkv_raw = mx.quantized_matmul(
+            x.astype(mx.bfloat16), w_qkv, s_qkv, transpose=True, group_size=16, bits=4, mode="nvfp4",
+        ).astype(F32)
+        q, k_blk, v_blk = _qkv_post_c(
+            qkv_raw, gq, gk, gv,
+            weights[p + "q_norm.weight"], weights[p + "k_norm.weight"],
+            cos, sin, oq, ok, shape.heads, shape.kv_heads, shape.head_dim, shape.eps,
+        )
+    else:
+        q = _linear(x, weights, p + "q_proj.weight").astype(x.dtype).reshape(n, shape.heads, shape.head_dim)
+        q = _rms(q, weights[p + "q_norm.weight"], shape.eps)
+        q = _apply_rope(q, cos, sin)
+        k_blk = _linear(x, weights, p + "k_proj.weight").astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
+        k_blk = _rms(k_blk, weights[p + "k_norm.weight"], shape.eps)
+        k_blk = _apply_rope(k_blk, cos, sin)
+        v_blk = _linear(x, weights, p + "v_proj.weight").astype(x.dtype).reshape(n, shape.kv_heads, shape.head_dim)
     k = mx.concatenate([ctx_kv[0], k_blk], axis=0)
     v = mx.concatenate([ctx_kv[1], v_blk], axis=0)
-    mask_mx = _block_mask(n, block, shape.window, ctx) if mask is None else mask
     if mx.default_device().type == mx.DeviceType.gpu:
         qt = mx.transpose(q.astype(F32), (1, 0, 2))[None]
         kt = mx.transpose(k.astype(F32), (1, 0, 2))[None]
         vt = mx.transpose(v.astype(F32), (1, 0, 2))[None]
-        out_sdpa = mx.fast.scaled_dot_product_attention(qt, kt, vt, scale=shape.head_dim ** -0.5, mask=mask_mx)[0]
+        sdpa_mask = None if all_visible else (_block_mask(n, block, shape.window, ctx) if mask is None else mask)
+        out_sdpa = mx.fast.scaled_dot_product_attention(qt, kt, vt, scale=shape.head_dim ** -0.5, mask=sdpa_mask)[0]
         flat = mx.transpose(out_sdpa, (1, 0, 2)).reshape(n, shape.heads * shape.head_dim).astype(x.dtype)
         return _linear(flat, weights, p + "o_proj.weight").astype(x.dtype)
+    mask_mx = _block_mask(n, block, shape.window, ctx) if mask is None else mask
     rep = shape.heads // shape.kv_heads
     k = mx.repeat(k, rep, axis=1).astype(F32)
     v = mx.repeat(v, rep, axis=1).astype(F32)
@@ -408,10 +558,20 @@ def _context_kv(shape: MLXDrafterShape, weights: MLXWeights, layer: int, context
                 positions: np.ndarray, *, cos_sin: tuple[mx.array, mx.array] | None = None) -> tuple[mx.array, mx.array]:
     """文脈の K/V（層ごと）。reference の _context_kv と同じ: k_proj → k_norm → RoPE、v_proj。"""
     p = f"layers.{layer}.self_attn."
+    cos, sin = _rope_cos_sin(positions, shape.head_dim, shape.rope_theta) if cos_sin is None else cos_sin
+    fqkv = weights.fused_qkv(layer) if isinstance(weights, MLXPackedWeights) and mx.default_device().type == mx.DeviceType.gpu else None
+    if fqkv is not None and context.dtype == F32:
+        w_qkv, s_qkv, oq, ok, _ov, _gq, gk, gv = fqkv
+        kv_raw = mx.quantized_matmul(
+            context.astype(mx.bfloat16), w_qkv[oq:], s_qkv[oq:], transpose=True, group_size=16, bits=4, mode="nvfp4",
+        ).astype(F32)
+        k = (kv_raw[:, :ok] * gk).reshape(-1, shape.kv_heads, shape.head_dim)
+        k = _rms(k, weights[p + "k_norm.weight"], shape.eps)
+        v = (kv_raw[:, ok:] * gv).reshape(-1, shape.kv_heads, shape.head_dim)
+        return _apply_rope(k, cos, sin), v
     k = _linear(context, weights, p + "k_proj.weight").astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
     k = _rms(k, weights[p + "k_norm.weight"], shape.eps)
     v = _linear(context, weights, p + "v_proj.weight").astype(context.dtype).reshape(-1, shape.kv_heads, shape.head_dim)
-    cos, sin = _rope_cos_sin(positions, shape.head_dim, shape.rope_theta) if cos_sin is None else cos_sin
     return _apply_rope(k, cos, sin), v
 
 
@@ -429,6 +589,14 @@ def mlx_context_kvs(
 def _mlp(weights: MLXWeights, layer: int, x: mx.array) -> mx.array:
     """SwiGLU（gate/up/down、bias なし）。"""
     p = f"layers.{layer}.mlp."
+    fgu = weights.fused_gu(layer) if isinstance(weights, MLXPackedWeights) and mx.default_device().type == mx.DeviceType.gpu else None
+    if fgu is not None:
+        w_gu, s_gu, og, gg, gu = fgu
+        gu_raw = mx.quantized_matmul(
+            x.astype(mx.bfloat16), w_gu, s_gu, transpose=True, group_size=16, bits=4, mode="nvfp4",
+        ).astype(F32)
+        mixed = _swiglu_fused_gu_c(gu_raw, gg, gu, og)
+        return _linear(mixed, weights, p + "down_proj.weight").astype(x.dtype)
     gate = _linear(x, weights, p + "gate_proj.weight")
     up = _linear(x, weights, p + "up_proj.weight")
     mixed = (gate * mx.sigmoid(gate)) * up
@@ -456,7 +624,7 @@ def _conv_finish(shape: MLXDrafterShape, weights: MLXWeights, layer: int, name: 
 def _decoder_layer(shape: MLXDrafterShape, weights: MLXWeights, layer: int, positions: np.ndarray, x: mx.array,
                    ctx_kv: tuple[mx.array, mx.array], ctx: int, block: int,
                    residual: mx.array | None, *, cos_sin: tuple[mx.array, mx.array] | None = None,
-                   mask: mx.array | None = None) -> tuple[mx.array, mx.array]:
+                   mask: mx.array | None = None, all_visible: bool = False) -> tuple[mx.array, mx.array]:
     """1 層。reference の _decoder_layer の残差融合の順序をそのまま書く。"""
     p = f"layers.{layer}."
     if residual is None:
@@ -466,7 +634,8 @@ def _decoder_layer(shape: MLXDrafterShape, weights: MLXWeights, layer: int, posi
         residual = x + residual
         x = _rms(residual, weights[p + "input_layernorm.weight"], shape.eps)
     conv, coef = _conv(shape, weights, layer, "attention_conv", x, block)
-    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block, cos_sin=cos_sin, mask=mask)
+    attn_out = _attention(shape, weights, layer, conv, ctx_kv, positions, ctx, block,
+                          cos_sin=cos_sin, mask=mask, all_visible=all_visible)
     attn = _conv_finish(shape, weights, layer, "attention_conv", attn_out, coef, block)
     residual = attn + residual
     x = _rms(residual, weights[p + "post_attention_layernorm.weight"], shape.eps)
@@ -499,7 +668,8 @@ def mlx_backbone_forward(
     x = block_embeds
     residual: mx.array | None = None
     blk_cos_sin = _rope_cos_sin(positions[ctx:], shape.head_dim, shape.rope_theta)
-    blk_mask = _block_mask(block, block, shape.window, ctx)
+    all_vis = ctx <= shape.window - 1
+    blk_mask = None if all_vis else _block_mask(block, block, shape.window, ctx)
     ctx_cos_sin = _rope_cos_sin(positions[:ctx], shape.head_dim, shape.rope_theta) if ctx_kvs is None else None
     for layer in range(shape.layers):
         if ctx_kvs is not None:
@@ -508,7 +678,8 @@ def mlx_backbone_forward(
             assert context is not None
             ctx_kv = _context_kv(shape, weights, layer, context, positions[:ctx], cos_sin=ctx_cos_sin)
         x, residual = _decoder_layer(
-            shape, weights, layer, positions, x, ctx_kv, ctx, block, residual, cos_sin=blk_cos_sin, mask=blk_mask,
+            shape, weights, layer, positions, x, ctx_kv, ctx, block, residual,
+            cos_sin=blk_cos_sin, mask=blk_mask, all_visible=all_vis,
         )
     total = x + residual if residual is not None else x
     return _rms(total, weights["norm.weight"], shape.eps)

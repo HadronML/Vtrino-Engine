@@ -89,7 +89,8 @@ def _priority_pool_worker(state: _PriorityPoolState) -> None:
                     is_pref = False
                     state.active_demand += 1
                     break
-                if (state.prefetch_q and state.active_demand == 0
+                if (state.prefetch_q
+                        and state.active_demand == 0
                         and state.active_prefetch < state.max_prefetch):
                     cand_fut, cand_fn, cand_args = state.prefetch_q.popleft()
                     if not cand_fut.set_running_or_notify_cancel():
@@ -124,7 +125,7 @@ def _priority_pool_worker(state: _PriorityPoolState) -> None:
                     state.cond.notify()
                 else:
                     state.active_demand -= 1
-                    if state.active_demand == 0 and state.prefetch_q:
+                    if state.active_demand == 0 and state.prefetch_q and state.active_prefetch < state.max_prefetch:
                         state.cond.notify_all()
 
 
@@ -187,7 +188,7 @@ class _PriorityReadPool:
             if st.closed:
                 raise RuntimeError("priority read pool is shut down")
             st.prefetch_q.append((fut, fn, args))
-            if st.active_demand == 0 and st.active_prefetch < st.max_prefetch:
+            if st.active_demand + st.active_prefetch < st.max_prefetch:
                 st.cond.notify()
         self._maybe_spawn_worker()
         return fut
@@ -300,6 +301,7 @@ class _MLXDynamicResident(DynamicResident):
         bulk_mx_pool: queue.SimpleQueue[tuple[mx.array, np.ndarray]] | None = None,
         begin_safe_recycle: Callable[[], None] | None = None,
         finish_safe_recycle: Callable[[], None] | None = None,
+        mark_recycle_gpu_synced: Callable[[], None] | None = None,
         finish_bulk_recycle: Callable[[int], int] | None = None,
         end_bulk_recycle: Callable[[], None] | None = None,
     ) -> None:
@@ -328,6 +330,7 @@ class _MLXDynamicResident(DynamicResident):
         self._bulk_mx_pool = bulk_mx_pool
         self.begin_safe_recycle = begin_safe_recycle
         self.finish_safe_recycle = finish_safe_recycle
+        self.mark_recycle_gpu_synced = mark_recycle_gpu_synced
         self._finish_bulk_recycle = finish_bulk_recycle
         self._end_bulk_recycle = end_bulk_recycle
         self._to_arrays = to_arrays
@@ -494,6 +497,10 @@ class _MLXDynamicResident(DynamicResident):
             if prefetcher is not None:
                 pf = prefetcher.take_future(layer, expert)
                 if pf is not None:
+                    # まだ先読みキュー待機中（未着手）ならキャンセルして高優先の需要キューへ昇格する
+                    if not pf.done() and pf.cancel():
+                        missing_idx.append(idx)
+                        continue
                     pref_futures.append((idx, pf))
                     continue
             missing_idx.append(idx)
@@ -643,7 +650,10 @@ class MLXDynamicStore:
         self._mx_buf_pool: queue.SimpleQueue[tuple[mx.array, np.ndarray]] = queue.SimpleQueue()
         self._bulk_mx_pool: queue.SimpleQueue[tuple[mx.array, np.ndarray]] = queue.SimpleQueue()
         self._recycling_safe: bool = False
+        self._recycle_gpu_synced: bool = False
         self._pending_recycle: list[mx.array] = []
+        self._gpu_mask_mut: int = -1
+        self._gpu_mask_mx: mx.array | None = None
         # M6/M4 32GB 統一メモリ対策: pool_loader / fill 時に全件を一括読込せず max(block, 128) 件ごとに block 反映＋clear_cache する
         # （旧 block 15.2 GiB + 未反映スパイクを ~0.35 GiB 以下に抑えつつ clear_cache 回数を 4 倍削減）
         record_key: RecordKeyFn | None = getattr(get_expert, "record_key", None)
@@ -678,6 +688,7 @@ class MLXDynamicStore:
             bulk_mx_pool=self._bulk_mx_pool if block == 1 else None,
             begin_safe_recycle=self.begin_safe_recycle if block == 1 else None,
             finish_safe_recycle=self.finish_safe_recycle if block == 1 else None,
+            mark_recycle_gpu_synced=self.mark_recycle_gpu_synced if block == 1 else None,
             finish_bulk_recycle=self.finish_bulk_recycle if block == 1 else None,
             end_bulk_recycle=self.end_bulk_recycle if block == 1 else None,
         )
@@ -689,11 +700,21 @@ class MLXDynamicStore:
             raise BlockError("BLOCK layer out of range")
         return MLXDynamicLayer(self, layer)
 
+    def resident_mask_gpu(self) -> mx.array:
+        """全層常駐マスク `uint8[layers, experts]`（24 KB）を Metal GPU へキャッシュして返す（block 中は不変）。"""
+        mut = self.resident.mutations
+        if self._gpu_mask_mx is None or self._gpu_mask_mut != mut:
+            flat_res = self.resident._flat_res
+            self._gpu_mask_mx = mx.array(flat_res.reshape(self.layers, self.experts).astype(np.uint8, copy=False))
+            self._gpu_mask_mut = mut
+        return self._gpu_mask_mx
+
     def slots_of(self, layer: int, experts: np.ndarray) -> np.ndarray:
         """(層, expert の配列) の置き場 slot。常駐でも予備（検証 block 中の読込み）でもない expert が 1 つでもあれば BLOCK（黙って 0 にしない）。
 
         物理 slot の対応表（`DynamicResident.slot_of` と 1:1 同期する `_phys_slot`）は常駐と予備の両方を O(1) ベクトル引きする。
         """
+        self._recycle_gpu_synced = False
         if not 0 <= layer < self.layers:
             raise BlockError("BLOCK layer out of range")
         if experts.size == 0:
@@ -818,6 +839,14 @@ class MLXDynamicStore:
             raise BlockError("BLOCK dynamic expert shape differs from the store")
         return arrays
 
+    def mark_recycle_gpu_synced(self) -> None:
+        """検証 forward の完了直後（drafter 非同期投入の前）に GPU 完了を確定し、直後の `finish_safe_recycle` が drafter 完了を待つのを防ぐ。
+
+        `slots_of` が呼ばれた瞬間に自動的にクリアされるため、target の routed_moe が in-flight な状態で同期が省かれることは構造上あり得ない。
+        """
+        mx.synchronize()
+        self._recycle_gpu_synced = True
+
     def begin_safe_recycle(self) -> None:
         """commit_block / discard_block / pool_loader / restore 境界で追い出された Metal blob バッファの再利用回収を開始する。"""
         if self._dirty:
@@ -825,12 +854,15 @@ class MLXDynamicStore:
         self._recycling_safe = True
 
     def finish_safe_recycle(self) -> None:
-        """GPU 完了を 1 回同期してから、回収済み Metal 統一メモリバッファを worker のゼロコピー再利用プールへ渡す。"""
+        """GPU 完了を保証してから、回収済み Metal 統一メモリバッファを worker のゼロコピー再利用プールへ渡す。"""
         self._recycling_safe = False
+        already_synced = self._recycle_gpu_synced
+        self._recycle_gpu_synced = False
         if not self._pending_recycle:
             return
         pending, self._pending_recycle = self._pending_recycle, []
-        mx.synchronize()
+        if not already_synced:
+            mx.synchronize()
         cap = _MLXDynamicResident._MX_POOL_MAX
         for arr in pending:
             if self._mx_buf_pool.qsize() >= cap:

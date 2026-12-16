@@ -11,7 +11,7 @@ reference の `backends/reference/dynamic_runtime.py` は、この class に tor
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -221,6 +221,23 @@ class DynamicRouting:
         self._forward_evictions = self.resident.evictions
         self.stats.tokens += n
 
+    def prefetch_candidates(self, layer: int, candidates: Sequence[int]) -> int:
+        """GPU 側で抽出済みの次層先読み候補 ID 列をそのまま先読みキューへ発行する（CPU softmax/sort ゼロ）。"""
+        prefetcher = getattr(self.resident, "prefetcher", None)
+        if prefetcher is None:
+            return 0
+        if layer <= self._prefetch_last:
+            prefetcher.clear()
+        self._prefetch_last = layer
+        prefetcher.drop_below(layer)
+        if not candidates:
+            return 0
+        res_mask = self.resident.resident_mask(layer)
+        keys = [(layer, int(e)) for e in candidates if 0 <= int(e) < EXPERTS and not res_mask[int(e)]]
+        if not keys:
+            return 0
+        return int(prefetcher.hint(keys))
+
     def prefetch_hint(self, layer: int, logits: Any, *, per_row: int = 4, threshold_scale: float = 1.0) -> int:
         """層 layer の読込みを予測して先読みを出す（E-H18 D2）。logits は予測の router の出力（FP64 の numpy [token, 512]）。
 
@@ -272,6 +289,10 @@ class DynamicRouting:
                     seen.add(key)
                     keys.append(key)
         return int(prefetcher.hint(keys))
+
+    def policy_for(self, layer: int) -> DynamicPolicy:
+        """層 layer に適用される実効 `DynamicPolicy` を返す（層ごとキャッシュ）。"""
+        return self._policy_for(layer)
 
     def _policy_for(self, layer: int) -> DynamicPolicy:
         if self._cached_policy is not self.policy:
@@ -380,6 +401,65 @@ class DynamicRouting:
             raise BlockError("BLOCK no verify block is open")
         return self._block.size
 
+    def block_used(self) -> tuple[int, ...]:
+        """開いている block の各 token の既使用読込数を返す。"""
+        if self._block is None:
+            raise BlockError("BLOCK no verify block is open")
+        return self._block.used
+
+    def block_semantics(self) -> str:
+        """開いている block の semantics（union / causal）を返す。"""
+        if self._block is None:
+            raise BlockError("BLOCK no verify block is open")
+        return self._block.semantics
+
+    def block_count_forced(self) -> bool:
+        """開いている block の `count_forced_in_used` を返す。"""
+        if self._block is None:
+            raise BlockError("BLOCK no verify block is open")
+        return self._block.count_forced_in_used
+
+    def _finish_block_layer(
+        self,
+        block: _OpenBlock,
+        layer: int,
+        plan_out: Any,
+        loads: list[Key],
+        *,
+        defer_reserve: bool,
+    ) -> Any:
+        if loads:
+            begin_async = getattr(self.resident, "begin_reserve_async", None)
+            if defer_reserve and callable(begin_async) and getattr(self.resident, "_read_pool", None) is not None:
+                finish_fn, cancel_fn = begin_async(loads)
+                self._deferred_reserve = (layer, frozenset(e for _l, e in loads), finish_fn, cancel_fn)
+            else:
+                self.resident.reserve_keys(loads)
+        self._pending = list(loads)  # 予備の発行（device slot の copy）。await_block_loads が完了させる
+        block.used = plan_out.used_out
+        block.routes.append(plan_out)
+        block.layers_done += 1
+        self.stats.add(layer, plan_out, loaded_bytes=len(loads) * self.expert_bytes)
+        self._forward.add(layer, plan_out, loaded_bytes=len(loads) * self.expert_bytes)
+        return plan_out
+
+    def route_block_layer_precomputed(self, layer: int, plan_out: Any, *, defer_reserve: bool = False) -> Any:
+        """GPU 等で厳密計算済みの `BlockRoute`（`plan_out`）を検証 block の 1 層として登録し、欠損読込を発行する。"""
+        block = self._block
+        if block is None:
+            raise BlockError("BLOCK no verify block is open")
+        if self._deferred_reserve is not None:
+            raise BlockError("BLOCK previous layer deferred reserve is not finished")
+        if layer != block.layers_done:
+            raise BlockError(f"BLOCK verify layers must run in order: expected {block.layers_done}, got {layer}")
+        mask_fn = getattr(self.resident, "resident_mask", None)
+        if callable(mask_fn):
+            res_mask = mask_fn(layer)
+            loads = [(layer, e) for e in plan_out.loads if not res_mask[e]]
+        else:
+            loads = [(layer, e) for e in plan_out.loads if not self.resident.contains((layer, e))]
+        return self._finish_block_layer(block, layer, plan_out, loads, defer_reserve=defer_reserve)
+
     def route_block_layer(self, layer: int, inputs: Any, *, defer_reserve: bool = False) -> Any:
         """検証 block の 1 層ぶん。inputs は raw logits（token×512、mask 前）か、(lanes, probs) の組（token×10）。
 
@@ -397,8 +477,8 @@ class DynamicRouting:
         route_fn = self._block_route_fn
         if route_fn is None:
             raise BlockError("BLOCK verify routing is not configured for this dynamic routing")
-        mask_fn = getattr(self.resident, "resident_mask", None)
         layer_policy = self._policy_for(layer)
+        mask_fn = getattr(self.resident, "resident_mask", None)
         if getattr(route_fn, "_accepts_resident_mask", False) and callable(mask_fn):
             res_mask = mask_fn(layer)
             plan_out = route_fn(
@@ -412,20 +492,7 @@ class DynamicRouting:
             plan_out = route_fn(inputs, resident, block.used, layer_policy, semantics=block.semantics,
                                 count_forced_in_used=block.count_forced_in_used)
             loads = [(layer, e) for e in plan_out.loads if not self.resident.contains((layer, e))]
-        if loads:
-            begin_async = getattr(self.resident, "begin_reserve_async", None)
-            if defer_reserve and callable(begin_async) and getattr(self.resident, "_read_pool", None) is not None:
-                finish_fn, cancel_fn = begin_async(loads)
-                self._deferred_reserve = (layer, frozenset(e for _l, e in loads), finish_fn, cancel_fn)
-            else:
-                self.resident.reserve_keys(loads)
-        self._pending = list(loads)  # 予備の発行（device slot の copy）。await_block_loads が完了させる
-        block.used = plan_out.used_out
-        block.routes.append(plan_out)
-        block.layers_done += 1
-        self.stats.add(layer, plan_out, loaded_bytes=len(loads) * self.expert_bytes)
-        self._forward.add(layer, plan_out, loaded_bytes=len(loads) * self.expert_bytes)
-        return plan_out
+        return self._finish_block_layer(block, layer, plan_out, loads, defer_reserve=defer_reserve)
 
     def pending_block_loads(self, layer: int) -> frozenset[int]:
         """層 layer で背景読込中の verify block 欠損 expert ID 集合を返す（無ければ空集合）。"""

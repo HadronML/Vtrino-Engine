@@ -63,34 +63,40 @@ _SOURCE_LOWREG_V16 = r"""
     if (row >= O) return;
 
     float acc[NT];
-    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    const device bfloat4* xp[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc[t] = 0.0f;
+        xp[t] = (const device bfloat4*)(x + (ulong)t * K);
+    }
 
     auto wr = (const device uint4*)(codes + (ulong)row * (K >> 2));
     auto sr = scale + (ulong)(row >> 7) * KB;
 
     uint n16 = K >> 4;
     for (uint i16 = sub_lane; i16 < n16; i16 += LANES) {
-        uint k = i16 << 4;
-        float s = float(sr[k >> 7]);
+        uint k4 = i16 << 2;
+        float s = float(sr[i16 >> 3]);
         uint4 p = wr[i16];
         float d[NT];
         #pragma unroll
         for (int t = 0; t < NT; ++t) d[t] = 0.0f;
         { float4 w = e4m3_lut4(p.x);
           #pragma unroll
-          for (int t = 0; t < NT; ++t) d[t] += dot(float4(*((const device bfloat4*)(x + (ulong)t * K + k))), w); }
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4]), w); }
         { float4 w = e4m3_lut4(p.y);
           #pragma unroll
-          for (int t = 0; t < NT; ++t) d[t] += dot(float4(*((const device bfloat4*)(x + (ulong)t * K + k + 4u))), w); }
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 1u]), w); }
         { float4 w = e4m3_lut4(p.z);
           #pragma unroll
-          for (int t = 0; t < NT; ++t) d[t] += dot(float4(*((const device bfloat4*)(x + (ulong)t * K + k + 8u))), w); }
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 2u]), w); }
         { float4 w = e4m3_lut4(p.w);
           #pragma unroll
-          for (int t = 0; t < NT; ++t) d[t] += dot(float4(*((const device bfloat4*)(x + (ulong)t * K + k + 12u))), w); }
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 3u]), w); }
         #pragma unroll
         for (int t = 0; t < NT; ++t) acc[t] = fma(s, d[t], acc[t]);
     }
+    #pragma unroll
     for (int t = 0; t < NT; ++t) {
         float v = acc[t];
         if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
@@ -134,9 +140,356 @@ _SOURCE_VEC4 = r"""
 _kernel_v16: Any = None
 _kernel_v4: Any = None
 _kernel_swiglu: Any = None
+_kernel_swiglu_gate: Any = None
+_kernel_linear_gated: Any = None
+_kernel_linear_pair: Any = None
+_kernel_linear_triple: Any = None
 _kernel_deq_bf16: Any = None
 _kernel_hc_down: Any = None
+_kernel_hc_down_inj: Any = None
 _kernel_hc_up_mix: Any = None
+
+# HC down_proj + block_inject 融合: 同一入力 normed 上で down/STREAMS->SiLU と 2*sigmoid(normed@w_inj/STREAMS) を 1 launch で計算
+_SOURCE_HC_DOWN_SILU_INJECT = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint tgy = threadgroup_position_in_grid.y;
+    if (tgy >= G_DOWN) {
+        uint s_idx = tgy - G_DOWN;
+        if (s_idx >= STREAMS) return;
+        uint lane = tid & 31u, warp = tid >> 5u;
+        const device bfloat4* wp = (const device bfloat4*)(w_inj + (ulong)s_idx * K);
+        float acc[NT];
+        const device bfloat4* xp[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc[t] = 0.0f;
+            xp[t] = (const device bfloat4*)(x + (ulong)t * K);
+        }
+        uint n4 = K >> 2;
+        for (uint i = tid; i < n4; i += 128u) {
+            float4 wv = float4(wp[i]);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) acc[t] += dot(float4(xp[t][i]), wv);
+        }
+        threadgroup float sm[NT][4];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float sv = simd_sum(acc[t]);
+            if (lane == 0u) sm[t][warp] = sv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < uint(NT)) {
+            float tot = sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3];
+            float lg = float(bfloat16_t(tot * (1.0f / float(STREAMS))));
+            out_inj[(ulong)tid * uint(STREAMS) + s_idx] = bfloat16_t(2.0f / (1.0f + metal::exp(-lg)));
+        }
+        return;
+    }
+    uint sub_lane = tid & (LANES - 1u);
+    uint row = tgy * ROWS + (tid / LANES);
+    if (row >= O) return;
+    float acc[NT];
+    const device bfloat4* xp[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc[t] = 0.0f;
+        xp[t] = (const device bfloat4*)(x + (ulong)t * K);
+    }
+    auto wr = (const device uint4*)(codes + (ulong)row * (K >> 2));
+    auto sr = scale + (ulong)(row >> 7) * KB;
+    uint n16 = K >> 4;
+    for (uint i16 = sub_lane; i16 < n16; i16 += LANES) {
+        uint k4 = i16 << 2;
+        float s = float(sr[i16 >> 3]);
+        uint4 p = wr[i16];
+        float d[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) d[t] = 0.0f;
+        { float4 w = e4m3_lut4(p.x);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4]), w); }
+        { float4 w = e4m3_lut4(p.y);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 1u]), w); }
+        { float4 w = e4m3_lut4(p.z);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 2u]), w); }
+        { float4 w = e4m3_lut4(p.w);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 3u]), w); }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(s, d[t], acc[t]);
+    }
+    float inv_c = 1.0f / float(STREAMS);
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float v = acc[t];
+        if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+        if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+        if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+        if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
+        if (sub_lane == 0u) {
+            float z = float(bfloat16_t(v * inv_c));
+            out_down[(ulong)t * O + row] = bfloat16_t(z / (1.0f + metal::exp(-z)));
+        }
+    }
+"""
+
+# 2 行列ゼロコピー融合 FP8 線形（GDN in_proj_qkv + in_proj_z 向け。重みコピー無し・1 launch で全帯域活用）
+_SOURCE_LINEAR_PAIR = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint grow = threadgroup_position_in_grid.y * ROWS + (tid / LANES);
+    if (grow >= O1 + O2) return;
+    bool is2 = grow >= O1;
+    uint row = is2 ? (grow - O1) : grow;
+    const device uint4* wr = (const device uint4*)((is2 ? c2 : c1) + (ulong)row * (K >> 2));
+    ulong s_base = (ulong)(row >> 7) * KB;
+    float acc[NT];
+    const device bfloat4* xp[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc[t] = 0.0f;
+        xp[t] = (const device bfloat4*)(x + (ulong)t * K);
+    }
+    uint n16 = K >> 4;
+    for (uint i16 = sub_lane; i16 < n16; i16 += LANES) {
+        uint k4 = i16 << 2;
+        float s = float(is2 ? s2[s_base + (i16 >> 3)] : s1[s_base + (i16 >> 3)]);
+        uint4 p = wr[i16];
+        float d[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) d[t] = 0.0f;
+        { float4 w = e4m3_lut4(p.x);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4]), w); }
+        { float4 w = e4m3_lut4(p.y);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 1u]), w); }
+        { float4 w = e4m3_lut4(p.z);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 2u]), w); }
+        { float4 w = e4m3_lut4(p.w);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 3u]), w); }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(s, d[t], acc[t]);
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float v = acc[t];
+        if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+        if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+        if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+        if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
+        if (sub_lane == 0u) {
+            if (!is2) out1[(ulong)t * O1 + row] = bfloat16_t(v);
+            else      out2[(ulong)t * O2 + row] = bfloat16_t(v);
+        }
+    }
+"""
+
+# 3 行列ゼロコピー融合 FP8 線形（QSA q_proj + k_proj + v_proj 向け。3 launch → 1 launch・重みコピー無し）
+_SOURCE_LINEAR_TRIPLE = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint grow = threadgroup_position_in_grid.y * ROWS + (tid / LANES);
+    uint o12 = O1 + O2;
+    if (grow >= o12 + O3) return;
+    uint which = (grow < O1) ? 0u : ((grow < o12) ? 1u : 2u);
+    uint row = (which == 0u) ? grow : ((which == 1u) ? (grow - O1) : (grow - o12));
+    const device uint* c_ptr = (which == 0u) ? c1 : ((which == 1u) ? c2 : c3);
+    const device uint4* wr = (const device uint4*)(c_ptr + (ulong)row * (K >> 2));
+    ulong s_base = (ulong)(row >> 7) * KB;
+    float acc[NT];
+    const device bfloat4* xp[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc[t] = 0.0f;
+        xp[t] = (const device bfloat4*)(x + (ulong)t * K);
+    }
+    uint n16 = K >> 4;
+    for (uint i16 = sub_lane; i16 < n16; i16 += LANES) {
+        uint k4 = i16 << 2;
+        ulong si = s_base + (i16 >> 3);
+        float s = float((which == 0u) ? s1[si] : ((which == 1u) ? s2[si] : s3[si]));
+        uint4 p = wr[i16];
+        float d[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) d[t] = 0.0f;
+        { float4 w = e4m3_lut4(p.x);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4]), w); }
+        { float4 w = e4m3_lut4(p.y);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 1u]), w); }
+        { float4 w = e4m3_lut4(p.z);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 2u]), w); }
+        { float4 w = e4m3_lut4(p.w);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 3u]), w); }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(s, d[t], acc[t]);
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float v = acc[t];
+        if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+        if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+        if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+        if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
+        if (sub_lane == 0u) {
+            if (which == 0u)      out1[(ulong)t * O1 + row] = bfloat16_t(v);
+            else if (which == 1u) out2[(ulong)t * O2 + row] = bfloat16_t(v);
+            else                  out3[(ulong)t * O3 + row] = bfloat16_t(v);
+        }
+    }
+"""
+
+# shared_expert gate+up+SiLU と scalar_gate (sigmoid(x @ w_gate)) の 1 launch 融合
+_SOURCE_SWIGLU_WITH_GATE = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint tgy = threadgroup_position_in_grid.y;
+    if (tgy >= G_SWIGLU) {
+        uint lane = tid & 31u, warp = tid >> 5u;
+        const device bfloat4* wp = (const device bfloat4*)(w_gate);
+        float acc[NT];
+        const device bfloat4* xp[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc[t] = 0.0f;
+            xp[t] = (const device bfloat4*)(x + (ulong)t * K);
+        }
+        uint n4 = K >> 2;
+        for (uint i = tid; i < n4; i += 128u) {
+            float4 wv = float4(wp[i]);
+            #pragma unroll
+            for (int t = 0; t < NT; ++t) acc[t] += dot(float4(xp[t][i]), wv);
+        }
+        threadgroup float sm[NT][4];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            float sv = simd_sum(acc[t]);
+            if (lane == 0u) sm[t][warp] = sv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < uint(NT)) {
+            float gbf = float(bfloat16_t(sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3]));
+            gate_sig[tid] = 1.0f / (1.0f + metal::exp(-gbf));
+        }
+        return;
+    }
+    uint sub_lane = tid & (LANES - 1u);
+    uint row = tgy * ROWS + (tid / LANES);
+    if (row >= O) return;
+    float acc_g[NT], acc_u[NT];
+    const device bfloat4* xp[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc_g[t] = 0.0f;
+        acc_u[t] = 0.0f;
+        xp[t] = (const device bfloat4*)(x + (ulong)t * K);
+    }
+    auto wg = (const device uint4*)(c_gate + (ulong)row * (K >> 2));
+    auto wu = (const device uint4*)(c_up   + (ulong)row * (K >> 2));
+    auto sg = s_gate + (ulong)(row >> 7) * KB;
+    auto su = s_up   + (ulong)(row >> 7) * KB;
+    uint n16 = K >> 4;
+    for (uint i16 = sub_lane; i16 < n16; i16 += LANES) {
+        uint k4 = i16 << 2;
+        float sv_g = float(sg[i16 >> 3]);
+        float sv_u = float(su[i16 >> 3]);
+        uint4 pg = wg[i16];
+        uint4 pu = wu[i16];
+        float dg[NT], du[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) { dg[t] = 0.0f; du[t] = 0.0f; }
+        { float4 gw = e4m3_lut4(pg.x), uw = e4m3_lut4(pu.x);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) { float4 xv = float4(xp[t][k4]); dg[t] += dot(xv, gw); du[t] += dot(xv, uw); } }
+        { float4 gw = e4m3_lut4(pg.y), uw = e4m3_lut4(pu.y);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) { float4 xv = float4(xp[t][k4 + 1u]); dg[t] += dot(xv, gw); du[t] += dot(xv, uw); } }
+        { float4 gw = e4m3_lut4(pg.z), uw = e4m3_lut4(pu.z);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) { float4 xv = float4(xp[t][k4 + 2u]); dg[t] += dot(xv, gw); du[t] += dot(xv, uw); } }
+        { float4 gw = e4m3_lut4(pg.w), uw = e4m3_lut4(pu.w);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) { float4 xv = float4(xp[t][k4 + 3u]); dg[t] += dot(xv, gw); du[t] += dot(xv, uw); } }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc_g[t] = fma(sv_g, dg[t], acc_g[t]);
+            acc_u[t] = fma(sv_u, du[t], acc_u[t]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float gv = acc_g[t], uv = acc_u[t];
+        if (LANES >= 2u)  { gv += simd_shuffle_xor(gv, 1); uv += simd_shuffle_xor(uv, 1); }
+        if (LANES >= 4u)  { gv += simd_shuffle_xor(gv, 2); uv += simd_shuffle_xor(uv, 2); }
+        if (LANES >= 8u)  { gv += simd_shuffle_xor(gv, 4); uv += simd_shuffle_xor(uv, 4); }
+        if (LANES >= 16u) { gv += simd_shuffle_xor(gv, 8); uv += simd_shuffle_xor(uv, 8); }
+        if (sub_lane == 0u) {
+            float gbf = float(bfloat16_t(gv));
+            float ubf = float(bfloat16_t(uv));
+            float sv = float(bfloat16_t(gbf / (1.0f + metal::exp(-gbf))));
+            out[(ulong)t * O + row] = bfloat16_t(sv * ubf);
+        }
+    }
+"""
+
+# shared_expert down_proj + 行スカラー gate_sig 乗算の 1 launch 融合（`fp8_linear` + `_shared_scale_c` と bit 完全一致）
+_SOURCE_LINEAR_GATED = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid / LANES);
+    if (row >= O) return;
+    float acc[NT];
+    const device bfloat4* xp[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc[t] = 0.0f;
+        xp[t] = (const device bfloat4*)(x + (ulong)t * K);
+    }
+    auto wr = (const device uint4*)(codes + (ulong)row * (K >> 2));
+    auto sr = scale + (ulong)(row >> 7) * KB;
+    uint n16 = K >> 4;
+    for (uint i16 = sub_lane; i16 < n16; i16 += LANES) {
+        uint k4 = i16 << 2;
+        float s = float(sr[i16 >> 3]);
+        uint4 p = wr[i16];
+        float d[NT];
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) d[t] = 0.0f;
+        { float4 w = e4m3_lut4(p.x);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4]), w); }
+        { float4 w = e4m3_lut4(p.y);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 1u]), w); }
+        { float4 w = e4m3_lut4(p.z);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 2u]), w); }
+        { float4 w = e4m3_lut4(p.w);
+          #pragma unroll
+          for (int t = 0; t < NT; ++t) d[t] += dot(float4(xp[t][k4 + 3u]), w); }
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) acc[t] = fma(s, d[t], acc[t]);
+    }
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float v = acc[t];
+        if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+        if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+        if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+        if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
+        if (sub_lane == 0u) {
+            float dbf = float(bfloat16_t(v));
+            out[(ulong)t * O + row] = bfloat16_t(dbf * gate_sig[t]);
+        }
+    }
+"""
 
 # HC down_proj 融合: FP8 matmul / STREAMS -> BF16 -> SiLU -> BF16（`fp8_linear` + `_hc_down_silu_c` と bit 完全一致）
 _SOURCE_HC_DOWN_SILU = r"""
@@ -510,4 +863,216 @@ def fp8_hc_up_mix(
     return out
 
 
-__all__ = ["MAX_TOKENS", "fp8_dequant_bf16", "fp8_hc_down_silu", "fp8_hc_up_mix", "fp8_linear", "fp8_swiglu", "supported"]
+def fp8_hc_down_silu_inject(
+    x: mx.array,
+    codes_u32: mx.array,
+    scale: mx.array,
+    w_inj: mx.array,
+    *,
+    o: int,
+    k: int,
+    streams: int,
+) -> tuple[mx.array, mx.array]:
+    """HC down 射影＋SiLU と block_inject 射影＋2*sigmoid を 1 カーネルで融合（`fp8_hc_down_silu` + `_hc_inject_c` と bit 完全一致）。"""
+    global _kernel_hc_down_inj
+    if _kernel_hc_down_inj is None:
+        _kernel_hc_down_inj = mx.fast.metal_kernel(
+            name="vt_fp8_hc_down_silu_inject_v16",
+            input_names=["x", "codes", "scale", "w_inj"],
+            output_names=["out_down", "out_inj"],
+            source=_SOURCE_HC_DOWN_SILU_INJECT,
+            header=_HEADER,
+        )
+    n = int(x.shape[0])
+    if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0 and streams > 0):
+        raise ValueError("fp8_hc_down_silu_inject: unsupported shape")
+    lanes = _choose_lanes(o, k)
+    rows = TG_THREADS // lanes
+    g_down = -(-o // rows)
+    outs = _kernel_hc_down_inj(
+        inputs=[mx.contiguous(x), codes_u32, scale, mx.contiguous(w_inj)],
+        template=[
+            ("NT", n), ("O", o), ("K", k), ("KB", int(scale.shape[1])),
+            ("ROWS", rows), ("LANES", lanes), ("STREAMS", streams), ("G_DOWN", g_down),
+        ],
+        grid=(TG_THREADS, g_down + streams, 1),
+        threadgroup=(TG_THREADS, 1, 1),
+        output_shapes=[(n, o), (n, streams)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    return outs[0], outs[1]
+
+
+def fp8_linear_pair(
+    x: mx.array,
+    c1_u32: mx.array,
+    s1: mx.array,
+    c2_u32: mx.array,
+    s2: mx.array,
+    *,
+    o1: int,
+    o2: int,
+    k: int,
+) -> tuple[mx.array, mx.array]:
+    """同一入力 `x[N,K]` に対する 2 本の FP8 線形（BF16 出力）を重みコピー無し 1 launch で計算する。"""
+    global _kernel_linear_pair
+    if _kernel_linear_pair is None:
+        _kernel_linear_pair = mx.fast.metal_kernel(
+            name="vt_fp8_linear_pair_v16",
+            input_names=["x", "c1", "s1", "c2", "s2"],
+            output_names=["out1", "out2"],
+            source=_SOURCE_LINEAR_PAIR,
+            header=_HEADER,
+        )
+    n = int(x.shape[0])
+    if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0 and o1 > 0 and o2 > 0):
+        raise ValueError("fp8_linear_pair: unsupported shape")
+    lanes = _choose_lanes(o1 + o2, k)
+    rows = TG_THREADS // lanes
+    outs = _kernel_linear_pair(
+        inputs=[mx.contiguous(x), c1_u32, s1, c2_u32, s2],
+        template=[
+            ("NT", n), ("O1", o1), ("O2", o2), ("K", k),
+            ("KB", int(s1.shape[1])), ("ROWS", rows), ("LANES", lanes),
+        ],
+        grid=(TG_THREADS, -(-(o1 + o2) // rows), 1),
+        threadgroup=(TG_THREADS, 1, 1),
+        output_shapes=[(n, o1), (n, o2)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    return outs[0], outs[1]
+
+
+def fp8_linear_triple(
+    x: mx.array,
+    c1_u32: mx.array,
+    s1: mx.array,
+    c2_u32: mx.array,
+    s2: mx.array,
+    c3_u32: mx.array,
+    s3: mx.array,
+    *,
+    o1: int,
+    o2: int,
+    o3: int,
+    k: int,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """同一入力 `x[N,K]` に対する 3 本の FP8 線形（BF16 出力）を重みコピー無し 1 launch で計算する。"""
+    global _kernel_linear_triple
+    if _kernel_linear_triple is None:
+        _kernel_linear_triple = mx.fast.metal_kernel(
+            name="vt_fp8_linear_triple_v16",
+            input_names=["x", "c1", "s1", "c2", "s2", "c3", "s3"],
+            output_names=["out1", "out2", "out3"],
+            source=_SOURCE_LINEAR_TRIPLE,
+            header=_HEADER,
+        )
+    n = int(x.shape[0])
+    if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0 and o1 > 0 and o2 > 0 and o3 > 0):
+        raise ValueError("fp8_linear_triple: unsupported shape")
+    lanes = _choose_lanes(o1 + o2 + o3, k)
+    rows = TG_THREADS // lanes
+    outs = _kernel_linear_triple(
+        inputs=[mx.contiguous(x), c1_u32, s1, c2_u32, s2, c3_u32, s3],
+        template=[
+            ("NT", n), ("O1", o1), ("O2", o2), ("O3", o3), ("K", k),
+            ("KB", int(s1.shape[1])), ("ROWS", rows), ("LANES", lanes),
+        ],
+        grid=(TG_THREADS, -(-(o1 + o2 + o3) // rows), 1),
+        threadgroup=(TG_THREADS, 1, 1),
+        output_shapes=[(n, o1), (n, o2), (n, o3)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
+    )
+    return outs[0], outs[1], outs[2]
+
+
+def fp8_swiglu_with_gate(
+    x: mx.array,
+    c_gate_u32: mx.array,
+    s_gate: mx.array,
+    c_up_u32: mx.array,
+    s_up: mx.array,
+    w_scalar_gate: mx.array,
+    *,
+    o: int,
+    k: int,
+) -> tuple[mx.array, mx.array]:
+    """shared_expert の SwiGLU と `sigmoid(BF16(x @ w_scalar_gateᵀ))` を 1 launch で融合する。"""
+    global _kernel_swiglu_gate
+    if _kernel_swiglu_gate is None:
+        _kernel_swiglu_gate = mx.fast.metal_kernel(
+            name="vt_fp8_swiglu_with_gate_v16",
+            input_names=["x", "c_gate", "s_gate", "c_up", "s_up", "w_gate"],
+            output_names=["out", "gate_sig"],
+            source=_SOURCE_SWIGLU_WITH_GATE,
+            header=_HEADER,
+        )
+    n = int(x.shape[0])
+    if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0):
+        raise ValueError("fp8_swiglu_with_gate: unsupported shape")
+    lanes = _choose_lanes(o, k)
+    rows = TG_THREADS // lanes
+    g_sw = -(-o // rows)
+    outs = _kernel_swiglu_gate(
+        inputs=[mx.contiguous(x), c_gate_u32, s_gate, c_up_u32, s_up, mx.contiguous(w_scalar_gate)],
+        template=[
+            ("NT", n), ("O", o), ("K", k), ("KB", int(s_gate.shape[1])),
+            ("ROWS", rows), ("LANES", lanes), ("G_SWIGLU", g_sw),
+        ],
+        grid=(TG_THREADS, g_sw + 1, 1),
+        threadgroup=(TG_THREADS, 1, 1),
+        output_shapes=[(n, o), (n,)],
+        output_dtypes=[mx.bfloat16, mx.float32],
+    )
+    return outs[0], outs[1]
+
+
+def fp8_linear_gated(
+    x: mx.array,
+    codes_u32: mx.array,
+    scale: mx.array,
+    gate_sig: mx.array,
+    *,
+    o: int,
+    k: int,
+) -> mx.array:
+    """FP8 線形（BF16 丸め）に行スカラー `gate_sig[N]` を掛け BF16 で返す（`fp8_linear` + `_shared_scale_c` と bit 完全一致）。"""
+    global _kernel_linear_gated
+    if _kernel_linear_gated is None:
+        _kernel_linear_gated = mx.fast.metal_kernel(
+            name="vt_fp8_linear_gated_v16",
+            input_names=["x", "codes", "scale", "gate_sig"],
+            output_names=["out"],
+            source=_SOURCE_LINEAR_GATED,
+            header=_HEADER,
+        )
+    n = int(x.shape[0])
+    if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0):
+        raise ValueError("fp8_linear_gated: unsupported shape")
+    lanes = _choose_lanes(o, k)
+    rows = TG_THREADS // lanes
+    out: mx.array = _kernel_linear_gated(
+        inputs=[mx.contiguous(x), codes_u32, scale, mx.contiguous(gate_sig)],
+        template=[("NT", n), ("O", o), ("K", k), ("KB", int(scale.shape[1])), ("ROWS", rows), ("LANES", lanes)],
+        grid=(TG_THREADS, -(-o // rows), 1),
+        threadgroup=(TG_THREADS, 1, 1),
+        output_shapes=[(n, o)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
+__all__ = [
+    "MAX_TOKENS",
+    "fp8_dequant_bf16",
+    "fp8_hc_down_silu",
+    "fp8_hc_down_silu_inject",
+    "fp8_hc_up_mix",
+    "fp8_linear",
+    "fp8_linear_gated",
+    "fp8_linear_pair",
+    "fp8_linear_triple",
+    "fp8_swiglu",
+    "fp8_swiglu_with_gate",
+    "supported",
+]

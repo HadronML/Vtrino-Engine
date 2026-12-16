@@ -207,6 +207,7 @@ _k_gu_blob_var: Any = None
 _k_dn_blob_var: Any = None
 _k_lin: Any = None
 _k_gather_sum: Any = None
+_k_gather_sum_hc: Any = None
 
 _SRC_MOE_GATHER_SUM_BF16 = r"""
     uint h = thread_position_in_grid.x;
@@ -222,6 +223,31 @@ _SRC_MOE_GATHER_SUM_BF16 = r"""
         acc += src[off];
     }
     out[(ulong)t * uint(H) + h] = bfloat16_t(acc);
+"""
+
+_SRC_MOE_GATHER_SUM_HC_COMBINE = r"""
+    uint col = thread_position_in_grid.x;
+    uint tok = thread_position_in_grid.y;
+    if (col >= uint(H)) return;
+    uint base = tok * 10u;
+    float acc = 0.0f;
+    #pragma unroll
+    for (uint r = 0u; r < 10u; ++r) {
+        uint bi = buf_id[base + r];
+        ulong off = (ulong)row_id[base + r] * uint(H) + col;
+        const device float* src = (bi == 0u) ? c0 : ((bi == 1u) ? c1 : ((bi == 2u) ? c2 : c3));
+        acc += src[off];
+    }
+    float routed_bf = float(bfloat16_t(acc));
+    float moe_bf = float(bfloat16_t(routed_bf + float(shared[(ulong)tok * uint(H) + col])));
+    ulong sbase = (ulong)tok * (uint(STREAMS) * uint(H)) + col;
+    ulong ibase = (ulong)tok * uint(STREAMS);
+    #pragma unroll
+    for (uint s = 0u; s < uint(STREAMS); ++s) {
+        float sv = float(stream[sbase + (ulong)s * uint(H)]);
+        float cv = float(coef[ibase + s]);
+        out[sbase + (ulong)s * uint(H)] = bfloat16_t(sv + moe_bf * cv);
+    }
 """
 
 MULTI_EXP = 5  # 非 blob フォールバック時の 1 カーネル並列 expert 数上限
@@ -1246,6 +1272,42 @@ def moe_gather_sum_bf16(
     return out
 
 
+def moe_gather_sum_hc_combine(
+    contribs: list[mx.array],
+    buf_id_u32: mx.array,
+    row_id_u32: mx.array,
+    shared: mx.array,
+    stream: mx.array,
+    coef: mx.array,
+    n_tokens: int,
+    streams: int,
+) -> mx.array:
+    """`moe_gather_sum_bf16` + `add(routed, shared)` + `hc_combine(stream, moe, coef)` を 1 カーネル融合（bit 完全一致）。"""
+    global _k_gather_sum_hc
+    if _k_gather_sum_hc is None:
+        _k_gather_sum_hc = mx.fast.metal_kernel(
+            name="vt_moe_gather_sum_hc_combine",
+            input_names=["c0", "c1", "c2", "c3", "buf_id", "row_id", "shared", "stream", "coef"],
+            output_names=["out"],
+            source=_SRC_MOE_GATHER_SUM_HC_COMBINE,
+        )
+    if not (1 <= len(contribs) <= 4):
+        raise ValueError("moe_gather_sum_hc_combine expects 1..4 contrib buffers")
+    h = int(contribs[0].shape[1])
+    padded = list(contribs)
+    while len(padded) < 4:
+        padded.append(contribs[0])
+    out: mx.array = _k_gather_sum_hc(
+        inputs=[*padded, buf_id_u32, row_id_u32, mx.contiguous(shared), mx.contiguous(stream), mx.contiguous(coef)],
+        template=[("H", h), ("STREAMS", streams)],
+        grid=(h, n_tokens, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n_tokens, streams * h)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
 def nvfp4_linear_f32(x: mx.array, w_u32: mx.array, scale: mx.array, g_scale: mx.array) -> mx.array:
     """FP32[N, K] × NVFP4[O, K]ᵀ（`nvfp4_decode` と同じ BF16 重み丸め）→ FP32[N, O]（BF16 全展開なし）。
 
@@ -1289,6 +1351,7 @@ __all__ = [
     "expert_ffn_weighted_blob_m1",
     "expert_ffn_weighted_x5",
     "moe_gather_sum_bf16",
+    "moe_gather_sum_hc_combine",
     "nvfp4_linear_f32",
     "supported",
 ]

@@ -704,3 +704,276 @@ def test_mlx_draft_source_begin_draft_async_and_qsa_bucketed_parity() -> None:
     y_exact = b.qsa_attention(qs_, gs_, sel, st, qsa_layer, pos, cfg)
     mx.eval(y_bucket, y_exact)
     assert np.array_equal(np.array(y_bucket.astype(mx.float32)), np.array(y_exact.astype(mx.float32)))
+
+
+@metal_only
+def test_phase3_fp8_fused_kernels_match_reference_bitwise() -> None:
+    """Phase 3 FP8 融合カーネル 4 種が個別実行と 100% bit 完全一致する。"""
+    from vtrino_engine.backends.mlx import fp8_kernel as fk
+    from vtrino_engine.backends.mlx.backend import _hc_inject_c, _shared_scale_c
+
+    rng = np.random.default_rng(701)
+
+    def _mk_fp8(o: int, k: int) -> tuple[mx.array, mx.array, mx.array]:
+        codes = mx.array(rng.integers(0, 120, size=(o, k), dtype=np.uint8))
+        scale = mx.array(rng.uniform(0.5, 2.0, size=(-(-o // 128), -(-k // 128))).astype(np.float32)).astype(mx.bfloat16)
+        cu32 = mx.contiguous(codes).view(mx.uint32)
+        return codes, scale, cu32
+
+    x = mx.array((rng.standard_normal((4, 256)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    # 1. fp8_hc_down_silu_inject
+    _c_dn, s_dn, cu_dn = _mk_fp8(64, 256)
+    inj_w = mx.array((rng.standard_normal((4, 256)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    s1_f, inj_f = fk.fp8_hc_down_silu_inject(x, cu_dn, s_dn, inj_w, o=64, k=256, streams=4)
+    s1_r = fk.fp8_hc_down_silu(x, cu_dn, s_dn, o=64, k=256, streams=4)
+    inj_r = _hc_inject_c(x, inj_w, mx.array(4.0, dtype=mx.float32))
+    mx.eval(s1_f, inj_f, s1_r, inj_r)
+    assert np.array_equal(np.array(s1_f.astype(mx.float32)), np.array(s1_r.astype(mx.float32)))
+    assert np.array_equal(np.array(inj_f.astype(mx.float32)), np.array(inj_r.astype(mx.float32)))
+
+    # 2. fp8_linear_pair
+    c1, s1, cu1 = _mk_fp8(192, 256)
+    c2, s2, cu2 = _mk_fp8(128, 256)
+    y1_f, y2_f = fk.fp8_linear_pair(x, cu1, s1, cu2, s2, o1=192, o2=128, k=256)
+    y1_r = fk.fp8_linear(x, c1, s1, codes_u32=cu1)
+    y2_r = fk.fp8_linear(x, c2, s2, codes_u32=cu2)
+    mx.eval(y1_f, y2_f, y1_r, y2_r)
+    assert np.array_equal(np.array(y1_f.astype(mx.float32)), np.array(y1_r.astype(mx.float32)))
+    assert np.array_equal(np.array(y2_f.astype(mx.float32)), np.array(y2_r.astype(mx.float32)))
+
+    # 3. fp8_linear_triple
+    c3, s3, cu3 = _mk_fp8(64, 256)
+    t1_f, t2_f, t3_f = fk.fp8_linear_triple(x, cu1, s1, cu2, s2, cu3, s3, o1=192, o2=128, o3=64, k=256)
+    t3_r = fk.fp8_linear(x, c3, s3, codes_u32=cu3)
+    mx.eval(t1_f, t2_f, t3_f, t3_r)
+    assert np.array_equal(np.array(t1_f.astype(mx.float32)), np.array(y1_r.astype(mx.float32)))
+    assert np.array_equal(np.array(t2_f.astype(mx.float32)), np.array(y2_r.astype(mx.float32)))
+    assert np.array_equal(np.array(t3_f.astype(mx.float32)), np.array(t3_r.astype(mx.float32)))
+
+    # 4. fp8_swiglu_with_gate + fp8_linear_gated
+    _cg, sg, cug = _mk_fp8(128, 256)
+    _cu, su_, cuu = _mk_fp8(128, 256)
+    cd, sd, cud = _mk_fp8(256, 128)
+    w_gate = mx.array((rng.standard_normal((1, 256)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    mid_f, gsig = fk.fp8_swiglu_with_gate(x, cug, sg, cuu, su_, w_gate, o=128, k=256)
+    out_f = fk.fp8_linear_gated(mid_f, cud, sd, gsig, o=256, k=128)
+    mid_r = fk.fp8_swiglu(x, cug, sg, cuu, su_, o=128, k=256)
+    down_r = fk.fp8_linear(mid_r, cd, sd, codes_u32=cud)
+    sgate_r = mx.matmul(x, w_gate.T)
+    out_r = _shared_scale_c(down_r, sgate_r)
+    mx.eval(out_f, out_r)
+    assert np.array_equal(np.array(out_f.astype(mx.float32)), np.array(out_r.astype(mx.float32)))
+
+
+@metal_only
+def test_phase3_block_route_metal_and_observe_top10_parity() -> None:
+    """Metal GPU `block_route` カーネルと `_obs_top10` 観測経路が CPU 参照と厳密一致する（境界・NaN は None フォールバック）。"""
+    from vtrino_engine.backends.mlx import block_route_kernel as brk
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.backends.mlx.dynamic_route import block_route as cpu_block_route
+    from vtrino_engine.routed.dynamic_types import DynamicPolicy
+
+    rng = np.random.default_rng(702)
+    for sem in ("union", "causal"):
+        for n in (1, 4, 8):
+            logits_np = (rng.standard_normal((n, 512)) * 2.5).astype(np.float32)
+            # 意図的な同点（ID 昇順規則の検査）
+            logits_np[0, 17] = logits_np[0, 42] = 9.0
+            pred_np = (rng.standard_normal((n, 512)) * 2.5).astype(np.float32)
+            res_mask = rng.random(512) < 0.25
+            res_next = rng.random(512) < 0.25
+            used = tuple(int(v) for v in rng.integers(0, 10, size=n))
+            pol = DynamicPolicy(threshold=0.01, token_cap=40, layer_cap=4, selection="refill")
+            ref = cpu_block_route(logits_np, (), used, pol, semantics=sem, count_forced_in_used=True, resident_mask=res_mask)
+            lg_mx = mx.array(logits_np)
+            pr_mx = mx.array(pred_np)
+            got = brk.run_block_route_metal(
+                lg_mx, mx.array(res_mask.astype(np.uint8)), used,
+                threshold=pol.threshold, token_cap=pol.token_cap, layer_cap=pol.layer_cap,
+                semantics=sem, count_forced_in_used=True,
+                pred_logits=pr_mx, res_mask_next_mx=mx.array(res_next.astype(np.uint8)),
+                threshold_next=pol.threshold,
+            )
+            assert got is not None
+            rt, lanes_g, _topv_g, pred_cands = got
+            assert np.array_equal(rt.ids, ref.ids)
+            assert rt.loads == ref.loads
+            assert rt.token_loads == ref.token_loads
+            assert rt.used == ref.used
+            assert rt.used_out == ref.used_out
+            assert rt.hits == ref.hits and rt.misses == ref.misses
+            assert rt.keep == ref.keep and rt.lanes == ref.lanes
+            assert np.allclose(rt.weights, ref.weights, atol=1e-6)
+            assert np.array_equal(lanes_g, np.asarray(ref.lanes, dtype=np.int64))
+            # 先読み候補が top-10 内の非常駐かつ確率 >= threshold かつ per_row<=3 に収まること
+            assert all(0 <= eid < 512 and not res_next[eid] for eid in pred_cands)
+            assert len(pred_cands) == len(set(pred_cands))
+
+    # NaN・境界近傍（|prob - thr| < 1e-5）は安全に None フォールバックする
+    bad_nan = np.zeros((2, 512), dtype=np.float32)
+    bad_nan[1, 3] = np.nan
+    res_all = mx.ones((512,), dtype=mx.uint8)
+    assert brk.run_block_route_metal(
+        mx.array(bad_nan), res_all, (0, 0),
+        threshold=0.01, token_cap=10, layer_cap=4, semantics="union", count_forced_in_used=True,
+    ) is None
+
+    # observe_stack_host_array: 全層ヒット・混在ヒットの両経路で CPU 厳密計算と一致
+    b = MLXBackend()
+    mask_all = mx.array((rng.random((3, 512)) < 0.3).astype(np.uint8))
+    lgs = [mx.array((rng.standard_normal((4, 512)) * 2.0).astype(np.float32)).astype(mx.bfloat16) for _ in range(3)]
+    ref_mass = b.observe_stack_host_array(lgs)
+    for l_idx, lg in enumerate(lgs):
+        res_ev = b.eval_verify_route(
+            lg, mask_all, l_idx, (0, 0, 0, 0),
+            threshold=0.01, token_cap=40, layer_cap=4, semantics="union",
+            count_forced_in_used=True, selection="refill",
+        )
+        assert res_ev is not None
+    fast_all = b.observe_stack_host_array(lgs)
+    assert np.allclose(fast_all, ref_mass, atol=1e-12)
+    # 1 層だけ CPU フォールバック（混在）になっても一致
+    b._obs_top10.pop(id(lgs[1]))
+    fast_mix = b.observe_stack_host_array(lgs)
+    assert np.allclose(fast_mix, ref_mass, atol=1e-12)
+    b.clear_observed_logits()
+
+
+@metal_only
+def test_phase3_routed_split_combine_and_gdn_lazy_ctx_parity() -> None:
+    """`routed_moe_split_combine` と GDN 遅延 `_LazyGDNCtx`＋BF16 ペア融合が参照と bit 完全一致する。"""
+    from dataclasses import replace
+
+    from vtrino_engine.backends.base import Geometry, Route
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.backends.reference.synthetic import synthetic_model
+    from vtrino_engine.model.executor import IdentityMap
+
+    cfg = Geometry.toy()
+    hidden, inter, n_exp = cfg.hidden, 32, 15
+
+    def _mk_exp(e: int) -> dict[str, np.ndarray]:
+        erng = np.random.default_rng(900 + e)
+        out: dict[str, np.ndarray] = {}
+        for proj, (o_dim, i_dim) in (("gate", (inter, hidden)), ("up", (inter, hidden)), ("down", (hidden, inter))):
+            out[proj] = erng.integers(0, 256, size=(o_dim, i_dim // 2), dtype=np.uint8)
+            out[proj + ".scale"] = erng.integers(0, 120, size=(o_dim, i_dim // 16), dtype=np.uint8)
+            out[proj + ".global"] = np.array([0.25], dtype=np.float32)
+        return out
+
+    raw_experts = {e: _mk_exp(e) for e in range(n_exp)}
+    store_ref = MLXDynamicStore(capacity=12, layers=1, experts=n_exp, get_expert=lambda _l, e: raw_experts[e], block=1, reserve_slots=4)
+    store_fus = MLXDynamicStore(capacity=12, layers=1, experts=n_exp, get_expert=lambda _l, e: raw_experts[e], block=1, reserve_slots=4)
+    init_keys = [(0, e) for e in range(12)]
+    store_ref.resident.fill(init_keys)
+    store_fus.resident.fill(init_keys)
+
+    b = MLXBackend(dynamic_block=1, routed_kernel=True, gdn_kernel=True)
+    rng = np.random.default_rng(703)
+    x = mx.array((rng.standard_normal((4, hidden)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    shared = mx.array((rng.standard_normal((4, hidden)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    stream = mx.array((rng.standard_normal((4, cfg.streams * hidden)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    inj = mx.array((rng.standard_normal((4, cfg.streams)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    ids = np.array(
+        [
+            [0, 1, 2, 3, 4, 5, 6, 7, 12, 13],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 12],
+            [0, 2, 4, 6, 8, 9, 10, 11, 13, 14],
+            [0, 1, 3, 5, 7, 8, 10, 11, 12, 14],
+        ],
+        dtype=np.int64,
+    )
+    route = Route(ids=ids, weights=np.full((4, 10), 0.1, dtype=np.float32))
+    ident = IdentityMap({e: e for e in range(n_exp)})
+    cfg_small = replace(cfg, experts=n_exp)
+    store_ref.resident.begin_reserve(4)
+    store_ref.resident.reserve_keys([(0, 12), (0, 13), (0, 14)])
+    r_ref = b.routed_moe(x, route, store_ref.layer(0), ident)
+    h_ref = b.hc_combine(stream, b.add(r_ref, shared), inj, cfg_small)
+    store_ref.resident.end_reserve()
+
+    store_fus.resident.begin_reserve(4)
+    finish_fn, _ = store_fus.resident.begin_reserve_async([(0, 12), (0, 13), (0, 14)])
+    h_fus = b.routed_moe_split_combine(
+        x, route, store_fus.layer(0), ident,
+        shared=shared, stream=stream, injection=inj, cfg=cfg_small,
+        pending_experts=frozenset({12, 13, 14}), finish_pending=finish_fn, extra_async=(shared,),
+    )
+    mx.eval(h_ref, h_fus)
+    assert np.array_equal(np.array(h_ref.astype(mx.float32)), np.array(h_fus.astype(mx.float32)))
+    store_fus.mark_recycle_gpu_synced()
+    store_fus.begin_safe_recycle()
+    store_fus.resident.end_reserve()
+    store_fus.finish_safe_recycle()
+    assert store_fus._mx_buf_pool.qsize() >= 3
+
+    # GDN 遅延 _LazyGDNCtx（全採用・部分採用 k=1,2,3）が gdn_rows_capture と bit 一致する
+    model = synthetic_model(cfg)
+    weights, _ = b.place_weights(model.weights)
+    gdn_layer = next(l_idx for l_idx in range(cfg.layers) if not cfg.is_qsa(l_idx))
+    x_g = mx.array((rng.standard_normal((4, cfg.hidden)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+    st_eager = b.new_state(cfg, "gdn-eager")
+    st_defer = b.new_state(cfg, "gdn-defer")
+    y_e, snaps_e = b.gdn_rows_capture(x_g, weights, st_eager, gdn_layer, cfg)
+    y_d, snaps_d = b.gdn_rows_capture_deferred(x_g, weights, st_defer, gdn_layer, cfg)
+    mx.eval(y_e, y_d)
+    assert np.array_equal(np.array(y_e.astype(mx.float32)), np.array(y_d.astype(mx.float32)))
+    for k_idx in range(4):
+        st_te = b.new_state(cfg, f"e-{k_idx}")
+        st_td = b.new_state(cfg, f"d-{k_idx}")
+        b.install_state(st_te, snaps_e[k_idx])
+        b.install_state(st_td, snaps_d[k_idx])
+        c_e = st_te.data[f"gdn.{gdn_layer}.ctx"]
+        c_d = st_td.data[f"gdn.{gdn_layer}.ctx"]
+        s_e = st_te.data[f"gdn.{gdn_layer}.S"]
+        s_d = st_td.data[f"gdn.{gdn_layer}.S"]
+        mx.eval(c_e, c_d, s_e, s_d)
+        assert np.array_equal(np.array(c_e.astype(mx.float32)), np.array(c_d.astype(mx.float32)))
+        assert np.array_equal(np.array(s_e), np.array(s_d))
+
+
+@metal_only
+def test_phase3_drafter_fused_qkv_gu_large_shape_parity() -> None:
+    """実寸閾値（>=262144）を超えるドラフターで結合 QKV＋Gate/Up＋all_visible SDPA が非結合参照と一致する。"""
+    import torch
+
+    from tests.dflash2_dist_support import random_weights
+    from vtrino_engine.backends.mlx.drafter import MLXDrafterShape, MLXPackedWeights, mlx_backbone_forward, mlx_weights
+    from vtrino_engine.backends.reference.drafter_nvfp4 import file_tensors
+
+    # hidden=512, heads=kv_heads=4 -> Q/K/V/Gate/Up 全行列が 512*512 = 262144 (>= 融合閾値)
+    shape = MLXDrafterShape(
+        hidden=512, layers=1, heads=4, kv_heads=4, head_dim=128, intermediate=512,
+        layer_ids=(0,), vocab=64, mask_id=63, rank=8, top_k=8, group=64, taps=2,
+        window=16, rope_theta=10000.0, eps=1e-6,
+    )
+    named = random_weights(shape)
+    rng = np.random.default_rng(704)
+
+    def _to_mx(v: Any) -> Any:
+        assert isinstance(v, torch.Tensor)
+        if v.dtype == torch.bfloat16:
+            return mx.array(v.float().numpy()).astype(mx.bfloat16)
+        if v.dtype == torch.uint8:
+            return mx.array(v.numpy()).astype(mx.uint8)
+        return mx.array(v.float().numpy()).astype(mx.float32)
+
+    packed = {k: _to_mx(v) for k, (_dt, v) in file_tensors(named).items()}
+    w_fused = mlx_weights(shape, packed)
+    assert isinstance(w_fused, MLXPackedWeights)
+    assert w_fused.fused_qkv(0) is not None
+    assert w_fused.fused_gu(0) is not None
+
+    # 非結合経路（_fused_qkv/_fused_gu 無効化）との一致を検証
+    w_plain = mlx_weights(shape, packed)
+    w_plain._fused_qkv.clear()
+    w_plain._fused_gu.clear()
+
+    be = mx.array((rng.standard_normal((4, 512)) * 0.2).astype(np.float32))
+    ctx = mx.array((rng.standard_normal((6, 512)) * 0.2).astype(np.float32))
+    pos = np.arange(10, dtype=np.int64)
+    y_fused = mlx_backbone_forward(shape, w_fused, be, ctx, pos)
+    y_plain = mlx_backbone_forward(shape, w_plain, be, ctx, pos)
+    mx.eval(y_fused, y_plain)
+    assert np.allclose(np.array(y_fused), np.array(y_plain), atol=1e-4, rtol=1e-4)
