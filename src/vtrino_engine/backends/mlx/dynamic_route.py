@@ -23,6 +23,20 @@ TOP_K = 10
 EXPERTS = 512
 _LANE_IDENTITY = np.arange(TOP_K, dtype=np.int64)
 _ROW_IDX_CACHE: dict[int, np.ndarray] = {}
+_PREFILL_TOP10_CACHE: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def pop_prefill_top10(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """`prefill_route` が計算済みの `(top_ids, top_vals)` を同一配列オブジェクト一致時のみ取り出す（重複 argsort 排除）。"""
+    hit = _PREFILL_TOP10_CACHE.pop(id(arr), None)
+    if hit is not None and hit[0] is arr:
+        return hit[1], hit[2]
+    return None
+
+
+def clear_prefill_top10() -> None:
+    """prefill 末尾の観測完了後に top-10 キャッシュを解放する。"""
+    _PREFILL_TOP10_CACHE.clear()
 
 
 def _row_idx(n: int) -> np.ndarray:
@@ -189,50 +203,89 @@ def decode_route(raw: np.ndarray, resident: tuple[int, ...], used: tuple[int, ..
 def prefill_route(raw: np.ndarray, resident: tuple[int, ...], policy: DynamicPolicy) -> DynamicRoute:
     """prefill の chunk の routing。chunk 内の需要（top-10 の重みの和）が高い cache 外 expert を prefill_cap 個だけ読む。
 
-    refill の使える集合は、chunk の全 token で共通の cache ∪ chunk の読込み（救済の top-1 を含む）。
+    refill の使える集合は、chunk の全 token で共通の cache ∪ chunk の読込み（救済の top-10/top-1 を含む）。
     """
     _check_inputs(raw, resident, (0,) * raw.shape[0], "prefill")
-    x = raw.astype(np.float32)
+    x = raw.astype(np.float32, copy=False)
     n = x.shape[0]
-    before = _top10(x)
-    original = _softmax(np.take_along_axis(x, before, axis=1))
-    demand = np.zeros(EXPERTS, dtype=np.float64)
-    np.add.at(demand, before.reshape(-1), original.reshape(-1))
+    before, top_vals = _top10_with_vals(x)
+    if len(_PREFILL_TOP10_CACHE) >= 64:
+        _PREFILL_TOP10_CACHE.clear()
+    _PREFILL_TOP10_CACHE[id(raw)] = (raw, before, top_vals)
+    original = _softmax(top_vals)
+    demand = np.bincount(
+        before.reshape(-1),
+        weights=original.reshape(-1).astype(np.float64),
+        minlength=EXPERTS,
+    )
     res = _resident_mask(resident)
-    outside = [int(e) for e in np.nonzero(~res)[0].tolist() if demand[e] > 0]
-    ranked = sorted(outside, key=lambda e: (-float(demand[e]), e))
-    loads_set = set(ranked[: policy.prefill_cap])
+    out_ids = np.flatnonzero(~res & (demand > 0))
+    if out_ids.size > policy.prefill_cap:
+        ord_out = np.argsort(-demand[out_ids], kind="stable")
+        loads_arr = out_ids[ord_out[: policy.prefill_cap]]
+    else:
+        loads_arr = out_ids
+    loads_set = set(loads_arr.tolist())
     pool = res.copy()
-    for e in loads_set:
-        pool[e] = True
-    in_pool = pool[before].copy()
+    if loads_arr.size:
+        pool[loads_arr] = True
+    in_pool = pool[before]
     any_left = in_pool.any(axis=1)
-    forced = np.zeros(n, dtype=bool)
-    for row in np.nonzero(~any_left)[0].tolist():
-        forced[row] = True
-        top1 = int(before[row, 0])
-        loads_set.add(top1)
-        pool[top1] = True
-        in_pool[row, 0] = True
+    forced = ~any_left
+    if bool(forced.any()):
+        in_pool = in_pool.copy()
+        for row in np.flatnonzero(forced).tolist():
+            top1 = int(before[row, 0])
+            loads_set.add(top1)
+            pool[top1] = True
+            in_pool[row, 0] = True
     keep = in_pool
     if policy.selection == "drop":
         selected = original * keep
         weights = selected / np.maximum(selected.sum(axis=1, keepdims=True), np.finfo(np.float64).tiny)
         first_kept = np.argmax(keep.astype(np.int32), axis=1)[:, None]
         ids = np.where(keep, before, np.take_along_axis(before, first_kept, axis=1).repeat(TOP_K, axis=1))
-        kept = tuple(sorted({int(e) for e in ids[keep].tolist()}))
+        kept = tuple(sorted({int(e) for e in np.unique(ids[keep]).tolist()}))
         refilled: tuple[int, ...] = tuple(0 for _ in range(n))
     else:
-        ids, weights, usable = refill_select(x, np.repeat(pool[None, :], n, axis=0))
-        kept = tuple(sorted({int(e) for e in ids[usable].tolist()}))
-        refilled = tuple(int(v) for v in refilled_counts(ids, usable, before).tolist())
+        all_kept = keep.all(axis=1)
+        if bool(all_kept.all()):
+            ids = before.astype(np.int64, copy=False)
+            weights = original.astype(np.float32, copy=False)
+            usable = np.ones((n, TOP_K), dtype=bool)
+            refilled = tuple(0 for _ in range(n))
+        else:
+            pool_ids = np.flatnonzero(pool)
+            need = np.flatnonzero(~all_kept)
+            if pool_ids.size >= TOP_K:
+                # pool_ids は昇順のため、列スライス上での同点タイブレークは元 ID 昇順と完全一致する
+                ord_sub, vals_sub = _top10_with_vals(x[need][:, pool_ids])
+                ids_sub = pool_ids[ord_sub].astype(np.int64, copy=False)
+                w_sub = _softmax(vals_sub).astype(np.float32, copy=False)
+                u_sub = np.ones(ids_sub.shape, dtype=bool)
+            else:
+                ids_sub, w_sub, u_sub = refill_select(x[need], np.repeat(pool[None, :], need.size, axis=0))
+            if need.size == n:
+                ids, weights, usable = ids_sub, w_sub, u_sub
+            else:
+                ids = before.astype(np.int64, copy=True)
+                weights = original.astype(np.float32, copy=True)
+                usable = np.ones((n, TOP_K), dtype=bool)
+                ids[need] = ids_sub
+                weights[need] = w_sub
+                usable[need] = u_sub
+            ref_arr = np.zeros(n, dtype=np.int64)
+            ref_arr[need] = refilled_counts(ids_sub, u_sub, before[need])
+            refilled = tuple(int(v) for v in ref_arr.tolist())
+        kept = tuple(sorted({int(e) for e in np.unique(ids[usable]).tolist()}))
     dropped = (original * ~keep).sum(axis=1)
-    hits = (res[before] & keep).sum(axis=1).astype(np.int64)
-    misses = (~res[before]).sum(axis=1).astype(np.int64)
+    res_bef = res[before]
+    hits = (res_bef & keep).sum(axis=1).astype(np.int64)
+    misses = (~res_bef).sum(axis=1).astype(np.int64)
     zeros = tuple(0 for _ in range(n))
     return DynamicRoute(
-        ids=ids.astype(np.int64),
-        weights=weights.astype(np.float32),
+        ids=ids.astype(np.int64, copy=False),
+        weights=weights.astype(np.float32, copy=False),
         added=zeros,
         dropped=tuple(float(v) for v in dropped.tolist()),
         forced=tuple(bool(v) for v in forced.tolist()),

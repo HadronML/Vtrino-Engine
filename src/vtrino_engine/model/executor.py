@@ -90,9 +90,8 @@ def _greedy_argmax_rows(logits: TensorHandle) -> tuple[int, list[int]] | None:
         vocab = int(t_mx.shape[1])
         if vocab < 1:
             raise BlockError("BLOCK distribution needs a 1-D logits row")
-        t_f32 = t_mx.astype(mx.float32)
-        top_ids = mx.argmax(t_f32, axis=-1)
-        has_nan = mx.any(mx.isnan(t_f32))
+        top_ids = mx.argmax(t_mx, axis=-1)
+        has_nan = mx.any(mx.isnan(t_mx))
         mx.eval(top_ids, has_nan)
         if bool(has_nan.item()):
             return None  # NaN は CPU 参照経路の検査へ委ねる
@@ -477,11 +476,11 @@ class Executor:
                 else:
                     dyn_logits = self._dynamic_logits(logits)
                     pred_np = None
-                shared = b.shared_expert(mixed_m, w, p + "mlp.")
-                if callable(async_submit):
-                    async_submit(shared)
                 route = (self.dynamic.route_layer(layer, dyn_logits, self._phase, defer_admit=True)
                          if can_mlx_defer else self.dynamic.route_layer(layer, dyn_logits, self._phase))
+                shared = b.shared_expert(mixed_m, w, p + "mlp.")
+                if callable(async_submit) and not (can_mlx_defer and self.dynamic.pending_prefill_loads(layer)):
+                    async_submit(shared)
                 do_pref: Callable[[], None] | None = None
                 if pred_np is not None:
                     _dyn_ref = self.dynamic
@@ -497,19 +496,36 @@ class Executor:
 
                     do_pref = _do_pref_fb
                 do_pref_ran = False
+                routed_split_combine = getattr(b, "routed_moe_split_combine", None)
                 try:
                     pending = self.dynamic.pending_prefill_loads(layer) if can_mlx_defer else frozenset()
-                    if pending:
+                    h_out: TensorHandle
+                    if callable(routed_split_combine):
+                        h_out = routed_split_combine(
+                            mixed_m, route, self.experts[layer], self._identity(layer),
+                            shared=shared, stream=h, injection=inj_m, cfg=cfg,
+                            pending_experts=pending,
+                            finish_pending=(self.dynamic.finish_deferred_admit if pending else None),
+                            extra_async=((shared,) if pending else ()),
+                            on_after_resident_submit=(do_pref if pending else None),
+                        )
+                        if pending:
+                            do_pref_ran = True
+                    elif pending:
                         routed = routed_split(
                             mixed_m, route, self.experts[layer], self._identity(layer),
                             pending_experts=pending,
                             finish_pending=self.dynamic.finish_deferred_admit,
-                            extra_async=(),
+                            extra_async=(shared,),
                             on_after_resident_submit=do_pref,
                         )
                         do_pref_ran = True
+                        moe = b.add(routed, shared)
+                        h_out = b.hc_combine(h, moe, inj_m, cfg)
                     else:
                         routed = b.routed_moe(mixed_m, route, self.experts[layer], self._identity(layer))
+                        moe = b.add(routed, shared)
+                        h_out = b.hc_combine(h, moe, inj_m, cfg)
                     if can_mlx_defer:
                         self.dynamic.await_loads()
                 except BaseException:
@@ -517,8 +533,6 @@ class Executor:
                     if callable(cancel):
                         cancel()
                     raise
-                moe = b.add(routed, shared)
-                h_out = b.hc_combine(h, moe, inj_m, cfg)
                 if callable(async_submit):
                     async_submit(h_out)
                 if not do_pref_ran and do_pref is not None:
@@ -992,8 +1006,12 @@ class Executor:
                 self.prefetch and layer + 1 < cfg.layers
                 and getattr(self.dynamic.resident, "prefetcher", None) is not None
             )
+            pred_next_fn = getattr(b, "predict_next_router_logits", None)
             if has_pref_v:
-                pred_mx_v = b.linear(mixed_m, w, f"layers.{layer + 1}.mlp.gate.weight")
+                if callable(pred_next_fn):
+                    pred_mx_v = pred_next_fn(h, mixed_m, w, layer + 1, cfg)
+                else:
+                    pred_mx_v = b.linear(mixed_m, w, f"layers.{layer + 1}.mlp.gate.weight")
             gpu_routed: tuple[Any, list[int]] | None = None
             layer_experts = self.experts[layer]
             layer_pool = getattr(layer_experts, "pool", None)
@@ -1001,7 +1019,8 @@ class Executor:
             route_precomp_fn = getattr(self.dynamic, "route_block_layer_precomputed", None)
             if callable(eval_verify_route) and callable(mask_gpu_fn) and callable(route_precomp_fn):
                 pol_l = self.dynamic.policy_for(layer)
-                thr_next = float(self.dynamic.policy_for(layer + 1).threshold) if has_pref_v else 0.0
+                thr_scale = 0.85 if callable(pred_next_fn) else 1.0
+                thr_next = float(self.dynamic.policy_for(layer + 1).threshold) * thr_scale if has_pref_v else 0.0
                 gpu_routed = eval_verify_route(
                     logits,
                     mask_gpu_fn(),
@@ -1017,10 +1036,11 @@ class Executor:
                     threshold_next=thr_next,
                 )
             do_pref_v: Callable[[], None] | None = None
-            shared = b.shared_expert(mixed_m, w, p + "mlp.")
             if gpu_routed is not None and callable(route_precomp_fn):
                 precomp_route, pred_cands_v = gpu_routed
+                # 欠損 NVMe 読込を最優先で開始し、直後の shared_expert グラフ構築（~1 ms/step）と重ねる
                 routed_block = route_precomp_fn(layer, precomp_route, defer_reserve=True)
+                shared = b.shared_expert(mixed_m, w, p + "mlp.")
                 if has_pref_v:
                     _dyn_ref_g = self.dynamic
                     _cands_ref_g = pred_cands_v
@@ -1036,6 +1056,7 @@ class Executor:
                 else:
                     dyn_logits = self._dynamic_logits(logits)
                     pred_np_v = None
+                shared = b.shared_expert(mixed_m, w, p + "mlp.")
                 if callable(async_submit):
                     async_submit(shared)
                 routed_block = self.dynamic.route_block_layer(layer, dyn_logits, defer_reserve=True)
@@ -1060,6 +1081,7 @@ class Executor:
                 pending = self.dynamic.pending_block_loads(layer)
                 route = Route(ids=routed_block.ids, weights=routed_block.weights)
                 if callable(routed_split_combine):
+                    route_trusted = gpu_routed is not None
                     if pending:
                         h_fused = routed_split_combine(
                             mixed_m, route, layer_experts, self._identity(layer),
@@ -1068,6 +1090,7 @@ class Executor:
                             finish_pending=self.dynamic.finish_deferred_reserve,
                             extra_async=extra_async_v,
                             on_after_resident_submit=do_pref_v,
+                            trusted=route_trusted,
                         )
                         do_pref_v_ran = True
                     else:
@@ -1075,6 +1098,7 @@ class Executor:
                         h_fused = routed_split_combine(
                             mixed_m, route, layer_experts, self._identity(layer),
                             shared=shared, stream=h, injection=inj_m, cfg=cfg,
+                            trusted=route_trusted,
                         )
                 elif pending:
                     routed = routed_split(

@@ -660,7 +660,7 @@ def test_mlx_block1_one_blob_zero_copy_views_and_blob24_kernels() -> None:
         expert_ffn_weighted_blob_m1,
     )
 
-    h, inter, n_exp = 2560, 640, 26
+    h, inter, n_exp = 2560, 640, BLOB_MULTI_EXP + 2
     rng = np.random.default_rng(103)
     exps = [{
         "gate": rng.integers(0, 256, (inter, h // 2), dtype=np.uint8),

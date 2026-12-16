@@ -333,7 +333,7 @@ class DynamicRouting:
             else:
                 self.resident.admit_many(keys, protect=kept_resident)  # 発行は置き場の hook（device slot があれば copy を積む）
         self._pending = keys
-        if self.overlap_mode == "sync":
+        if self.overlap_mode == "sync" and self._deferred_admit is None:
             self.await_loads()
         self.stats.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
         self._forward.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
@@ -545,6 +545,9 @@ class DynamicRouting:
         if self.transfers is not None:
             self.transfers.await_all(host=True)  # 反映の前に、予備の発行（copy）を全て完了させる（反映は host の bytes の対応表だけ）
         self._pending = []
+        prefetcher = getattr(self.resident, "prefetcher", None)
+        if prefetcher is not None:
+            prefetcher.clear()
         installed = 0
         res = self.resident
         use_many = getattr(res, "use_cached_many", None)
@@ -596,6 +599,9 @@ class DynamicRouting:
         if self._block is None:
             raise BlockError("BLOCK no verify block is open")
         self.cancel_deferred_reserve()
+        prefetcher = getattr(self.resident, "prefetcher", None)
+        if prefetcher is not None:
+            prefetcher.clear()
         begin_rec = getattr(self.resident, "begin_safe_recycle", None)
         finish_rec = getattr(self.resident, "finish_safe_recycle", None)
         if callable(begin_rec):

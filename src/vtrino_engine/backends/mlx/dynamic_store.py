@@ -136,10 +136,12 @@ class _PriorityReadPool:
     NVMe 帯域競合を防ぐ。ワーカーは遅延起動し `_PriorityPoolState` のみを保持、GC 時に `weakref.finalize` で終了する。
     """
 
-    def __init__(self, max_workers: int, *, thread_name_prefix: str = "vtrino-mlx-read") -> None:
+    def __init__(self, max_workers: int, *, max_prefetch: int | None = None,
+                 thread_name_prefix: str = "vtrino-mlx-read") -> None:
         self._max_workers = max(1, int(max_workers))
         self._prefix = thread_name_prefix
-        self._state = _PriorityPoolState(max(1, self._max_workers // 2))
+        default_mp = min(3, max(1, self._max_workers // 2))
+        self._state = _PriorityPoolState(default_mp if max_prefetch is None else max(1, int(max_prefetch)))
         self._threads: list[threading.Thread] = []
         self._spawn_lock = threading.Lock()
         self._finalizer = weakref.finalize(self, _shutdown_pool_state, self._state)
@@ -504,6 +506,9 @@ class _MLXDynamicResident(DynamicResident):
                     pref_futures.append((idx, pf))
                     continue
             missing_idx.append(idx)
+        # 今層の的中済み先読みを取り出した直後に、未的中（不要）な同層・旧層の先読みを即座に破棄し NVMe 帯域競合を止める
+        if prefetcher is not None and keys:
+            prefetcher.drop_below(keys[0][0] + 1)
         rk = self._record_key
         order = sorted(missing_idx, key=lambda i: rk(keys[i][0], keys[i][1])) if (rk is not None and len(missing_idx) >= 2) else missing_idx
         futures = [(idx, pool.submit(self._read_raw, keys[idx][0], keys[idx][1])) for idx in order]
@@ -817,13 +822,14 @@ class MLXDynamicStore:
                 buf, layout, g_f = pack_expert_blob(raw)
                 mx_ready = None
                 from_pool = False
-            shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
-                proj: (layout.w_shapes[proj], layout.s_shapes[proj]) for proj in PROJS
-            }
-            if self._shapes is None:
-                self._shapes = shapes
-            elif shapes != self._shapes:
-                raise BlockError("BLOCK dynamic expert shape differs from the store")
+            if layout is not self._raw_layout or self._shapes is None:
+                shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
+                    proj: (layout.w_shapes[proj], layout.s_shapes[proj]) for proj in PROJS
+                }
+                if self._shapes is None:
+                    self._shapes = shapes
+                elif shapes != self._shapes:
+                    raise BlockError("BLOCK dynamic expert shape differs from the store")
             if mx_ready is not None:
                 # ワーカースレッドが再利用済み Metal 統一メモリバッファへゼロコピー書込み済み
                 return _MLXPackedBlob(blob=mx_ready, layout=layout, g_f=g_f)

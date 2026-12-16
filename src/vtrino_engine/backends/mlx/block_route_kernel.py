@@ -23,8 +23,8 @@ from vtrino_engine.routed.dynamic_types import BlockRoute
 EXPERTS = 512
 TOP_K = 10
 MAX_ROWS = 8
-PRED_K = 3
-I32_STRIDE = 39  # ids[10] + lanes[10] + tok_loads[10] + keep_mask[1] + meta[5] + pred_ids[3]
+PRED_K = 6
+I32_STRIDE = 36  # ids[10] + lanes[10] + tok_loads[10] + keep_mask[1] + meta[5] (+ trailing global pred_ids[PRED_K])
 F32_STRIDE = 31  # weights[10] + topv[10] + probs[10] + dropped[1]
 
 _SRC_BLOCK_ROUTE = r"""
@@ -112,7 +112,7 @@ _SRC_BLOCK_ROUTE = r"""
         float prob = e_top_lane / e_all_sum;
         tg_orig[j][lane] = orig;
         tg_prob[j][lane] = prob;
-        if (metal::abs(prob - thr) < 1e-5f || (thr <= 1e-5f && prob > 0.0f && prob < 1e-7f)) {
+        if (metal::abs(prob - thr) < 1e-6f || (thr <= 1e-6f && prob > 0.0f && prob < 1e-7f)) {
             borderline = true;
         }
     }
@@ -290,9 +290,14 @@ _SRC_BLOCK_ROUTE = r"""
         return;
     }
 
-    // 6. Optional next-layer prefetch: within top-10 of pred_logits, take up to 3 non-resident experts with prob >= thr_next
-    int pred_lane = -1;
+    // 6. Optional next-layer prefetch: global probability-ranked top-6 non-resident experts across all N rows
+    threadgroup int tg_pred_id[8][10];
+    threadgroup float tg_pred_pr[8][10];
     if (HAS_PRED != 0) {
+        if (lane < 10u) {
+            tg_pred_id[j][lane] = -1;
+            tg_pred_pr[j][lane] = -1.0f;
+        }
         float pv[16];
         float pmax_l = -INFINITY;
         bool pbad = false;
@@ -313,10 +318,10 @@ _SRC_BLOCK_ROUTE = r"""
                 pe_part += e;
             }
             float pe_sum = simd_sum(pe_part);
+            float inv_sum = 1.0f / pe_sum;
             float thr_n = thr_pair[1] * pe_sum;
             uint ppicked = 0u;
-            uint taken = 0u;
-            for (uint k = 0u; k < 10u && taken < 3u; ++k) {
+            for (uint k = 0u; k < 10u; ++k) {
                 float bv = -1.0f;
                 int bi = 1000000;
                 #pragma unroll
@@ -335,17 +340,18 @@ _SRC_BLOCK_ROUTE = r"""
                 }
                 if (bi >= 512 || bv < thr_n) break;
                 if ((bi & 31) == int(lane)) ppicked |= (1u << uint(bi >> 5));
-                if (res_mask_next[bi] == 0u) {
-                    if (lane == taken) pred_lane = bi;
-                    taken += 1u;
+                if (lane == 0u && res_mask_next[bi] == 0u) {
+                    tg_pred_id[j][k] = bi;
+                    tg_pred_pr[j][k] = bv * inv_sum;
                 }
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // 7. Write packed outputs (only 2 tiny buffers!)
     if (tid == 0u) out_i32[0] = 0;
-    uint ibase = 1u + j * 39u;
+    uint ibase = 1u + j * 36u;
     uint fbase = j * 31u;
     if (lane < 10u) {
         out_i32[ibase + lane] = chosen_id;
@@ -364,8 +370,49 @@ _SRC_BLOCK_ROUTE = r"""
         out_i32[ibase + 35u] = tg_meta[j][4];
         out_f32[fbase + 30u] = tg_dropped[j];
     }
-    if (lane < 3u) {
-        out_i32[ibase + 36u + lane] = pred_lane;
+    uint pbase = 1u + uint(N) * 36u;
+    if (HAS_PRED != 0) {
+        if (tid == 0u) {
+            int u_id[80];
+            float u_pr[80];
+            int u_cnt = 0;
+            for (uint rj = 0u; rj < uint(N); ++rj) {
+                for (uint k = 0u; k < 10u; ++k) {
+                    int eid = tg_pred_id[rj][k];
+                    if (eid < 0) continue;
+                    float pr = tg_pred_pr[rj][k];
+                    int found = -1;
+                    for (int u = 0; u < u_cnt; ++u) {
+                        if (u_id[u] == eid) { found = u; break; }
+                    }
+                    if (found >= 0) {
+                        if (pr > u_pr[found]) u_pr[found] = pr;
+                    } else if (u_cnt < 80) {
+                        u_id[u_cnt] = eid;
+                        u_pr[u_cnt] = pr;
+                        u_cnt += 1;
+                    }
+                }
+            }
+            for (int pk = 0; pk < 6; ++pk) {
+                float bv = -1.0f;
+                int bi = -1;
+                int bpos = -1;
+                for (int u = 0; u < u_cnt; ++u) {
+                    float v = u_pr[u];
+                    int eid = u_id[u];
+                    if (v > bv || (v == bv && (bi < 0 || eid < bi))) {
+                        bv = v;
+                        bi = eid;
+                        bpos = u;
+                    }
+                }
+                out_i32[pbase + uint(pk)] = bi;
+                if (bpos >= 0) u_pr[bpos] = -2.0f;
+            }
+        }
+    } else if (tid < 6u) {
+        out_i32[pbase + tid] = -1;
     }
 """
 
@@ -375,6 +422,10 @@ _DUMMY_PRED: mx.array | None = None
 _DUMMY_MASK: mx.array | None = None
 _THR_CACHE: dict[tuple[float, float], mx.array] = {}
 _CAPS_CACHE: dict[tuple[int, int, int, int], mx.array] = {}
+_USED_CACHE: dict[tuple[int, ...], mx.array] = {}
+_KEEP_TABLE: tuple[tuple[bool, ...], ...] = tuple(
+    tuple(bool(m & (1 << k)) for k in range(10)) for m in range(1024)
+)
 
 
 def supported(n: int, experts: int, dtype: Any, selection: str) -> bool:
@@ -423,6 +474,7 @@ def run_block_route_metal(
     pred_logits: mx.array | None = None,
     res_mask_next_mx: mx.array | None = None,
     threshold_next: float = 0.0,
+    pred_cap: int = PRED_K,
 ) -> tuple[BlockRoute, np.ndarray, np.ndarray, list[int]] | None:
     """Metal GPU で `block_route`（＋任意で次層先読み候補抽出）を実行し `(BlockRoute, lanes_i64, topv_f32, pred_cands)` を返す。
 
@@ -442,7 +494,11 @@ def run_block_route_metal(
     kern = k_pr if has_pred else k_np
     p_in = mx.contiguous(pred_logits) if has_pred and pred_logits is not None else dummy_p
     pm_in = res_mask_next_mx if has_pred and res_mask_next_mx is not None else dummy_m
-    used_mx = mx.array(np.asarray(used, dtype=np.int32))
+    used_mx = _USED_CACHE.get(used)
+    if used_mx is None:
+        used_mx = mx.array(np.asarray(used, dtype=np.int32))
+        if len(_USED_CACHE) < 256:
+            _USED_CACHE[used] = used_mx
     thr_key = (float(threshold), float(threshold_next))
     thr_mx = _THR_CACHE.get(thr_key)
     if thr_mx is None:
@@ -465,7 +521,7 @@ def run_block_route_metal(
         ],
         grid=(n * 32, 1, 1),
         threadgroup=(n * 32, 1, 1),
-        output_shapes=[(1 + n * I32_STRIDE,), (n * F32_STRIDE,)],
+        output_shapes=[(1 + n * I32_STRIDE + PRED_K,), (n * F32_STRIDE,)],
         output_dtypes=[mx.int32, mx.float32],
     )
     mx.eval(out_i32, out_f32)
@@ -474,14 +530,15 @@ def run_block_route_metal(
         return None
     f32_np = np.array(out_f32, dtype=np.float32)
 
-    i_rows = i32_np[1:].reshape(n, I32_STRIDE)
+    i_end = 1 + n * I32_STRIDE
+    i_rows = i32_np[1:i_end].reshape(n, I32_STRIDE)
     f_rows = f32_np.reshape(n, F32_STRIDE)
     ids_i64 = i_rows[:, :10].astype(np.int64)
     lanes_i64 = i_rows[:, 10:20].astype(np.int64)
     tok_loads_raw = i_rows[:, 20:30]
     keep_masks = i_rows[:, 30]
     meta = i_rows[:, 31:36]
-    pred_raw = i_rows[:, 36:39]
+    pred_raw = i32_np[i_end:i_end + PRED_K]
 
     weights_f32 = np.ascontiguousarray(f_rows[:, :10], dtype=np.float32)
     topv_f32 = np.ascontiguousarray(f_rows[:, 10:20], dtype=np.float32)
@@ -491,7 +548,7 @@ def run_block_route_metal(
     # 高速な Python 構造組み立て（全配列は既に極小 4x10）
     ids_list: list[list[int]] = ids_i64.tolist()
     lanes_list: list[list[int]] = lanes_i64.tolist()
-    probs_list: list[list[float]] = probs_f32.astype(np.float64).tolist()
+    probs_list: list[list[float]] = probs_f32.tolist()
     tl_list: list[list[int]] = tok_loads_raw.tolist()
     km_list: list[int] = keep_masks.tolist()
     meta_list: list[list[int]] = meta.tolist()
@@ -508,6 +565,7 @@ def run_block_route_metal(
     added_l: list[int] = []
     used_out_l: list[int] = []
     refilled_l: list[int] = []
+    keep_tbl = _KEEP_TABLE
 
     for j in range(n):
         m = meta_list[j]
@@ -524,27 +582,30 @@ def run_block_route_metal(
         else:
             token_loads.append(())
         km = km_list[j]
-        prow = probs_list[j]
-        krow = tuple(bool(km & (1 << k)) for k in range(10))
+        krow = keep_tbl[km & 0x3FF]
         keep_rows.append(krow)
-        tot_p = sum(prow)
-        if tot_p > 0.0:
-            ksum = sum(p for p, ok in zip(prow, krow, strict=True) if ok)
-            retention.append(ksum / tot_p)
+        if km == 0x3FF:
+            retention.append(1.0)
         else:
-            retention.append(0.0)
+            prow = probs_list[j]
+            tot_p = sum(prow)
+            if tot_p > 0.0:
+                ksum = sum(p for p, ok in zip(prow, krow, strict=True) if ok)
+                retention.append(ksum / tot_p)
+            else:
+                retention.append(0.0)
         urow = tuple(ids_list[j])
         used_rows.append(urow)
         kept_set.update(urow)
 
     pred_cands: list[int] = []
-    if has_pred:
-        seen_p: set[int] = set()
-        for row_p in pred_raw.tolist():
-            for eid in row_p:
-                if eid >= 0 and eid not in seen_p:
-                    seen_p.add(eid)
-                    pred_cands.append(eid)
+    if has_pred and pred_cap > 0:
+        limit = min(int(pred_cap), PRED_K)
+        for eid in pred_raw.tolist():
+            if eid >= 0:
+                pred_cands.append(eid)
+                if len(pred_cands) >= limit:
+                    break
 
     route = BlockRoute(
         ids=ids_i64,

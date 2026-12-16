@@ -126,16 +126,12 @@ def _build_fused_source(capture_n: int) -> str:
             float4 u = float4(float(bfloat16_t(o.x)), float(bfloat16_t(o.y)), float(bfloat16_t(o.z)), float(bfloat16_t(o.w)));
             float ms = simd_sum(dot(u, u)) / 128.0f;
             float inv = metal::rsqrt(ms + EPS);
-            uint l4 = lane * 4u;
-            uint off = (t * VH + h) * 128u + l4;
-            float4 zf = float4(float(z[off]), float(z[off + 1u]), float(z[off + 2u]), float(z[off + 3u]));
-            float4 nwf = float4(float(norm_w[l4]), float(norm_w[l4 + 1u]), float(norm_w[l4 + 2u]), float(norm_w[l4 + 3u]));
-            float4 sig = 1.0f / (1.0f + metal::exp(-zf));
-            float4 yv = u * inv * nwf * sig;
-            y[off + 0u] = bfloat16_t(yv.x);
-            y[off + 1u] = bfloat16_t(yv.y);
-            y[off + 2u] = bfloat16_t(yv.z);
-            y[off + 3u] = bfloat16_t(yv.w);
+                uint l4 = lane * 4u;
+                uint off = (t * VH + h) * 128u + l4;
+                float4 zf = float4(*(const device bfloat4*)(z + off));
+                float4 nwf = *(const device float4*)(norm_w + l4);
+                float4 sig = 1.0f / (1.0f + metal::exp(-zf));
+                *(device bfloat4*)(y + off) = bfloat4(u * inv * nwf * sig);
         }}
     }}
     {store_end}
@@ -452,4 +448,4 @@ def gdn_solve_tril(lmat: mx.array) -> mx.array:
     return out.reshape(orig_shape)
 
 
-__all__ = ["MAX_ROWS", "gdn_fused", "gdn_fused_capture", "gdn_solve_tril", "supported"]
+__all__ = ["MAX_ROWS", "gdn_advance_state", "gdn_fused", "gdn_fused_capture", "gdn_solve_tril", "supported"]

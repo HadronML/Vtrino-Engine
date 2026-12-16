@@ -977,3 +977,332 @@ def test_phase3_drafter_fused_qkv_gu_large_shape_parity() -> None:
     y_plain = mlx_backbone_forward(shape, w_plain, be, ctx, pos)
     mx.eval(y_fused, y_plain)
     assert np.allclose(np.array(y_fused), np.array(y_plain), atol=1e-4, rtol=1e-4)
+
+
+@metal_only
+def test_phase4_fp8_2r_4r_group_rms_and_cnm_predict_parity() -> None:
+    """Phase 4/5 FP8 2r/4r カーネル・`group_rms_bf16`・`cnm_predict_bf16` が参照と厳密一致する。"""
+    from vtrino_engine.backends.mlx import fp8_kernel as fk
+    from vtrino_engine.backends.mlx.backend import _cnm_predict_c, _group_rms_fast_c, _shared_scale_c
+
+    rng = np.random.default_rng(801)
+
+    def _mk_fp8(o: int, k: int) -> tuple[mx.array, mx.array, mx.array]:
+        codes = mx.array(rng.integers(0, 120, size=(o, k), dtype=np.uint8))
+        # 実配布と同じ 2 の冪 scale で BF16 復元が厳密になるようにする
+        exps = rng.integers(-2, 2, size=(-(-o // 128), -(-k // 128)))
+        scale = mx.array(np.ldexp(1.0, exps).astype(np.float32)).astype(mx.bfloat16)
+        cu32 = mx.contiguous(codes).view(mx.uint32)
+        return codes, scale, cu32
+
+    # 1. group_rms_bf16 & cnm_predict_bf16: 1-launch Metal が @mx.compile 参照と bit 完全一致
+    for n_tok in (1, 4, 19):
+        h_in = mx.array((rng.standard_normal((n_tok, 4 * 256)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+        nw = mx.array((rng.standard_normal((4 * 256,)) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+        g_fast = fk.group_rms_bf16(h_in, nw, group=256, eps=1e-6)
+        g_ref = _group_rms_fast_c(h_in, nw, 256, 1e-6)
+        c_fast = fk.cnm_predict_bf16(h_in, nw, streams=4, hidden=256, eps=1e-6)
+        c_ref = _cnm_predict_c(h_in, nw, 4, 256, 1e-6)
+        mx.eval(g_fast, g_ref, c_fast, c_ref)
+        assert np.array_equal(np.array(g_fast.astype(mx.float32)), np.array(g_ref.astype(mx.float32)))
+        assert np.array_equal(np.array(c_fast.astype(mx.float32)), np.array(c_ref.astype(mx.float32)))
+
+    # 2. 実寸 K=640 (lanes=8) と大形状 4r_h16 (O=4096, K=512) で BF16 復元 matmul と整合
+    x640 = mx.array((rng.standard_normal((4, 640)) * 0.25).astype(np.float32)).astype(mx.bfloat16)
+    cd, sd, cud = _mk_fp8(2560, 640)
+    gsig = mx.array(rng.uniform(0.1, 0.9, size=(4, 1)).astype(np.float32))
+    out_gated = fk.fp8_linear_gated(x640, cud, sd, gsig, o=2560, k=640)
+    out_lin = fk.fp8_linear(x640, cd, sd, codes_u32=cud)
+    out_ref = (out_lin.astype(mx.float32) * gsig).astype(mx.bfloat16)
+    mx.eval(out_gated, out_ref)
+    assert np.array_equal(np.array(out_gated.astype(mx.float32)), np.array(out_ref.astype(mx.float32)))
+
+    x512 = mx.array((rng.standard_normal((4, 512)) * 0.25).astype(np.float32)).astype(mx.bfloat16)
+    c4, s4, cu4 = _mk_fp8(4096, 512)
+    y4 = fk.fp8_linear(x512, c4, s4, codes_u32=cu4)
+    w4_bf = fk.fp8_dequant_bf16(c4, s4, codes_u32=cu4)
+    y4_ref = mx.matmul(x512, w4_bf.T)
+    mx.eval(y4, y4_ref)
+    y4_np, y4_ref_np = np.array(y4.astype(mx.float32)), np.array(y4_ref.astype(mx.float32))
+    rel_err = float(np.linalg.norm(y4_np - y4_ref_np) / max(1e-8, float(np.linalg.norm(y4_ref_np))))
+    assert rel_err < 1e-3
+
+    # 3. fp8_swiglu_with_gate (K=640) + fp8_linear_gated が非融合経路と bit 一致
+    _cg, sg, cug = _mk_fp8(640, 640)
+    _cu, su_, cuu = _mk_fp8(640, 640)
+    wg = mx.array((rng.standard_normal((1, 640)) * 0.25).astype(np.float32)).astype(mx.bfloat16)
+    mid_f, gsig2 = fk.fp8_swiglu_with_gate(x640, cug, sg, cuu, su_, wg, o=640, k=640)
+    y_s_f = fk.fp8_linear_gated(mid_f, cud, sd, gsig2, o=2560, k=640)
+    mid_r = fk.fp8_swiglu(x640, cug, sg, cuu, su_, o=640, k=640)
+    y_s_r = _shared_scale_c(fk.fp8_linear(mid_r, cd, sd, codes_u32=cud), mx.matmul(x640, wg.T))
+    mx.eval(y_s_f, y_s_r)
+    assert np.array_equal(np.array(y_s_f.astype(mx.float32)), np.array(y_s_r.astype(mx.float32)))
+
+
+@metal_only
+def test_phase4_nvfp4_28exp_packed_meta_br_packed_and_4r_down_parity() -> None:
+    """`BLOB_MULTI_EXP=28`・`_pack_blob_meta`・`br_packed` 融合 gather+combine が参照と完全一致する。"""
+    from vtrino_engine.backends.base import Geometry, Route
+    from vtrino_engine.backends.mlx import nvfp4_moe_kernel as nk
+    from vtrino_engine.backends.mlx.backend import MLXBackend, _pack_blob_meta
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.model.executor import IdentityMap
+
+    assert nk.BLOB_MULTI_EXP == 28
+    rng = np.random.default_rng(802)
+    hidden, inter, n_exp = 64, 32, 32
+
+    def _mk_exp(e: int) -> dict[str, np.ndarray]:
+        erng = np.random.default_rng(1200 + e)
+        out: dict[str, np.ndarray] = {}
+        for proj, (o_dim, i_dim) in (("gate", (inter, hidden)), ("up", (inter, hidden)), ("down", (hidden, inter))):
+            out[proj] = erng.integers(0, 256, size=(o_dim, i_dim // 2), dtype=np.uint8)
+            out[proj + ".scale"] = erng.integers(0, 120, size=(o_dim, i_dim // 16), dtype=np.uint8)
+            out[proj + ".global"] = np.array([0.2], dtype=np.float32)
+        return out
+
+    raw = {e: _mk_exp(e) for e in range(n_exp)}
+    store = MLXDynamicStore(capacity=n_exp, layers=1, experts=n_exp, get_expert=lambda _l, e: raw[e], block=1)
+    store.resident.fill([(0, e) for e in range(n_exp)])
+    blks = [store.blocks[e] for e in range(n_exp)]
+    assert all(blk is not None for blk in blks)
+
+    # 1. _pack_blob_meta 経由の 28-expert batch が 1 expert ずつの参照と bit 一致
+    x = mx.array((rng.standard_normal((4, hidden)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    offs = [0]
+    toks_l: list[int] = []
+    for i in range(28):
+        m_e = (i % 4) + 1
+        offs.append(offs[-1] + m_e)
+        toks_l.extend(range(m_e))
+    toks_np = np.asarray(toks_l, dtype=np.uint32)
+    rws_np = rng.uniform(0.05, 0.2, size=len(toks_l)).astype(np.float32)
+    mgu, mdn = _pack_blob_meta(offs, 0, toks_np, rws_np)
+    out_b28 = nk.expert_ffn_weighted_blob_batch(
+        x, None, None, None, blks[:28], max_m=4, meta_gu_u32=mgu, meta_dn_u32=mdn, m_tot=offs[-1],
+    )
+    tok_mx = mx.array(toks_np)
+    rw_mx = mx.array(rws_np)
+    ref_b28 = mx.concatenate(
+        [nk.expert_ffn_weighted(x, tok_mx[offs[i]:offs[i + 1]], rw_mx[offs[i]:offs[i + 1]], blks[i]) for i in range(28)],
+        axis=0,
+    )
+    mx.eval(out_b28, ref_b28)
+    assert np.array_equal(np.array(out_b28), np.array(ref_b28))
+
+    # 2. n_groups = 30 (> 28) の 2 スライス経路 + br_packed gather_sum_hc_combine が非融合参照と bit 一致
+    ids = np.array(
+        [
+            list(range(10)),
+            list(range(10, 20)),
+            list(range(20, 30)),
+            [0, 5, 10, 15, 20, 25, 26, 27, 28, 29],
+        ],
+        dtype=np.int64,
+    )
+    route = Route(ids=ids, weights=np.full((4, 10), 0.1, dtype=np.float32))
+    ident = IdentityMap({e: e for e in range(n_exp)})
+    shared = mx.array((rng.standard_normal((4, hidden)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    stream = mx.array((rng.standard_normal((4, 4 * hidden)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    inj = mx.array((rng.standard_normal((4, 4)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    cfg = replace(Geometry.toy(), hidden=hidden, intermediate=inter, shared_intermediate=inter, experts=n_exp)
+    b_nk = MLXBackend(dynamic_block=1, routed_kernel=True)
+    h_fus = b_nk.routed_moe_split_combine(
+        x, route, store.layer(0), ident, shared=shared, stream=stream, injection=inj, cfg=cfg, trusted=True,
+    )
+    r_sep = b_nk.routed_moe(x, route, store.layer(0), ident)
+    h_sep = b_nk.hc_combine(stream, b_nk.add(r_sep, shared), inj, cfg)
+    mx.eval(h_fus, h_sep)
+    assert np.array_equal(np.array(h_fus.astype(mx.float32)), np.array(h_sep.astype(mx.float32)))
+
+
+@metal_only
+def test_phase5_prefill_gdn_qsa_deq_once_big_spans_route_and_defer_admit_parity() -> None:
+    """Phase 5 prefill 最適化（GDN compile・QSA deq-once・big_spans f32_qmm・prefill_route/obs・defer_admit）の厳密一致。"""
+    from vtrino_engine.backends.base import Geometry, Route
+    from vtrino_engine.backends.mlx import dynamic_route as dr
+    from vtrino_engine.backends.mlx.backend import MLXBackend, _gdn_post_c, _gdn_pre_c
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.backends.reference.synthetic import synthetic_model
+    from vtrino_engine.model.executor import IdentityMap
+    from vtrino_engine.routed.dynamic_runtime import DynamicRouting
+    from vtrino_engine.routed.dynamic_types import DynamicPolicy
+
+    rng = np.random.default_rng(803)
+    cfg = Geometry.toy()
+    model = synthetic_model(cfg)
+    b = MLXBackend(dynamic_block=1, fp8_kernel=True, gdn_kernel=True, routed_kernel=True)
+    weights, _ = b.place_weights(model.weights)
+
+    # 1. GDN prefill (_gdn_pre_c / _gdn_post_c) が非融合参照と bit 完全一致
+    n_pf = 20
+    gdn_l = next(i for i in range(cfg.layers) if not cfg.is_qsa(i))
+    p = f"layers.{gdn_l}.linear_attn."
+    x_g = mx.array((rng.standard_normal((n_pf, cfg.hidden)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    st_c = b.new_state(cfg, "gdn-c")
+    y_c = b.gdn(x_g, weights, st_c, gdn_l, cfg)
+    # _gdn_pre_c / _gdn_post_c を直接検証
+    proj = b.linear(x_g, weights, p + "in_proj_qkv.weight")
+    ap = b.linear(x_g, weights, p + "in_proj_a.weight")
+    bp = b.linear(x_g, weights, p + "in_proj_b.weight")
+    zp = b.linear(x_g, weights, p + "in_proj_z.weight")
+    ch = 2 * cfg.key_heads * cfg.key_dim + cfg.value_heads * cfg.value_dim
+    ctx0 = mx.zeros((ch, 3), dtype=mx.bfloat16)
+    qf, kf, vf, g_t, beta_t, nctx = _gdn_pre_c(
+        proj, ctx0, b._f32_weight(weights, p + "conv1d.weight"), ap, bp,
+        b._f32_weight(weights, p + "A_log"), b._f32_weight(weights, p + "dt_bias"),
+        cfg.key_heads, cfg.key_dim, cfg.value_heads, cfg.value_dim, cfg.eps,
+    )
+    from vtrino_engine.backends.mlx.backend import _gdn_chunk_for, _gdn_scan
+
+    u_f, s_end = _gdn_scan(qf, kf, vf, g_t, beta_t, mx.zeros((cfg.value_heads, cfg.key_dim, cfg.value_dim), dtype=mx.float32), _gdn_chunk_for(n_pf))
+    y_m = b.linear(_gdn_post_c(u_f, zp, b._f32_weight(weights, p + "norm.weight"), cfg.eps), weights, p + "out_proj.weight")
+    mx.eval(y_c, y_m, nctx, s_end)
+    assert np.array_equal(np.array(y_c.astype(mx.float32)), np.array(y_m.astype(mx.float32)))
+    assert np.array_equal(np.array(st_c.data[f"gdn.{gdn_l}.S"]), np.array(s_end))
+
+    # 2. QSA prefill deq-once (_qsa_tile_attn_deq_c) が 1 token ずつの参照と bit 完全一致
+    qsa_l = next(i for i in range(cfg.layers) if cfg.is_qsa(i))
+    k_scale = model.kv_scale[qsa_l]
+    st_q = b.new_state(cfg, "qsa-pf")
+    x_q = mx.array((rng.standard_normal((16, cfg.hidden)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+    pos_q = tuple(range(16))
+    qq, kq, vq, gq = b.qsa_project(x_q, weights, qsa_l, pos_q, cfg)
+    b.kv_append(st_q, qsa_l, kq, vq, k_scale=k_scale)
+    sel_q = b.qsa_index(x_q, weights, st_q, qsa_l, pos_q, cfg)
+    y_q_deq = b.qsa_attention(qq, gq, sel_q, st_q, qsa_l, pos_q, cfg)
+    b._qsa_issued.clear()
+    # n=1 ずつ実行（deq_once=False 経路）と比較
+    rows_slow = [
+        b.qsa_attention(qq[t:t + 1], gq[t:t + 1], sel_q[t:t + 1], st_q, qsa_l, (t,), cfg)
+        for t in range(16)
+    ]
+    y_q_slow = mx.concatenate(rows_slow, axis=0)
+    mx.eval(y_q_deq, y_q_slow)
+    assert np.array_equal(np.array(y_q_deq.astype(mx.float32)), np.array(y_q_slow.astype(mx.float32)))
+
+    # 3. prefill_route（列スライス fast refill + all_kept 省略 + top10 キャッシュ再利用）が参照と bit 完全一致
+    logits_pf = (rng.standard_normal((24, 512)) * 2.0).astype(np.float32)
+    logits_pf[0, 10:25] = 4.0  # 同点境界テスト
+    res_ids = tuple(sorted(rng.choice(512, size=90, replace=False).tolist()))
+    pol = DynamicPolicy(prefill_cap=40, selection="refill")
+    dr.clear_prefill_top10()
+    r_fast = dr.prefill_route(logits_pf, res_ids, pol)
+    # キャッシュが pop でき、observe_stack_host_array ("sum") が直接 observe の和と一致する
+    lg_mx = mx.array(logits_pf)
+    b._obs_logits_np[id(lg_mx)] = (lg_mx, logits_pf)
+    got_sum = b.observe_stack_host_array([b.observe_mass_sum(lg_mx)])
+    want_sum = np.asarray(b.observe(lg_mx), dtype=np.float64).sum(axis=0)
+    np.testing.assert_allclose(got_sum[0, 0], want_sum, rtol=0.0, atol=1e-13)
+    b.clear_observed_logits()
+    # refill_select 参照との完全一致検証
+    pool_m = dr._resident_mask(tuple(sorted(set(res_ids) | set(r_fast.loads))))
+    ids_ref, w_ref, _ = dr.refill_select(logits_pf, np.repeat(pool_m[None, :], 24, axis=0))
+    assert np.array_equal(r_fast.ids, ids_ref)
+    assert np.array_equal(r_fast.weights, w_ref)
+
+    # 4. big_spans (m=18, f32_qmm) + routed_moe_split_combine (N=18) + DynamicRouting defer_admit (overlap_mode="sync")
+    hidden_m, inter_m, n_exp_m = 64, 32, 16
+    raw_m = {}
+    for e in range(n_exp_m):
+        erng = np.random.default_rng(1500 + e)
+        raw_m[e] = {
+            k: v
+            for proj, (od, id_) in (("gate", (inter_m, hidden_m)), ("up", (inter_m, hidden_m)), ("down", (hidden_m, inter_m)))
+            for k, v in (
+                (proj, erng.integers(0, 256, size=(od, id_ // 2), dtype=np.uint8)),
+                (proj + ".scale", erng.integers(0, 120, size=(od, id_ // 16), dtype=np.uint8)),
+                (proj + ".global", np.array([0.25], dtype=np.float32)),
+            )
+        }
+    store_m = MLXDynamicStore(
+        capacity=12, layers=1, experts=n_exp_m, get_expert=lambda _l, e: raw_m[e], block=1, read_workers=2,
+    )
+    store_m.resident.fill([(0, e) for e in range(12)])
+    # defer_admit=True in overlap="sync" must NOT flush before finish_deferred_admit
+    store_dyn = MLXDynamicStore(
+        capacity=12, layers=48, experts=512, get_expert=lambda _l, e: raw_m[e % n_exp_m], block=1, read_workers=2,
+    )
+    store_dyn.resident.fill([(0, e) for e in range(12)])
+    dyn = DynamicRouting(
+        resident=store_dyn.resident, policy=DynamicPolicy(prefill_cap=2),
+        route_fn=dr.dynamic_route, overlap="sync",
+    )
+    lg_d = np.full((18, 512), -10.0, dtype=np.float32)
+    lg_d[:, :10] = 1.0
+    lg_d[:, 12] = 5.0
+    lg_d[:, 13] = 4.5
+    dyn.begin_token(18)
+    _rt_d = dyn.route_layer(0, lg_d, "prefill", defer_admit=True)
+    pend = dyn.pending_prefill_loads(0)
+    assert pend == frozenset({12, 13})
+    dyn.finish_deferred_admit()
+    assert dyn.pending_prefill_loads(0) == frozenset()
+    dyn.await_loads()
+
+    # big_spans (m=18 -> f32_qmm 経路) が deq+mm 参照（m=18 を 1 expert ずつ復元）と契約誤差内で一致
+    x_m = mx.array((rng.standard_normal((18, hidden_m)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    ids_m = np.tile(np.arange(10, dtype=np.int64)[None, :], (18, 1))
+    route_m = Route(ids=ids_m, weights=np.full((18, 10), 0.1, dtype=np.float32))
+    ident_m = IdentityMap({e: e for e in range(n_exp_m)})
+    b_big = MLXBackend(dynamic_block=1, routed_kernel=True)
+    b_ref_m = MLXBackend(dynamic_block=1, routed_kernel=False)
+    y_qmm = b_big.routed_moe(x_m, route_m, store_m.layer(0), ident_m)
+    y_deq = b_ref_m.routed_moe(x_m, route_m, store_m.layer(0), ident_m)
+    mx.eval(y_qmm, y_deq)
+    a_np, r_np = np.array(y_qmm.astype(mx.float32)), np.array(y_deq.astype(mx.float32))
+    rel_l2 = float(np.linalg.norm(a_np - r_np) / max(1e-8, float(np.linalg.norm(r_np))))
+    assert rel_l2 < 5e-3
+    assert b_big.route_counts.get("nvfp4_routed_deq_mm", 0) == 10
+
+
+@metal_only
+def test_phase4_cnm_predictor_and_block_route_global_prefetch_ranking() -> None:
+    """CNM 次層ルータ予測と `block_route_kernel` のグローバル確率順 top-6 先読み候補抽出が正しく動作する。"""
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.mlx import block_route_kernel as brk
+    from vtrino_engine.backends.mlx.backend import MLXBackend, _cnm_predict_c
+
+    rng = np.random.default_rng(804)
+    cfg = replace(Geometry.toy(), hidden=64, streams=4)
+    b = MLXBackend()
+    h = mx.array((rng.standard_normal((4, cfg.streams * cfg.hidden)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    mixed_m = mx.array((rng.standard_normal((4, cfg.hidden)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+    nw = mx.array((rng.standard_normal((cfg.streams * cfg.hidden,)) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+    gate_w = mx.array((rng.standard_normal((cfg.experts, cfg.hidden)) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+    w = {
+        "layers.1.mlp_hc.norm": nw,
+        "layers.1.mlp.gate.weight": gate_w,
+    }
+    pred = b.predict_next_router_logits(h, mixed_m, w, 1, cfg)
+    want = b.linear(_cnm_predict_c(h, nw, cfg.streams, cfg.hidden, cfg.eps), w, "layers.1.mlp.gate.weight")
+    mx.eval(pred, want)
+    assert np.array_equal(np.array(pred.astype(mx.float32)), np.array(want.astype(mx.float32)))
+
+    # グローバル確率順 top-6 非居住先読み抽出: 高確率の非居住 ID が降順で返り、居住済みは除外される
+    cur_lg = mx.array((rng.standard_normal((4, 512)) * 2.0).astype(np.float32))
+    pred_np = np.full((4, 512), -5.0, dtype=np.float32)
+    # token 0..3 に明確な高確率非居住候補を配置（10 は居住済みなのでスキップ、20..26 は非居住）
+    pred_np[0, 10] = 12.0  # resident -> skip
+    pred_np[0, 20] = 10.0
+    pred_np[1, 21] = 11.0
+    pred_np[2, 22] = 9.5
+    pred_np[3, 23] = 9.0
+    pred_np[0, 24] = 8.5
+    pred_np[1, 25] = 8.0
+    pred_np[2, 26] = 7.5
+    res_cur = np.ones(512, dtype=np.uint8)
+    res_next = np.zeros(512, dtype=np.uint8)
+    res_next[10] = 1
+    got = brk.run_block_route_metal(
+        cur_lg, mx.array(res_cur), (0, 0, 0, 0),
+        threshold=0.01, token_cap=40, layer_cap=4, semantics="union", count_forced_in_used=True,
+        pred_logits=mx.array(pred_np), res_mask_next_mx=mx.array(res_next),
+        threshold_next=0.01, pred_cap=5,
+    )
+    assert got is not None
+    _rt, _lanes, _topv, cands = got
+    assert 10 not in cands
+    assert len(cands) == 5
+    # softmax 確率順（21≈0.95, 23≈1.0, 22≈0.88, 20≈0.117, 26≈0.119 > 25≈0.047 > 24≈0.026）に上位 5 件が選ばれる
+    assert set(cands) == {20, 21, 22, 23, 26}

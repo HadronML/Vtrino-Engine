@@ -18,7 +18,29 @@ from vtrino_engine.backends.mlx.fp8_kernel import _HEADER as _E4M3_LUT_HEADER
 MAX_TOKENS = 12
 MOE_ROWS_PER_GROUP = 16  # 128 thread ÷ 8 lane/row = 16 行/threadgroup
 LIN_ROWS_PER_GROUP = 32  # 128 thread ÷ 4 lane/row = 32 行/threadgroup
-BLOB_MULTI_EXP = 24  # 1-blob-per-expert 並列上限（バッファ総数 27〜28 ≤ Metal 上限 31）
+BLOB_MULTI_EXP = 28  # 1-blob-per-expert 並列上限（[x, meta, b0..b27] + out = 31 == Metal 上限 31）
+
+_E2M1_VALS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def _build_e2m1_h2_lut() -> str:
+    """256 通りの 2-nibble バイト対を厳密 FP16 ペア（1 KB 定数キャッシュ）へ事前展開する。"""
+    entries = [f"half2({_E2M1_VALS[b & 15]!r}h, {_E2M1_VALS[b >> 4]!r}h)" for b in range(256)]
+    rows = ",\n    ".join(", ".join(entries[i:i + 8]) for i in range(0, 256, 8))
+    return (
+        f"constant half2 E2M1_H2[256] = {{\n    {rows}\n}};\n"
+        "static inline float4 e2m1_lut4_lo(uint w) {\n"
+        "    half2 a = E2M1_H2[w & 255u];\n"
+        "    half2 b = E2M1_H2[(w >> 8) & 255u];\n"
+        "    return float4(float(a.x), float(a.y), float(b.x), float(b.y));\n"
+        "}\n"
+        "static inline float4 e2m1_lut4_hi(uint w) {\n"
+        "    half2 a = E2M1_H2[(w >> 16) & 255u];\n"
+        "    half2 b = E2M1_H2[w >> 24];\n"
+        "    return float4(float(a.x), float(a.y), float(b.x), float(b.y));\n"
+        "}\n"
+    )
+
 
 _HEADER = (
     r"""
@@ -26,15 +48,8 @@ constant float E2M1_LUT[16] = {
     0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
-static inline float4 e2m1_lut4_lo(uint w) {
-    return float4(E2M1_LUT[w & 15u], E2M1_LUT[(w >> 4) & 15u],
-                  E2M1_LUT[(w >> 8) & 15u], E2M1_LUT[(w >> 12) & 15u]);
-}
-static inline float4 e2m1_lut4_hi(uint w) {
-    return float4(E2M1_LUT[(w >> 16) & 15u], E2M1_LUT[(w >> 20) & 15u],
-                  E2M1_LUT[(w >> 24) & 15u], E2M1_LUT[(w >> 28) & 15u]);
-}
 """
+    + _build_e2m1_h2_lut()
     + _E4M3_LUT_HEADER
 )
 
@@ -203,6 +218,7 @@ _k_gu_blob_m1: Any = None
 _k_dn_blob_m1: Any = None
 _k_gu_blob_var4: Any = None
 _k_dn_blob_var4: Any = None
+_k_dn_blob_var4_4r_tgx: Any = None
 _k_gu_blob_var: Any = None
 _k_dn_blob_var: Any = None
 _k_lin: Any = None
@@ -217,8 +233,9 @@ _SRC_MOE_GATHER_SUM_BF16 = r"""
     float acc = 0.0f;
     #pragma unroll
     for (uint r = 0u; r < 10u; ++r) {
-        uint bi = buf_id[base + r];
-        ulong off = (ulong)row_id[base + r] * uint(H) + h;
+        uint pk = br_packed[base + r];
+        uint bi = pk >> 16;
+        ulong off = (ulong)(pk & 0xFFFFu) * uint(H) + h;
         const device float* src = (bi == 0u) ? c0 : ((bi == 1u) ? c1 : ((bi == 2u) ? c2 : c3));
         acc += src[off];
     }
@@ -233,8 +250,9 @@ _SRC_MOE_GATHER_SUM_HC_COMBINE = r"""
     float acc = 0.0f;
     #pragma unroll
     for (uint r = 0u; r < 10u; ++r) {
-        uint bi = buf_id[base + r];
-        ulong off = (ulong)row_id[base + r] * uint(H) + col;
+        uint pk = br_packed[base + r];
+        uint bi = pk >> 16;
+        ulong off = (ulong)(pk & 0xFFFFu) * uint(H) + col;
         const device float* src = (bi == 0u) ? c0 : ((bi == 1u) ? c1 : ((bi == 2u) ? c2 : c3));
         acc += src[off];
     }
@@ -384,12 +402,13 @@ _SRC_GATE_UP_SILU_BLOB_VAR4 = (
     float gg_raw = *(const device float*)(blob + (ulong)OFF_GG);
     float gu_raw = *(const device float*)(blob + (ulong)OFF_GU);
 
-    uint o0 = offsets[e];
-    uint m = offsets[e + 1u] - o0;
-    uint t0 = tok_idx[o0];
-    uint t1 = (MAX_M >= 2 && m > 1u) ? tok_idx[o0 + 1u] : t0;
-    uint t2 = (MAX_M >= 3 && m > 2u) ? tok_idx[o0 + 2u] : t0;
-    uint t3 = (MAX_M >= 4 && m > 3u) ? tok_idx[o0 + 3u] : t0;
+    uint data_off = meta[0];
+    uint o0 = meta[1u + e];
+    uint m = meta[2u + e] - o0;
+    uint t0 = meta[data_off + o0];
+    uint t1 = (MAX_M >= 2 && m > 1u) ? meta[data_off + o0 + 1u] : t0;
+    uint t2 = (MAX_M >= 3 && m > 2u) ? meta[data_off + o0 + 2u] : t0;
+    uint t3 = (MAX_M >= 4 && m > 3u) ? meta[data_off + o0 + 3u] : t0;
 
     float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
     float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
@@ -480,8 +499,9 @@ _SRC_DOWN_WEIGHTED_BLOB_VAR4 = (
     const device uchar* s_d = blob + (ulong)OFF_SD;
     float gd_raw = *(const device float*)(blob + (ulong)OFF_GD);
 
-    uint o0 = offsets[e];
-    uint m = offsets[e + 1u] - o0;
+    uint data_off = meta[0];
+    uint o0 = meta[1u + e];
+    uint m = meta[2u + e] - o0;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
     auto dw = (const device uint2*)(w_d + (ulong)row * (K >> 3));
@@ -520,12 +540,102 @@ _SRC_DOWN_WEIGHTED_BLOB_VAR4 = (
         if (LANES >= 8u)  ac += simd_shuffle_xor(ac, 4); \
         if (LANES >= 16u) ac += simd_shuffle_xor(ac, 8); \
         if (LANES >= 32u) ac += simd_shuffle_xor(ac, 16); \
-        if (sub_lane == 0u) out[(ulong)(o0 + idx) * OUT_H + row] = float(bfloat16_t(ac * gd)) * rw[o0 + idx];
+        if (sub_lane == 0u) out[(ulong)(o0 + idx) * OUT_H + row] = float(bfloat16_t(ac * gd)) * as_type<float>(meta[data_off + o0 + idx]);
     VT_RED_DN(a0, 0u)
     if (MAX_M >= 2 && m > 1u) { VT_RED_DN(a1, 1u) }
     if (MAX_M >= 3 && m > 2u) { VT_RED_DN(a2, 2u) }
     if (MAX_M >= 4 && m > 3u) { VT_RED_DN(a3, 3u) }
     #undef VT_RED_DN
+"""
+)
+
+# 4 行/スレッド + threadgroup 共有 x（K<=1024・OUT_H%4==0 向け: x の DRAM 再読込ゼロ + float4 結合書出し、bit 完全一致）
+_SRC_DOWN_WEIGHTED_BLOB_VAR4_4R_TGX = (
+    r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint row0 = (threadgroup_position_in_grid.y * ROWS + (tid / LANES)) * 4u;
+    uint e = threadgroup_position_in_grid.z;
+    uint data_off = meta[0];
+    uint o0 = meta[1u + e];
+    uint m = meta[2u + e] - o0;
+    threadgroup bfloat4 xs[MAX_M][K >> 2];
+    uint k4_tot = uint(K) >> 2;
+    for (uint t = 0u; t < m; ++t) {
+        auto xb = (const device bfloat4*)(x + (ulong)(o0 + t) * K);
+        for (uint idx = tid; idx < k4_tot; idx += 128u) xs[t][idx] = xb[idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row0 >= OUT_H) return;
+"""
+    + _BLOB_SELECT_SRC
+    + r"""
+    const device uint* w_d = (const device uint*)(blob + (ulong)OFF_WD);
+    const device uchar* s_d = blob + (ulong)OFF_SD;
+    float gd_raw = *(const device float*)(blob + (ulong)OFF_GD);
+    uint sw = K >> 3, ss = K >> 4;
+    auto dw0 = (const device uint2*)(w_d + (ulong)(row0 + 0u) * sw);
+    auto dw1 = (const device uint2*)(w_d + (ulong)(row0 + 1u) * sw);
+    auto dw2 = (const device uint2*)(w_d + (ulong)(row0 + 2u) * sw);
+    auto dw3 = (const device uint2*)(w_d + (ulong)(row0 + 3u) * sw);
+    auto ds0 = s_d + (ulong)(row0 + 0u) * ss;
+    auto ds1 = s_d + (ulong)(row0 + 1u) * ss;
+    auto ds2 = s_d + (ulong)(row0 + 2u) * ss;
+    auto ds3 = s_d + (ulong)(row0 + 3u) * ss;
+    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+    for (uint g = sub_lane; g < ss; g += LANES) {
+        uint k4 = g << 2;
+        uint2 p0 = dw0[g]; float s0 = E4M3_LUT[uint(ds0[g])];
+        uint2 p1 = dw1[g]; float s1 = E4M3_LUT[uint(ds1[g])];
+        uint2 p2 = dw2[g]; float s2 = E4M3_LUT[uint(ds2[g])];
+        uint2 p3 = dw3[g]; float s3 = E4M3_LUT[uint(ds3[g])];
+        float4 x0 = float4(xs[0][k4]), x1 = float4(xs[0][k4 + 1u]), x2 = float4(xs[0][k4 + 2u]), x3 = float4(xs[0][k4 + 3u]);
+        {
+            float4 w0 = e2m1_lut4_lo(p0.x), w1 = e2m1_lut4_hi(p0.x), w2 = e2m1_lut4_lo(p0.y), w3 = e2m1_lut4_hi(p0.y);
+            a0.x = fma(s0, dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3), a0.x);
+            if (MAX_M >= 2 && m > 1u) a1.x = fma(s0, dot(float4(xs[1][k4]), w0) + dot(float4(xs[1][k4 + 1u]), w1) + dot(float4(xs[1][k4 + 2u]), w2) + dot(float4(xs[1][k4 + 3u]), w3), a1.x);
+            if (MAX_M >= 3 && m > 2u) a2.x = fma(s0, dot(float4(xs[2][k4]), w0) + dot(float4(xs[2][k4 + 1u]), w1) + dot(float4(xs[2][k4 + 2u]), w2) + dot(float4(xs[2][k4 + 3u]), w3), a2.x);
+            if (MAX_M >= 4 && m > 3u) a3.x = fma(s0, dot(float4(xs[3][k4]), w0) + dot(float4(xs[3][k4 + 1u]), w1) + dot(float4(xs[3][k4 + 2u]), w2) + dot(float4(xs[3][k4 + 3u]), w3), a3.x);
+        }
+        {
+            float4 w0 = e2m1_lut4_lo(p1.x), w1 = e2m1_lut4_hi(p1.x), w2 = e2m1_lut4_lo(p1.y), w3 = e2m1_lut4_hi(p1.y);
+            a0.y = fma(s1, dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3), a0.y);
+            if (MAX_M >= 2 && m > 1u) a1.y = fma(s1, dot(float4(xs[1][k4]), w0) + dot(float4(xs[1][k4 + 1u]), w1) + dot(float4(xs[1][k4 + 2u]), w2) + dot(float4(xs[1][k4 + 3u]), w3), a1.y);
+            if (MAX_M >= 3 && m > 2u) a2.y = fma(s1, dot(float4(xs[2][k4]), w0) + dot(float4(xs[2][k4 + 1u]), w1) + dot(float4(xs[2][k4 + 2u]), w2) + dot(float4(xs[2][k4 + 3u]), w3), a2.y);
+            if (MAX_M >= 4 && m > 3u) a3.y = fma(s1, dot(float4(xs[3][k4]), w0) + dot(float4(xs[3][k4 + 1u]), w1) + dot(float4(xs[3][k4 + 2u]), w2) + dot(float4(xs[3][k4 + 3u]), w3), a3.y);
+        }
+        {
+            float4 w0 = e2m1_lut4_lo(p2.x), w1 = e2m1_lut4_hi(p2.x), w2 = e2m1_lut4_lo(p2.y), w3 = e2m1_lut4_hi(p2.y);
+            a0.z = fma(s2, dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3), a0.z);
+            if (MAX_M >= 2 && m > 1u) a1.z = fma(s2, dot(float4(xs[1][k4]), w0) + dot(float4(xs[1][k4 + 1u]), w1) + dot(float4(xs[1][k4 + 2u]), w2) + dot(float4(xs[1][k4 + 3u]), w3), a1.z);
+            if (MAX_M >= 3 && m > 2u) a2.z = fma(s2, dot(float4(xs[2][k4]), w0) + dot(float4(xs[2][k4 + 1u]), w1) + dot(float4(xs[2][k4 + 2u]), w2) + dot(float4(xs[2][k4 + 3u]), w3), a2.z);
+            if (MAX_M >= 4 && m > 3u) a3.z = fma(s2, dot(float4(xs[3][k4]), w0) + dot(float4(xs[3][k4 + 1u]), w1) + dot(float4(xs[3][k4 + 2u]), w2) + dot(float4(xs[3][k4 + 3u]), w3), a3.z);
+        }
+        {
+            float4 w0 = e2m1_lut4_lo(p3.x), w1 = e2m1_lut4_hi(p3.x), w2 = e2m1_lut4_lo(p3.y), w3 = e2m1_lut4_hi(p3.y);
+            a0.w = fma(s3, dot(x0, w0) + dot(x1, w1) + dot(x2, w2) + dot(x3, w3), a0.w);
+            if (MAX_M >= 2 && m > 1u) a1.w = fma(s3, dot(float4(xs[1][k4]), w0) + dot(float4(xs[1][k4 + 1u]), w1) + dot(float4(xs[1][k4 + 2u]), w2) + dot(float4(xs[1][k4 + 3u]), w3), a1.w);
+            if (MAX_M >= 3 && m > 2u) a2.w = fma(s3, dot(float4(xs[2][k4]), w0) + dot(float4(xs[2][k4 + 1u]), w1) + dot(float4(xs[2][k4 + 2u]), w2) + dot(float4(xs[2][k4 + 3u]), w3), a2.w);
+            if (MAX_M >= 4 && m > 3u) a3.w = fma(s3, dot(float4(xs[3][k4]), w0) + dot(float4(xs[3][k4 + 1u]), w1) + dot(float4(xs[3][k4 + 2u]), w2) + dot(float4(xs[3][k4 + 3u]), w3), a3.w);
+        }
+    }
+    float gd = (G_RAW != 0) ? gd_raw : (gd_raw * (1.0f / 2688.0f));
+    #define VT_ST4_DN(a, idx) \
+        if (LANES >= 2u)  a += simd_shuffle_xor(a, 1); \
+        if (LANES >= 4u)  a += simd_shuffle_xor(a, 2); \
+        if (LANES >= 8u)  a += simd_shuffle_xor(a, 4); \
+        if (LANES >= 16u) a += simd_shuffle_xor(a, 8); \
+        if (sub_lane == 0u) { \
+            float rwt = as_type<float>(meta[data_off + o0 + idx]); \
+            *(device float4*)(out + (ulong)(o0 + idx) * OUT_H + row0) = float4( \
+                float(bfloat16_t(a.x * gd)) * rwt, float(bfloat16_t(a.y * gd)) * rwt, \
+                float(bfloat16_t(a.z * gd)) * rwt, float(bfloat16_t(a.w * gd)) * rwt); \
+        }
+    VT_ST4_DN(a0, 0u)
+    if (MAX_M >= 2 && m > 1u) { VT_ST4_DN(a1, 1u) }
+    if (MAX_M >= 3 && m > 2u) { VT_ST4_DN(a2, 2u) }
+    if (MAX_M >= 4 && m > 3u) { VT_ST4_DN(a3, 3u) }
+    #undef VT_ST4_DN
 """
 )
 
@@ -547,11 +657,12 @@ _SRC_GATE_UP_SILU_BLOB_VAR = (
     float gg_raw = *(const device float*)(blob + (ulong)OFF_GG);
     float gu_raw = *(const device float*)(blob + (ulong)OFF_GU);
 
-    uint o0 = offsets[e];
-    uint m = offsets[e + 1u] - o0;
+    uint data_off = meta[0];
+    uint o0 = meta[1u + e];
+    uint m = meta[2u + e] - o0;
     uint tidx[MAX_M];
     float acc_g[MAX_M], acc_u[MAX_M];
-    for (uint t = 0u; t < m; ++t) { tidx[t] = tok_idx[o0 + t]; acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
+    for (uint t = 0u; t < m; ++t) { tidx[t] = meta[data_off + o0 + t]; acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
 
     auto gw = (const device uint2*)(w_g + (ulong)row * (K >> 3));
     const device uint* uw = w_u + (ulong)row * (K >> 3);
@@ -609,8 +720,9 @@ _SRC_DOWN_WEIGHTED_BLOB_VAR = (
     const device uchar* s_d = blob + (ulong)OFF_SD;
     float gd_raw = *(const device float*)(blob + (ulong)OFF_GD);
 
-    uint o0 = offsets[e];
-    uint m = offsets[e + 1u] - o0;
+    uint data_off = meta[0];
+    uint o0 = meta[1u + e];
+    uint m = meta[2u + e] - o0;
     float acc[MAX_M];
     for (uint t = 0u; t < m; ++t) acc[t] = 0.0f;
 
@@ -638,7 +750,7 @@ _SRC_DOWN_WEIGHTED_BLOB_VAR = (
         if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
         if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
         if (LANES >= 32u) v += simd_shuffle_xor(v, 16);
-        if (sub_lane == 0u) out[(ulong)(o0 + t) * OUT_H + row] = float(bfloat16_t(v * gd)) * rw[o0 + t];
+        if (sub_lane == 0u) out[(ulong)(o0 + t) * OUT_H + row] = float(bfloat16_t(v * gd)) * as_type<float>(meta[data_off + o0 + t]);
     }
 """
 )
@@ -1046,13 +1158,66 @@ def expert_ffn_weighted_batch(
     return out
 
 
+_BLOB_TPL_CACHE: dict[tuple[int, int, bool], tuple[Any, Any, int, int, int, int, int, bool]] = {}
+
+
+def _get_blob_tpl(lay: Any, max_m_t: int, use_var4: bool) -> tuple[Any, Any, int, int, int, int, int, bool]:
+    key = (id(lay), max_m_t, use_var4)
+    hit = _BLOB_TPL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    inter = lay.w_shapes["gate"][0]
+    hidden = lay.w_shapes["down"][0]
+    if not supported(max(1, max_m_t), hidden, inter) or lay.w_shapes["gate"][1] * 8 != hidden or lay.w_shapes["down"][1] * 8 != inter:
+        raise ValueError("expert_ffn_weighted_blob: unsupported shape")
+    l_gu = _choose_nvfp4_lanes(hidden)
+    r_gu = 128 // l_gu
+    l_dn = _choose_nvfp4_lanes(inter)
+    r_dn = 128 // l_dn
+    off_gg, off_gu, off_gd = lay.g_offsets()
+    g_raw = 1 if lay.g_is_raw else 0
+    if max_m_t == 0:
+        tpl_gu = [
+            ("OUT_I", inter), ("K", hidden), ("ROWS", r_gu), ("LANES", l_gu),
+            ("OFF_WG", lay.off_wg), ("OFF_SG", lay.off_sg),
+            ("OFF_WU", lay.off_wu), ("OFF_SU", lay.off_su),
+            ("OFF_GG", off_gg), ("OFF_GU", off_gu), ("G_RAW", g_raw),
+        ]
+        tpl_dn = [
+            ("OUT_H", hidden), ("K", inter), ("ROWS", r_dn), ("LANES", l_dn),
+            ("OFF_WD", lay.off_wd), ("OFF_SD", lay.off_sd),
+            ("OFF_GD", off_gd), ("G_RAW", g_raw),
+        ]
+        use_4r_tgx = False
+        dn_gy = -(-hidden // r_dn)
+    else:
+        tpl_gu = [
+            ("MAX_M", max_m_t), ("OUT_I", inter), ("K", hidden), ("ROWS", r_gu), ("LANES", l_gu),
+            ("OFF_WG", lay.off_wg), ("OFF_SG", lay.off_sg),
+            ("OFF_WU", lay.off_wu), ("OFF_SU", lay.off_su),
+            ("OFF_GG", off_gg), ("OFF_GU", off_gu), ("G_RAW", g_raw),
+        ]
+        tpl_dn = [
+            ("MAX_M", max_m_t), ("OUT_H", hidden), ("K", inter), ("ROWS", r_dn), ("LANES", l_dn),
+            ("OFF_WD", lay.off_wd), ("OFF_SD", lay.off_sd),
+            ("OFF_GD", off_gd), ("G_RAW", g_raw),
+        ]
+        use_4r_tgx = use_var4 and hidden % 4 == 0 and inter <= 1024 and l_dn <= 16
+        dn_gy = -(-(hidden // 4) // r_dn) if use_4r_tgx else -(-hidden // r_dn)
+    gu_gy = -(-inter // r_gu)
+    res = (tpl_gu, tpl_dn, inter, hidden, gu_gy, dn_gy, r_dn, use_4r_tgx)
+    if len(_BLOB_TPL_CACHE) < 64:
+        _BLOB_TPL_CACHE[key] = res
+    return res
+
+
 def expert_ffn_weighted_blob_m1(
     x_contig: mx.array,
     tok_idx_u32: mx.array,
     weights_f32: mx.array,
     blks: list[Any],
 ) -> mx.array:
-    """1..24 本の m=1 expert（1-blob `_Block`）を 2 カーネル起動で並列実行し FP32[len(blks), H] を返す。"""
+    """1..28 本の m=1 expert（1-blob `_Block`）を 2 カーネル起動で並列実行し FP32[len(blks), H] を返す。"""
     global _k_gu_blob_m1, _k_dn_blob_m1
     if _k_gu_blob_m1 is None:
         blob_names = [f"b{i}" for i in range(BLOB_MULTI_EXP)]
@@ -1074,54 +1239,24 @@ def expert_ffn_weighted_blob_m1(
     if not (1 <= k_exp <= BLOB_MULTI_EXP):
         raise ValueError("expert_ffn_weighted_blob_m1: invalid k_exp")
     lay = blks[0].blob_layout
-    if lay is None or any(blk.blob is None or blk.blob_layout != lay for blk in blks):
+    if lay is None or any(blk.blob is None or (blk.blob_layout is not lay and blk.blob_layout != lay) for blk in blks):
         raise ValueError("expert_ffn_weighted_blob_m1: all blocks must share a packed blob layout")
-    inter = lay.w_shapes["gate"][0]
-    hidden = lay.w_shapes["down"][0]
-    if not supported(1, hidden, inter) or lay.w_shapes["gate"][1] * 8 != hidden or lay.w_shapes["down"][1] * 8 != inter:
-        raise ValueError("expert_ffn_weighted_blob_m1: unsupported shape")
+    tpl_gu, tpl_dn, inter, hidden, gu_gy, dn_gy, _r_dn, _ = _get_blob_tpl(lay, 0, False)
     blobs: list[mx.array] = [blk.blob for blk in blks]
     if k_exp < BLOB_MULTI_EXP:
         blobs.extend([blobs[0]] * (BLOB_MULTI_EXP - k_exp))
-    l_gu = _choose_nvfp4_lanes(hidden)
-    r_gu = 128 // l_gu
-    off_gg, off_gu, off_gd = lay.g_offsets()
-    g_raw = 1 if lay.g_is_raw else 0
     mid: mx.array = _k_gu_blob_m1(
         inputs=[x_contig, tok_idx_u32, *blobs],
-        template=[
-            ("OUT_I", inter),
-            ("K", hidden),
-            ("ROWS", r_gu),
-            ("LANES", l_gu),
-            ("OFF_WG", lay.off_wg),
-            ("OFF_SG", lay.off_sg),
-            ("OFF_WU", lay.off_wu),
-            ("OFF_SU", lay.off_su),
-            ("OFF_GG", off_gg),
-            ("OFF_GU", off_gu),
-            ("G_RAW", g_raw),
-        ],
-        grid=(128, -(-inter // r_gu), k_exp),
+        template=tpl_gu,
+        grid=(128, gu_gy, k_exp),
         threadgroup=(128, 1, 1),
         output_shapes=[(k_exp, inter)],
         output_dtypes=[mx.bfloat16],
     )[0]
-    l_dn = _choose_nvfp4_lanes(inter)
-    r_dn = 128 // l_dn
     out: mx.array = _k_dn_blob_m1(
         inputs=[mid, weights_f32, *blobs],
-        template=[
-            ("OUT_H", hidden),
-            ("K", inter),
-            ("ROWS", r_dn),
-            ("LANES", l_dn),
-            ("OFF_WD", lay.off_wd),
-            ("OFF_SD", lay.off_sd),
-            ("OFF_GD", off_gd),
-            ("G_RAW", g_raw),
-        ],
-        grid=(128, -(-hidden // r_dn), k_exp),
+        template=tpl_dn,
+        grid=(128, dn_gy, k_exp),
         threadgroup=(128, 1, 1),
         output_shapes=[(k_exp, hidden)],
         output_dtypes=[mx.float32],
@@ -1131,31 +1266,41 @@ def expert_ffn_weighted_blob_m1(
 
 def expert_ffn_weighted_blob_batch(
     x_contig: mx.array,
-    tok_idx_u32: mx.array,
-    weights_f32: mx.array,
-    offsets_u32: mx.array,
+    tok_idx_u32: mx.array | None,
+    weights_f32: mx.array | None,
+    offsets_u32: mx.array | None,
     blks: list[Any],
     *,
     max_m: int,
+    meta_gu_u32: mx.array | None = None,
+    meta_dn_u32: mx.array | None = None,
+    m_tot: int | None = None,
 ) -> mx.array:
-    """1..24 本の可変 m（1..MAX_TOKENS）expert（1-blob `_Block`）を 2 カーネル起動で並列実行し FP32[M_total, H] を返す。"""
-    global _k_gu_blob_var4, _k_dn_blob_var4, _k_gu_blob_var, _k_dn_blob_var
+    """1..28 本の可変 m（1..MAX_TOKENS）expert（1-blob `_Block`）を 2 カーネル起動で並列実行し FP32[M_total, H] を返す。"""
+    global _k_gu_blob_var4, _k_dn_blob_var4, _k_dn_blob_var4_4r_tgx, _k_gu_blob_var, _k_dn_blob_var
     use_var4 = max_m <= 4
     if use_var4:
         if _k_gu_blob_var4 is None:
             blob_names = [f"b{i}" for i in range(BLOB_MULTI_EXP)]
             _k_gu_blob_var4 = mx.fast.metal_kernel(
                 name="vt_nvfp4_gate_up_silu_blob_var4",
-                input_names=["x", "tok_idx", "offsets", *blob_names],
+                input_names=["x", "meta", *blob_names],
                 output_names=["out"],
                 source=_SRC_GATE_UP_SILU_BLOB_VAR4,
                 header=_HEADER,
             )
             _k_dn_blob_var4 = mx.fast.metal_kernel(
                 name="vt_nvfp4_down_weighted_blob_var4",
-                input_names=["x", "rw", "offsets", *blob_names],
+                input_names=["x", "meta", *blob_names],
                 output_names=["out"],
                 source=_SRC_DOWN_WEIGHTED_BLOB_VAR4,
+                header=_HEADER,
+            )
+            _k_dn_blob_var4_4r_tgx = mx.fast.metal_kernel(
+                name="vt_nvfp4_down_weighted_blob_var4_4r_tgx",
+                input_names=["x", "meta", *blob_names],
+                output_names=["out"],
+                source=_SRC_DOWN_WEIGHTED_BLOB_VAR4_4R_TGX,
                 header=_HEADER,
             )
         k_gu, k_dn = _k_gu_blob_var4, _k_dn_blob_var4
@@ -1164,14 +1309,14 @@ def expert_ffn_weighted_blob_batch(
             blob_names = [f"b{i}" for i in range(BLOB_MULTI_EXP)]
             _k_gu_blob_var = mx.fast.metal_kernel(
                 name="vt_nvfp4_gate_up_silu_blob_var",
-                input_names=["x", "tok_idx", "offsets", *blob_names],
+                input_names=["x", "meta", *blob_names],
                 output_names=["out"],
                 source=_SRC_GATE_UP_SILU_BLOB_VAR,
                 header=_HEADER,
             )
             _k_dn_blob_var = mx.fast.metal_kernel(
                 name="vt_nvfp4_down_weighted_blob_var",
-                input_names=["x", "rw", "offsets", *blob_names],
+                input_names=["x", "meta", *blob_names],
                 output_names=["out"],
                 source=_SRC_DOWN_WEIGHTED_BLOB_VAR,
                 header=_HEADER,
@@ -1181,58 +1326,35 @@ def expert_ffn_weighted_blob_batch(
     if not (1 <= k_exp <= BLOB_MULTI_EXP and 1 <= max_m <= MAX_TOKENS):
         raise ValueError("expert_ffn_weighted_blob_batch: invalid k_exp or max_m")
     lay = blks[0].blob_layout
-    if lay is None or any(blk.blob is None or blk.blob_layout != lay for blk in blks):
+    if lay is None or any(blk.blob is None or (blk.blob_layout is not lay and blk.blob_layout != lay) for blk in blks):
         raise ValueError("expert_ffn_weighted_blob_batch: all blocks must share a packed blob layout")
-    inter = lay.w_shapes["gate"][0]
-    hidden = lay.w_shapes["down"][0]
-    if not supported(max_m, hidden, inter) or lay.w_shapes["gate"][1] * 8 != hidden or lay.w_shapes["down"][1] * 8 != inter:
-        raise ValueError("expert_ffn_weighted_blob_batch: unsupported shape")
-    m_tot = int(tok_idx_u32.shape[0])
     max_m_t = max_m if use_var4 else _bucket_max_m(max_m)
+    tpl_gu, tpl_dn, inter, hidden, gu_gy, dn_gy, _r_dn, use_4r_tgx = _get_blob_tpl(lay, max_m_t, use_var4)
+    if meta_gu_u32 is None or meta_dn_u32 is None or m_tot is None:
+        if tok_idx_u32 is None or weights_f32 is None or offsets_u32 is None:
+            raise ValueError("expert_ffn_weighted_blob_batch: missing tok_idx/weights/offsets")
+        if int(offsets_u32.shape[0]) != k_exp + 1:
+            raise ValueError("expert_ffn_weighted_blob_batch: offsets length must be len(blks) + 1")
+        m_tot = int(tok_idx_u32.shape[0])
+        hdr = mx.array([k_exp + 2], dtype=mx.uint32)
+        meta_gu_u32 = mx.concatenate([hdr, offsets_u32.astype(mx.uint32), tok_idx_u32.astype(mx.uint32)], axis=0)
+        meta_dn_u32 = mx.concatenate([hdr, offsets_u32.astype(mx.uint32), weights_f32.astype(mx.float32).view(mx.uint32)], axis=0)
     blobs: list[mx.array] = [blk.blob for blk in blks]
     if k_exp < BLOB_MULTI_EXP:
         blobs.extend([blobs[0]] * (BLOB_MULTI_EXP - k_exp))
-    l_gu = _choose_nvfp4_lanes(hidden)
-    r_gu = 128 // l_gu
-    off_gg, off_gu, off_gd = lay.g_offsets()
-    g_raw = 1 if lay.g_is_raw else 0
     mid: mx.array = k_gu(
-        inputs=[x_contig, tok_idx_u32, offsets_u32, *blobs],
-        template=[
-            ("MAX_M", max_m_t),
-            ("OUT_I", inter),
-            ("K", hidden),
-            ("ROWS", r_gu),
-            ("LANES", l_gu),
-            ("OFF_WG", lay.off_wg),
-            ("OFF_SG", lay.off_sg),
-            ("OFF_WU", lay.off_wu),
-            ("OFF_SU", lay.off_su),
-            ("OFF_GG", off_gg),
-            ("OFF_GU", off_gu),
-            ("G_RAW", g_raw),
-        ],
-        grid=(128, -(-inter // r_gu), k_exp),
+        inputs=[x_contig, meta_gu_u32, *blobs],
+        template=tpl_gu,
+        grid=(128, gu_gy, k_exp),
         threadgroup=(128, 1, 1),
         output_shapes=[(m_tot, inter)],
         output_dtypes=[mx.bfloat16],
     )[0]
-    l_dn = _choose_nvfp4_lanes(inter)
-    r_dn = 128 // l_dn
-    out: mx.array = k_dn(
-        inputs=[mid, weights_f32, offsets_u32, *blobs],
-        template=[
-            ("MAX_M", max_m_t),
-            ("OUT_H", hidden),
-            ("K", inter),
-            ("ROWS", r_dn),
-            ("LANES", l_dn),
-            ("OFF_WD", lay.off_wd),
-            ("OFF_SD", lay.off_sd),
-            ("OFF_GD", off_gd),
-            ("G_RAW", g_raw),
-        ],
-        grid=(128, -(-hidden // r_dn), k_exp),
+    dn_kern = _k_dn_blob_var4_4r_tgx if (use_4r_tgx and _k_dn_blob_var4_4r_tgx is not None) else k_dn
+    out: mx.array = dn_kern(
+        inputs=[mid, meta_dn_u32, *blobs],
+        template=tpl_dn,
+        grid=(128, dn_gy, k_exp),
         threadgroup=(128, 1, 1),
         output_shapes=[(m_tot, hidden)],
         output_dtypes=[mx.float32],
@@ -1243,7 +1365,7 @@ def expert_ffn_weighted_blob_batch(
 def moe_gather_sum_bf16(
     contribs: list[mx.array],
     buf_id_u32: mx.array,
-    row_id_u32: mx.array,
+    row_id_u32: mx.array | None,
     n_tokens: int,
 ) -> mx.array:
     """1〜4 本の FP32 寄与配列から logical ID 昇順（r=0..9）で直接加算し BF16[N, H] を 1 カーネルで返す。"""
@@ -1251,7 +1373,7 @@ def moe_gather_sum_bf16(
     if _k_gather_sum is None:
         _k_gather_sum = mx.fast.metal_kernel(
             name="vt_moe_gather_sum_bf16",
-            input_names=["c0", "c1", "c2", "c3", "buf_id", "row_id"],
+            input_names=["c0", "c1", "c2", "c3", "br_packed"],
             output_names=["out"],
             source=_SRC_MOE_GATHER_SUM_BF16,
         )
@@ -1261,8 +1383,9 @@ def moe_gather_sum_bf16(
     padded = list(contribs)
     while len(padded) < 4:
         padded.append(contribs[0])
+    br_packed = buf_id_u32 if row_id_u32 is None else ((buf_id_u32.astype(mx.uint32) << 16) | row_id_u32.astype(mx.uint32))
     out: mx.array = _k_gather_sum(
-        inputs=[*padded, buf_id_u32, row_id_u32],
+        inputs=[*padded, br_packed],
         template=[("H", h)],
         grid=(h, n_tokens, 1),
         threadgroup=(128, 1, 1),
@@ -1275,7 +1398,7 @@ def moe_gather_sum_bf16(
 def moe_gather_sum_hc_combine(
     contribs: list[mx.array],
     buf_id_u32: mx.array,
-    row_id_u32: mx.array,
+    row_id_u32: mx.array | None,
     shared: mx.array,
     stream: mx.array,
     coef: mx.array,
@@ -1287,7 +1410,7 @@ def moe_gather_sum_hc_combine(
     if _k_gather_sum_hc is None:
         _k_gather_sum_hc = mx.fast.metal_kernel(
             name="vt_moe_gather_sum_hc_combine",
-            input_names=["c0", "c1", "c2", "c3", "buf_id", "row_id", "shared", "stream", "coef"],
+            input_names=["c0", "c1", "c2", "c3", "br_packed", "shared", "stream", "coef"],
             output_names=["out"],
             source=_SRC_MOE_GATHER_SUM_HC_COMBINE,
         )
@@ -1297,8 +1420,9 @@ def moe_gather_sum_hc_combine(
     padded = list(contribs)
     while len(padded) < 4:
         padded.append(contribs[0])
+    br_packed = buf_id_u32 if row_id_u32 is None else ((buf_id_u32.astype(mx.uint32) << 16) | row_id_u32.astype(mx.uint32))
     out: mx.array = _k_gather_sum_hc(
-        inputs=[*padded, buf_id_u32, row_id_u32, mx.contiguous(shared), mx.contiguous(stream), mx.contiguous(coef)],
+        inputs=[*padded, br_packed, mx.contiguous(shared), mx.contiguous(stream), mx.contiguous(coef)],
         template=[("H", h), ("STREAMS", streams)],
         grid=(h, n_tokens, 1),
         threadgroup=(128, 1, 1),
