@@ -106,9 +106,9 @@ def _mlx_backend(*, dynamic_block: int = 1, fp8_kernel: bool = True, gdn_kernel:
 
     if not quiet:
         if dynamic_block != 32:
-            print(f"vtrino serve: mlx_dynamic_block={dynamic_block} (experimental E-H18: faster expert loads; prefill values may differ "
+            print(f"vtrino serve: mlx_dynamic_block={dynamic_block} (zero-copy slot layout; prefill values may differ "
                   "from block 32)", file=sys.stderr)
-        print(f"vtrino serve: mlx_fp8_kernel={'on' if fp8_kernel else 'off'} (E-H18 B: 1-8 row FP8 linears read FP8 directly; "
+        print(f"vtrino serve: mlx_fp8_kernel={'on' if fp8_kernel else 'off'} (1-8 row FP8 linears read FP8 directly; "
               "~0.1% of outputs differ by ~1 BF16 ulp from off)", file=sys.stderr)
         if gdn_kernel:
             print("vtrino serve: mlx_gdn_kernel=on (GDN decode recurrence as one Metal kernel; values differ "
@@ -382,11 +382,11 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                   "by rounding)")
         if drafter_shared_head:
             engine_config = dataclasses.replace(engine_config, drafter_shared_head=True)
-            _info("vtrino serve: drafter_shared_head=on (experimental E-H21: the drafter uses the target lm_head linear, no BF16 copy; "
+            _info("vtrino serve: drafter_shared_head=on (drafter shares target lm_head linear, no BF16 copy; "
                   "drafts may change, greedy outputs do not)")
         if expert_prefetch:
             engine_config = dataclasses.replace(engine_config, expert_prefetch=True)
-            _info("vtrino serve: expert_prefetch=on (E-H18 D2: read next-layer experts ahead; values unchanged)")
+            _info("vtrino serve: expert_prefetch=on (read next-layer experts ahead; values unchanged)")
         if gpu_slots is None and "p2t_gpu_slots" in settings.model_fields_set and settings.p2t_gpu_slots > 0:
             gpu_slots = settings.p2t_gpu_slots
         chosen: Any = None
@@ -484,12 +484,12 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 chosen.prefetch_max_rows = int(prefetch_max_rows)
                 chosen.prefetch_scale = float(prefetch_scale)
                 _info(f"vtrino serve: prefetch_narrowing rule={prefetch_rule} top_k={prefetch_top_k} "
-                      f"max_rows={prefetch_max_rows} scale={prefetch_scale:g} (B6: values unchanged)")
+                      f"max_rows={prefetch_max_rows} scale={prefetch_scale:g} (values unchanged)")
             if pcie_share > 0.0:
                 if not (ram_handshake and ram_handshake_loads and str(device).startswith("cuda")):
                     raise BlockError("BLOCK --pcie-share needs CUDA and --ram-handshake --ram-handshake-loads")
                 chosen.pcie_share = float(pcie_share)
-                _info(f"vtrino serve: pcie_share={pcie_share:g} (experimental E-H24 C: compute that share of RAM-tier experts on the "
+                _info(f"vtrino serve: pcie_share={pcie_share:g} (experimental: compute that share of RAM-tier experts on the "
                       "GPU via UVA from pinned host buffers; values change by rounding)")
             if standin_rank > 0 or standin_layers is not None:
                 if not str(device).startswith("cuda"):
@@ -498,17 +498,17 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 chosen.gpu_standin_layers = standin_layers
                 if standin_layers is not None:
                     avg_k = sum(standin_layers) / len(standin_layers)
-                    _info(f"vtrino serve: gpu_standin_layers={gpu_standin} (avg_K={avg_k:.2f}, experimental E-H37: per-layer "
-                          "Strata-HotRod GPU stand-in; values change)")
+                    _info(f"vtrino serve: gpu_standin_layers={gpu_standin} (avg_K={avg_k:.2f}, per-layer "
+                          "GPU-resident expert stand-in; values change)")
                 else:
-                    _info(f"vtrino serve: gpu_standin={standin_rank} (experimental E-H32: Strata-HotRod GPU stand-in; keeps top-{standin_rank} "
+                    _info(f"vtrino serve: gpu_standin={standin_rank} (GPU-resident expert stand-in; keeps top-{standin_rank} "
                           "ranks exact and substitutes lower-rank VRAM misses with GPU-resident experts; values change)")
             if routed_int8:
                 if not str(device).startswith("cuda"):
                     raise BlockError("BLOCK --routed-int8 needs CUDA")
                 chosen.routed_int8 = True
-                _info("vtrino serve: routed_int8=on (experimental B3: q8_16 int8 activation x 2*E2M1 int8 integer dot products for "
-                      "GPU routed MoE; values change by rounding, judge by KL)")
+                _info("vtrino serve: routed_int8=on (q8_16 int8 activation x 2*E2M1 int8 integer dot products for "
+                      "GPU routed MoE; values change by rounding)")
             verify_graph_effective = verify_graph
             if verify_graph_effective is None:
                 # CUDA 既定 (auto): 前提（ram_handshake・ram_handshake_loads・spec_state_capture）が揃う構成で有効化（KV は gpu / ram_pinned 両対応）
@@ -520,14 +520,13 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                     raise BlockError("BLOCK --verify-graph needs CUDA, --ram-handshake --ram-handshake-loads and --spec-state-capture")
                 chosen.verify_graph = True
                 chosen.drafter_graph = True
-                _info("vtrino serve: verify_graph=on (E-H23: the whole verify forward is one CUDA graph; QSA score/attention "
-                      "in a static form, values change by rounding)")
+                _info("vtrino serve: verify_graph=on (whole verify forward captured as one CUDA graph; QSA score/attention "
+                      "in static form, values change by rounding)")
             if ram_handshake:
-                _info("vtrino serve: ram_handshake=on (experimental E-H21: RAM-tier experts via a C worker and pinned tables; values "
-                      "unchanged)")
+                _info("vtrino serve: ram_handshake=on (RAM-tier experts via a C worker and pinned tables; values unchanged)")
             if ram_handshake_loads:
-                _info("vtrino serve: ram_handshake_loads=on (experimental E-H21 stage 2: the worker also reads missing experts, no "
-                      "per-layer host sync in the routing; values unchanged)")
+                _info("vtrino serve: ram_handshake_loads=on (worker also reads missing experts, no per-layer host sync in routing; "
+                      "values unchanged)")
                 if routed_int8 and str(device).startswith("cuda") and ((gpu_slots or 0) >= 3000 or direct_uva is True):
                     chosen.hs_gpu_loads = True
                     chosen.direct_uva = direct_uva
@@ -538,22 +537,22 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             elif direct_uva is True:
                 raise BlockError("BLOCK --direct-uva needs --ram-handshake-loads")
             if gpu_tier_adaptive:
-                _info(f"vtrino serve: gpu_tier_adaptive=on {tier_cfg} policy={gpu_tier_policy} (experimental E-H20/E-H24 A: swap "
+                _info(f"vtrino serve: gpu_tier_adaptive=on {tier_cfg} policy={gpu_tier_policy} (experimental: swap "
                       "GPU-tier experts by use within a turn; values may change by rounding)")
             if routed_prefill_bf16:
-                _info("vtrino serve: routed_prefill_bf16=on (experimental E-H19: prefill routed MoE on BF16 tensor cores; values may "
+                _info("vtrino serve: routed_prefill_bf16=on (prefill routed MoE on BF16 tensor cores; values may "
                       "change by rounding)")
             if prefill_observe_gpu:
                 chosen.prefill_observe_gpu = True
-                _info("vtrino serve: prefill_observe_gpu=on (experimental B8: prefill P2PR observations aggregated to [1, E] FP64 on "
+                _info("vtrino serve: prefill_observe_gpu=on (prefill P2PR observations aggregated to [1, E] FP64 on "
                       "device; 192KB D2H per chunk)")
             if qsa_triton_attention:
-                _info("vtrino serve: qsa_triton_attention=on (experimental E-H19: prefill QSA attention in one Triton sparse kernel; "
+                _info("vtrino serve: qsa_triton_attention=on (prefill QSA attention in one Triton sparse kernel; "
                       "values may change by rounding)")
             if kv_host:
-                _info("vtrino serve: kv_placement=ram_pinned (E-H19: QSA KV in host RAM, selected rows sent to the GPU per layer)")
+                _info("vtrino serve: kv_placement=ram_pinned (QSA KV in host RAM, selected rows sent to the GPU per layer)")
             if qsa_prefill_batched:
-                _info("vtrino serve: qsa_prefill_batched=on (experimental E-H17: prefill QSA is batched; not bit-identical to the row-wise path)")
+                _info("vtrino serve: qsa_prefill_batched=on (prefill QSA is batched; not bit-identical to the row-wise path)")
         elif backend == "mlx":
             import mlx.core as mx
 

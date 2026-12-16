@@ -17,25 +17,23 @@ from vtrino_engine.backends.torch_device.device_routing import DeviceLRU
 from vtrino_engine.routed.dynamic import DynamicResident
 
 
-def _reference_push(resident: DynamicResident, keys: int, experts: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
-    """従来の push（key ごとに slot_of で写す）の写し。比較の正本。"""
+def _reference_push(resident: DynamicResident, keys: int, experts: int) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]]]:
+    """従来の push（key ごとに slot_of で写す）の常駐・slot 表と並び。比較の正本。"""
     order = resident.order()
     res = np.zeros(keys, dtype=bool)
-    stamp = np.zeros(keys + 1, dtype=np.int64)
     slot = np.full(keys + 1, -1, dtype=np.int64)
-    for i, (layer, expert) in enumerate(order):
+    for layer, expert in order:
         k = layer * experts + expert
         res[k] = True
-        stamp[k] = i
         slot[k] = resident.slot_of((layer, expert))
     for (layer, expert), s in resident.reserved_items():
         slot[layer * experts + expert] = s
-    return res, stamp, slot, len(order) - 1
+    return res, slot, order
 
 
 @pytest.mark.parametrize("filled", [0, 1, 700, 5500])
 def test_push_matches_the_per_key_reference_including_reserve_slots(filled: int) -> None:
-    """常駐の数（空・1・一部・満杯）と、検証 block の予備の slot があっても、写した表が従来と一致する。"""
+    """常駐の数（空・1・一部・満杯）と、検証 block の予備の slot があっても、写した表と LRU 順が従来と一致する。"""
     rng = np.random.default_rng(filled)
     res = DynamicResident(5500, 48, 512, loader=lambda layer, expert: None, expert_bytes=8, reserve_slots=576)
     flat = rng.choice(48 * 512, filled + 20, replace=False)
@@ -47,11 +45,15 @@ def test_push_matches_the_per_key_reference_including_reserve_slots(filled: int)
     res.reserve_keys([(int(k) // 512, int(k) % 512) for k in flat[filled:filled + 5]])
     lru = DeviceLRU(torch.device("cpu"))
     lru.push(res)
-    want_res, want_stamp, want_slot, want_tail = _reference_push(res, 48 * 512, 512)
+    want_res, want_slot, want_order = _reference_push(res, 48 * 512, 512)
     assert np.array_equal(lru.resident.reshape(-1).numpy(), want_res)
-    assert np.array_equal(lru.stamp.numpy(), want_stamp)
     assert np.array_equal(lru.slot.numpy(), want_slot)
-    assert int(lru.tail) == want_tail
+    got_order, touches = lru.order()
+    assert got_order == want_order and touches == 0
+    assert int(lru.tail) == int(res._stamp_hi)
+    if want_order:
+        stamps = lru.stamp.numpy()[[layer * 512 + expert for layer, expert in want_order]]
+        assert bool((np.diff(stamps) > 0).all()) and int(stamps[-1]) <= int(lru.tail)
 
 
 def test_source_dynamic_resident_reads_the_file_bytes_into_a_writable_array(tmp_path: Path) -> None:

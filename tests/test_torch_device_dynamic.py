@@ -14,6 +14,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_reference_loader import _write_distribution
 from vtrino_engine.backends.base import Sampling
 from vtrino_engine.backends.reference.dynamic_route import dynamic_route
@@ -68,6 +69,7 @@ def test_engine_toy_dynamic_matches_reference_greedy_and_records_overlap_mode(tm
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
 
+    ensure_native_moe_lib()
     _, sha = _write_distribution(tmp_path, toy_geometry())
     ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
     dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None),

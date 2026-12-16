@@ -15,6 +15,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_reference_loader import _write_distribution
 from vtrino_engine.backends.base import Geometry
 from vtrino_engine.backends.reference.ops import ReferenceBackend
@@ -59,6 +60,8 @@ def test_device_path_tiles_are_bounded_and_ordered() -> None:
 @pytest.mark.parametrize("tokens", [1, 3, 16])
 def test_hybrid_routed_matches_reference_for_both_paths(tmp_path: Path, tokens: int) -> None:
     """1 token（CPU 経路）と 16 token（device 経路）の両方で、参照 routed_moe と一致する（許容差は参照の丸め差）。"""
+    if tokens < 16:
+        ensure_native_moe_lib()
     g = Geometry.toy()
     _write_distribution(tmp_path, g)
     resident = _resident(tmp_path, g)

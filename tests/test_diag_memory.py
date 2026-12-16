@@ -130,12 +130,14 @@ def test_census_does_not_follow_modules_or_classes() -> None:
 
 def test_memory_report_schema_on_the_toy_engine(tmp_path: Path) -> None:
     """toy 配布の Engine（torch cpu）で report が schema を満たし、常駐 expert の bytes を residency に数える。"""
+    from tests.conftest import ensure_native_moe_lib
     from tests.test_reference_loader import _write_distribution
     from vtrino_engine.backends.base import Sampling
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
     from vtrino_engine.engine import Engine, EngineConfig, toy_geometry
 
+    ensure_native_moe_lib()
     _, sha = _write_distribution(tmp_path, toy_geometry())
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None),
                                    backend=TorchDeviceBackend("cpu", policy=HybridPolicy(device_min_tokens=16)))

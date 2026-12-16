@@ -13,6 +13,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_reference_loader import _write_distribution
 from vtrino_engine.backends.base import Sampling
 from vtrino_engine.engine import Engine, EngineConfig, toy_geometry
@@ -55,6 +56,7 @@ def test_batched_prefill_indexer_is_off_by_default_and_agrees_with_the_rowwise_s
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
 
     assert TorchDeviceBackend("cpu", qsa_resident=True).qsa_prefill_batched is False
+    ensure_native_moe_lib()
     _, sha = _write_distribution(tmp_path, toy_geometry())
     off, rows_off = _run(tmp_path, sha, False, monkeypatch)
     on, rows_on = _run(tmp_path, sha, True, monkeypatch)

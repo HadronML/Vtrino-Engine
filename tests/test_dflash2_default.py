@@ -192,8 +192,11 @@ def test_observation_reports_block_and_drafter_revision(tmp_path: Path) -> None:
 def test_torch_device_speculative_tokens_match_the_reference(tmp_path: Path) -> None:
     """torch_device（CPU device）で投機ありの生成列が reference と一致する（全常駐の条件。CUDA 経路の CPU 代替検査）。"""
     pytest.importorskip("torch")
+    from tests.conftest import ensure_native_moe_lib
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.backends.torch_device.hybrid import HybridPolicy
+
+    ensure_native_moe_lib()
 
     write_distribution_with_drafter(tmp_path, toy_geometry(), block=4, budget=FULL)
     sha = _sha_of_root(tmp_path)

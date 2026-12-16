@@ -53,7 +53,7 @@ def test_drafter_ring_buffer_ctx_mask_matches_cached_eager_both_linear_and_wrapp
         ids = torch.tensor(block_input_ids(anchor, shape.mask_id, 4), dtype=torch.long)
         embeds = embed[ids].float()
         blk_pos = torch.arange(4, dtype=torch.long) + (lo + n_rows)
-        ctx_kv = [(keys[:, layer], values[:, layer]) for layer in range(shape.layers)]
+        ctx_kv = [(keys[layer], values[layer]) for layer in range(shape.layers)]
         cand, idx, _logits, _hidden = draft_core(
             weights, shape, context=None, block_embeds=embeds, ids=ids,
             positions=blk_pos, lm_head=lm_head, ctx_kv=ctx_kv, ctx_mask=ctx_mask,

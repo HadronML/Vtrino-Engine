@@ -38,7 +38,11 @@ def replay(root: Path, index: int) -> tuple[dict[str, Any], dict[str, Any]]:
         spec.loader.exec_module(driver)
         expected: dict[str, Any] = fixture["variants"][index]
         variant = {k: expected[k] for k in ("name", "seed", "capacity", "pool_size", "policy", "utilities", "prefill", "blocks")}
+        if "layer_thresholds" not in variant["policy"]:
+            variant["policy"] = {**variant["policy"], "layer_thresholds": None}
         got: dict[str, Any] = driver.run_variant(variant, driver._a22())
+        if "layer_thresholds" not in expected["policy"]:
+            got["policy"] = {k: v for k, v in got["policy"].items() if k != "layer_thresholds"}
     finally:
         sys.path[:] = old_path
     return got, expected

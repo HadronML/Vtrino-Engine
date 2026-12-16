@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import ensure_native_moe_lib
 from tests.dflash2_dist_support import write_distribution_with_drafter
 from tests.test_dflash2_default import ALL_KEYS, FULL, GREEDY, NO_THINK
 from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
@@ -31,6 +32,7 @@ def _engine(root: Path, *, capture: bool, backend: object | None) -> Engine:
 
 
 def test_capture_gives_the_same_tokens_without_any_replay(tmp_path: Path) -> None:
+    ensure_native_moe_lib()
     write_distribution_with_drafter(tmp_path, toy_geometry(), block=4, budget=FULL)
     messages = [{"role": "user", "content": "hello there"}]
     out = {}
@@ -69,6 +71,7 @@ def test_capture_keeps_the_conversation_boundary_for_the_next_turn(tmp_path: Pat
     """E-H19 実機の回帰（prompt-prefix の request が 502）: on でも次の turn が前の turn の KV を再利用でき、token 列が off と同じ。"""
     from tests.test_dflash2_default import _turn2
 
+    ensure_native_moe_lib()
     write_distribution_with_drafter(tmp_path, toy_geometry(), block=4, budget=FULL)
     results = {}
     for capture in (False, True):

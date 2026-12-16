@@ -19,6 +19,7 @@ torch = pytest.importorskip("torch")
 
 from torch import Tensor
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_reference_loader import _write_distribution
 from tests.test_torch_device_slots import RecordingLane, Trace
 from vtrino_engine.backends.base import Route, Sampling
@@ -269,6 +270,7 @@ def test_dynamic_cache_doc_separates_device_slot_reads_from_host_staging(tmp_pat
 
 def test_default_policy_reports_cpu_host_reads_and_no_slot_reads(tmp_path: Path) -> None:
     """既定の経路（device を使わない）は routed を CPU の host bytes から読み、slot 読みは 0（観測で分かる）。"""
+    ensure_native_moe_lib()
     _, sha = _write_distribution(tmp_path, toy_geometry(), budget=480)
     backend = TorchDeviceBackend("cpu", device_slots=True, stage_factory=ordered_stage_factory(Trace()))
     eng = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(p2t_budget_slots=480, speculative=None), backend=backend)

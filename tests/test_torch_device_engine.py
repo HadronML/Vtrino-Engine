@@ -13,6 +13,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_reference_loader import _write_distribution
 from vtrino_engine.backends.base import Sampling
 from vtrino_engine.backends.reference.ops import ReferenceBackend
@@ -39,6 +40,7 @@ def _greedy(engine: Engine) -> tuple[tuple[int, ...], int]:
 
 def test_torch_cpu_engine_generates_the_same_greedy_tokens_as_reference(tmp_path: Path) -> None:
     """toy 全体: reference と torch(cpu) の engine が同じ greedy token 列を返す（prefill は device、decode は CPU の経路）。"""
+    ensure_native_moe_lib()
     sha = _toy_distribution(tmp_path)
     ref = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None))
     dev = Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None),

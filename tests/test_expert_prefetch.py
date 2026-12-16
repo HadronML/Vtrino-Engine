@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from tests.conftest import ensure_native_moe_lib
 from tests.test_reference_loader import _write_distribution
 from vtrino_engine.backends.base import Sampling
 from vtrino_engine.chat.template import ChatTemplate, ChatTokenizer
@@ -65,6 +66,8 @@ def _engine(root: Path, sha: str, prefetch: bool, backend: str = "reference") ->
 @pytest.mark.parametrize("backend", ["reference", "torch"])
 def test_prefetch_keeps_tokens_and_cache_state_identical(tmp_path: Path, backend: str) -> None:
     """先読み on/off で、生成 token・動的 cache の読込み数・LRU の並びが同じ。on では先読みが実際に出て、使われる。"""
+    if backend == "torch":
+        ensure_native_moe_lib()
     _, sha = _write_distribution(tmp_path, toy_geometry())
     msgs = [{"role": "user", "content": "先読みの検査の入力です。" * 6}]
     results = []

@@ -58,7 +58,7 @@ def _serve(arguments: list[str]) -> int:
                         help="P2PR uniform expert load threshold (overrides per-layer table when changed)")
     parser.add_argument("--p2t-threshold", dest="p2t_threshold", type=float, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--p2pr-layer-thresholds", dest="p2t_layer_thresholds", metavar="P2PR_LAYER_THRESHOLDS", type=str, default=None,
-                        help="E-H34: per-layer P2PR load thresholds ('14' for 14 loads/tok preset, 'off', or 48 comma-separated floats)")
+                        help="per-layer P2PR load thresholds ('14' for 14 loads/tok preset, 'off', or 48 comma-separated floats)")
     parser.add_argument("--p2t-layer-thresholds", dest="p2t_layer_thresholds", type=str, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--p2pr-token-cap", dest="p2t_token_cap", metavar="P2PR_TOKEN_CAP", type=int, default=None,
                         help="P2PR max expert loads per token")
@@ -73,7 +73,7 @@ def _serve(arguments: list[str]) -> int:
                         help="P2PR overflow selection policy ('refill' or 'drop')")
     parser.add_argument("--p2t-selection", dest="p2t_selection", choices=["refill", "drop"], default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--p2pr-policy-experiment", dest="p2t_policy_experiment", action="store_true",
-                        help="experimental (E-H18): allow --p2pr-* policy values that differ from the distribution's routing_policy "
+                        help="experimental: allow --p2pr-* policy values that differ from the distribution's routing_policy "
                              "(for speed/load comparison; quality is only qualified for the distribution policy)")
     parser.add_argument("--p2t-policy-experiment", dest="p2t_policy_experiment", action="store_true",
                         default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -110,7 +110,7 @@ def _serve(arguments: list[str]) -> int:
                              "(e.g. 1040 for the 12GB target); the rest of the dynamic cache is the RAM tier computed on the CPU. "
                              "Default: every cache slot on the device")
     parser.add_argument("--malloc", choices=["default", "fixed-trim"], default="default",
-                        help="glibc malloc policy (E-H16a): fixed-trim fixes the mmap threshold at start and calls malloc_trim(0) after "
+                        help="glibc malloc policy: fixed-trim fixes the mmap threshold at start and calls malloc_trim(0) after "
                              "each request so that freed expert buffers return to the OS (default: leave glibc as is)")
     parser.add_argument("--qsa-prefill-batched", action=argparse.BooleanOptionalAction, default=None,
                         help="prefill QSA indexer/attention batching (CUDA default: on; use --no-qsa-prefill-batched to disable)")
@@ -137,17 +137,17 @@ def _serve(arguments: list[str]) -> int:
                         help="capture the verify forward and drafter as CUDA graphs (CUDA default: on when kv_placement=ram_pinned and "
                              "prerequisites are enabled; use --no-verify-graph to disable)")
     parser.add_argument("--gpu-tier-adaptive", action="store_true",
-                        help="experimental (E-H20, default off, backend=torch two-tier cache): swap GPU-tier experts by recent use "
+                        help="experimental (default off, backend=torch two-tier cache): swap GPU-tier experts by recent use "
                              "within a turn (after each verify block). Values may change by rounding (RAM vs GPU kernels)")
     parser.add_argument("--gpu-tier-policy", choices=("lfu", "lru"), default="lfu",
-                        help="experimental (E-H22c/E-H24 A, default lfu): eviction policy for --gpu-tier-adaptive")
+                        help="experimental (default lfu): eviction policy for --gpu-tier-adaptive")
     parser.add_argument("--gpu-tier-swaps", type=int, default=None,
-                        help="experimental (E-H24 A, default 32): maximum GPU-tier expert swaps per adaptive step (requires --gpu-tier-adaptive)")
+                        help="experimental (default 32): maximum GPU-tier expert swaps per adaptive step (requires --gpu-tier-adaptive)")
     parser.add_argument("--pcie-share", type=float, default=0.0,
-                        help="experimental (E-H24 C, default 0.0, CUDA; needs --ram-handshake --ram-handshake-loads): fraction [0, 1] of "
+                        help="experimental (default 0.0, CUDA; needs --ram-handshake --ram-handshake-loads): fraction [0, 1] of "
                              "RAM-tier experts computed on the GPU via UVA from pinned host buffers. Values change by rounding")
     parser.add_argument("--gpu-standin", type=str, default=None,
-                        help="Strata-HotRod GPU stand-in on CUDA (default: auto — 0/exact for >=5000 GPU slots [24GB+], balanced for 12-16GB): "
+                        help="GPU-resident expert stand-in on CUDA (default: auto — 0/exact for >=5000 GPU slots [24GB+], balanced for 12-16GB): "
                              "'auto', 0/off, rank K in [0, 9], per-layer preset ('hiq', 'balanced', 'fast'), or 48 comma-separated ints in [0, 9]")
     parser.add_argument("--routed-int8", action=argparse.BooleanOptionalAction, default=None,
                         help="compute GPU-tier routed MoE with q8_16 int8 dp4a integer dot products (CUDA default: on; "
@@ -165,19 +165,19 @@ def _serve(arguments: list[str]) -> int:
                         help="narrow worker prefetch to the load rule and piggyback L+2 hints (values unchanged; "
                              "CUDA default: on with --expert-prefetch --ram-handshake-loads; use --no-prefetch-rule to disable)")
     parser.add_argument("--prefetch-top-k", type=int, default=10,
-                        help="B6 (default 10, range 1..10, needs --prefetch-rule): only prefetch within the top-K predicted ranks (e.g. 2 "
+                        help="default 10 (range 1..10, needs --prefetch-rule): only prefetch within the top-K predicted ranks (e.g. 2 "
                              "for ranks 0..1). Values unchanged")
     parser.add_argument("--prefetch-max-rows", type=int, default=0,
-                        help="B6 (default 0=all rows, needs --expert-prefetch --ram-handshake-loads): only prefetch for the first N rows "
+                        help="default 0=all rows (needs --expert-prefetch --ram-handshake-loads): only prefetch for the first N rows "
                              "of a verify block to avoid wasted reads on rejected draft lanes. Values unchanged")
     parser.add_argument("--prefetch-scale", type=float, default=1.0,
-                        help="B6 (default 1.0, >0, needs --prefetch-rule): multiplier on threshold for rule-based prefetch. Values unchanged")
+                        help="default 1.0 (>0, needs --prefetch-rule): multiplier on threshold for rule-based prefetch. Values unchanged")
     parser.add_argument("--mlx-dynamic-block", type=int, default=None,
                         help="slots per block of the MLX dynamic expert store (MLX default: 1 = zero-copy slot updates; "
                              "use 32 for legacy block layout). Only with --backend mlx")
     parser.add_argument("--mlx-fp8-kernel", choices=("on", "off"), default=None,
-                        help="E-H18 B (default on): compute 1-8 row dense FP8 linears with a Metal kernel that reads FP8 directly "
-                             "(4-12x faster on M2). 0.01-0.12%% of output elements differ by ~1 BF16 ulp from 'off' (summation order). "
+                        help="default on: compute 1-8 row dense FP8 linears with a Metal kernel that reads FP8 directly. "
+                             "0.01-0.12%% of output elements differ by ~1 BF16 ulp from 'off' (summation order). "
                              "Only with --backend mlx")
     parser.add_argument("--mlx-gdn-kernel", choices=("on", "off"), default=None,
                         help="run the GDN recurrence of decode/verify blocks (1-15 rows) as one Metal kernel (MLX default: on; "

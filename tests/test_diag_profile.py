@@ -26,10 +26,12 @@ GREEDY = Sampling(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0, presence=0.0, 
 
 
 def _engine(tmp_path: Path) -> Any:
+    from tests.conftest import ensure_native_moe_lib
     from tests.test_reference_loader import _write_distribution
     from vtrino_engine.backends.torch_device.backend import TorchDeviceBackend
     from vtrino_engine.engine import Engine, EngineConfig, toy_geometry
 
+    ensure_native_moe_lib()
     _, sha = _write_distribution(tmp_path, toy_geometry())
     return Engine.from_distribution(tmp_path, manifest_sha256=sha, config=EngineConfig(speculative=None),
                                     backend=TorchDeviceBackend("cpu"))
@@ -44,8 +46,10 @@ def test_layers_profile_reports_labels_and_decode_walls_and_restores(tmp_path: P
     original_routed = type(eng.backend).routed_moe_hybrid
     base = eng.generate([{"role": "user", "content": "a"}], sampling=GREEDY, max_tokens=4, stop=(), request_id="b0").generated
     session = dp.start(eng, mode="layers")
-    got = eng.generate([{"role": "user", "content": "b"}], sampling=GREEDY, max_tokens=4, stop=(), request_id="b1").generated
-    report = dp.stop(session)
+    try:
+        got = eng.generate([{"role": "user", "content": "b"}], sampling=GREEDY, max_tokens=4, stop=(), request_id="b1").generated
+    finally:
+        report = dp.stop(session)
     assert Executor.forward is original_forward and type(eng.backend).routed_moe_hybrid is original_routed
     assert report["schema"] == "vtrino.profile.v1" and report["mode"] == "layers"
     assert report["decode_forwards"]["count"] == len(got) - 1 >= 1
@@ -55,8 +59,10 @@ def test_layers_profile_reports_labels_and_decode_walls_and_restores(tmp_path: P
     # 包みの有無で値が変わらない: 同じ配布の新しい Engine で、同じ prompt の greedy の列が base と一致する。
     fresh = _engine(tmp_path / "again")
     session = dp.start(fresh, mode="layers")
-    wrapped = fresh.generate([{"role": "user", "content": "a"}], sampling=GREEDY, max_tokens=4, stop=(), request_id="b3").generated
-    dp.stop(session)
+    try:
+        wrapped = fresh.generate([{"role": "user", "content": "a"}], sampling=GREEDY, max_tokens=4, stop=(), request_id="b3").generated
+    finally:
+        dp.stop(session)
     assert wrapped == base
     assert base  # 生成されている
 
@@ -65,14 +71,15 @@ def test_cprofile_mode_reports_python_functions(tmp_path: Path) -> None:
     """cprofile の mode: 生成の thread の関数の上位（累積時間順）を出す。"""
     eng = _engine(tmp_path)
     session = dp.start(eng, mode="cprofile")
+    try:
+        def run() -> None:
+            eng.generate([{"role": "user", "content": "c"}], sampling=GREEDY, max_tokens=3, stop=(), request_id="c1")
 
-    def run() -> None:
-        eng.generate([{"role": "user", "content": "c"}], sampling=GREEDY, max_tokens=3, stop=(), request_id="c1")
-
-    t = threading.Thread(target=run, name="vtrino-generate")
-    t.start()
-    t.join()
-    report = dp.stop(session)
+        t = threading.Thread(target=run, name="vtrino-generate")
+        t.start()
+        t.join()
+    finally:
+        report = dp.stop(session)
     assert report["mode"] == "cprofile"
     names = [row["function"] for row in report["top_cumulative"]]
     assert any("forward" in n for n in names)
