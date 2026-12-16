@@ -41,6 +41,12 @@ from vtrino_engine.errors import BlockError
 
 EXPERTS = 512
 DEFAULT_SHM_DIR = Path("/dev/shm")
+
+
+def default_shm_dir() -> Path:
+    """Direct-UVA 共有表の配置先ディレクトリ（環境変数 `VTRINO_DIRECT_UVA_DIR` 優先、既定 `/dev/shm`）。"""
+    override = os.environ.get("VTRINO_DIRECT_UVA_DIR", "").strip()
+    return Path(override) if override else DEFAULT_SHM_DIR
 HOST_REGISTER_DEFAULT = 0
 HOST_REGISTER_READ_ONLY = 8
 _SHM_FREE_MARGIN_BYTES = 2 << 30  # 大規模表（>=1GiB）構築時に /dev/shm へ残す安全マージン
@@ -151,12 +157,13 @@ class SharedPinnedExperts:
         expert_bytes: int,
         layout: Layout,
         source: Any,
-        shm_dir: Path = DEFAULT_SHM_DIR,
+        shm_dir: Path | None = None,
         pin_cuda: bool = True,
         workers: int = 16,
     ) -> None:
         if layers < 1 or experts < 1 or expert_bytes < 1:
             raise BlockError("BLOCK SharedPinnedExperts requires positive layers, experts and expert_bytes")
+        shm_dir = default_shm_dir() if shm_dir is None else shm_dir
         if not shm_dir.is_dir():
             raise DirectUvaUnavailable(f"shared memory directory does not exist: {shm_dir}")
 
@@ -572,7 +579,7 @@ class DirectUvaHandshake:
         pool_size: int,
         expert_bytes: int,
         max_rows: int = 8,
-        shm_dir: Path = DEFAULT_SHM_DIR,
+        shm_dir: Path | None = None,
     ) -> DirectUvaHandshake:
         """共有 pinned `/dev/shm` 表を構築/再利用し、`DirectUvaHandshake` を開く。"""
         from vtrino_engine.backends.torch_device.fused_routed_int8 import has_direct_uva_stage_cuda
