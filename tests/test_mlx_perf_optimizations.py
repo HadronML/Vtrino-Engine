@@ -1846,3 +1846,216 @@ def test_phase8_gdn_prefill_recurrence_nvfp4_gemm_var2r_shared_overlap_and_cat_c
             )
             assert float(np.linalg.norm(ga - gs) / max(1e-8, float(np.linalg.norm(gs)))) < 1e-4
             assert float(np.linalg.norm(ga - gb) / max(1e-8, float(np.linalg.norm(gb)))) < 1e-3
+
+
+@metal_only
+def test_phase9_unified_arena_pool_and_gpu_autonomous_moe_parity() -> None:
+    """Phase 9 統一 Metal アリーナ・GPU 自律 block_route/MoE（B=4/8, hit/miss, raw/packed, fallback）・prefill 一括カーネルの厳密検証。"""
+    import struct
+    from types import SimpleNamespace
+
+    from vtrino_engine.backends.base import Route
+    from vtrino_engine.backends.mlx import block_route_kernel as brk
+    from vtrino_engine.backends.mlx import nvfp4_moe_kernel as nk
+    from vtrino_engine.backends.mlx.backend import MLXBackend
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.errors import BlockError
+
+    rng = np.random.default_rng(9090)
+    h_dim, i_dim, n_exp, n_streams = 128, 128, 512, 4
+    cfg_ns: Any = SimpleNamespace(streams=n_streams)
+
+    # 1. g_is_raw=True（4B 整合 off_wu）と g_is_raw=False の両方でアリーナ整合・LIFO 再利用・エラー時返却を検証
+    raw_bytes: dict[tuple[int, int], bytes] = {}
+    spec_raw: dict[str, Any] | None = None
+    dict_exps: dict[tuple[int, int], dict[str, Any]] = {}
+    for e in range(n_exp):
+        gw = rng.integers(0, 256, size=(i_dim, h_dim // 2), dtype=np.uint8)
+        gs = rng.integers(32, 110, size=(i_dim, h_dim // 16), dtype=np.uint8)
+        uw = rng.integers(0, 256, size=(i_dim, h_dim // 2), dtype=np.uint8)
+        us = rng.integers(32, 110, size=(i_dim, h_dim // 16), dtype=np.uint8)
+        dw = rng.integers(0, 256, size=(h_dim, i_dim // 2), dtype=np.uint8)
+        ds = rng.integers(32, 110, size=(h_dim, i_dim // 16), dtype=np.uint8)
+        gg = float(0.2 + 0.001 * (e % 17)) if e != 511 else -1.0  # e=511 は不正 global 検査用
+        gu = float(0.2 + 0.001 * (e % 13))
+        gd = float(0.2 + 0.001 * (e % 11))
+        dict_exps[(0, e)] = {
+            "gate": gw, "gate.scale": gs, "gate.global": np.array([gg], dtype=np.float32),
+            "up": uw, "up.scale": us, "up.global": np.array([gu], dtype=np.float32),
+            "down": dw, "down.scale": ds, "down.global": np.array([gd], dtype=np.float32),
+        }
+        parts: list[bytes] = []
+        offs: dict[str, int] = {}
+        cur = 0
+        for pname, wa, sa, gv in (("gate", gw, gs, gg), ("up", uw, us, gu), ("down", dw, ds, gd)):
+            offs[f"{pname}_w"] = cur
+            wb = wa.tobytes()
+            parts.append(wb)
+            cur += len(wb)
+            offs[f"{pname}_s"] = cur
+            sb = sa.tobytes()
+            parts.append(sb)
+            cur += len(sb)
+            offs[f"{pname}_g"] = cur
+            parts.append(struct.pack("<f", gv))
+            cur += 4
+        raw_bytes[(0, e)] = b"".join(parts)
+        if spec_raw is None:
+            spec_raw = {
+                "w_shapes": {"gate": (i_dim, h_dim // 8), "up": (i_dim, h_dim // 8), "down": (h_dim, i_dim // 8)},
+                "s_shapes": {"gate": (i_dim, h_dim // 16), "up": (i_dim, h_dim // 16), "down": (h_dim, i_dim // 16)},
+                "off_wg": offs["gate_w"], "off_sg": offs["gate_s"],
+                "off_wu": offs["up_w"], "off_su": offs["up_s"],
+                "off_wd": offs["down_w"], "off_sd": offs["down_s"],
+                "off_gg": offs["gate_g"], "off_gu": offs["up_g"], "off_gd": offs["down_g"],
+                "total_bytes": cur,
+            }
+
+    def _get_raw(_l: int, _e: int) -> dict[str, Any]:
+        raise AssertionError("raw arena path must use read_raw_into")
+
+    def _read_raw_into(layer: int, expert: int, out: np.ndarray) -> None:
+        out[:] = np.frombuffer(raw_bytes[(layer, expert)], dtype=np.uint8)
+
+    assert spec_raw is not None
+    _get_raw.raw_blob_spec = spec_raw  # type: ignore[attr-defined]
+    _get_raw.read_raw_into = _read_raw_into  # type: ignore[attr-defined]
+
+    def _get_dict(layer: int, expert: int) -> dict[str, Any]:
+        return dict_exps[(layer, expert)]
+
+    store_raw = MLXDynamicStore(capacity=380, layers=1, experts=n_exp, get_expert=_get_raw, block=1, reserve_slots=48, read_workers=4)
+    assert store_raw._arena_pool is not None
+    store_raw.resident.fill([(0, e) for e in range(380)])
+    ap = store_raw._arena_pool
+    free_before_err = ap.free_count()
+    with pytest.raises(BlockError, match="positive FP32 scalar"):
+        store_raw.resident.admit((0, 511))
+    # 不正 global エラーでも arena_idx をリークしない
+    assert ap.free_count() == free_before_err
+
+    # 検証 block の reserve 中は slot_table_gpu の常駐集合が不変・install_reserved + recycle で LIFO 返却される
+    tbl0 = store_raw.slot_table_gpu()
+    assert tbl0 is not None
+    ver0 = store_raw._gpu_slot_ver
+    store_raw.resident.begin_reserve(16)
+    store_raw.resident.reserve_keys([(0, 400), (0, 401)])
+    tbl_during = store_raw.slot_table_gpu()
+    assert tbl_during is tbl0 and store_raw._gpu_slot_ver == ver0
+    assert int(tbl_during[0, 400].item()) == -1
+    assert int(store_raw.arena_slots_of(0, np.array([400, 401], dtype=np.int64), trusted=True)[0]) >= 0
+    store_raw.begin_safe_recycle()
+    store_raw.resident.install_reserved((0, 400), at_head=False)
+    store_raw.resident.end_reserve()
+    store_raw.finish_safe_recycle()
+    tbl1 = store_raw.slot_table_gpu()
+    assert tbl1 is not None and store_raw._gpu_slot_ver != ver0
+    assert int(tbl1[0, 400].item()) >= 0
+    assert int(tbl1[0, 401].item()) == -1
+
+    # 2. eval_verify_route_arena + hit/miss combine が B=4 / B=8・g_is_raw=True/False の全組合せで非アリーナと 0.0 bit 一致
+    store_dict = MLXDynamicStore(capacity=380, layers=1, experts=n_exp, get_expert=_get_dict, block=1, reserve_slots=48, use_arena=True)
+    store_dict.resident.fill([(0, e) for e in range(380)])
+    b_arena = MLXBackend(dynamic_block=1, routed_kernel=True)
+    b_ref = MLXBackend(dynamic_block=1, routed_kernel=True)
+    emap = {e: e for e in range(n_exp)}
+
+    for st in (store_raw, store_dict):
+        slot_tbl = st.slot_table_gpu()
+        a_info = st.arena_info()
+        assert slot_tbl is not None and a_info is not None
+        res_mask_row = st.resident.resident_mask(0)
+        non_res = [e for e in range(410, 430) if not res_mask_row[e]]
+        miss_a, miss_b = non_res[0], non_res[1]
+        for n_tok, hit_only in ((4, True), (4, False), (8, True), (8, False)):
+            lg_np = (rng.standard_normal((n_tok, n_exp)) * 1.5).astype(np.float32)
+            for e in range(n_exp):
+                if not res_mask_row[e]:
+                    lg_np[:, e] -= 50.0
+            if not hit_only:
+                lg_np[0, miss_a] = 20.0
+                lg_np[1, miss_b] = 20.0
+                lg_np[2, miss_a] = 20.0
+            lg_mx = mx.array(lg_np).astype(mx.bfloat16)
+            x_mx = mx.array((rng.standard_normal((n_tok, h_dim)) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+            sh_mx = mx.array((rng.standard_normal((n_tok, h_dim)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+            st_mx = mx.array((rng.standard_normal((n_tok, n_streams * h_dim)) * 0.1).astype(np.float32)).astype(mx.bfloat16)
+            cf_mx = mx.array((rng.standard_normal((n_tok, n_streams)) * 0.2).astype(np.float32))
+
+            got = b_arena.eval_verify_route_arena(
+                lg_mx, x_mx, slot_tbl, a_info, 0, (0,) * n_tok,
+                shared=sh_mx, stream=st_mx, injection=cf_mx, cfg=cfg_ns,
+                threshold=0.05, token_cap=16, layer_cap=10, semantics="union",
+                count_forced_in_used=False, selection="refill",
+            )
+            assert got is not None
+            a_route, _preds, a_ctx = got
+            if hit_only:
+                assert not a_route.loads
+                assert int(a_ctx[0][1].item()) == 0
+                h_got = a_ctx[2]
+                h_ref = b_ref.routed_moe_split_combine(
+                    x_mx, Route(a_route.ids, a_route.weights), st.layer(0), emap,
+                    shared=sh_mx, stream=st_mx, injection=cf_mx, cfg=cfg_ns,
+                )
+            else:
+                assert set(a_route.loads) == {miss_a, miss_b}
+                assert int(a_ctx[0][1].item()) == 1
+                st.resident.begin_reserve(16)
+                st.resident.reserve_keys([(0, e) for e in a_route.loads])
+                h_got = b_arena.finish_arena_miss_combine(
+                    x_mx, Route(a_route.ids, a_route.weights), frozenset(a_route.loads),
+                    st.layer(0), a_ctx, cfg=cfg_ns,
+                )
+                h_ref = b_ref.routed_moe_split_combine(
+                    x_mx, Route(a_route.ids, a_route.weights), st.layer(0), emap,
+                    shared=sh_mx, stream=st_mx, injection=cf_mx, cfg=cfg_ns,
+                )
+            mx.eval(h_got, h_ref)
+            assert float(mx.max(mx.abs(h_got.astype(mx.float32) - h_ref.astype(mx.float32))).item()) == 0.0
+            if not hit_only:
+                st.begin_safe_recycle()
+                st.resident.end_reserve()
+                st.finish_safe_recycle()
+
+    # 3. tg_status != 0 フォールバック（NaN logits）で安全に None を返し後続アリーナカーネルがクラッシュしない
+    lg_nan = mx.array(np.full((4, n_exp), np.nan, dtype=np.float32))
+    x4 = mx.zeros((4, h_dim), dtype=mx.bfloat16)
+    sh4 = mx.zeros((4, h_dim), dtype=mx.bfloat16)
+    st4 = mx.zeros((4, n_streams * h_dim), dtype=mx.bfloat16)
+    cf4 = mx.ones((4, n_streams), dtype=mx.float32)
+    tbl_d = store_dict.slot_table_gpu()
+    info_d = store_dict.arena_info()
+    assert tbl_d is not None and info_d is not None
+    assert b_arena.eval_verify_route_arena(
+        lg_nan, x4, tbl_d, info_d, 0, (0, 0, 0, 0),
+        shared=sh4, stream=st4, injection=cf4, cfg=cfg_ns,
+        threshold=0.05, token_cap=16, layer_cap=10, semantics="union",
+        count_forced_in_used=False, selection="refill",
+    ) is None
+    # 直接 launch しても gpu_plan[0]==0, gpu_plan[1]==2 で後続カーネルが安全終了する
+    launched_nan = brk.launch_block_route_arena_metal(
+        lg_nan, tbl_d[0], (0, 0, 0, 0),
+        threshold=0.05, token_cap=16, layer_cap=10, semantics="union", count_forced_in_used=False,
+    )
+    assert launched_nan is not None
+    oi, of, gp, _hp, mp = launched_nan
+    rc_nan = nk.expert_ffn_weighted_arena_gpu(x4, gp, info_d[0], info_d[3], chunk_shift=info_d[1], slot_stride=info_d[2], max_p=mp, max_m=4)
+    hc_nan = nk.moe_gather_sum_arena_hc_combine(rc_nan, gp, sh4, st4, cf4, 4, n_streams, mp)
+    mx.eval(oi, of, gp, rc_nan, hc_nan)
+    assert int(oi[0].item()) != 0 and int(gp[0].item()) == 0 and int(gp[1].item()) == 2
+
+    # 4. prefill 向け統一アリーナバッチ（arena_m1 / arena_var_batch / arena_gemm_batch）が非アリーナ blob と 0.0 bit 一致
+    store_no_arena = MLXDynamicStore(capacity=80, layers=1, experts=n_exp, get_expert=_get_dict, block=1, use_arena=False)
+    store_no_arena.resident.fill([(0, e) for e in range(80)])
+    n_pf = 40
+    x_pf = mx.array((rng.standard_normal((n_pf, h_dim)) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+    ids_pf = np.zeros((n_pf, 10), dtype=np.int64)
+    for t in range(n_pf):
+        ids_pf[t] = [0, 1, 2, 3, 4, 5, 10 + (t % 5), 15 + (t % 5), 20 + (t // 2), 40 + t]
+    w_pf = rng.uniform(0.05, 0.2, size=(n_pf, 10)).astype(np.float32)
+    w_pf /= w_pf.sum(axis=1, keepdims=True)
+    y_pf_a = b_arena.routed_moe(x_pf, Route(ids_pf, w_pf), store_dict.layer(0), emap)
+    y_pf_b = b_ref.routed_moe(x_pf, Route(ids_pf, w_pf), store_no_arena.layer(0), emap)
+    mx.eval(y_pf_a, y_pf_b)
+    assert float(mx.max(mx.abs(y_pf_a.astype(mx.float32) - y_pf_b.astype(mx.float32))).item()) == 0.0

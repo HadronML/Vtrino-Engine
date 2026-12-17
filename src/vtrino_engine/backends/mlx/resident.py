@@ -203,7 +203,7 @@ class _Block:
     `.w`/`.s`/`.g` は参照された時だけゼロコピー view として生成する（余分な Metal 確保なし）。
     """
 
-    __slots__ = ("_g", "_s", "_w", "blob", "blob_layout", "g_f")
+    __slots__ = ("_g", "_s", "_w", "arena_idx", "blob", "blob_layout", "g_f")
 
     def __init__(
         self,
@@ -214,6 +214,7 @@ class _Block:
         g_f: dict[str, float] | None = None,
         blob: mx.array | None = None,
         blob_layout: ExpertBlobLayout | None = None,
+        arena_idx: int = -1,
     ) -> None:
         self._w = w
         self._s = s
@@ -221,11 +222,19 @@ class _Block:
         self.g_f = g_f
         self.blob = blob
         self.blob_layout = blob_layout
+        self.arena_idx = arena_idx
 
     @classmethod
-    def from_blob(cls, blob: mx.array, layout: ExpertBlobLayout, g_f: dict[str, float]) -> _Block:
+    def from_blob(
+        cls,
+        blob: mx.array,
+        layout: ExpertBlobLayout,
+        g_f: dict[str, float],
+        *,
+        arena_idx: int = -1,
+    ) -> _Block:
         """評価済みの単一 `blob` から 1-expert `_Block` を作る（`.w`/`.s`/`.g` は遅延ゼロコピー view）。"""
-        return cls(None, None, None, g_f=g_f, blob=blob, blob_layout=layout)
+        return cls(None, None, None, g_f=g_f, blob=blob, blob_layout=layout, arena_idx=arena_idx)
 
     def _materialize_views(self) -> None:
         assert self.blob is not None and self.blob_layout is not None

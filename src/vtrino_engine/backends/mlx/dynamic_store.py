@@ -248,6 +248,147 @@ def _layout_from_raw_spec(spec: Mapping[str, Any]) -> ExpertBlobLayout:
     )
 
 
+ARENA_MAX_CHUNKS = 16
+_ARENA_SHIFTS: tuple[int, ...] = (4, 5, 6, 7, 8, 9, 10, 11, 12)
+
+
+class _ArenaPool:
+    """単一固定サイズチャンク群（最大 16 本の Metal 統一メモリ配列）で全常駐・予備 expert を保持するゼロコピーアリーナ。
+
+    - 各チャンクは `uint8[rows, slot_stride]`（`slot_stride` は 16B 整合）の連続 Metal バッファ。
+    - `arena_idx` は `(chunk_id << chunk_shift) | local_row` の 1 整数で一意にアドレス指定できる。
+    - チャンク確保 (`ensure_free` / `_grow_one_chunk`) はメインスレッド専用。ワーカースレッドは
+      `borrow()` で空き `arena_idx` と書込み可能 `memoryview` を取得し NVMe `pread` を直接書き込む（0 回 memcpy・0 回 Metal 確保）。
+    - 解放 (`release`) は GPU 同期完了後（または未使用の先読み破棄・読込エラー時）のみ行うためデータ競合しない。
+    """
+
+    def __init__(self, *, total_bytes: int, capacity: int, physical_slots: int) -> None:
+        self.total_bytes = int(total_bytes)
+        self.slot_stride = (self.total_bytes + 15) & ~15
+        self.capacity = int(capacity)
+        self.physical_slots = int(physical_slots)
+        need_total = self.physical_slots + max(64, min(512, self.physical_slots // 4))
+        chosen = -1
+        for sh in _ARENA_SHIFTS:
+            if (1 << sh) * ARENA_MAX_CHUNKS >= need_total:
+                chosen = sh
+                break
+        if chosen < 0:
+            raise ValueError(f"physical_slots={physical_slots} exceeds arena capacity")
+        self.chunk_shift = chosen
+        self.chunk_slots = 1 << chosen
+        self.chunk_mask = self.chunk_slots - 1
+        self._chunks_mx: list[mx.array] = []
+        self._chunks_np: list[np.ndarray] = []
+        self._row_views: list[list[mx.array | None]] = []
+        self._padded_cache: list[mx.array] | None = None
+        self._lock = threading.Lock()
+        self._free_stack: list[int] = []
+        self.allocated_slots = 0
+
+    def free_count(self) -> int:
+        with self._lock:
+            return len(self._free_stack)
+
+    def num_chunks(self) -> int:
+        return len(self._chunks_mx)
+
+    def _grow_one_chunk(self) -> bool:
+        """メインスレッド専用: 新規 Metal チャンクを 1 本確保し、空き `arena_idx` を LIFO プールへ供給する。"""
+        c = len(self._chunks_mx)
+        if c >= ARENA_MAX_CHUNKS:
+            return False
+        rows = self.chunk_slots
+        rem_chunks = ARENA_MAX_CHUNKS - c
+        if self.allocated_slots >= self.capacity and self.chunk_slots >= 512 and rem_chunks > 2:
+            # オーバーフロー枠は最小粒度（64→128→256→512）で段階確保し、32 GB Mac のピーク RAM を抑えつつ予備上限を保証する
+            max_tail = (rem_chunks - 1) * self.chunk_slots
+            need_cap = self.physical_slots + 256
+            for cand in (64, 128, 256):
+                if cand < self.chunk_slots and self.allocated_slots + cand + max_tail >= need_cap:
+                    rows = cand
+                    break
+        chunk = mx.empty((rows, self.slot_stride), dtype=mx.uint8)
+        mx.eval(chunk)
+        mv = memoryview(chunk)
+        if mv.readonly:
+            raise RuntimeError("MLX arena chunk memoryview is readonly")
+        arr_np = np.asarray(mv)
+        if (
+            arr_np.dtype != np.uint8
+            or arr_np.shape != (rows, self.slot_stride)
+            or not arr_np.flags.writeable
+            or not arr_np.flags.c_contiguous
+        ):
+            raise RuntimeError("MLX arena chunk view is not writeable contiguous uint8")
+        self._chunks_mx.append(chunk)
+        self._chunks_np.append(arr_np)
+        self._row_views.append([None] * rows)
+        self._padded_cache = None
+        base = c << self.chunk_shift
+        # 逆順に積むことで初回割当は先頭から昇順・再利用は直近解放の TLB/ページ温存スロットを LIFO 優先する
+        new_idxs = [base + local for local in range(rows - 1, -1, -1)]
+        with self._lock:
+            self._free_stack.extend(new_idxs)
+        self.allocated_slots += rows
+        return True
+
+    def ensure_free(self, needed: int) -> bool:
+        """メインスレッド専用: 空き `arena_idx` が最低 `needed` 個以上になるよう必要分だけチャンクを遅延確保する。"""
+        while self.free_count() < needed:
+            if not self._grow_one_chunk():
+                return False
+        return True
+
+    def borrow(self, *, reserve_floor: int = 0) -> tuple[int, np.ndarray] | None:
+        """スレッド安全: 直近解放されたホット `arena_idx` と 1-D 書込み可能 numpy view (`uint8[total_bytes]`) を LIFO 借用する。"""
+        with self._lock:
+            n_free = len(self._free_stack)
+            if n_free == 0 or (reserve_floor > 0 and n_free <= reserve_floor):
+                return None
+            idx = self._free_stack.pop()
+        c = idx >> self.chunk_shift
+        local = idx & self.chunk_mask
+        return idx, self._chunks_np[c][local, :self.total_bytes]
+
+    def release(self, arena_idx: int) -> None:
+        """スレッド安全: `arena_idx` を LIFO 空きスタックの先頭へ返却する（GPU 完了確認済みまたは未公開バッファのみ）。"""
+        if arena_idx >= 0:
+            with self._lock:
+                self._free_stack.append(arena_idx)
+
+    def release_many(self, arena_idxs: list[int]) -> None:
+        """スレッド安全: 複数の `arena_idx` を一括で LIFO 空きスタックへ返却する。"""
+        valid = [i for i in arena_idxs if i >= 0]
+        if valid:
+            with self._lock:
+                self._free_stack.extend(valid)
+
+    def row_view(self, arena_idx: int) -> mx.array:
+        """メインスレッド専用: `arena_idx` のゼロコピー 1-D `uint8[total_bytes]` スライスを返す。"""
+        c = arena_idx >> self.chunk_shift
+        local = arena_idx & self.chunk_mask
+        views = self._row_views[c]
+        v = views[local]
+        if v is None:
+            v = (
+                self._chunks_mx[c][local]
+                if self.total_bytes == self.slot_stride
+                else self._chunks_mx[c][local, :self.total_bytes]
+            )
+            views[local] = v
+        return v
+
+    def padded_chunks(self) -> list[mx.array]:
+        """メインスレッド専用: Metal カーネル入力用に長さ `ARENA_MAX_CHUNKS`（16 本）へパディングしたチャンク配列列を返す。"""
+        if not self._chunks_mx:
+            raise BlockError("BLOCK arena pool has no allocated chunks")
+        if self._padded_cache is None:
+            pad = self._chunks_mx[0]
+            self._padded_cache = list(self._chunks_mx) + [pad] * (ARENA_MAX_CHUNKS - len(self._chunks_mx))
+        return self._padded_cache
+
+
 @dataclass(slots=True)
 class _RawPackedBlob:
     """ワーカースレッドで 1 expert を 1 本の連続 uint8 バッファへ詰めた中間表現（Metal 非接触）。"""
@@ -256,6 +397,7 @@ class _RawPackedBlob:
     layout: ExpertBlobLayout
     g_f: dict[str, float]
     mx_buf: mx.array | None = None
+    arena_idx: int = -1
 
 
 @dataclass(slots=True)
@@ -265,6 +407,7 @@ class _MLXPackedBlob:
     blob: mx.array
     layout: ExpertBlobLayout
     g_f: dict[str, float]
+    arena_idx: int = -1
 
 
 class _MLXDynamicResident(DynamicResident):
@@ -307,6 +450,8 @@ class _MLXDynamicResident(DynamicResident):
         mark_recycle_gpu_synced: Callable[[], None] | None = None,
         finish_bulk_recycle: Callable[[int], int] | None = None,
         end_bulk_recycle: Callable[[], None] | None = None,
+        get_arena_pool: Callable[[], _ArenaPool | None] | None = None,
+        ensure_arena_free: Callable[[int], bool] | None = None,
     ) -> None:
         super().__init__(
             capacity,
@@ -336,6 +481,8 @@ class _MLXDynamicResident(DynamicResident):
         self.mark_recycle_gpu_synced = mark_recycle_gpu_synced
         self._finish_bulk_recycle = finish_bulk_recycle
         self._end_bulk_recycle = end_bulk_recycle
+        self._get_arena_pool = get_arena_pool
+        self._ensure_arena_free = ensure_arena_free
         self._to_arrays = to_arrays
         self._default_loader = loader
         self._record_key = record_key
@@ -415,6 +562,12 @@ class _MLXDynamicResident(DynamicResident):
     def _on_discard_raw(self, raw: Any) -> None:
         if not isinstance(raw, _RawPackedBlob):
             return
+        if raw.arena_idx >= 0:
+            ap = self._get_arena_pool() if self._get_arena_pool is not None else None
+            if ap is not None:
+                ap.release(raw.arena_idx)
+            raw.arena_idx = -1
+            return
         if raw.mx_buf is not None:
             if (self._mx_buf_pool is not None
                     and raw.buf.flags.writeable
@@ -428,17 +581,30 @@ class _MLXDynamicResident(DynamicResident):
     def _read_raw(self, layer: int, expert: int, *, is_prefetch: bool = False) -> Any:
         if self._pack_blobs:
             reserve_floor = self._MX_DEMAND_RESERVE if is_prefetch else 0
+            ap = self._get_arena_pool() if self._get_arena_pool is not None else None
             raw_layout = self._raw_layout
             read_raw_into = self._read_raw_into
             if raw_layout is not None and read_raw_into is not None:
-                # ゼロコピー直接 pread 経路: NVMe から既ワイヤ済み Metal 統一メモリバッファへ 0 回 memcpy で直接読込
-                mx_pair = self._borrow_mx_buf(reserve_floor=reserve_floor)
-                if mx_pair is not None:
-                    mx_arr, np_view = mx_pair
-                    if np_view.shape == (raw_layout.total_bytes,):
-                        read_raw_into(layer, expert, np_view)
-                        g_f = _validate_raw_globals(np_view, raw_layout)
-                        return _RawPackedBlob(buf=np_view, layout=raw_layout, g_f=g_f, mx_buf=mx_arr)
+                # ゼロコピー直接 pread 経路: NVMe から統一 Metal アリーナ（または再利用バッファ）へ 0 回 memcpy で直接読込
+                if ap is not None:
+                    pair = ap.borrow(reserve_floor=reserve_floor)
+                    if pair is not None:
+                        arena_idx, np_view = pair
+                        try:
+                            read_raw_into(layer, expert, np_view)
+                            g_f = _validate_raw_globals(np_view, raw_layout)
+                        except BaseException:
+                            ap.release(arena_idx)
+                            raise
+                        return _RawPackedBlob(buf=np_view, layout=raw_layout, g_f=g_f, arena_idx=arena_idx)
+                else:
+                    mx_pair = self._borrow_mx_buf(reserve_floor=reserve_floor)
+                    if mx_pair is not None:
+                        mx_arr, np_view = mx_pair
+                        if np_view.shape == (raw_layout.total_bytes,):
+                            read_raw_into(layer, expert, np_view)
+                            g_f = _validate_raw_globals(np_view, raw_layout)
+                            return _RawPackedBlob(buf=np_view, layout=raw_layout, g_f=g_f, mx_buf=mx_arr)
                 out_buf = self._borrow_blob_buf()
                 if out_buf is None or out_buf.shape != (raw_layout.total_bytes,):
                     out_buf = np.empty(raw_layout.total_bytes, dtype=np.uint8)
@@ -454,13 +620,27 @@ class _MLXDynamicResident(DynamicResident):
                 raw = read_into(layer, expert, read_buf)
             else:
                 raw = self._raw_getter(layer, expert)
-            mx_pair = self._borrow_mx_buf(reserve_floor=reserve_floor)
-            if mx_pair is not None:
-                mx_arr, np_view = mx_pair
-                buf, layout, g_f = pack_expert_blob(raw, out_buf=np_view)
-                if buf is np_view:
-                    return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f, mx_buf=mx_arr)
-                return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f)
+            if ap is not None:
+                pair = ap.borrow(reserve_floor=reserve_floor)
+                if pair is not None:
+                    arena_idx, np_view = pair
+                    try:
+                        buf, layout, g_f = pack_expert_blob(raw, out_buf=np_view)
+                    except BaseException:
+                        ap.release(arena_idx)
+                        raise
+                    if buf is np_view:
+                        return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f, arena_idx=arena_idx)
+                    ap.release(arena_idx)
+                    return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f)
+            else:
+                mx_pair = self._borrow_mx_buf(reserve_floor=reserve_floor)
+                if mx_pair is not None:
+                    mx_arr, np_view = mx_pair
+                    buf, layout, g_f = pack_expert_blob(raw, out_buf=np_view)
+                    if buf is np_view:
+                        return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f, mx_buf=mx_arr)
+                    return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f)
             out_buf = self._borrow_blob_buf()
             buf, layout, g_f = pack_expert_blob(raw, out_buf=out_buf)
             return _RawPackedBlob(buf=buf, layout=layout, g_f=g_f)
@@ -506,7 +686,11 @@ class _MLXDynamicResident(DynamicResident):
             return super()._begin_read_values_async(keys)
         pool = self._read_pool
         if pool is None:
-            return (lambda: [self._to_arrays(self._take_or_read_raw(layer, expert)) for layer, expert in keys]), (lambda: None)
+            def _sync_wait() -> list[Any]:
+                if self._ensure_arena_free is not None:
+                    self._ensure_arena_free(len(keys))
+                return [self._to_arrays(self._take_or_read_raw(layer, expert)) for layer, expert in keys]
+            return _sync_wait, (lambda: None)
         raw_out: list[Any] = [None] * len(keys)
         pref_futures: list[tuple[int, Any]] = []
         missing_idx: list[int] = []
@@ -525,18 +709,25 @@ class _MLXDynamicResident(DynamicResident):
         # 今層の的中済み先読みを取り出した直後に、未的中（不要）な同層・旧層の先読みを即座に破棄し NVMe 帯域競合を止める
         if prefetcher is not None and keys:
             prefetcher.drop_below(keys[0][0] + 1)
+        if missing_idx and self._ensure_arena_free is not None:
+            self._ensure_arena_free(len(missing_idx) + 4)
         rk = self._record_key
         order = sorted(missing_idx, key=lambda i: rk(keys[i][0], keys[i][1])) if (rk is not None and len(missing_idx) >= 2) else missing_idx
         futures = [(idx, pool.submit(self._read_raw, keys[idx][0], keys[idx][1])) for idx in order]
 
         def _cancel() -> None:
+            for idx, r in enumerate(raw_out):
+                if r is not None:
+                    raw_out[idx] = None
+                    self._on_discard_raw(r)
             for _, f in futures:
                 f.cancel()
             for _, f in futures:
-                if not f.cancelled():
-                    f.exception()
+                if not f.cancelled() and f.exception() is None:
+                    self._on_discard_raw(f.result())
             for _, pf in pref_futures:
-                pf.cancel()
+                if not pf.cancel() and not pf.cancelled() and pf.exception() is None:
+                    self._on_discard_raw(pf.result())
 
         def _wait() -> list[Any]:
             try:
@@ -548,6 +739,8 @@ class _MLXDynamicResident(DynamicResident):
                     except Exception:  # noqa: BLE001  先読み失敗は本番読みへフォールバック
                         if prefetcher is not None:
                             prefetcher.stats["failed"] += 1
+                        if self._ensure_arena_free is not None:
+                            self._ensure_arena_free(1)
                         layer, expert = keys[idx]
                         raw_out[idx] = self._read_raw(layer, expert)
                 for idx, f in futures:
@@ -556,10 +749,22 @@ class _MLXDynamicResident(DynamicResident):
                 _cancel()
                 raise
             out: list[Any] = []
-            for idx, raw in enumerate(raw_out):
-                if raw is not None:
-                    raw_out[idx] = None
-                    out.append(self._to_arrays(raw))
+            try:
+                for idx, raw in enumerate(raw_out):
+                    if raw is not None:
+                        raw_out[idx] = None
+                        out.append(self._to_arrays(raw))
+            except BaseException:
+                for idx, r in enumerate(raw_out):
+                    if r is not None:
+                        raw_out[idx] = None
+                        self._on_discard_raw(r)
+                ap = self._get_arena_pool() if self._get_arena_pool is not None else None
+                if ap is not None:
+                    for item in out:
+                        if isinstance(item, _MLXPackedBlob) and item.arena_idx >= 0:
+                            ap.release(item.arena_idx)
+                raise
             return out
 
         return _wait, _cancel
@@ -572,6 +777,8 @@ class _MLXDynamicResident(DynamicResident):
             return super()._read_values(keys)
         pool = self._read_pool
         if pool is None or len(keys) < 2:
+            if self._ensure_arena_free is not None:
+                self._ensure_arena_free(len(keys))
             return [self._to_arrays(self._take_or_read_raw(layer, expert)) for layer, expert in keys]
         # 先読み済みを先に回収し、未取得分だけ (file, offset) 昇順で並列 pread（block=1 は CPU パックも並列実行）
         raw_out: list[Any] = [None] * len(keys)
@@ -584,11 +791,23 @@ class _MLXDynamicResident(DynamicResident):
             else:
                 missing_idx.append(idx)
         if len(missing_idx) == 1:
+            if self._ensure_arena_free is not None:
+                self._ensure_arena_free(1)
             idx = missing_idx[0]
             layer, expert = keys[idx]
-            raw_out[idx] = self._read_raw(layer, expert)
+            try:
+                raw_out[idx] = self._read_raw(layer, expert)
+            except BaseException:
+                for i2, r in enumerate(raw_out):
+                    if r is not None:
+                        raw_out[i2] = None
+                        self._on_discard_raw(r)
+                raise
         elif len(missing_idx) >= 2:
-            if (self._in_bulk_pool and self._pack_blobs and self._raw_layout is not None
+            ap = self._get_arena_pool() if self._get_arena_pool is not None else None
+            if ap is not None and self._ensure_arena_free is not None:
+                self._ensure_arena_free(len(missing_idx))
+            elif (self._in_bulk_pool and self._pack_blobs and self._raw_layout is not None
                     and self._read_raw_into is not None and self._bulk_mx_pool is not None):
                 # 初回 bulk fill（recycled=False）でもメインスレッドで mx.empty 統一メモリを一括確保し、
                 # ワーカースレッドが 0 回 memcpy で直接 NVMe pread できるようにする（起動時 15 GiB memcpy 排除）。
@@ -620,19 +839,35 @@ class _MLXDynamicResident(DynamicResident):
                             self._touch_metal_residency()
                             last_hb = now
             except BaseException:
+                for i2, r in enumerate(raw_out):
+                    if r is not None:
+                        raw_out[i2] = None
+                        self._on_discard_raw(r)
                 for _, f in futures:
                     f.cancel()
                 for _, f in futures:
-                    if not f.cancelled():
-                        f.exception()
+                    if not f.cancelled() and f.exception() is None:
+                        self._on_discard_raw(f.result())
                 raise
             if keepalive:
                 self._touch_metal_residency()
         out: list[Any] = []
-        for idx, raw in enumerate(raw_out):
-            if raw is not None:
-                raw_out[idx] = None
-                out.append(self._to_arrays(raw))
+        try:
+            for idx, raw in enumerate(raw_out):
+                if raw is not None:
+                    raw_out[idx] = None
+                    out.append(self._to_arrays(raw))
+        except BaseException:
+            for i2, r in enumerate(raw_out):
+                if r is not None:
+                    raw_out[i2] = None
+                    self._on_discard_raw(r)
+            ap = self._get_arena_pool() if self._get_arena_pool is not None else None
+            if ap is not None:
+                for item in out:
+                    if isinstance(item, _MLXPackedBlob) and item.arena_idx >= 0:
+                        ap.release(item.arena_idx)
+            raise
         return out
 
 
@@ -670,7 +905,8 @@ class MLXDynamicStore:
 
     def __init__(self, *, capacity: int, layers: int, experts: int, get_expert: ExpertGetter,
                  block: int = RESIDENT_BLOCK, reserve_slots: int = 0, expert_bytes: int = 0,
-                 read_workers: int = _MLXDynamicResident.READ_WORKERS) -> None:
+                 read_workers: int = _MLXDynamicResident.READ_WORKERS,
+                 use_arena: bool | None = None) -> None:
         """寸法を検査し、LRU の hook を結ぶ。block 配列は最初の書込みで作る（空の置き場は作らない）。
 
         物理 slot は capacity（常駐）＋ reserve_slots（検証 block の予備）。配列の寸法は物理 slot 数で作る。
@@ -690,6 +926,8 @@ class MLXDynamicStore:
         self.n_blocks = -(-self.physical_slots // block)
         self._blocks: list[_Block | None] = [None] * self.n_blocks
         self._phys_slot: np.ndarray = np.full((layers, experts), -1, dtype=np.int64)
+        self._slot_arena: np.ndarray = np.full(self.physical_slots, -1, dtype=np.int32)
+        self._key_arena: np.ndarray = np.full((layers, experts), -1, dtype=np.int32)
         self._dirty: dict[int, set[int]] = {}  # block → 未反映の slot（置いたが block をまだ作り直していない）
         self._vacated_blocks: set[int] = set()  # 追い出しがあった block（全 slot が空なら None 化して Metal メモリを解放）
         self.block_rebuilds = 0
@@ -700,8 +938,11 @@ class MLXDynamicStore:
         self._recycling_safe: bool = False
         self._recycle_gpu_synced: bool = False
         self._pending_recycle: list[mx.array] = []
-        self._gpu_mask_mut: int = -1
+        self._pending_recycle_arena: list[int] = []
+        self._gpu_mask_ver: int = -1
         self._gpu_mask_mx: mx.array | None = None
+        self._gpu_slot_ver: int = -1
+        self._gpu_slot_mx: mx.array | None = None
         # M6/M4 32GB 統一メモリ対策: pool_loader / fill 時に全件を一括読込せず max(block, 128) 件ごとに block 反映＋clear_cache する
         # （旧 block 15.2 GiB + 未反映スパイクを ~0.35 GiB 以下に抑えつつ clear_cache 回数を 4 倍削減）
         record_key: RecordKeyFn | None = getattr(get_expert, "record_key", None)
@@ -713,6 +954,26 @@ class MLXDynamicStore:
             else None
         )
         self._read_raw_into: ReadRawIntoFn | None = read_raw_into if self._raw_layout is not None else None
+        is_gpu = mx.default_device().type == mx.DeviceType.gpu
+        want_arena = (
+            (block == 1 and self._raw_layout is not None and is_gpu)
+            if use_arena is None
+            else (bool(use_arena) and block == 1 and is_gpu)
+        )
+        self._arena_enabled: bool = want_arena
+        self._arena_pool: _ArenaPool | None = None
+        self._arena_layout: ExpertBlobLayout | None = None
+        if self._arena_enabled and self._raw_layout is not None:
+            try:
+                self._arena_pool = _ArenaPool(
+                    total_bytes=self._raw_layout.total_bytes,
+                    capacity=self.capacity,
+                    physical_slots=self.physical_slots,
+                )
+                self._arena_layout = self._raw_layout
+            except ValueError:
+                self._arena_enabled = False
+                self._arena_pool = None
         self._mlx_resident = _MLXDynamicResident(
             capacity,
             layers,
@@ -739,6 +1000,8 @@ class MLXDynamicStore:
             mark_recycle_gpu_synced=self.mark_recycle_gpu_synced if block == 1 else None,
             finish_bulk_recycle=self.finish_bulk_recycle if block == 1 else None,
             end_bulk_recycle=self.end_bulk_recycle if block == 1 else None,
+            get_arena_pool=(lambda: self._arena_pool) if self._arena_enabled else None,
+            ensure_arena_free=self._ensure_arena_free if self._arena_enabled else None,
         )
         self.resident: DynamicResident = self._mlx_resident
 
@@ -748,14 +1011,56 @@ class MLXDynamicStore:
             raise BlockError("BLOCK layer out of range")
         return MLXDynamicLayer(self, layer)
 
+    def _resident_table_version(self) -> int:
+        """常駐集合（`_flat_res` / `_key_arena` の常駐分）の単調増加版数（検証 block の予備追加では変化しない）。"""
+        return self.resident.mutations - self.resident.reserve_count()
+
     def resident_mask_gpu(self) -> mx.array:
         """全層常駐マスク `uint8[layers, experts]`（24 KB）を Metal GPU へキャッシュして返す（block 中は不変）。"""
-        mut = self.resident.mutations
-        if self._gpu_mask_mx is None or self._gpu_mask_mut != mut:
+        ver = self._resident_table_version()
+        if self._gpu_mask_mx is None or self._gpu_mask_ver != ver:
             flat_res = self.resident._flat_res
             self._gpu_mask_mx = mx.array(flat_res.reshape(self.layers, self.experts).astype(np.uint8, copy=False))
-            self._gpu_mask_mut = mut
+            self._gpu_mask_ver = ver
         return self._gpu_mask_mx
+
+    def slot_table_gpu(self) -> mx.array | None:
+        """全層常駐アリーナ索引表 `int32[layers, experts]`（常駐は `arena_idx >= 0`・非常駐は `-1`）を返す（検証 block 中は不変）。"""
+        ap = self._arena_pool
+        if ap is None or ap.num_chunks() == 0:
+            return None
+        self._recycle_gpu_synced = False
+        ver = self._resident_table_version()
+        if self._gpu_slot_mx is None or self._gpu_slot_ver != ver:
+            flat_res = self.resident._flat_res.reshape(self.layers, self.experts)
+            tbl = np.where(flat_res, self._key_arena, -1).astype(np.int32, copy=False)
+            self._gpu_slot_mx = mx.array(tbl)
+            self._gpu_slot_ver = ver
+        return self._gpu_slot_mx
+
+    def arena_info(self) -> tuple[list[mx.array], int, int, ExpertBlobLayout] | None:
+        """統一 Metal アリーナの `(chunks16, chunk_shift, slot_stride, layout)` を返す（未有効時は None）。"""
+        ap = self._arena_pool
+        lay = self._arena_layout
+        if ap is None or lay is None or ap.num_chunks() == 0:
+            return None
+        self._recycle_gpu_synced = False
+        return (ap.padded_chunks(), ap.chunk_shift, ap.slot_stride, lay)
+
+    def arena_slots_of(self, layer: int, experts: np.ndarray, *, trusted: bool = False) -> np.ndarray:
+        """(層, expert の配列) の `arena_idx` (`int32`) を返す（常駐・予備の両方を O(1) 参照、未配置は BLOCK）。"""
+        self._recycle_gpu_synced = False
+        if not 0 <= layer < self.layers:
+            raise BlockError("BLOCK layer out of range")
+        if experts.size == 0:
+            return np.empty(0, dtype=np.int32)
+        if not trusted and (int(experts.min()) < 0 or int(experts.max()) >= self.experts):
+            raise BlockError(f"BLOCK routed expert out of range: layer={layer}")
+        idxs: np.ndarray = self._key_arena[layer, experts]
+        if bool((idxs < 0).any()):
+            bad = int(experts[idxs < 0][0])
+            raise BlockError(f"BLOCK routed expert is not in arena (dynamic cache miss): layer={layer} expert={bad}")
+        return idxs if idxs.dtype == np.int32 else np.array(idxs, dtype=np.int32, copy=False)
 
     def slots_of(self, layer: int, experts: np.ndarray, *, trusted: bool = False) -> np.ndarray:
         """(層, expert の配列) の置き場 slot。常駐でも予備（検証 block 中の読込み）でもない expert が 1 つでもあれば BLOCK（黙って 0 にしない）。
@@ -811,8 +1116,8 @@ class MLXDynamicStore:
                     continue
                 val = self.resident.slot_value(b)
                 if isinstance(val, _MLXPackedBlob):
-                    # val.blob は mx.array(buf) で既に実体化済み（計算グラフ無し）のため mx.eval 同期を省く
-                    blk = _Block.from_blob(val.blob, val.layout, val.g_f)
+                    # val.blob は mx.array(buf) またはアリーナ view で既に実体化済み（計算グラフ無し）のため mx.eval 同期を省く
+                    blk = _Block.from_blob(val.blob, val.layout, val.g_f, arena_idx=val.arena_idx)
                 else:
                     w: dict[str, mx.array] = {}
                     s: dict[str, mx.array] = {}
@@ -854,16 +1159,43 @@ class MLXDynamicStore:
         """block b の行数（最後の block は capacity までの端数）。"""
         return min(self.block, self.physical_slots - b * self.block)
 
+    def _drain_pending_arena(self, *, already_synced: bool = False) -> int:
+        if not self._pending_recycle_arena:
+            return 0
+        pending, self._pending_recycle_arena = self._pending_recycle_arena, []
+        if not already_synced:
+            mx.synchronize()
+        ap = self._arena_pool
+        if ap is not None:
+            ap.release_many(pending)
+        return len(pending)
+
+    def _ensure_arena_free(self, needed: int) -> bool:
+        ap = self._arena_pool
+        if ap is None:
+            return False
+        if (
+            self._pending_recycle_arena
+            and not self._recycling_safe
+            and (ap.free_count() < needed or len(self._pending_recycle_arena) >= 32)
+        ):
+                synced = self._recycle_gpu_synced
+                self._recycle_gpu_synced = False
+                self._drain_pending_arena(already_synced=synced)
+        return ap.ensure_free(needed)
+
     def _convert_arrays(self, raw: Any) -> Any:
         """numpy / tensor 辞書（または CPU パック済み blob）を MLX nvfp4 へ変換し、初回寸法との一致を検査する（メインスレッド専用）。"""
         if self.block == 1:
             if isinstance(raw, _RawPackedBlob):
                 buf, layout, g_f = raw.buf, raw.layout, raw.g_f
                 mx_ready = raw.mx_buf
-                from_pool = mx_ready is None
+                arena_idx = raw.arena_idx
+                from_pool = mx_ready is None and arena_idx < 0
             else:
                 buf, layout, g_f = pack_expert_blob(raw)
                 mx_ready = None
+                arena_idx = -1
                 from_pool = False
             if layout is not self._raw_layout or self._shapes is None:
                 shapes: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {
@@ -872,7 +1204,37 @@ class MLXDynamicStore:
                 if self._shapes is None:
                     self._shapes = shapes
                 elif shapes != self._shapes:
+                    if arena_idx >= 0 and self._arena_pool is not None:
+                        self._arena_pool.release(arena_idx)
                     raise BlockError("BLOCK dynamic expert shape differs from the store")
+            if self._arena_enabled:
+                ap = self._arena_pool
+                if ap is None:
+                    try:
+                        ap = _ArenaPool(
+                            total_bytes=layout.total_bytes,
+                            capacity=self.capacity,
+                            physical_slots=self.physical_slots,
+                        )
+                        self._arena_pool = ap
+                        self._arena_layout = layout
+                    except ValueError:
+                        self._arena_enabled = False
+                        ap = None
+                if ap is not None:
+                    if self._arena_layout is None:
+                        self._arena_layout = layout
+                    if arena_idx < 0:
+                        if not self._ensure_arena_free(1):
+                            raise BlockError("BLOCK arena pool exhausted")
+                        pair = ap.borrow()
+                        if pair is None:
+                            raise BlockError("BLOCK arena pool exhausted")
+                        arena_idx, np_view = pair
+                        np_view[:] = buf
+                        if from_pool and buf.flags.writeable and self._blob_buf_pool.qsize() < _MLXDynamicResident._BLOB_POOL_MAX:
+                            self._blob_buf_pool.put(buf)
+                    return _MLXPackedBlob(blob=ap.row_view(arena_idx), layout=layout, g_f=g_f, arena_idx=arena_idx)
             if mx_ready is not None:
                 # ワーカースレッドが再利用済み Metal 統一メモリバッファへゼロコピー書込み済み
                 return _MLXPackedBlob(blob=mx_ready, layout=layout, g_f=g_f)
@@ -891,7 +1253,8 @@ class MLXDynamicStore:
     def mark_recycle_gpu_synced(self) -> None:
         """検証 forward の完了直後（drafter 非同期投入の前）に GPU 完了を確定し、直後の `finish_safe_recycle` が drafter 完了を待つのを防ぐ。
 
-        `slots_of` が呼ばれた瞬間に自動的にクリアされるため、target の routed_moe が in-flight な状態で同期が省かれることは構造上あり得ない。
+        `slots_of` / `slot_table_gpu` / `arena_info` が呼ばれた瞬間に自動的にクリアされるため、
+        target の routed_moe が in-flight な状態で同期が省かれることは構造上あり得ない。
         """
         mx.synchronize()
         self._recycle_gpu_synced = True
@@ -907,6 +1270,9 @@ class MLXDynamicStore:
         self._recycling_safe = False
         already_synced = self._recycle_gpu_synced
         self._recycle_gpu_synced = False
+        if self._pending_recycle_arena:
+            self._drain_pending_arena(already_synced=already_synced)
+            already_synced = True
         if not self._pending_recycle:
             return
         pending, self._pending_recycle = self._pending_recycle, []
@@ -932,6 +1298,12 @@ class MLXDynamicStore:
         mx.array メモリコピーを丸ごと省く。余剰バッファは即座に解放してメモリ上限を守る。
         """
         self._recycling_safe = False
+        if self._arena_pool is not None:
+            synced = self._recycle_gpu_synced
+            self._recycle_gpu_synced = False
+            self._drain_pending_arena(already_synced=synced)
+            self._arena_pool.ensure_free(limit)
+            return min(limit, self._arena_pool.free_count())
         if not self._pending_recycle:
             return 0
         pending, self._pending_recycle = self._pending_recycle, []
@@ -963,6 +1335,8 @@ class MLXDynamicStore:
     def end_bulk_recycle(self) -> None:
         """大量入替えの終了時に未消費の bulk 再利用バッファを上限内に収めて解放し、未反映 block を確定する。"""
         self._recycling_safe = False
+        if self._pending_recycle_arena:
+            self._drain_pending_arena(already_synced=False)
         self._pending_recycle.clear()
         cap = _MLXDynamicResident._MX_POOL_MAX
         freed = False
@@ -983,13 +1357,18 @@ class MLXDynamicStore:
     def _read(self, layer: int, expert: int) -> Any:
         """配布の expert を nvfp4 の形で読む。寸法は最初の expert で決め、以後は一致を検査する。"""
         if self.block == 1 and self._raw_layout is not None and self._read_raw_into is not None:
+            if self._arena_pool is not None:
+                self._ensure_arena_free(1)
             return self._convert_arrays(self._mlx_resident._read_raw(layer, expert))
         return self._convert_arrays(self.get_expert(layer, expert))
 
     def _place(self, slot: int, layer: int, expert: int) -> None:
         """slot に expert を置いた印だけを付ける（block の作り直しは `blocks` を読む時にまとめて行う）。"""
-        self.resident.slot_value(slot)  # 値の無い slot への place は BLOCK（従来どおり即時に検査する）
+        val = self.resident.slot_value(slot)  # 値の無い slot への place は BLOCK（従来どおり即時に検査する）
         self._phys_slot[layer, expert] = slot
+        if isinstance(val, _MLXPackedBlob) and val.arena_idx >= 0:
+            self._slot_arena[slot] = val.arena_idx
+            self._key_arena[layer, expert] = val.arena_idx
         self._dirty.setdefault(slot // self.block, set()).add(slot)
 
     def _vacate(self, slot: int, layer: int, expert: int) -> None:
@@ -997,6 +1376,16 @@ class MLXDynamicStore:
         if self._phys_slot[layer, expert] == slot:
             self._phys_slot[layer, expert] = -1
         b = slot // self.block
+        if self._arena_pool is not None:
+            old_idx = int(self._slot_arena[slot])
+            self._slot_arena[slot] = -1
+            if old_idx >= 0 and self._key_arena[layer, expert] == old_idx:
+                self._key_arena[layer, expert] = -1
+            self._dirty.pop(b, None)
+            self._blocks[b] = None
+            if old_idx >= 0:
+                self._pending_recycle_arena.append(old_idx)
+            return
         if self._recycling_safe and self.block == 1:
             self._dirty.pop(b, None)
             old = self._blocks[b]

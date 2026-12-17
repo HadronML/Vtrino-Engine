@@ -508,6 +508,65 @@ def _pack_blob_gemm_meta(offs_list: list[int], tok_slice: np.ndarray, rw_slice: 
     return mx.array(meta_gu), mx.array(meta_dn), n_tiles
 
 
+def _pack_arena_var_meta(
+    offs_slice: list[int],
+    base_off: int,
+    arena_idxs: list[int],
+    tok_slice: np.ndarray,
+    rw_slice: np.ndarray,
+) -> tuple[mx.array, mx.array]:
+    """`expert_ffn_weighted_arena_var_batch` 用 meta（`[arena_off, data_off, offs..., arena_idxs..., data...]`）。"""
+    k_exp = len(offs_slice) - 1
+    m_len = int(tok_slice.size)
+    arena_off = k_exp + 3
+    data_off = arena_off + k_exp
+    meta_gu = np.empty(data_off + m_len, dtype=np.uint32)
+    meta_gu[0] = arena_off
+    meta_gu[1] = data_off
+    if base_off == 0:
+        meta_gu[2:arena_off] = offs_slice
+    else:
+        meta_gu[2:arena_off] = np.asarray(offs_slice, dtype=np.uint32) - np.uint32(base_off)
+    meta_gu[arena_off:data_off] = arena_idxs
+    meta_gu[data_off:] = tok_slice
+    meta_dn = meta_gu.copy()
+    meta_dn[data_off:] = np.ascontiguousarray(rw_slice, dtype=np.float32).view(np.uint32)
+    return mx.array(meta_gu), mx.array(meta_dn)
+
+
+def _pack_arena_gemm_meta(
+    offs_list: list[int],
+    arena_idxs: list[int],
+    tok_slice: np.ndarray,
+    rw_slice: np.ndarray,
+) -> tuple[mx.array, mx.array, int]:
+    """`expert_ffn_weighted_arena_gemm_batch` 用 meta（`[tile_off, data_off, arena_off, offs..., arena_idxs..., tiles..., data...]`）。"""
+    k_exp = len(offs_list) - 1
+    tiles: list[int] = []
+    for e in range(k_exp):
+        m_e = offs_list[e + 1] - offs_list[e]
+        nt = (m_e + 31) // 32
+        base = e << 16
+        for tm in range(nt):
+            tiles.append(base | tm)
+    n_tiles = len(tiles)
+    m_len = int(tok_slice.size)
+    arena_off = k_exp + 4
+    tile_off = arena_off + k_exp
+    data_off = tile_off + n_tiles
+    meta_gu = np.empty(data_off + m_len, dtype=np.uint32)
+    meta_gu[0] = tile_off
+    meta_gu[1] = data_off
+    meta_gu[2] = arena_off
+    meta_gu[3:arena_off] = offs_list
+    meta_gu[arena_off:tile_off] = arena_idxs
+    meta_gu[tile_off:data_off] = tiles
+    meta_gu[data_off:] = tok_slice
+    meta_dn = meta_gu.copy()
+    meta_dn[data_off:] = np.ascontiguousarray(rw_slice, dtype=np.float32).view(np.uint32)
+    return mx.array(meta_gu), mx.array(meta_dn), n_tiles
+
+
 def _desc_key(values: mx.array) -> mx.array:
     """値の降順・同点は添字の昇順になる int64 の鍵（末尾軸）。-0.0 は +0.0 と同じ扱い（参照の比較と一致）。
 
@@ -2063,6 +2122,207 @@ class MLXBackend:
         self._obs_top10[id(lg_mx)] = (lg_mx, lanes_i64, topv_f32, int(lg_mx.shape[1]))
         return block_route_out, pred_cands
 
+    def eval_verify_route_arena(
+        self,
+        logits: TensorHandle,
+        x: TensorHandle,
+        slot_table_all: mx.array,
+        arena_info: tuple[list[mx.array], int, int, Any],
+        layer: int,
+        used: tuple[int, ...],
+        *,
+        shared: TensorHandle,
+        stream: TensorHandle,
+        injection: TensorHandle | None,
+        cfg: Geometry,
+        threshold: float,
+        token_cap: int,
+        layer_cap: int,
+        semantics: str,
+        count_forced_in_used: bool,
+        selection: str,
+        pred_next: TensorHandle | None = None,
+        threshold_next: float = 0.0,
+        pred_cap: int = 5,
+    ) -> tuple[Any, list[int], tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, int, int]] | None:
+        """統一 Metal アリーナ上で `block_route` → `shared` → GPU 自律常駐 MoE → hit-layer combine を
+        ゼロバブル投入し、`out_i32`/`out_f32` のみ先行同期して `(BlockRoute, pred_cands, arena_ctx)` を返す。
+        """
+        if not self.routed_kernel:
+            return None
+        from vtrino_engine.backends.mlx import block_route_kernel as brk
+        from vtrino_engine.backends.mlx import nvfp4_moe_kernel as nk
+
+        lg_mx = as_mx(logits)
+        x_mx = as_mx(x)
+        if lg_mx.ndim != 2 or x_mx.ndim != 2 or x_mx.dtype != BF:
+            return None
+        n, e_dim = int(lg_mx.shape[0]), int(lg_mx.shape[1])
+        if not brk.supported(n, e_dim, lg_mx.dtype, selection):
+            return None
+        chunks16, chunk_shift, slot_stride, lay = arena_info
+        inter = lay.w_shapes["gate"][0]
+        hidden = lay.w_shapes["down"][0]
+        if (
+            not nk.supported(n, hidden, inter)
+            or hidden % 4 != 0
+            or int(x_mx.shape[0]) != n
+            or int(x_mx.shape[1]) != hidden
+        ):
+            return None
+        pr_mx = as_mx(pred_next) if pred_next is not None else None
+        slot_next = slot_table_all[layer + 1] if (pr_mx is not None and layer + 1 < int(slot_table_all.shape[0])) else None
+        launched = brk.launch_block_route_arena_metal(
+            lg_mx,
+            slot_table_all[layer],
+            used,
+            threshold=threshold,
+            token_cap=token_cap,
+            layer_cap=layer_cap,
+            semantics=semantics,
+            count_forced_in_used=count_forced_in_used,
+            pred_logits=pr_mx,
+            slot_table_next_mx=slot_next,
+            threshold_next=threshold_next,
+        )
+        if launched is None:
+            return None
+        out_i32, out_f32, gpu_plan, has_pred, max_p = launched
+        sh_mx = as_mx(shared)
+        st_mx = as_mx(stream)
+        coef_mx = mx.ones((n, cfg.streams), dtype=F32) if injection is None else as_mx(injection)
+        x_contig = mx.contiguous(x_mx)
+        res_contribs = nk.expert_ffn_weighted_arena_gpu(
+            x_contig,
+            gpu_plan,
+            chunks16,
+            lay,
+            chunk_shift=chunk_shift,
+            slot_stride=slot_stride,
+            max_p=max_p,
+            max_m=n,
+        )
+        h_hit_fast = nk.moe_gather_sum_arena_hc_combine(
+            res_contribs,
+            gpu_plan,
+            sh_mx,
+            st_mx,
+            coef_mx,
+            n,
+            cfg.streams,
+            max_p,
+        )
+        # CB1: block_route 完了で CPU を即起床 / CB2: shared + 常駐アリーナ MoE + hit combine を隙間 0 で連続投入
+        mx.async_eval(out_i32, out_f32, gpu_plan)  # type: ignore[no-untyped-call]
+        mx.async_eval(sh_mx, res_contribs, h_hit_fast)  # type: ignore[no-untyped-call]
+        mx.eval(out_i32, out_f32)
+        got = brk.parse_block_route_outputs(out_i32, out_f32, n, has_pred=has_pred, pred_cap=pred_cap)
+        if got is None:
+            return None
+        block_route_out, lanes_i64, topv_f32, pred_cands = got
+        self._obs_top10[id(lg_mx)] = (lg_mx, lanes_i64, topv_f32, e_dim)
+        arena_ctx = (gpu_plan, res_contribs, h_hit_fast, sh_mx, st_mx, coef_mx, n, max_p)
+        return block_route_out, pred_cands, arena_ctx
+
+    def record_arena_hit(self) -> None:
+        """GPU 自律アリーナ hit 層（CPU MoE 準備 0・GPU バブル 0）の統計を計上する。"""
+        self.route_counts["nvfp4_routed_arena_hit"] = self.route_counts.get("nvfp4_routed_arena_hit", 0) + 1
+
+    def finish_arena_miss_combine(
+        self,
+        x: TensorHandle,
+        route: Route,
+        miss_experts: frozenset[int],
+        experts: Any,
+        arena_ctx: tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array, int, int],
+        *,
+        cfg: Geometry,
+    ) -> mx.array:
+        """miss 層向け: 既に GPU で進行・完了済みの常駐 `res_contribs` に、遅延ロードした欠損 1〜数 expert だけを
+        アリーナから追加計算し、logical ID 昇順 r=0..9 で厳密合算＋shared＋hc_combine を 1 起動完結する。
+        """
+        from vtrino_engine.backends.mlx import nvfp4_moe_kernel as nk
+
+        gpu_plan, res_contribs, _h_hit_fast, sh_mx, st_mx, coef_mx, n, max_p = arena_ctx
+        ids_l: list[list[int]] = np.asarray(route.ids, dtype=np.int64).tolist()
+        ws_l: list[list[float]] = np.asarray(route.weights, dtype=np.float32).tolist()
+        miss_by_exp: dict[int, list[tuple[int, int, float]]] = {}
+        for j in range(n):
+            row_i = ids_l[j]
+            if miss_experts.isdisjoint(row_i):
+                continue
+            # logical ID 昇順（gpu_plan の pair_to_res と完全一致）で欠損対だけを抽出
+            pairs = sorted(zip(row_i, ws_l[j], strict=True))
+            for r, (eid, wv) in enumerate(pairs):
+                if eid in miss_experts:
+                    miss_by_exp.setdefault(eid, []).append((j, r, wv))
+        self.route_counts["nvfp4_routed_arena_miss"] = self.route_counts.get("nvfp4_routed_arena_miss", 0) + 1
+        if not miss_by_exp:
+            return nk.moe_gather_sum_arena_miss_hc_combine(
+                res_contribs,
+                res_contribs,
+                gpu_plan,
+                mx.zeros((n * 10,), dtype=mx.uint32),
+                sh_mx,
+                st_mx,
+                coef_mx,
+                n,
+                cfg.streams,
+                max_p,
+            )
+        pool = experts.pool
+        u_eids = np.array(sorted(miss_by_exp.keys()), dtype=np.int64)
+        u_aidxs = pool.arena_slots_of(experts.layer, u_eids, trusted=True)
+        # reserve 中に新チャンクが増設された可能性に備えて最新 chunks16 を取得
+        fresh_info = pool.arena_info()
+        if fresh_info is None:
+            raise BlockError("BLOCK arena pool unexpectedly unavailable during miss combine")
+        chunks16, chunk_shift, slot_stride, lay = fresh_info
+        k_miss = int(u_eids.size)
+        m_miss = sum(len(v) for v in miss_by_exp.values())
+        max_m_miss = max(len(v) for v in miss_by_exp.values())
+        mplan = np.zeros(3 + 4 * max_p, dtype=np.uint32)
+        mplan[0] = k_miss
+        mplan[2:2 + k_miss] = u_aidxs.astype(np.uint32, copy=False)
+        miss_pair_idx = np.zeros(n * 10, dtype=np.uint32)
+        offs_base = 2 + max_p
+        tok_base = 3 + 2 * max_p
+        rw_base = 3 + 3 * max_p
+        cur = 0
+        for gi, eid in enumerate(u_eids.tolist()):
+            mplan[offs_base + gi] = cur
+            for j, r, wv in miss_by_exp[eid]:
+                mplan[tok_base + cur] = j
+                mplan[rw_base + cur] = int(np.float32(wv).view(np.uint32))
+                miss_pair_idx[j * 10 + r] = cur
+                cur += 1
+        mplan[offs_base + k_miss] = cur
+        x_contig = mx.contiguous(as_mx(x))
+        miss_contribs = nk.expert_ffn_weighted_arena_gpu(
+            x_contig,
+            mx.array(mplan),
+            chunks16,
+            lay,
+            chunk_shift=chunk_shift,
+            slot_stride=slot_stride,
+            max_p=max_p,
+            max_m=max_m_miss,
+            k_dispatch=k_miss,
+            out_rows=m_miss,
+        )
+        return nk.moe_gather_sum_arena_miss_hc_combine(
+            res_contribs,
+            miss_contribs,
+            gpu_plan,
+            mx.array(miss_pair_idx),
+            sh_mx,
+            st_mx,
+            coef_mx,
+            n,
+            cfg.streams,
+            max_p,
+        )
+
     def clear_observed_logits(self) -> None:
         """forward 末の観測処理後に router logits の numpy キャッシュを解放する。"""
         from vtrino_engine.backends.mlx.dynamic_route import clear_prefill_top10
@@ -2397,6 +2657,7 @@ class MLXBackend:
         has_blob: bool,
         contribs: list[mx.array],
         out_order_parts: list[np.ndarray],
+        arena_info: tuple[list[mx.array], int, int, Any] | None = None,
     ) -> None:
         """指定サブセットの `(token, rank)` 対を slot 単位に束ね、NVFP4 融合カーネル（or big_spans GEMM）へ投入する。"""
         if slots.size == 0:
@@ -2438,10 +2699,88 @@ class MLXBackend:
                 big_spans.append((s0, s1))
             n_groups += 1
             s0 = s1
+        use_arena_batch = (
+            has_blob
+            and arena_info is not None
+            and bool(blks_all)
+            and blks_all[0].arena_idx >= 0
+        )
         n_m1_batches = 0
         n_var = 0
         n_blob_batches = 0
-        if has_blob:
+        if use_arena_batch and arena_info is not None:
+            chunks16, chunk_shift, slot_stride, lay_a = arena_info
+            if not big_spans and max_m_all <= 4:
+                a_idxs = [int(blk.arena_idx) for blk in blks_all]
+                if total_s == n_groups:
+                    contribs.append(nk.expert_ffn_weighted_arena_m1(
+                        a_contig, mx.array(tok_np), mx.array(rw_np), mx.array(a_idxs, dtype=mx.uint32),
+                        chunks16, lay_a, chunk_shift=chunk_shift, slot_stride=slot_stride,
+                    ))
+                    n_m1_batches += 1
+                else:
+                    meta_gu, meta_dn = _pack_arena_var_meta(offs_all, 0, a_idxs, tok_np, rw_np)
+                    contribs.append(nk.expert_ffn_weighted_arena_var_batch(
+                        a_contig, meta_gu, meta_dn, chunks16, lay_a,
+                        chunk_shift=chunk_shift, slot_stride=slot_stride,
+                        k_exp=n_groups, m_tot=total_s, max_m=max_m_all,
+                    ))
+                    n_var += 1
+                out_order_parts.append(orig_s)
+                n_blob_batches += 1
+                singles = []
+                multi = []
+            if singles:
+                g_arr = np.asarray(singles, dtype=np.intp)
+                a_idxs_s: list[int] = []
+                for idx in singles:
+                    blk = blocks_list[slots_list[idx]]
+                    if blk is None:
+                        raise BlockError("BLOCK resident block is empty (pool miss)")
+                    a_idxs_s.append(int(blk.arena_idx))
+                contribs.append(nk.expert_ffn_weighted_arena_m1(
+                    a_contig, mx.array(tok_np[g_arr]), mx.array(rw_np[g_arr]),
+                    mx.array(a_idxs_s, dtype=mx.uint32),
+                    chunks16, lay_a, chunk_shift=chunk_shift, slot_stride=slot_stride,
+                ))
+                out_order_parts.append(orig_s[g_arr])
+                n_m1_batches += 1
+                n_blob_batches += 1
+            if multi:
+                multi_le4 = [sp for sp in multi if sp[1] - sp[0] <= 4]
+                multi_gt4 = [sp for sp in multi if sp[1] - sp[0] > 4]
+                for bucket in (multi_le4, multi_gt4):
+                    if not bucket:
+                        continue
+                    a_idxs_m: list[int] = []
+                    offs_m_a: list[int] = [0]
+                    tok_parts_a: list[np.ndarray] = []
+                    rw_parts_a: list[np.ndarray] = []
+                    max_m = 1
+                    for s0, s1 in bucket:
+                        blk = blocks_list[slots_list[s0]]
+                        if blk is None:
+                            raise BlockError("BLOCK resident block is empty (pool miss)")
+                        a_idxs_m.append(int(blk.arena_idx))
+                        m_e = s1 - s0
+                        max_m = max(max_m, m_e)
+                        offs_m_a.append(offs_m_a[-1] + m_e)
+                        tok_parts_a.append(tok_np[s0:s1])
+                        rw_parts_a.append(rw_np[s0:s1])
+                        out_order_parts.append(orig_s[s0:s1])
+                    meta_gu_m, meta_dn_m = _pack_arena_var_meta(
+                        offs_m_a, 0, a_idxs_m,
+                        tok_parts_a[0] if len(tok_parts_a) == 1 else np.concatenate(tok_parts_a),
+                        rw_parts_a[0] if len(rw_parts_a) == 1 else np.concatenate(rw_parts_a),
+                    )
+                    contribs.append(nk.expert_ffn_weighted_arena_var_batch(
+                        a_contig, meta_gu_m, meta_dn_m, chunks16, lay_a,
+                        chunk_shift=chunk_shift, slot_stride=slot_stride,
+                        k_exp=len(a_idxs_m), m_tot=offs_m_a[-1], max_m=max_m,
+                    ))
+                    n_var += 1
+                    n_blob_batches += 1
+        elif has_blob:
             if not big_spans and max_m_all <= 4:
                 # 高速連続スライス経路（B≤4 層の 100%）: n_groups≤28 は 1 起動、29..40 も 2 スライス起動（結合ゼロ）
                 max_exp = nk.BLOB_MULTI_EXP
@@ -2590,35 +2929,69 @@ class MLXBackend:
                 rem_big_spans = huge_spans
                 gi = 0
                 n_gemm = len(gemm_spans)
-                while gi < n_gemm:
-                    blks_g: list[Any] = []
-                    offs_g: list[int] = [0]
-                    tok_g: list[np.ndarray] = []
-                    rw_g: list[np.ndarray] = []
-                    m_acc = 0
-                    while gi < n_gemm and len(blks_g) < nk.BLOB_MULTI_EXP:
-                        s0, s1 = gemm_spans[gi]
-                        m_e = s1 - s0
-                        if blks_g and m_acc + m_e > 4096:
-                            break
-                        blk = blocks_list[slots_list[s0]]
-                        if blk is None:
-                            raise BlockError("BLOCK resident block is empty (pool miss)")
-                        blks_g.append(blk)
-                        m_acc += m_e
-                        offs_g.append(m_acc)
-                        tok_g.append(tok_np[s0:s1])
-                        rw_g.append(rw_np[s0:s1])
-                        out_order_parts.append(orig_s[s0:s1])
-                        gi += 1
-                    tok_cat = tok_g[0] if len(tok_g) == 1 else np.concatenate(tok_g)
-                    rw_cat = rw_g[0] if len(rw_g) == 1 else np.concatenate(rw_g)
-                    m_gu, m_dn, n_tiles = _pack_blob_gemm_meta(offs_g, tok_cat, rw_cat)
-                    contribs.append(nk.expert_ffn_weighted_blob_gemm_batch(
-                        a_contig, m_gu, m_dn, blks_g, n_tiles=n_tiles, m_tot=m_acc,
-                    ))
-                    n_blob_gemm_batches += 1
-                    n_blob_batches += 1
+                if use_arena_batch and arena_info is not None:
+                    chunks16, chunk_shift, slot_stride, lay_a = arena_info
+                    while gi < n_gemm:
+                        a_idxs_g: list[int] = []
+                        offs_g: list[int] = [0]
+                        tok_g: list[np.ndarray] = []
+                        rw_g: list[np.ndarray] = []
+                        m_acc = 0
+                        while gi < n_gemm:
+                            s0, s1 = gemm_spans[gi]
+                            m_e = s1 - s0
+                            if a_idxs_g and m_acc + m_e > 4096:
+                                break
+                            blk = blocks_list[slots_list[s0]]
+                            if blk is None:
+                                raise BlockError("BLOCK resident block is empty (pool miss)")
+                            a_idxs_g.append(int(blk.arena_idx))
+                            m_acc += m_e
+                            offs_g.append(m_acc)
+                            tok_g.append(tok_np[s0:s1])
+                            rw_g.append(rw_np[s0:s1])
+                            out_order_parts.append(orig_s[s0:s1])
+                            gi += 1
+                        tok_cat = tok_g[0] if len(tok_g) == 1 else np.concatenate(tok_g)
+                        rw_cat = rw_g[0] if len(rw_g) == 1 else np.concatenate(rw_g)
+                        m_gu, m_dn, n_tiles = _pack_arena_gemm_meta(offs_g, a_idxs_g, tok_cat, rw_cat)
+                        contribs.append(nk.expert_ffn_weighted_arena_gemm_batch(
+                            a_contig, m_gu, m_dn, chunks16, lay_a,
+                            chunk_shift=chunk_shift, slot_stride=slot_stride,
+                            n_tiles=n_tiles, m_tot=m_acc,
+                        ))
+                        n_blob_gemm_batches += 1
+                        n_blob_batches += 1
+                else:
+                    while gi < n_gemm:
+                        blks_g: list[Any] = []
+                        offs_g = [0]
+                        tok_g = []
+                        rw_g = []
+                        m_acc = 0
+                        while gi < n_gemm and len(blks_g) < nk.BLOB_MULTI_EXP:
+                            s0, s1 = gemm_spans[gi]
+                            m_e = s1 - s0
+                            if blks_g and m_acc + m_e > 4096:
+                                break
+                            blk = blocks_list[slots_list[s0]]
+                            if blk is None:
+                                raise BlockError("BLOCK resident block is empty (pool miss)")
+                            blks_g.append(blk)
+                            m_acc += m_e
+                            offs_g.append(m_acc)
+                            tok_g.append(tok_np[s0:s1])
+                            rw_g.append(rw_np[s0:s1])
+                            out_order_parts.append(orig_s[s0:s1])
+                            gi += 1
+                        tok_cat = tok_g[0] if len(tok_g) == 1 else np.concatenate(tok_g)
+                        rw_cat = rw_g[0] if len(rw_g) == 1 else np.concatenate(rw_g)
+                        m_gu, m_dn, n_tiles = _pack_blob_gemm_meta(offs_g, tok_cat, rw_cat)
+                        contribs.append(nk.expert_ffn_weighted_blob_gemm_batch(
+                            a_contig, m_gu, m_dn, blks_g, n_tiles=n_tiles, m_tot=m_acc,
+                        ))
+                        n_blob_gemm_batches += 1
+                        n_blob_batches += 1
         inv_g = mx.array(1.0 / q.NVFP4_GLOBAL_DIVISOR, dtype=F32) if rem_big_spans else None
         for s0, s1 in rem_big_spans:
             blk = blocks_list[int(slots_s[s0])]
@@ -2799,9 +3172,12 @@ class MLXBackend:
                         if n <= 16:
                             _TOK_ALL_CACHE[n] = tok_all
                     rw_all = weights_flat.astype(np.float32, copy=False)
+                    arena_info_fn = getattr(pool, "arena_info", None)
+                    a_info_r = arena_info_fn() if callable(arena_info_fn) else None
                     self._dispatch_nk_subset(
                         a_contig, res_slots, res_idx, tok_all[res_idx], rw_all[res_idx],
                         blocks_list, has_blob=has_blob, contribs=contribs, out_order_parts=out_order_parts,
+                        arena_info=a_info_r,
                     )
                     # 常駐 routed_moe + shared_expert を直ちに Metal GPU へ非同期投入し、SSD 並列読込の完了待ちと重ねる
                     async_arrs: list[mx.array] = [t for t in extra_async if isinstance(t, mx.array)]
@@ -2813,9 +3189,11 @@ class MLXBackend:
                     finish_pending()
                     blocks_list = pool.blocks
                     miss_slots = layer.pool.slots_of(layer.layer, ids_flat[miss_idx], trusted=trusted) if isinstance(layer, MLXDynamicLayer) else pool.slots_of(layer.layer, ids_flat[miss_idx])
+                    a_info_m = arena_info_fn() if callable(arena_info_fn) else None
                     self._dispatch_nk_subset(
                         a_contig, miss_slots, miss_idx, tok_all[miss_idx], rw_all[miss_idx],
                         blocks_list, has_blob=has_blob, contribs=contribs, out_order_parts=out_order_parts,
+                        arena_info=a_info_m,
                     )
                     return _combine_contribs(n)
             # 非分割フォールバック（全欠損・block!=1・カーネル非対応等）: shared_expert だけ非同期投入して完了待ち
@@ -2856,9 +3234,12 @@ class MLXBackend:
                 if n <= 16:
                     _TOK_ALL_CACHE[n] = tok_all
             rw_all = weights_flat.astype(np.float32, copy=False)
+            arena_info_fn = getattr(pool, "arena_info", None)
+            a_info_all = arena_info_fn() if callable(arena_info_fn) else None
             self._dispatch_nk_subset(
                 a_contig, slots, orig_idx, tok_all, rw_all,
                 blocks_list, has_blob=has_blob, contribs=contribs, out_order_parts=out_order_parts,
+                arena_info=a_info_all,
             )
             return _combine_contribs(n)
         else:

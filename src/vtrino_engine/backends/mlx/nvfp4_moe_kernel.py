@@ -229,6 +229,628 @@ _k_gather_sum: Any = None
 _k_gather_sum_hc: Any = None
 _k_gather_sum_cat: Any = None
 _k_gather_sum_cat_hc: Any = None
+_k_gu_arena_var4: Any = None
+_k_gu_arena_var4_2r: Any = None
+_k_dn_arena_var4: Any = None
+_k_dn_arena_var4_4r_tgx: Any = None
+_k_gu_arena_var: Any = None
+_k_dn_arena_var: Any = None
+_k_dn_arena_var_2r_tgx: Any = None
+_k_gather_sum_arena_hc: Any = None
+_k_gather_sum_arena_miss_hc: Any = None
+_k_gu_arena_m1: Any = None
+_k_dn_arena_m1: Any = None
+_k_gu_arena_b_var4: Any = None
+_k_gu_arena_b_var4_2r: Any = None
+_k_dn_arena_b_var4: Any = None
+_k_dn_arena_b_var4_4r_tgx: Any = None
+_k_gu_arena_b_var: Any = None
+_k_dn_arena_b_var: Any = None
+_k_gu_arena_gemm32: Any = None
+_k_dn_arena_gemm32: Any = None
+
+ARENA_MAX_CHUNKS = 16
+
+
+def _arena_select_from(expr: str) -> str:
+    return (
+        f"    uint arena_idx = {expr};\n"
+        "    uint a_chunk = arena_idx >> uint(CHUNK_SHIFT);\n"
+        "    ulong a_off = (ulong)(arena_idx & ((1u << uint(CHUNK_SHIFT)) - 1u)) * (ulong)SLOT_STRIDE;\n"
+        "    const device uchar* blob = c0;\n"
+        "    switch (a_chunk) {\n"
+        + "".join(f"        case {i}u: blob = c{i}; break;\n" for i in range(ARENA_MAX_CHUNKS))
+        + "        default: blob = c0; break;\n"
+        + "    }\n"
+        + "    blob += a_off;\n"
+    )
+
+
+_ARENA_SELECT_SRC = _arena_select_from("plan[2u + e]")
+
+# GPU 自律アリーナ MoE（hit 層: plan[1]==0 なら 1 起動で top-10 厳密順加算+shared+hc_combine 完結、miss/fallback は即 return）
+_SRC_MOE_GATHER_SUM_ARENA_HC_COMBINE = r"""
+    if (plan[1] != 0u) return;
+    uint col4 = thread_position_in_grid.x;
+    uint tok = thread_position_in_grid.y;
+    uint h4 = uint(H) >> 2;
+    if (col4 >= h4) return;
+    uint pair_base = 3u + 4u * uint(MAX_P) + tok * 10u;
+    float4 acc = float4(0.0f);
+    #pragma unroll
+    for (uint r = 0u; r < 10u; ++r) {
+        uint p = plan[pair_base + r];
+        acc += ((const device float4*)(res_contribs + (ulong)p * uint(H)))[col4];
+    }
+    float4 routed_bf = float4(bfloat4(acc));
+    float4 sh_v = float4(((const device bfloat4*)(shared + (ulong)tok * uint(H)))[col4]);
+    float4 moe_bf = float4(bfloat4(routed_bf + sh_v));
+    ulong sbase = (ulong)tok * (uint(STREAMS) * uint(H));
+    ulong ibase = (ulong)tok * uint(STREAMS);
+    #pragma unroll
+    for (uint s = 0u; s < uint(STREAMS); ++s) {
+        float cv = float(coef[ibase + s]);
+        float4 sv = float4(((const device bfloat4*)(stream + sbase + (ulong)s * uint(H)))[col4]);
+        ((device bfloat4*)(out + sbase + (ulong)s * uint(H)))[col4] = bfloat4(sv + moe_bf * cv);
+    }
+"""
+
+# miss 層マージ: 事前完了済み res_contribs と遅延ロード miss_contribs を logical ID 昇順 r=0..9 で厳密順加算+shared+hc_combine
+_SRC_MOE_GATHER_SUM_ARENA_MISS_HC_COMBINE = r"""
+    uint col4 = thread_position_in_grid.x;
+    uint tok = thread_position_in_grid.y;
+    uint h4 = uint(H) >> 2;
+    if (col4 >= h4) return;
+    uint pair_off = tok * 10u;
+    uint pair_base = 3u + 4u * uint(MAX_P) + pair_off;
+    float4 acc = float4(0.0f);
+    #pragma unroll
+    for (uint r = 0u; r < 10u; ++r) {
+        uint p = plan[pair_base + r];
+        if (p != 0xFFFFFFFFu) {
+            acc += ((const device float4*)(res_contribs + (ulong)p * uint(H)))[col4];
+        } else {
+            uint mp = miss_pair_idx[pair_off + r];
+            acc += ((const device float4*)(miss_contribs + (ulong)mp * uint(H)))[col4];
+        }
+    }
+    float4 routed_bf = float4(bfloat4(acc));
+    float4 sh_v = float4(((const device bfloat4*)(shared + (ulong)tok * uint(H)))[col4]);
+    float4 moe_bf = float4(bfloat4(routed_bf + sh_v));
+    ulong sbase = (ulong)tok * (uint(STREAMS) * uint(H));
+    ulong ibase = (ulong)tok * uint(STREAMS);
+    #pragma unroll
+    for (uint s = 0u; s < uint(STREAMS); ++s) {
+        float cv = float(coef[ibase + s]);
+        float4 sv = float4(((const device bfloat4*)(stream + sbase + (ulong)s * uint(H)))[col4]);
+        ((device bfloat4*)(out + sbase + (ulong)s * uint(H)))[col4] = bfloat4(sv + moe_bf * cv);
+    }
+"""
+
+# GPU 自律アリーナ NVFP4 gate+up+SiLU（var4 / var4_2r / var8+）: plan[0] を超える e は即 return
+_SRC_GU_ARENA_VAR4 = (
+    r"""
+    uint e = threadgroup_position_in_grid.z;
+    if (e >= plan[0]) return;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid / LANES);
+    if (row >= OUT_I) return;
+"""
+    + _ARENA_SELECT_SRC
+    + r"""
+    const device uint* w_g = (const device uint*)(blob + (ulong)OFF_WG);
+    const device uchar* s_g = blob + (ulong)OFF_SG;
+    const device uint* w_u = (const device uint*)(blob + (ulong)OFF_WU);
+    const device uchar* s_u = blob + (ulong)OFF_SU;
+    float gg_raw = *(const device float*)(blob + (ulong)OFF_GG);
+    float gu_raw = *(const device float*)(blob + (ulong)OFF_GU);
+
+    uint offs_base = 2u + uint(MAX_P);
+    uint tok_base = 3u + 2u * uint(MAX_P);
+    uint o0 = plan[offs_base + e];
+    uint m = plan[offs_base + e + 1u] - o0;
+    if (m == 0u) return;
+    uint t0 = plan[tok_base + o0];
+    uint t1 = (MAX_M >= 2 && m > 1u) ? plan[tok_base + o0 + 1u] : t0;
+    uint t2 = (MAX_M >= 3 && m > 2u) ? plan[tok_base + o0 + 2u] : t0;
+    uint t3 = (MAX_M >= 4 && m > 3u) ? plan[tok_base + o0 + 3u] : t0;
+
+    float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+    float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+
+    auto gw = (const device uint2*)(w_g + (ulong)row * (K >> 3));
+    const device uint* uw = w_u + (ulong)row * (K >> 3);
+    auto gs = s_g + (ulong)row * (K >> 4);
+    auto us = s_u + (ulong)row * (K >> 4);
+
+    auto xb0 = (const device bfloat4*)(x + (ulong)t0 * K);
+    auto xb1 = (const device bfloat4*)(x + (ulong)t1 * K);
+    auto xb2 = (const device bfloat4*)(x + (ulong)t2 * K);
+    auto xb3 = (const device bfloat4*)(x + (ulong)t3 * K);
+
+    uint ng = K >> 4;
+    for (uint g = sub_lane; g < ng; g += LANES) {
+        uint2 gp = gw[g];
+        uint ux = uw[g << 1], uy = uw[(g << 1) + 1u];
+        float sg_v = E4M3_LUT[uint(gs[g])];
+        float su_v = E4M3_LUT[uint(us[g])];
+        uint k4 = g << 2;
+        float4 g0 = e2m1_lut4_lo(gp.x), g1 = e2m1_lut4_hi(gp.x);
+        float4 g2 = e2m1_lut4_lo(gp.y), g3 = e2m1_lut4_hi(gp.y);
+        float4 u0 = e2m1_lut4_lo(ux), u1 = e2m1_lut4_hi(ux);
+        float4 u2 = e2m1_lut4_lo(uy), u3 = e2m1_lut4_hi(uy);
+        {
+            float4 xv = float4(xb0[k4]); float dg = dot(xv, g0), du = dot(xv, u0);
+            xv = float4(xb0[k4 + 1u]); dg += dot(xv, g1); du += dot(xv, u1);
+            xv = float4(xb0[k4 + 2u]); dg += dot(xv, g2); du += dot(xv, u2);
+            xv = float4(xb0[k4 + 3u]); dg += dot(xv, g3); du += dot(xv, u3);
+            ag0 = fma(sg_v, dg, ag0); au0 = fma(su_v, du, au0);
+        }
+        if (MAX_M >= 2 && m > 1u) {
+            float4 xv = float4(xb1[k4]); float dg = dot(xv, g0), du = dot(xv, u0);
+            xv = float4(xb1[k4 + 1u]); dg += dot(xv, g1); du += dot(xv, u1);
+            xv = float4(xb1[k4 + 2u]); dg += dot(xv, g2); du += dot(xv, u2);
+            xv = float4(xb1[k4 + 3u]); dg += dot(xv, g3); du += dot(xv, u3);
+            ag1 = fma(sg_v, dg, ag1); au1 = fma(su_v, du, au1);
+        }
+        if (MAX_M >= 3 && m > 2u) {
+            float4 xv = float4(xb2[k4]); float dg = dot(xv, g0), du = dot(xv, u0);
+            xv = float4(xb2[k4 + 1u]); dg += dot(xv, g1); du += dot(xv, u1);
+            xv = float4(xb2[k4 + 2u]); dg += dot(xv, g2); du += dot(xv, u2);
+            xv = float4(xb2[k4 + 3u]); dg += dot(xv, g3); du += dot(xv, u3);
+            ag2 = fma(sg_v, dg, ag2); au2 = fma(su_v, du, au2);
+        }
+        if (MAX_M >= 4 && m > 3u) {
+            float4 xv = float4(xb3[k4]); float dg = dot(xv, g0), du = dot(xv, u0);
+            xv = float4(xb3[k4 + 1u]); dg += dot(xv, g1); du += dot(xv, u1);
+            xv = float4(xb3[k4 + 2u]); dg += dot(xv, g2); du += dot(xv, u2);
+            xv = float4(xb3[k4 + 3u]); dg += dot(xv, g3); du += dot(xv, u3);
+            ag3 = fma(sg_v, dg, ag3); au3 = fma(su_v, du, au3);
+        }
+    }
+    float gg = (G_RAW != 0) ? gg_raw : (gg_raw * (1.0f / 2688.0f));
+    float gu = (G_RAW != 0) ? gu_raw : (gu_raw * (1.0f / 2688.0f));
+    #define VT_RED_AGU(ag, au, idx) \
+        if (LANES >= 2u)  { ag += simd_shuffle_xor(ag, 1);  au += simd_shuffle_xor(au, 1); } \
+        if (LANES >= 4u)  { ag += simd_shuffle_xor(ag, 2);  au += simd_shuffle_xor(au, 2); } \
+        if (LANES >= 8u)  { ag += simd_shuffle_xor(ag, 4);  au += simd_shuffle_xor(au, 4); } \
+        if (LANES >= 16u) { ag += simd_shuffle_xor(ag, 8);  au += simd_shuffle_xor(au, 8); } \
+        if (LANES >= 32u) { ag += simd_shuffle_xor(ag, 16); au += simd_shuffle_xor(au, 16); } \
+        if (sub_lane == 0u) { \
+            float gbf = float(bfloat16_t(ag * gg)); \
+            float ubf = float(bfloat16_t(au * gu)); \
+            float sv = float(bfloat16_t(gbf / (1.0f + metal::exp(-gbf)))); \
+            out[(ulong)(o0 + idx) * OUT_I + row] = bfloat16_t(sv * ubf); \
+        }
+    VT_RED_AGU(ag0, au0, 0u)
+    if (MAX_M >= 2 && m > 1u) { VT_RED_AGU(ag1, au1, 1u) }
+    if (MAX_M >= 3 && m > 2u) { VT_RED_AGU(ag2, au2, 2u) }
+    if (MAX_M >= 4 && m > 3u) { VT_RED_AGU(ag3, au3, 3u) }
+    #undef VT_RED_AGU
+"""
+)
+
+_SRC_GU_ARENA_VAR4_2R = (
+    r"""
+    uint e = threadgroup_position_in_grid.z;
+    if (e >= plan[0]) return;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint row0 = (threadgroup_position_in_grid.y * ROWS + (tid / LANES)) * 2u;
+    if (row0 >= OUT_I) return;
+"""
+    + _ARENA_SELECT_SRC
+    + r"""
+    const device uint* w_g = (const device uint*)(blob + (ulong)OFF_WG);
+    const device uchar* s_g = blob + (ulong)OFF_SG;
+    const device uint* w_u = (const device uint*)(blob + (ulong)OFF_WU);
+    const device uchar* s_u = blob + (ulong)OFF_SU;
+    float gg_raw = *(const device float*)(blob + (ulong)OFF_GG);
+    float gu_raw = *(const device float*)(blob + (ulong)OFF_GU);
+
+    uint offs_base = 2u + uint(MAX_P);
+    uint tok_base = 3u + 2u * uint(MAX_P);
+    uint o0 = plan[offs_base + e];
+    uint m = plan[offs_base + e + 1u] - o0;
+    if (m == 0u) return;
+    uint t0 = plan[tok_base + o0];
+    uint t1 = (MAX_M >= 2 && m > 1u) ? plan[tok_base + o0 + 1u] : t0;
+    uint t2 = (MAX_M >= 3 && m > 2u) ? plan[tok_base + o0 + 2u] : t0;
+    uint t3 = (MAX_M >= 4 && m > 3u) ? plan[tok_base + o0 + 3u] : t0;
+
+    float2 ag0 = float2(0.0f), ag1 = float2(0.0f), ag2 = float2(0.0f), ag3 = float2(0.0f);
+    float2 au0 = float2(0.0f), au1 = float2(0.0f), au2 = float2(0.0f), au3 = float2(0.0f);
+
+    uint sw = K >> 3, ss = K >> 4;
+    auto gw0 = (const device uint2*)(w_g + (ulong)(row0 + 0u) * sw);
+    auto gw1 = (const device uint2*)(w_g + (ulong)(row0 + 1u) * sw);
+    const device uint* uw0 = w_u + (ulong)(row0 + 0u) * sw;
+    const device uint* uw1 = w_u + (ulong)(row0 + 1u) * sw;
+    auto gs0 = s_g + (ulong)(row0 + 0u) * ss;
+    auto gs1 = s_g + (ulong)(row0 + 1u) * ss;
+    auto us0 = s_u + (ulong)(row0 + 0u) * ss;
+    auto us1 = s_u + (ulong)(row0 + 1u) * ss;
+
+    auto xb0 = (const device uint4*)(x + (ulong)t0 * K);
+    auto xb1 = (const device uint4*)(x + (ulong)t1 * K);
+    auto xb2 = (const device uint4*)(x + (ulong)t2 * K);
+    auto xb3 = (const device uint4*)(x + (ulong)t3 * K);
+
+    for (uint g = sub_lane; g < ss; g += LANES) {
+        uint k8 = g << 1;
+        uint2 gp0 = gw0[g], gp1 = gw1[g];
+        uint ux0 = uw0[g << 1], uy0 = uw0[(g << 1) + 1u];
+        uint ux1 = uw1[g << 1], uy1 = uw1[(g << 1) + 1u];
+        float sg0 = E4M3_LUT[uint(gs0[g])], sg1 = E4M3_LUT[uint(gs1[g])];
+        float su0 = E4M3_LUT[uint(us0[g])], su1 = E4M3_LUT[uint(us1[g])];
+
+        #define VT_AGU2_TOK(xb, ag, au) { \
+            uint4 xa = xb[k8], xb_ = xb[k8 + 1u]; \
+            float4 x0 = float4(as_type<bfloat4>(xa.xy)), x1 = float4(as_type<bfloat4>(xa.zw)); \
+            float4 x2 = float4(as_type<bfloat4>(xb_.xy)), x3 = float4(as_type<bfloat4>(xb_.zw)); \
+            ag.x = fma(sg0, dot(x0, e2m1_lut4_lo(gp0.x)) + dot(x1, e2m1_lut4_hi(gp0.x)) + dot(x2, e2m1_lut4_lo(gp0.y)) + dot(x3, e2m1_lut4_hi(gp0.y)), ag.x); \
+            au.x = fma(su0, dot(x0, e2m1_lut4_lo(ux0))   + dot(x1, e2m1_lut4_hi(ux0))   + dot(x2, e2m1_lut4_lo(uy0))   + dot(x3, e2m1_lut4_hi(uy0)),   au.x); \
+            ag.y = fma(sg1, dot(x0, e2m1_lut4_lo(gp1.x)) + dot(x1, e2m1_lut4_hi(gp1.x)) + dot(x2, e2m1_lut4_lo(gp1.y)) + dot(x3, e2m1_lut4_hi(gp1.y)), ag.y); \
+            au.y = fma(su1, dot(x0, e2m1_lut4_lo(ux1))   + dot(x1, e2m1_lut4_hi(ux1))   + dot(x2, e2m1_lut4_lo(uy1))   + dot(x3, e2m1_lut4_hi(uy1)),   au.y); \
+        }
+        VT_AGU2_TOK(xb0, ag0, au0)
+        if (MAX_M >= 2 && m > 1u) VT_AGU2_TOK(xb1, ag1, au1)
+        if (MAX_M >= 3 && m > 2u) VT_AGU2_TOK(xb2, ag2, au2)
+        if (MAX_M >= 4 && m > 3u) VT_AGU2_TOK(xb3, ag3, au3)
+        #undef VT_AGU2_TOK
+    }
+    float gg = (G_RAW != 0) ? gg_raw : (gg_raw * (1.0f / 2688.0f));
+    float gu = (G_RAW != 0) ? gu_raw : (gu_raw * (1.0f / 2688.0f));
+    #define VT_RED_AGU2(ag, au, idx) \
+        if (LANES >= 2u)  { ag += simd_shuffle_xor(ag, 1);  au += simd_shuffle_xor(au, 1); } \
+        if (LANES >= 4u)  { ag += simd_shuffle_xor(ag, 2);  au += simd_shuffle_xor(au, 2); } \
+        if (LANES >= 8u)  { ag += simd_shuffle_xor(ag, 4);  au += simd_shuffle_xor(au, 4); } \
+        if (LANES >= 16u) { ag += simd_shuffle_xor(ag, 8);  au += simd_shuffle_xor(au, 8); } \
+        if (sub_lane == 0u) { \
+            float g0 = float(bfloat16_t(ag.x * gg)), u0 = float(bfloat16_t(au.x * gu)); \
+            float g1 = float(bfloat16_t(ag.y * gg)), u1 = float(bfloat16_t(au.y * gu)); \
+            out[(ulong)(o0 + idx) * OUT_I + row0 + 0u] = bfloat16_t(float(bfloat16_t(g0 / (1.0f + metal::exp(-g0)))) * u0); \
+            out[(ulong)(o0 + idx) * OUT_I + row0 + 1u] = bfloat16_t(float(bfloat16_t(g1 / (1.0f + metal::exp(-g1)))) * u1); \
+        }
+    VT_RED_AGU2(ag0, au0, 0u)
+    if (MAX_M >= 2 && m > 1u) { VT_RED_AGU2(ag1, au1, 1u) }
+    if (MAX_M >= 3 && m > 2u) { VT_RED_AGU2(ag2, au2, 2u) }
+    if (MAX_M >= 4 && m > 3u) { VT_RED_AGU2(ag3, au3, 3u) }
+    #undef VT_RED_AGU2
+"""
+)
+
+_SRC_DN_ARENA_VAR4 = (
+    r"""
+    uint e = threadgroup_position_in_grid.z;
+    if (e >= plan[0]) return;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid / LANES);
+    if (row >= OUT_H) return;
+"""
+    + _ARENA_SELECT_SRC
+    + r"""
+    const device uint* w_d = (const device uint*)(blob + (ulong)OFF_WD);
+    const device uchar* s_d = blob + (ulong)OFF_SD;
+    float gd_raw = *(const device float*)(blob + (ulong)OFF_GD);
+
+    uint offs_base = 2u + uint(MAX_P);
+    uint rw_base = 3u + 3u * uint(MAX_P);
+    uint o0 = plan[offs_base + e];
+    uint m = plan[offs_base + e + 1u] - o0;
+    if (m == 0u) return;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    auto dw = (const device uint2*)(w_d + (ulong)row * (K >> 3));
+    auto ds = s_d + (ulong)row * (K >> 4);
+    auto xb0 = (const device bfloat4*)(x + (ulong)o0 * K);
+    auto xb1 = (const device bfloat4*)(x + (ulong)(o0 + 1u) * K);
+    auto xb2 = (const device bfloat4*)(x + (ulong)(o0 + 2u) * K);
+    auto xb3 = (const device bfloat4*)(x + (ulong)(o0 + 3u) * K);
+
+    uint ng = K >> 4;
+    for (uint g = sub_lane; g < ng; g += LANES) {
+        uint2 dp = dw[g];
+        float s_v = E4M3_LUT[uint(ds[g])];
+        uint k4 = g << 2;
+        float4 w0 = e2m1_lut4_lo(dp.x), w1 = e2m1_lut4_hi(dp.x);
+        float4 w2 = e2m1_lut4_lo(dp.y), w3 = e2m1_lut4_hi(dp.y);
+        a0 = fma(s_v, dot(float4(xb0[k4]), w0) + dot(float4(xb0[k4 + 1u]), w1)
+                    + dot(float4(xb0[k4 + 2u]), w2) + dot(float4(xb0[k4 + 3u]), w3), a0);
+        if (MAX_M >= 2 && m > 1u) {
+            a1 = fma(s_v, dot(float4(xb1[k4]), w0) + dot(float4(xb1[k4 + 1u]), w1)
+                        + dot(float4(xb1[k4 + 2u]), w2) + dot(float4(xb1[k4 + 3u]), w3), a1);
+        }
+        if (MAX_M >= 3 && m > 2u) {
+            a2 = fma(s_v, dot(float4(xb2[k4]), w0) + dot(float4(xb2[k4 + 1u]), w1)
+                        + dot(float4(xb2[k4 + 2u]), w2) + dot(float4(xb2[k4 + 3u]), w3), a2);
+        }
+        if (MAX_M >= 4 && m > 3u) {
+            a3 = fma(s_v, dot(float4(xb3[k4]), w0) + dot(float4(xb3[k4 + 1u]), w1)
+                        + dot(float4(xb3[k4 + 2u]), w2) + dot(float4(xb3[k4 + 3u]), w3), a3);
+        }
+    }
+    float gd = (G_RAW != 0) ? gd_raw : (gd_raw * (1.0f / 2688.0f));
+    #define VT_RED_ADN(ac, idx) \
+        if (LANES >= 2u)  ac += simd_shuffle_xor(ac, 1); \
+        if (LANES >= 4u)  ac += simd_shuffle_xor(ac, 2); \
+        if (LANES >= 8u)  ac += simd_shuffle_xor(ac, 4); \
+        if (LANES >= 16u) ac += simd_shuffle_xor(ac, 8); \
+        if (LANES >= 32u) ac += simd_shuffle_xor(ac, 16); \
+        if (sub_lane == 0u) out[(ulong)(o0 + idx) * OUT_H + row] = float(bfloat16_t(ac * gd)) * as_type<float>(plan[rw_base + o0 + idx]);
+    VT_RED_ADN(a0, 0u)
+    if (MAX_M >= 2 && m > 1u) { VT_RED_ADN(a1, 1u) }
+    if (MAX_M >= 3 && m > 2u) { VT_RED_ADN(a2, 2u) }
+    if (MAX_M >= 4 && m > 3u) { VT_RED_ADN(a3, 3u) }
+    #undef VT_RED_ADN
+"""
+)
+
+_SRC_DN_ARENA_VAR4_4R_TGX = (
+    r"""
+    uint e = threadgroup_position_in_grid.z;
+    if (e >= plan[0]) return;
+    uint offs_base = 2u + uint(MAX_P);
+    uint rw_base = 3u + 3u * uint(MAX_P);
+    uint o0 = plan[offs_base + e];
+    uint m = plan[offs_base + e + 1u] - o0;
+    if (m == 0u) return;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint row0 = (threadgroup_position_in_grid.y * ROWS + (tid / LANES)) * 4u;
+    threadgroup bfloat4 xs[MAX_M][K >> 2];
+    uint k4_tot = uint(K) >> 2;
+    for (uint t = 0u; t < m; ++t) {
+        auto xb = (const device bfloat4*)(x + (ulong)(o0 + t) * K);
+        for (uint idx = tid; idx < k4_tot; idx += 128u) xs[t][idx] = xb[idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row0 >= OUT_H) return;
+"""
+    + _ARENA_SELECT_SRC
+    + r"""
+    const device uint* w_d = (const device uint*)(blob + (ulong)OFF_WD);
+    const device uchar* s_d = blob + (ulong)OFF_SD;
+    float gd_raw = *(const device float*)(blob + (ulong)OFF_GD);
+    uint sw = K >> 3, ss = K >> 4;
+    auto dw0 = (const device uint2*)(w_d + (ulong)(row0 + 0u) * sw);
+    auto dw1 = (const device uint2*)(w_d + (ulong)(row0 + 1u) * sw);
+    auto dw2 = (const device uint2*)(w_d + (ulong)(row0 + 2u) * sw);
+    auto dw3 = (const device uint2*)(w_d + (ulong)(row0 + 3u) * sw);
+    auto ds0 = s_d + (ulong)(row0 + 0u) * ss;
+    auto ds1 = s_d + (ulong)(row0 + 1u) * ss;
+    auto ds2 = s_d + (ulong)(row0 + 2u) * ss;
+    auto ds3 = s_d + (ulong)(row0 + 3u) * ss;
+    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+    for (uint g = sub_lane; g < ss; g += LANES) {
+        uint k4 = g << 2;
+        uint2 p0 = dw0[g]; float s0 = E4M3_LUT[uint(ds0[g])];
+        uint2 p1 = dw1[g]; float s1 = E4M3_LUT[uint(ds1[g])];
+        uint2 p2 = dw2[g]; float s2 = E4M3_LUT[uint(ds2[g])];
+        uint2 p3 = dw3[g]; float s3 = E4M3_LUT[uint(ds3[g])];
+        #define VT_ADN4_TOK(ti, acc) { \
+            float4 x0 = float4(xs[ti][k4]), x1 = float4(xs[ti][k4 + 1u]), x2 = float4(xs[ti][k4 + 2u]), x3 = float4(xs[ti][k4 + 3u]); \
+            acc.x = fma(s0, dot(x0, e2m1_lut4_lo(p0.x)) + dot(x1, e2m1_lut4_hi(p0.x)) + dot(x2, e2m1_lut4_lo(p0.y)) + dot(x3, e2m1_lut4_hi(p0.y)), acc.x); \
+            acc.y = fma(s1, dot(x0, e2m1_lut4_lo(p1.x)) + dot(x1, e2m1_lut4_hi(p1.x)) + dot(x2, e2m1_lut4_lo(p1.y)) + dot(x3, e2m1_lut4_hi(p1.y)), acc.y); \
+            acc.z = fma(s2, dot(x0, e2m1_lut4_lo(p2.x)) + dot(x1, e2m1_lut4_hi(p2.x)) + dot(x2, e2m1_lut4_lo(p2.y)) + dot(x3, e2m1_lut4_hi(p2.y)), acc.z); \
+            acc.w = fma(s3, dot(x0, e2m1_lut4_lo(p3.x)) + dot(x1, e2m1_lut4_hi(p3.x)) + dot(x2, e2m1_lut4_lo(p3.y)) + dot(x3, e2m1_lut4_hi(p3.y)), acc.w); \
+        }
+        VT_ADN4_TOK(0, a0)
+        if (MAX_M >= 2 && m > 1u) VT_ADN4_TOK(1, a1)
+        if (MAX_M >= 3 && m > 2u) VT_ADN4_TOK(2, a2)
+        if (MAX_M >= 4 && m > 3u) VT_ADN4_TOK(3, a3)
+        #undef VT_ADN4_TOK
+    }
+    float gd = (G_RAW != 0) ? gd_raw : (gd_raw * (1.0f / 2688.0f));
+    #define VT_ST4_ADN(a, idx) \
+        if (LANES >= 2u)  a += simd_shuffle_xor(a, 1); \
+        if (LANES >= 4u)  a += simd_shuffle_xor(a, 2); \
+        if (LANES >= 8u)  a += simd_shuffle_xor(a, 4); \
+        if (LANES >= 16u) a += simd_shuffle_xor(a, 8); \
+        if (sub_lane == 0u) { \
+            float rwt = as_type<float>(plan[rw_base + o0 + idx]); \
+            *(device float4*)(out + (ulong)(o0 + idx) * OUT_H + row0) = float4( \
+                float(bfloat16_t(a.x * gd)) * rwt, float(bfloat16_t(a.y * gd)) * rwt, \
+                float(bfloat16_t(a.z * gd)) * rwt, float(bfloat16_t(a.w * gd)) * rwt); \
+        }
+    VT_ST4_ADN(a0, 0u)
+    if (MAX_M >= 2 && m > 1u) { VT_ST4_ADN(a1, 1u) }
+    if (MAX_M >= 3 && m > 2u) { VT_ST4_ADN(a2, 2u) }
+    if (MAX_M >= 4 && m > 3u) { VT_ST4_ADN(a3, 3u) }
+    #undef VT_ST4_ADN
+"""
+)
+
+# B=5..12 向けアリーナカーネル（128-bit uint4 x ロード + down 2r threadgroup 共有 x）
+_SRC_GU_ARENA_VAR = (
+    r"""
+    uint e = threadgroup_position_in_grid.z;
+    if (e >= plan[0]) return;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid / LANES);
+    if (row >= OUT_I) return;
+"""
+    + _ARENA_SELECT_SRC
+    + r"""
+    const device uint* w_g = (const device uint*)(blob + (ulong)OFF_WG);
+    const device uchar* s_g = blob + (ulong)OFF_SG;
+    const device uint* w_u = (const device uint*)(blob + (ulong)OFF_WU);
+    const device uchar* s_u = blob + (ulong)OFF_SU;
+    float gg_raw = *(const device float*)(blob + (ulong)OFF_GG);
+    float gu_raw = *(const device float*)(blob + (ulong)OFF_GU);
+
+    uint offs_base = 2u + uint(MAX_P);
+    uint tok_base = 3u + 2u * uint(MAX_P);
+    uint o0 = plan[offs_base + e];
+    uint m = plan[offs_base + e + 1u] - o0;
+    if (m == 0u) return;
+    uint tidx[MAX_M];
+    float acc_g[MAX_M], acc_u[MAX_M];
+    for (uint t = 0u; t < m; ++t) { tidx[t] = plan[tok_base + o0 + t]; acc_g[t] = 0.0f; acc_u[t] = 0.0f; }
+
+    auto gw = (const device uint2*)(w_g + (ulong)row * (K >> 3));
+    const device uint* uw = w_u + (ulong)row * (K >> 3);
+    auto gs = s_g + (ulong)row * (K >> 4);
+    auto us = s_u + (ulong)row * (K >> 4);
+
+    uint ng = K >> 4;
+    for (uint g = sub_lane; g < ng; g += LANES) {
+        uint k8 = g << 1;
+        uint2 gp = gw[g];
+        uint ux = uw[g << 1], uy = uw[(g << 1) + 1u];
+        float sg_v = E4M3_LUT[uint(gs[g])];
+        float su_v = E4M3_LUT[uint(us[g])];
+        float4 g0 = e2m1_lut4_lo(gp.x), g1 = e2m1_lut4_hi(gp.x);
+        float4 g2 = e2m1_lut4_lo(gp.y), g3 = e2m1_lut4_hi(gp.y);
+        float4 u0 = e2m1_lut4_lo(ux), u1 = e2m1_lut4_hi(ux);
+        float4 u2 = e2m1_lut4_lo(uy), u3 = e2m1_lut4_hi(uy);
+        for (uint t = 0u; t < m; ++t) {
+            auto xb = (const device uint4*)(x + (ulong)tidx[t] * K);
+            uint4 xa = xb[k8], xb_ = xb[k8 + 1u];
+            float4 x0 = float4(as_type<bfloat4>(xa.xy)), x1 = float4(as_type<bfloat4>(xa.zw));
+            float4 x2 = float4(as_type<bfloat4>(xb_.xy)), x3 = float4(as_type<bfloat4>(xb_.zw));
+            acc_g[t] = fma(sg_v, dot(x0, g0) + dot(x1, g1) + dot(x2, g2) + dot(x3, g3), acc_g[t]);
+            acc_u[t] = fma(su_v, dot(x0, u0) + dot(x1, u1) + dot(x2, u2) + dot(x3, u3), acc_u[t]);
+        }
+    }
+    float gg = (G_RAW != 0) ? gg_raw : (gg_raw * (1.0f / 2688.0f));
+    float gu = (G_RAW != 0) ? gu_raw : (gu_raw * (1.0f / 2688.0f));
+    for (uint t = 0u; t < m; ++t) {
+        float gv_v = acc_g[t], uv_v = acc_u[t];
+        if (LANES >= 2u)  { gv_v += simd_shuffle_xor(gv_v, 1);  uv_v += simd_shuffle_xor(uv_v, 1); }
+        if (LANES >= 4u)  { gv_v += simd_shuffle_xor(gv_v, 2);  uv_v += simd_shuffle_xor(uv_v, 2); }
+        if (LANES >= 8u)  { gv_v += simd_shuffle_xor(gv_v, 4);  uv_v += simd_shuffle_xor(uv_v, 4); }
+        if (LANES >= 16u) { gv_v += simd_shuffle_xor(gv_v, 8);  uv_v += simd_shuffle_xor(uv_v, 8); }
+        if (LANES >= 32u) { gv_v += simd_shuffle_xor(gv_v, 16); uv_v += simd_shuffle_xor(uv_v, 16); }
+        if (sub_lane == 0u) {
+            float gbf = float(bfloat16_t(gv_v * gg));
+            float ubf = float(bfloat16_t(uv_v * gu));
+            float sv = float(bfloat16_t(gbf / (1.0f + metal::exp(-gbf))));
+            out[(ulong)(o0 + t) * OUT_I + row] = bfloat16_t(sv * ubf);
+        }
+    }
+"""
+)
+
+_SRC_DN_ARENA_VAR = (
+    r"""
+    uint e = threadgroup_position_in_grid.z;
+    if (e >= plan[0]) return;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint row = threadgroup_position_in_grid.y * ROWS + (tid / LANES);
+    if (row >= OUT_H) return;
+"""
+    + _ARENA_SELECT_SRC
+    + r"""
+    const device uint* w_d = (const device uint*)(blob + (ulong)OFF_WD);
+    const device uchar* s_d = blob + (ulong)OFF_SD;
+    float gd_raw = *(const device float*)(blob + (ulong)OFF_GD);
+
+    uint offs_base = 2u + uint(MAX_P);
+    uint rw_base = 3u + 3u * uint(MAX_P);
+    uint o0 = plan[offs_base + e];
+    uint m = plan[offs_base + e + 1u] - o0;
+    if (m == 0u) return;
+    float acc[MAX_M];
+    for (uint t = 0u; t < m; ++t) acc[t] = 0.0f;
+
+    auto dw = (const device uint2*)(w_d + (ulong)row * (K >> 3));
+    auto ds = s_d + (ulong)row * (K >> 4);
+
+    uint ng = K >> 4;
+    for (uint g = sub_lane; g < ng; g += LANES) {
+        uint k = g << 4;
+        uint2 dp = dw[g];
+        float s_v = E4M3_LUT[uint(ds[g])];
+        float4 w0 = e2m1_lut4_lo(dp.x), w1 = e2m1_lut4_hi(dp.x);
+        float4 w2 = e2m1_lut4_lo(dp.y), w3 = e2m1_lut4_hi(dp.y);
+        for (uint t = 0u; t < m; ++t) {
+            auto xr = (const device bfloat4*)(x + (ulong)(o0 + t) * K + k);
+            acc[t] = fma(s_v, dot(float4(xr[0]), w0) + dot(float4(xr[1]), w1)
+                            + dot(float4(xr[2]), w2) + dot(float4(xr[3]), w3), acc[t]);
+        }
+    }
+    float gd = (G_RAW != 0) ? gd_raw : (gd_raw * (1.0f / 2688.0f));
+    for (uint t = 0u; t < m; ++t) {
+        float v = acc[t];
+        if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+        if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+        if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+        if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
+        if (LANES >= 32u) v += simd_shuffle_xor(v, 16);
+        if (sub_lane == 0u) out[(ulong)(o0 + t) * OUT_H + row] = float(bfloat16_t(v * gd)) * as_type<float>(plan[rw_base + o0 + t]);
+    }
+"""
+)
+
+_SRC_DN_ARENA_VAR_2R_TGX = (
+    r"""
+    uint e = threadgroup_position_in_grid.z;
+    if (e >= plan[0]) return;
+    uint offs_base = 2u + uint(MAX_P);
+    uint rw_base = 3u + 3u * uint(MAX_P);
+    uint o0 = plan[offs_base + e];
+    uint m = plan[offs_base + e + 1u] - o0;
+    if (m == 0u) return;
+    uint tid = thread_position_in_threadgroup.x;
+    uint sub_lane = tid & (LANES - 1u);
+    uint row0 = (threadgroup_position_in_grid.y * ROWS + (tid / LANES)) * 2u;
+    threadgroup bfloat4 xs[MAX_M][K >> 2];
+    uint k4_tot = uint(K) >> 2;
+    for (uint t = 0u; t < m; ++t) {
+        auto xb = (const device bfloat4*)(x + (ulong)(o0 + t) * K);
+        for (uint idx = tid; idx < k4_tot; idx += 128u) xs[t][idx] = xb[idx];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (row0 >= OUT_H) return;
+"""
+    + _ARENA_SELECT_SRC
+    + r"""
+    const device uint* w_d = (const device uint*)(blob + (ulong)OFF_WD);
+    const device uchar* s_d = blob + (ulong)OFF_SD;
+    float gd_raw = *(const device float*)(blob + (ulong)OFF_GD);
+    uint sw = K >> 3, ss = K >> 4;
+    auto dw0 = (const device uint2*)(w_d + (ulong)(row0 + 0u) * sw);
+    auto dw1 = (const device uint2*)(w_d + (ulong)(row0 + 1u) * sw);
+    auto ds0 = s_d + (ulong)(row0 + 0u) * ss;
+    auto ds1 = s_d + (ulong)(row0 + 1u) * ss;
+    float2 acc[MAX_M];
+    for (uint t = 0u; t < m; ++t) acc[t] = float2(0.0f);
+    for (uint g = sub_lane; g < ss; g += LANES) {
+        uint k4 = g << 2;
+        uint2 p0 = dw0[g]; float s0 = E4M3_LUT[uint(ds0[g])];
+        uint2 p1 = dw1[g]; float s1 = E4M3_LUT[uint(ds1[g])];
+        float4 w00 = e2m1_lut4_lo(p0.x), w01 = e2m1_lut4_hi(p0.x);
+        float4 w02 = e2m1_lut4_lo(p0.y), w03 = e2m1_lut4_hi(p0.y);
+        float4 w10 = e2m1_lut4_lo(p1.x), w11 = e2m1_lut4_hi(p1.x);
+        float4 w12 = e2m1_lut4_lo(p1.y), w13 = e2m1_lut4_hi(p1.y);
+        for (uint t = 0u; t < m; ++t) {
+            float4 x0 = float4(xs[t][k4]), x1 = float4(xs[t][k4 + 1u]);
+            float4 x2 = float4(xs[t][k4 + 2u]), x3 = float4(xs[t][k4 + 3u]);
+            acc[t].x = fma(s0, dot(x0, w00) + dot(x1, w01) + dot(x2, w02) + dot(x3, w03), acc[t].x);
+            acc[t].y = fma(s1, dot(x0, w10) + dot(x1, w11) + dot(x2, w12) + dot(x3, w13), acc[t].y);
+        }
+    }
+    float gd = (G_RAW != 0) ? gd_raw : (gd_raw * (1.0f / 2688.0f));
+    for (uint t = 0u; t < m; ++t) {
+        float2 a = acc[t];
+        if (LANES >= 2u)  a += simd_shuffle_xor(a, 1);
+        if (LANES >= 4u)  a += simd_shuffle_xor(a, 2);
+        if (LANES >= 8u)  a += simd_shuffle_xor(a, 4);
+        if (LANES >= 16u) a += simd_shuffle_xor(a, 8);
+        if (sub_lane == 0u) {
+            float rwt = as_type<float>(plan[rw_base + o0 + t]);
+            *(device float2*)(out + (ulong)(o0 + t) * OUT_H + row0) = float2(
+                float(bfloat16_t(a.x * gd)) * rwt,
+                float(bfloat16_t(a.y * gd)) * rwt);
+        }
+    }
+"""
+)
 
 _SRC_MOE_GATHER_SUM_BF16 = r"""
     uint h = thread_position_in_grid.x;
@@ -1951,6 +2573,475 @@ def moe_gather_sum_cat_hc_combine(
     return out
 
 
+_ARENA_TPL_CACHE: dict[tuple[int, int, int, int, int, bool], tuple[Any, Any, int, int, int, int, bool, bool, bool]] = {}
+
+
+def _get_arena_tpl(
+    lay: Any,
+    max_m_t: int,
+    max_p: int,
+    chunk_shift: int,
+    slot_stride: int,
+    use_var4: bool,
+) -> tuple[Any, Any, int, int, int, int, bool, bool, bool]:
+    key = (id(lay), max_m_t, max_p, chunk_shift, slot_stride, use_var4)
+    hit = _ARENA_TPL_CACHE.get(key)
+    if hit is not None:
+        return hit
+    inter = lay.w_shapes["gate"][0]
+    hidden = lay.w_shapes["down"][0]
+    if not supported(max(1, max_m_t), hidden, inter) or lay.w_shapes["gate"][1] * 8 != hidden or lay.w_shapes["down"][1] * 8 != inter:
+        raise ValueError("expert_ffn_weighted_arena_gpu: unsupported shape")
+    l_gu = _choose_nvfp4_lanes(hidden)
+    r_gu = 128 // l_gu
+    l_dn = _choose_nvfp4_lanes(inter)
+    r_dn = 128 // l_dn
+    off_gg, off_gu, off_gd = lay.g_offsets()
+    g_raw = 1 if lay.g_is_raw else 0
+    tpl_gu = [
+        ("MAX_M", max_m_t), ("MAX_P", max_p), ("CHUNK_SHIFT", chunk_shift), ("SLOT_STRIDE", slot_stride),
+        ("OUT_I", inter), ("K", hidden), ("ROWS", r_gu), ("LANES", l_gu),
+        ("OFF_WG", lay.off_wg), ("OFF_SG", lay.off_sg),
+        ("OFF_WU", lay.off_wu), ("OFF_SU", lay.off_su),
+        ("OFF_GG", off_gg), ("OFF_GU", off_gu), ("G_RAW", g_raw),
+    ]
+    tpl_dn = [
+        ("MAX_M", max_m_t), ("MAX_P", max_p), ("CHUNK_SHIFT", chunk_shift), ("SLOT_STRIDE", slot_stride),
+        ("OUT_H", hidden), ("K", inter), ("ROWS", r_dn), ("LANES", l_dn),
+        ("OFF_WD", lay.off_wd), ("OFF_SD", lay.off_sd),
+        ("OFF_GD", off_gd), ("G_RAW", g_raw),
+    ]
+    use_gu_2r = use_var4 and inter % 2 == 0 and hidden % 16 == 0 and l_gu <= 16
+    use_4r_tgx = use_var4 and hidden % 4 == 0 and inter <= 1024 and l_dn <= 16
+    use_2r_tgx = (not use_var4) and max_m_t <= 8 and hidden % 2 == 0 and inter <= 1024 and l_dn <= 16
+    gu_gy = -(-(inter // 2) // r_gu) if use_gu_2r else -(-inter // r_gu)
+    if use_4r_tgx:
+        dn_gy = -(-(hidden // 4) // r_dn)
+    elif use_2r_tgx:
+        dn_gy = -(-(hidden // 2) // r_dn)
+    else:
+        dn_gy = -(-hidden // r_dn)
+    res = (tpl_gu, tpl_dn, inter, hidden, gu_gy, dn_gy, use_gu_2r, use_4r_tgx, use_2r_tgx)
+    if len(_ARENA_TPL_CACHE) < 64:
+        _ARENA_TPL_CACHE[key] = res
+    return res
+
+
+def expert_ffn_weighted_arena_gpu(
+    x_contig: mx.array,
+    plan_u32: mx.array,
+    chunks16: list[mx.array],
+    layout: Any,
+    *,
+    chunk_shift: int,
+    slot_stride: int,
+    max_p: int,
+    max_m: int,
+    k_dispatch: int | None = None,
+    out_rows: int | None = None,
+) -> mx.array:
+    """統一 Metal アリーナ（16 チャンク）と GPU 計画 `plan_u32` から全常駐（または欠損）expert の FFN 寄与を 2 起動で計算する。"""
+    global _k_gu_arena_var4, _k_gu_arena_var4_2r, _k_dn_arena_var4, _k_dn_arena_var4_4r_tgx
+    global _k_gu_arena_var, _k_dn_arena_var, _k_dn_arena_var_2r_tgx
+    if len(chunks16) != ARENA_MAX_CHUNKS:
+        raise ValueError(f"expert_ffn_weighted_arena_gpu expects {ARENA_MAX_CHUNKS} chunk arrays")
+    if not (1 <= max_m <= MAX_TOKENS):
+        raise ValueError("expert_ffn_weighted_arena_gpu: invalid max_m")
+    use_var4 = max_m <= 4
+    chunk_names = [f"c{i}" for i in range(ARENA_MAX_CHUNKS)]
+    if use_var4:
+        if _k_gu_arena_var4 is None:
+            _k_gu_arena_var4 = mx.fast.metal_kernel(
+                name="vt_nvfp4_gu_arena_var4",
+                input_names=["x", "plan", *chunk_names],
+                output_names=["out"],
+                source=_SRC_GU_ARENA_VAR4,
+                header=_HEADER,
+            )
+            _k_gu_arena_var4_2r = mx.fast.metal_kernel(
+                name="vt_nvfp4_gu_arena_var4_2r",
+                input_names=["x", "plan", *chunk_names],
+                output_names=["out"],
+                source=_SRC_GU_ARENA_VAR4_2R,
+                header=_HEADER,
+            )
+            _k_dn_arena_var4 = mx.fast.metal_kernel(
+                name="vt_nvfp4_dn_arena_var4",
+                input_names=["x", "plan", *chunk_names],
+                output_names=["out"],
+                source=_SRC_DN_ARENA_VAR4,
+                header=_HEADER,
+            )
+            _k_dn_arena_var4_4r_tgx = mx.fast.metal_kernel(
+                name="vt_nvfp4_dn_arena_var4_4r_tgx",
+                input_names=["x", "plan", *chunk_names],
+                output_names=["out"],
+                source=_SRC_DN_ARENA_VAR4_4R_TGX,
+                header=_HEADER,
+            )
+        k_gu, k_dn = _k_gu_arena_var4, _k_dn_arena_var4
+    else:
+        if _k_gu_arena_var is None:
+            _k_gu_arena_var = mx.fast.metal_kernel(
+                name="vt_nvfp4_gu_arena_var",
+                input_names=["x", "plan", *chunk_names],
+                output_names=["out"],
+                source=_SRC_GU_ARENA_VAR,
+                header=_HEADER,
+            )
+            _k_dn_arena_var = mx.fast.metal_kernel(
+                name="vt_nvfp4_dn_arena_var",
+                input_names=["x", "plan", *chunk_names],
+                output_names=["out"],
+                source=_SRC_DN_ARENA_VAR,
+                header=_HEADER,
+            )
+            _k_dn_arena_var_2r_tgx = mx.fast.metal_kernel(
+                name="vt_nvfp4_dn_arena_var_2r_tgx",
+                input_names=["x", "plan", *chunk_names],
+                output_names=["out"],
+                source=_SRC_DN_ARENA_VAR_2R_TGX,
+                header=_HEADER,
+            )
+        k_gu, k_dn = _k_gu_arena_var, _k_dn_arena_var
+    max_m_t = max_m if use_var4 else _bucket_max_m(max_m)
+    tpl_gu, tpl_dn, inter, hidden, gu_gy, dn_gy, use_gu_2r, use_4r_tgx, use_2r_tgx = _get_arena_tpl(
+        layout, max_m_t, max_p, chunk_shift, slot_stride, use_var4
+    )
+    kz = max_p if k_dispatch is None else int(k_dispatch)
+    rows = max_p if out_rows is None else int(out_rows)
+    gu_kern = _k_gu_arena_var4_2r if (use_gu_2r and _k_gu_arena_var4_2r is not None) else k_gu
+    mid: mx.array = gu_kern(
+        inputs=[x_contig, plan_u32, *chunks16],
+        template=tpl_gu,
+        grid=(128, gu_gy, kz),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, inter)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    if use_4r_tgx and _k_dn_arena_var4_4r_tgx is not None:
+        dn_kern = _k_dn_arena_var4_4r_tgx
+    elif use_2r_tgx and _k_dn_arena_var_2r_tgx is not None:
+        dn_kern = _k_dn_arena_var_2r_tgx
+    else:
+        dn_kern = k_dn
+    out: mx.array = dn_kern(
+        inputs=[mid, plan_u32, *chunks16],
+        template=tpl_dn,
+        grid=(128, dn_gy, kz),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out
+
+
+def moe_gather_sum_arena_hc_combine(
+    res_contribs: mx.array,
+    plan_u32: mx.array,
+    shared: mx.array,
+    stream: mx.array,
+    coef: mx.array,
+    n_tokens: int,
+    streams: int,
+    max_p: int,
+) -> mx.array:
+    """hit 層向け GPU 自律 combine: `plan[1]==0` のとき `res_contribs` + `shared` + `hc_combine` を 1 起動完結。"""
+    global _k_gather_sum_arena_hc
+    if _k_gather_sum_arena_hc is None:
+        _k_gather_sum_arena_hc = mx.fast.metal_kernel(
+            name="vt_moe_gather_sum_arena_hc_combine",
+            input_names=["res_contribs", "plan", "shared", "stream", "coef"],
+            output_names=["out"],
+            source=_SRC_MOE_GATHER_SUM_ARENA_HC_COMBINE,
+        )
+    h = int(res_contribs.shape[1])
+    out: mx.array = _k_gather_sum_arena_hc(
+        inputs=[res_contribs, plan_u32, mx.contiguous(shared), mx.contiguous(stream), mx.contiguous(coef)],
+        template=[("H", h), ("STREAMS", streams), ("MAX_P", max_p)],
+        grid=(h // 4, n_tokens, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n_tokens, streams * h)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
+def moe_gather_sum_arena_miss_hc_combine(
+    res_contribs: mx.array,
+    miss_contribs: mx.array,
+    plan_u32: mx.array,
+    miss_pair_idx_u32: mx.array,
+    shared: mx.array,
+    stream: mx.array,
+    coef: mx.array,
+    n_tokens: int,
+    streams: int,
+    max_p: int,
+) -> mx.array:
+    """miss 層向け 1 起動マージ: `res_contribs` + `miss_contribs` を logical ID 昇順加算し `shared` + `hc_combine` を完結。"""
+    global _k_gather_sum_arena_miss_hc
+    if _k_gather_sum_arena_miss_hc is None:
+        _k_gather_sum_arena_miss_hc = mx.fast.metal_kernel(
+            name="vt_moe_gather_sum_arena_miss_hc_combine",
+            input_names=["res_contribs", "miss_contribs", "plan", "miss_pair_idx", "shared", "stream", "coef"],
+            output_names=["out"],
+            source=_SRC_MOE_GATHER_SUM_ARENA_MISS_HC_COMBINE,
+        )
+    h = int(res_contribs.shape[1])
+    out: mx.array = _k_gather_sum_arena_miss_hc(
+        inputs=[
+            res_contribs,
+            miss_contribs,
+            plan_u32,
+            mx.contiguous(miss_pair_idx_u32),
+            mx.contiguous(shared),
+            mx.contiguous(stream),
+            mx.contiguous(coef),
+        ],
+        template=[("H", h), ("STREAMS", streams), ("MAX_P", max_p)],
+        grid=(h // 4, n_tokens, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n_tokens, streams * h)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
+def _to_arena_var_src(src: str) -> str:
+    old_meta = "    uint data_off = meta[0];\n    uint o0 = meta[1u + e];\n    uint m = meta[2u + e] - o0;"
+    new_meta = "    uint data_off = meta[1];\n    uint o0 = meta[2u + e];\n    uint m = meta[3u + e] - o0;"
+    assert _BLOB_SELECT_SRC in src and old_meta in src
+    return src.replace(_BLOB_SELECT_SRC, _arena_select_from("meta[meta[0] + e]")).replace(old_meta, new_meta)
+
+
+def _to_arena_gemm_src(src: str) -> str:
+    old_offs = "    uint o0 = meta[2u + e];\n    uint m_e = meta[3u + e] - o0;"
+    new_offs = "    uint o0 = meta[3u + e];\n    uint m_e = meta[4u + e] - o0;"
+    assert _BLOB_SELECT_SRC in src and old_offs in src
+    return src.replace(_BLOB_SELECT_SRC, _arena_select_from("meta[meta[2] + e]")).replace(old_offs, new_offs)
+
+
+def expert_ffn_weighted_arena_m1(
+    x_contig: mx.array,
+    tok_idx_u32: mx.array,
+    weights_f32: mx.array,
+    arena_idxs_u32: mx.array,
+    chunks16: list[mx.array],
+    layout: Any,
+    *,
+    chunk_shift: int,
+    slot_stride: int,
+) -> mx.array:
+    """任意本数の m=1 expert を統一アリーナ（16 チャンク）から 2 起動で並列実行（28 本上限・row_view 複製ゼロ）。"""
+    global _k_gu_arena_m1, _k_dn_arena_m1
+    if len(chunks16) != ARENA_MAX_CHUNKS:
+        raise ValueError(f"expert_ffn_weighted_arena_m1 expects {ARENA_MAX_CHUNKS} chunk arrays")
+    if _k_gu_arena_m1 is None:
+        chunk_names = [f"c{i}" for i in range(ARENA_MAX_CHUNKS)]
+        sel = _arena_select_from("arena_idxs[e]")
+        _k_gu_arena_m1 = mx.fast.metal_kernel(
+            name="vt_nvfp4_gu_arena_m1",
+            input_names=["x", "tok_idx", "arena_idxs", *chunk_names],
+            output_names=["out"],
+            source=_SRC_GATE_UP_SILU_BLOB_M1.replace(_BLOB_SELECT_SRC, sel),
+            header=_HEADER,
+        )
+        _k_dn_arena_m1 = mx.fast.metal_kernel(
+            name="vt_nvfp4_dn_arena_m1",
+            input_names=["x", "rw", "arena_idxs", *chunk_names],
+            output_names=["out"],
+            source=_SRC_DOWN_WEIGHTED_BLOB_M1.replace(_BLOB_SELECT_SRC, sel),
+            header=_HEADER,
+        )
+    k_exp = int(arena_idxs_u32.shape[0])
+    if k_exp < 1:
+        raise ValueError("expert_ffn_weighted_arena_m1: invalid k_exp")
+    tpl_gu_b, tpl_dn_b, inter, hidden, gu_gy, dn_gy, _r_dn, _, _ = _get_blob_tpl(layout, 0, False)
+    extra = [("CHUNK_SHIFT", chunk_shift), ("SLOT_STRIDE", slot_stride)]
+    mid: mx.array = _k_gu_arena_m1(
+        inputs=[x_contig, tok_idx_u32, arena_idxs_u32, *chunks16],
+        template=[*tpl_gu_b, *extra],
+        grid=(128, gu_gy, k_exp),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(k_exp, inter)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    out: mx.array = _k_dn_arena_m1(
+        inputs=[mid, weights_f32, arena_idxs_u32, *chunks16],
+        template=[*tpl_dn_b, *extra],
+        grid=(128, dn_gy, k_exp),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(k_exp, hidden)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out
+
+
+def expert_ffn_weighted_arena_var_batch(
+    x_contig: mx.array,
+    meta_gu_u32: mx.array,
+    meta_dn_u32: mx.array,
+    chunks16: list[mx.array],
+    layout: Any,
+    *,
+    chunk_shift: int,
+    slot_stride: int,
+    k_exp: int,
+    m_tot: int,
+    max_m: int,
+) -> mx.array:
+    """任意本数の可変 m（1..MAX_TOKENS）expert を統一アリーナから 2 起動で並列実行（28 本上限・row_view 複製ゼロ）。"""
+    global _k_gu_arena_b_var4, _k_gu_arena_b_var4_2r, _k_dn_arena_b_var4, _k_dn_arena_b_var4_4r_tgx
+    global _k_gu_arena_b_var, _k_dn_arena_b_var
+    if len(chunks16) != ARENA_MAX_CHUNKS:
+        raise ValueError(f"expert_ffn_weighted_arena_var_batch expects {ARENA_MAX_CHUNKS} chunk arrays")
+    if k_exp < 1 or not (1 <= max_m <= MAX_TOKENS):
+        raise ValueError("expert_ffn_weighted_arena_var_batch: invalid k_exp or max_m")
+    use_var4 = max_m <= 4
+    chunk_names = [f"c{i}" for i in range(ARENA_MAX_CHUNKS)]
+    if use_var4:
+        if _k_gu_arena_b_var4 is None:
+            _k_gu_arena_b_var4 = mx.fast.metal_kernel(
+                name="vt_nvfp4_gu_arena_b_var4",
+                input_names=["x", "meta", *chunk_names],
+                output_names=["out"],
+                source=_to_arena_var_src(_SRC_GATE_UP_SILU_BLOB_VAR4),
+                header=_HEADER,
+            )
+            _k_gu_arena_b_var4_2r = mx.fast.metal_kernel(
+                name="vt_nvfp4_gu_arena_b_var4_2r",
+                input_names=["x", "meta", *chunk_names],
+                output_names=["out"],
+                source=_to_arena_var_src(_SRC_GATE_UP_SILU_BLOB_VAR4_2R),
+                header=_HEADER,
+            )
+            _k_dn_arena_b_var4 = mx.fast.metal_kernel(
+                name="vt_nvfp4_dn_arena_b_var4",
+                input_names=["x", "meta", *chunk_names],
+                output_names=["out"],
+                source=_to_arena_var_src(_SRC_DOWN_WEIGHTED_BLOB_VAR4),
+                header=_HEADER,
+            )
+            _k_dn_arena_b_var4_4r_tgx = mx.fast.metal_kernel(
+                name="vt_nvfp4_dn_arena_b_var4_4r_tgx",
+                input_names=["x", "meta", *chunk_names],
+                output_names=["out"],
+                source=_to_arena_var_src(_SRC_DOWN_WEIGHTED_BLOB_VAR4_4R_TGX),
+                header=_HEADER,
+            )
+        k_gu, k_dn = _k_gu_arena_b_var4, _k_dn_arena_b_var4
+    else:
+        if _k_gu_arena_b_var is None:
+            _k_gu_arena_b_var = mx.fast.metal_kernel(
+                name="vt_nvfp4_gu_arena_b_var",
+                input_names=["x", "meta", *chunk_names],
+                output_names=["out"],
+                source=_to_arena_var_src(_SRC_GATE_UP_SILU_BLOB_VAR),
+                header=_HEADER,
+            )
+            _k_dn_arena_b_var = mx.fast.metal_kernel(
+                name="vt_nvfp4_dn_arena_b_var",
+                input_names=["x", "meta", *chunk_names],
+                output_names=["out"],
+                source=_to_arena_var_src(_SRC_DOWN_WEIGHTED_BLOB_VAR),
+                header=_HEADER,
+            )
+        k_gu, k_dn = _k_gu_arena_b_var, _k_dn_arena_b_var
+    max_m_t = max_m if use_var4 else _bucket_max_m(max_m)
+    tpl_gu_b, tpl_dn_b, inter, hidden, gu_gy, dn_gy, _r_dn, use_4r_tgx, use_gu_2r = _get_blob_tpl(layout, max_m_t, use_var4)
+    extra = [("CHUNK_SHIFT", chunk_shift), ("SLOT_STRIDE", slot_stride)]
+    gu_kern = _k_gu_arena_b_var4_2r if (use_gu_2r and _k_gu_arena_b_var4_2r is not None) else k_gu
+    mid: mx.array = gu_kern(
+        inputs=[x_contig, meta_gu_u32, *chunks16],
+        template=[*tpl_gu_b, *extra],
+        grid=(128, gu_gy, k_exp),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(m_tot, inter)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    dn_kern = _k_dn_arena_b_var4_4r_tgx if (use_4r_tgx and _k_dn_arena_b_var4_4r_tgx is not None) else k_dn
+    out: mx.array = dn_kern(
+        inputs=[mid, meta_dn_u32, *chunks16],
+        template=[*tpl_dn_b, *extra],
+        grid=(128, dn_gy, k_exp),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(m_tot, hidden)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out
+
+
+def expert_ffn_weighted_arena_gemm_batch(
+    x_contig: mx.array,
+    meta_gu_u32: mx.array,
+    meta_dn_u32: mx.array,
+    chunks16: list[mx.array],
+    layout: Any,
+    *,
+    chunk_shift: int,
+    slot_stride: int,
+    n_tiles: int,
+    m_tot: int,
+) -> mx.array:
+    """prefill 向け任意本数の expert を統一アリーナから simdgroup_matrix<bfloat,8,8> 2 起動で並列実行（28 本上限・row_view 複製ゼロ）。"""
+    global _k_gu_arena_gemm32, _k_dn_arena_gemm32
+    if len(chunks16) != ARENA_MAX_CHUNKS:
+        raise ValueError(f"expert_ffn_weighted_arena_gemm_batch expects {ARENA_MAX_CHUNKS} chunk arrays")
+    if _k_gu_arena_gemm32 is None:
+        chunk_names = [f"c{i}" for i in range(ARENA_MAX_CHUNKS)]
+        _k_gu_arena_gemm32 = mx.fast.metal_kernel(
+            name="vt_nvfp4_gu_swiglu_arena_gemm32",
+            input_names=["x", "meta", *chunk_names],
+            output_names=["out"],
+            source=_to_arena_gemm_src(_SRC_GU_SWIGLU_BLOB_GEMM_32),
+            header=_HEADER,
+        )
+        _k_dn_arena_gemm32 = mx.fast.metal_kernel(
+            name="vt_nvfp4_down_rw_arena_gemm32",
+            input_names=["x", "meta", *chunk_names],
+            output_names=["out"],
+            source=_to_arena_gemm_src(_SRC_DOWN_RW_BLOB_GEMM_32),
+            header=_HEADER,
+        )
+    if n_tiles < 1 or m_tot < 1:
+        raise ValueError("expert_ffn_weighted_arena_gemm_batch: invalid batch size")
+    inter = layout.w_shapes["gate"][0]
+    hidden = layout.w_shapes["down"][0]
+    if not supported_blob_gemm(hidden, inter) or layout.w_shapes["gate"][1] * 8 != hidden or layout.w_shapes["down"][1] * 8 != inter:
+        raise ValueError("expert_ffn_weighted_arena_gemm_batch: unsupported shape")
+    off_gg, off_gu, off_gd = layout.g_offsets()
+    g_raw = 1 if layout.g_is_raw else 0
+    tpl_gu = [
+        ("OUT_I", inter), ("K", hidden), ("CHUNK_SHIFT", chunk_shift), ("SLOT_STRIDE", slot_stride),
+        ("OFF_WG", layout.off_wg), ("OFF_SG", layout.off_sg),
+        ("OFF_WU", layout.off_wu), ("OFF_SU", layout.off_su),
+        ("OFF_GG", off_gg), ("OFF_GU", off_gu), ("G_RAW", g_raw),
+    ]
+    tpl_dn = [
+        ("OUT_H", hidden), ("K", inter), ("CHUNK_SHIFT", chunk_shift), ("SLOT_STRIDE", slot_stride),
+        ("OFF_WD", layout.off_wd), ("OFF_SD", layout.off_sd),
+        ("OFF_GD", off_gd), ("G_RAW", g_raw),
+    ]
+    mid: mx.array = _k_gu_arena_gemm32(
+        inputs=[x_contig, meta_gu_u32, *chunks16],
+        template=tpl_gu,
+        grid=(-(-inter // 32) * 64, n_tiles, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(m_tot, inter)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    out: mx.array = _k_dn_arena_gemm32(
+        inputs=[mid, meta_dn_u32, *chunks16],
+        template=tpl_dn,
+        grid=(-(-hidden // 64) * 64, n_tiles, 1),
+        threadgroup=(64, 1, 1),
+        output_shapes=[(m_tot, hidden)],
+        output_dtypes=[mx.float32],
+    )[0]
+    return out
+
+
 def nvfp4_linear_f32(x: mx.array, w_u32: mx.array, scale: mx.array, g_scale: mx.array) -> mx.array:
     """FP32[N, K] × NVFP4[O, K]ᵀ（`nvfp4_decode` と同じ BF16 重み丸め）→ FP32[N, O]（BF16 全展開なし）。
 
@@ -1985,16 +3076,23 @@ def nvfp4_linear_f32(x: mx.array, w_u32: mx.array, scale: mx.array, g_scale: mx.
 
 
 __all__ = [
+    "ARENA_MAX_CHUNKS",
     "BLOB_GEMM_MAX_M",
     "BLOB_MULTI_EXP",
     "MAX_TOKENS",
     "MULTI_EXP",
     "expert_ffn_weighted",
+    "expert_ffn_weighted_arena_gemm_batch",
+    "expert_ffn_weighted_arena_gpu",
+    "expert_ffn_weighted_arena_m1",
+    "expert_ffn_weighted_arena_var_batch",
     "expert_ffn_weighted_batch",
     "expert_ffn_weighted_blob_batch",
     "expert_ffn_weighted_blob_gemm_batch",
     "expert_ffn_weighted_blob_m1",
     "expert_ffn_weighted_x5",
+    "moe_gather_sum_arena_hc_combine",
+    "moe_gather_sum_arena_miss_hc_combine",
     "moe_gather_sum_bf16",
     "moe_gather_sum_cat_bf16",
     "moe_gather_sum_cat_hc_combine",

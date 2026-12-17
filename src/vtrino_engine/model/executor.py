@@ -1024,33 +1024,110 @@ class Executor:
                 else:
                     pred_mx_v = b.linear(mixed_m, w, f"layers.{layer + 1}.mlp.gate.weight")
             gpu_routed: tuple[Any, list[int]] | None = None
+            arena_ctx: Any = None
             layer_experts = self.experts[layer]
             layer_pool = getattr(layer_experts, "pool", None)
             mask_gpu_fn = getattr(layer_pool, "resident_mask_gpu", None)
+            slot_tbl_fn = getattr(layer_pool, "slot_table_gpu", None)
+            arena_info_fn = getattr(layer_pool, "arena_info", None)
             route_precomp_fn = getattr(self.dynamic, "route_block_layer_precomputed", None)
+            eval_verify_arena = getattr(b, "eval_verify_route_arena", None)
+            finish_arena_miss = getattr(b, "finish_arena_miss_combine", None)
             shared_pre: TensorHandle | None = None
-            if (callable(eval_verify_route) and callable(mask_gpu_fn) and callable(route_precomp_fn)
-                    and getattr(getattr(self.dynamic, "_block_route_fn", None), "_vtrino_mlx_default", False)):
+            can_gpu_route = (
+                callable(route_precomp_fn)
+                and getattr(getattr(self.dynamic, "_block_route_fn", None), "_vtrino_mlx_default", False)
+            )
+            if can_gpu_route:
                 pol_l = self.dynamic.policy_for(layer)
                 thr_scale = 0.85 if callable(pred_next_fn) else 1.0
                 thr_next = float(self.dynamic.policy_for(layer + 1).threshold) * thr_scale if has_pref_v else 0.0
-                # shared_expert は route 非依存のため block_route の直後へ非同期投入し、CPU 側 routing/MoE 準備の GPU 空白を埋める
-                shared_pre = b.shared_expert(mixed_m, w, p + "mlp.")
-                gpu_routed = eval_verify_route(
-                    logits,
-                    mask_gpu_fn(),
-                    layer,
-                    self.dynamic.block_used(),
-                    threshold=pol_l.threshold,
-                    token_cap=pol_l.token_cap,
-                    layer_cap=pol_l.layer_cap,
-                    semantics=self.dynamic.block_semantics(),
-                    count_forced_in_used=self.dynamic.block_count_forced(),
-                    selection=pol_l.selection,
-                    pred_next=pred_mx_v,
-                    threshold_next=thr_next,
-                    extra_async=(shared_pre,),
-                )
+                slot_tbl_mx = slot_tbl_fn() if callable(slot_tbl_fn) else None
+                a_info = arena_info_fn() if (slot_tbl_mx is not None and callable(arena_info_fn)) else None
+                if (
+                    slot_tbl_mx is not None
+                    and a_info is not None
+                    and callable(eval_verify_arena)
+                    and callable(finish_arena_miss)
+                    and getattr(b, "routed_kernel", False)
+                ):
+                    # 統一 Metal アリーナ経路: block_route → shared → GPU 自律常駐 MoE → hit combine を 0 バブル投入
+                    shared_pre = b.shared_expert(mixed_m, w, p + "mlp.")
+                    arena_got = eval_verify_arena(
+                        logits,
+                        mixed_m,
+                        slot_tbl_mx,
+                        a_info,
+                        layer,
+                        self.dynamic.block_used(),
+                        shared=shared_pre,
+                        stream=h,
+                        injection=inj_m,
+                        cfg=cfg,
+                        threshold=pol_l.threshold,
+                        token_cap=pol_l.token_cap,
+                        layer_cap=pol_l.layer_cap,
+                        semantics=self.dynamic.block_semantics(),
+                        count_forced_in_used=self.dynamic.block_count_forced(),
+                        selection=pol_l.selection,
+                        pred_next=pred_mx_v,
+                        threshold_next=thr_next,
+                    )
+                    if arena_got is not None:
+                        precomp_route, pred_cands_v, arena_ctx = arena_got
+                        gpu_routed = (precomp_route, pred_cands_v)
+                elif callable(eval_verify_route) and callable(mask_gpu_fn):
+                    # 非アリーナ経路: shared_expert を block_route の直後へ非同期投入し、CPU 側準備の GPU 空白を埋める
+                    shared_pre = b.shared_expert(mixed_m, w, p + "mlp.")
+                    gpu_routed = eval_verify_route(
+                        logits,
+                        mask_gpu_fn(),
+                        layer,
+                        self.dynamic.block_used(),
+                        threshold=pol_l.threshold,
+                        token_cap=pol_l.token_cap,
+                        layer_cap=pol_l.layer_cap,
+                        semantics=self.dynamic.block_semantics(),
+                        count_forced_in_used=self.dynamic.block_count_forced(),
+                        selection=pol_l.selection,
+                        pred_next=pred_mx_v,
+                        threshold_next=thr_next,
+                        extra_async=(shared_pre,),
+                    )
+            if arena_ctx is not None and gpu_routed is not None and callable(route_precomp_fn) and callable(finish_arena_miss):
+                precomp_route, pred_cands_v = gpu_routed
+                routed_block = route_precomp_fn(layer, precomp_route, defer_reserve=True)
+                try:
+                    if has_pref_v:
+                        self.dynamic.prefetch_candidates(layer + 1, pred_cands_v)
+                    if not routed_block.loads:
+                        # HIT 層: GPU が既に shared + 常駐 MoE + hc_combine を完結済み（CPU MoE 準備 0・GPU バブル 0）
+                        self.dynamic.await_block_loads()
+                        rec_hit = getattr(b, "record_arena_hit", None)
+                        if callable(rec_hit):
+                            rec_hit()
+                        h_arena_hit: TensorHandle = arena_ctx[2]
+                        return h_arena_hit
+                    # MISS 層: SSD pread が GPU の shared + 常駐 MoE と完全並列進行中
+                    self.dynamic.finish_deferred_reserve()
+                    self.dynamic.await_block_loads()
+                    route = Route(ids=routed_block.ids, weights=routed_block.weights)
+                    h_arena_miss: TensorHandle = finish_arena_miss(
+                        mixed_m,
+                        route,
+                        frozenset(routed_block.loads),
+                        layer_experts,
+                        arena_ctx,
+                        cfg=cfg,
+                    )
+                except BaseException:
+                    cancel = getattr(self.dynamic, "cancel_deferred_reserve", None)
+                    if callable(cancel):
+                        cancel()
+                    raise
+                if callable(async_submit):
+                    async_submit(h_arena_miss)
+                return h_arena_miss
             do_pref_v: Callable[[], None] | None = None
             if gpu_routed is not None and callable(route_precomp_fn):
                 precomp_route, pred_cands_v = gpu_routed
