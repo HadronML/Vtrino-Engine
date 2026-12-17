@@ -329,18 +329,18 @@ def test_8gb_vram_capacity_placement_and_auto_enable(
     with pytest.raises(BlockError, match="--non-routed-nvfp4"):
         require_fits(plan_fp8)
 
-    # With --non-routed-nvfp4, 8 GB VRAM + 32 GB RAM auto-selects ram_pinned KV, passes capacity, and gets ~846 GPU slots
+    # With --non-routed-nvfp4, 8 GB VRAM + 32 GB RAM auto-selects ram_pinned KV, passes capacity, and gets ~650 GPU slots
     s_nv4, reason = auto_kv_placement(s_base, g, hw8, execution=ex, drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
     assert s_nv4.kv_placement == "ram_pinned" and reason is not None
     p8 = resolve_placement(s_nv4, g, hw8, execution=ex, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
-    assert 800 <= p8.gpu_slots <= 900
+    assert 600 <= p8.gpu_slots <= 700
     plan_nv4 = compute_plan(s_nv4, g, hw8, execution=ex, non_routed_nvfp4=True)
     assert plan_nv4.fits
 
     # Desktop 8 GB GPU with 7.0 GiB free gracefully reduces gpu_slots instead of assuming full 8 GiB free
     hw8_desk = HardwareInfo(8 * GiB, 7 * GiB, 32 * GiB, 0, False, "RTX 4060 8GB", host_available_bytes=28 * GiB, nvme_capacity_known=False)
     p8_desk = resolve_placement(s_nv4, g, hw8_desk, execution=ex, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
-    assert 550 <= p8_desk.gpu_slots < p8.gpu_slots
+    assert 400 <= p8_desk.gpu_slots < p8.gpu_slots
 
     # 12 GB GPU gains +564 GPU slots with --non-routed-nvfp4
     p12_fp8 = resolve_placement(s_nv4, g, hw12, execution=ex, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=False)
@@ -371,7 +371,7 @@ def test_8gb_vram_capacity_placement_and_auto_enable(
     assert local_out["status"] == "PASS"
     assert local_out["recommended"]["non_routed_nvfp4"] is True
     assert local_out["recommended"]["non_routed_nvfp4_auto"] is True
-    assert local_out["recommended"]["gpu_slots"] >= 550
+    assert local_out["recommended"]["gpu_slots"] >= 400
 
     # `vtrino run` and `vtrino chat` auto-enable --non-routed-nvfp4 on 8 GB GPU with clear warning
     (tmp_path / "vtrino-manifest.json").write_text("{}", encoding="utf-8")
@@ -391,6 +391,19 @@ def test_8gb_vram_capacity_placement_and_auto_enable(
     assert cli.main(["chat", str(tmp_path), "--manifest-sha256", dummy_sha, "--backend", "torch", "--device", "cuda:0"]) == 0
     assert captured[-1]["non_routed_nvfp4"] is True
     assert "automatically enabling --non-routed-nvfp4" in capsys.readouterr().err
+
+
+def test_serve_config_resolution_preserves_unset_fields_for_auto_kv(tmp_path: Path) -> None:
+    """`_resolve_distribution_config_with_verified` must NOT mark unset `kv_placement`/`os_reserve_bytes` as explicit."""
+    from vtrino_engine.serve import _resolve_distribution_config_with_verified
+
+    root, sha = _build_toy_dist_with_fp8(tmp_path)
+    settings, _cfg, _ver = _resolve_distribution_config_with_verified(
+        root, manifest_sha256=sha, backend="torch", device="cuda:0", speculative=None,
+    )
+    assert "kv_placement" not in settings.model_fields_set
+    assert "os_reserve_bytes" not in settings.model_fields_set
+    assert "p2t_gpu_slots" not in settings.model_fields_set
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires NVIDIA CUDA GPU")

@@ -1,6 +1,6 @@
 # Vtrino-Engine
 
-**Dedicated local inference engine for [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) on consumer NVIDIA GPUs (12 GB+) and Apple Silicon (32 GB+ unified memory).**
+**Dedicated local inference engine for [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) on consumer NVIDIA GPUs (8 GB+ VRAM) and Apple Silicon (32 GB+ unified memory).**
 
 `vtrino-engine` brings a 48-layer, 512-expert NVFP4 Mixture-of-Experts model with a **262k context window** to local workstations — with a clean three-command CLI:
 - **`vtrino chat`** — Ollama-style interactive terminal chat (`>>> `)
@@ -11,7 +11,7 @@
 
 ## Highlights
 
-- **Consumer-Hardware Friendly**: Runs `Vtrino-V1-Flash` locally on **12 GB+ NVIDIA GPUs** (with 32 GB+ system RAM) and **32 GB+ Apple Silicon Macs** via custom CUDA/Triton and Apple Metal (MLX) kernels.
+- **Consumer-Hardware Friendly**: Runs `Vtrino-V1-Flash` locally on **12 GB+ NVIDIA GPUs** (or **8 GB NVIDIA GPUs** via automatic `--non-routed-nvfp4`, with 32 GB+ system RAM) and **32 GB+ Apple Silicon Macs** via custom CUDA/Triton and Apple Metal (MLX) kernels.
 - **Zero-Friction Startup & Preflight**: `vtrino chat` and `vtrino run` automatically detect CUDA or Apple Metal, verify RAM / VRAM / Metal / disk capacity **before** downloading, pull or delta-sync the official model with SHA-256 verification (safely falling back to verified previous official releases when offline), and enable optimal backend settings.
 - **Dual API Compatibility**: Serves both OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`) endpoints simultaneously over loopback — connects directly to **Claude Code**, OpenAI SDKs, and custom agents.
 - **Engineered for Sparse MoE Speed**:
@@ -147,7 +147,8 @@ vtrino top
 
 | Hardware | Backend | Requirements |
 |---|---|---|
-| **NVIDIA GPU (Linux / Windows WSL2)** | CUDA (`torch`) | 12 GB+ VRAM (Ampere `sm_80`+: RTX 30/40/50), 32 GB+ RAM, ~135 GB NVMe SSD |
+| **NVIDIA GPU 12 GB+ VRAM *(recommended)*** (Linux / Windows WSL2) | CUDA (`torch`) | 12 GB+ VRAM (Ampere `sm_80`+: RTX 30/40/50), 32 GB+ RAM, ~135 GB NVMe SSD |
+| **NVIDIA GPU 8 GB VRAM *(minimum)*** (Linux / Windows WSL2) | CUDA (`torch`) | 8 GB VRAM (Ampere `sm_80`+: RTX 3070/4060/3060 Ti), 32 GB+ RAM, ~135 GB NVMe SSD; uses `--non-routed-nvfp4` (auto-enabled by `vtrino run`/`chat`) |
 | **Apple Silicon (macOS)** | Metal (`mlx`) | M1–M6 with 32 GB+ unified memory, ~135 GB SSD |
 
 ---
@@ -160,11 +161,13 @@ vtrino top
 |---|---|---:|---:|---:|
 | **RTX 3060 12 GB** *(CUDA)* | Default (`--gpu-standin balanced`) | **617–679 tok/s** | **43.6 tok/s** | 11.2 GiB VRAM |
 | **RTX 3060 12 GB** *(CUDA)* | Exact (`--gpu-standin 0`) | **617–679 tok/s** | **24.8 tok/s** | 11.2 GiB VRAM |
+| **RTX 3070 8 GB** *(CUDA, 4-core i3)* | Auto (`--non-routed-nvfp4`, `balanced`) | **216–335 tok/s** | **7.2–8.7 tok/s** | 6.7 GiB VRAM |
+| **RTX 3070 8 GB** *(CUDA, 4-core i3)* | `--fast --non-routed-nvfp4` (`balanced`) | **216–335 tok/s** | **10.1–11.2 tok/s** | 6.7 GiB VRAM |
 | **Apple M4 32 GB** *(MLX)* | Default (exact) | **205–212 tok/s** | **19.9 tok/s** | 19.3 GiB Metal |
 | **Apple M4 32 GB** *(MLX)* | `--fast` | **205–212 tok/s** | **26.6 tok/s** | 19.3 GiB Metal |
 | **Apple M4 32 GB** *(MLX)* | `--fast --non-routed-nvfp4` | **205–212 tok/s** | **30.1 tok/s** | 17.9 GiB Metal |
 
-*DFlash2 speculative decoding (`block 4`) on NVMe storage (CUDA: 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; M4: 2.3K–9.1K prompt). On 12–16 GB CUDA GPUs, default `--gpu-standin balanced` carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing, as used in DeepSWE below); opt-in `--fast` and `--non-routed-nvfp4` also trade output quality for speed (not yet benchmarked on DeepSWE).*
+*DFlash2 speculative decoding (`block 4`) on NVMe storage (RTX 3060: 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; RTX 3070 8 GB: 2.3K–6.1K prompt on 32 GB RAM + 4-core i3-10100F, 0 OOM, exact `--gpu-standin 0` decode 5.9–6.5 tok/s, faster on 8+ core CPUs; M4: 2.3K–9.1K prompt). On 8–16 GB CUDA GPUs, default `--gpu-standin balanced` carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing, as used in DeepSWE below); opt-in `--fast` and `--non-routed-nvfp4` also trade output quality for speed (not yet benchmarked on DeepSWE).*
 
 ### Quality (DeepSWE v1.1)
 

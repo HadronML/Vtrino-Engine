@@ -281,7 +281,9 @@ def _resolve_distribution_config_with_verified(
     if "p2t_threshold" in explicit and "p2t_layer_thresholds" not in explicit and settings.p2t_threshold != policy.threshold:
         fields["p2t_layer_thresholds"] = None
     defaults = {k: v for k, v in fields.items() if k not in explicit}
-    settings = VtrinoSettings.model_validate({**settings.model_dump(), **defaults})
+    # Preserve `model_fields_set` so unspecified fields (e.g. `kv_placement`, `os_reserve_bytes`, `p2t_gpu_slots`)
+    # stay eligible for auto_kv_placement / effective_os_reserve / resolve_placement.
+    settings = VtrinoSettings.model_validate({**settings.model_dump(include=set(explicit)), **defaults})
     if settings.p2t_budget_slots != manifest["budget"]:
         raise BlockError("BLOCK config policy/budget differs from the distribution")
     if settings.dynamic_policy != policy:
@@ -312,7 +314,9 @@ def _resolve_distribution_config_with_verified(
         block = speculative.block
     if block not in (0, 1):
         SpeculativeConfig(block=block)  # B2 metadata is not runtime qualification
-    settings = VtrinoSettings.model_validate({**settings.model_dump(), "speculative_block": 0 if block == 1 else block})
+    settings = VtrinoSettings.model_validate(
+        {**settings.model_dump(include=set(settings.model_fields_set)), "speculative_block": 0 if block == 1 else block}
+    )
     plan = ResolvedExecutionPlan.from_settings(settings)
     d1 = manifest.get("materials", {}).get("decode_router", {})
     pin = manifest["files"].get("prouter/D1/model.safetensors", {})
@@ -538,7 +542,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                     avg_k = sum(standin_layers) / len(standin_layers)
                     print(
                         f"WARNING: --gpu-standin {gpu_standin} active (avg_K={avg_k:.2f}, per-layer GPU-resident expert "
-                        "stand-in) -- slight quality tradeoff for higher tok/s on 12-16 GB GPUs "
+                        "stand-in) -- slight quality tradeoff for higher tok/s on 8-16 GB GPUs "
                         "(pass --gpu-standin 0 for exact routing).",
                         file=sys.stderr,
                     )

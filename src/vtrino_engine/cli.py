@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,9 @@ LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 
 def main(argv: list[str] | None = None) -> int:
     """サブコマンドを振り分ける。未対応は非 0 で終わり、成功を装わない。"""
+    if sys.platform == "linux":
+        # Avoid CUDA caching allocator fragmentation across multi-chunk prefill + CUDA Graph capture (esp. 8-12 GB GPUs).
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     arguments = list(sys.argv[1:] if argv is None else argv)
     if arguments and arguments[0] == "run":
         from vtrino_engine.launch import main_run

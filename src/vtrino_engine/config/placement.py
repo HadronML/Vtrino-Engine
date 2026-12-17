@@ -24,6 +24,7 @@ DEFAULT_MARGIN_BYTES = GiB  # 仮値（判断 7）。12GB 帯の既定マージ�
 MARGIN_NOTE = "provisional: 1 GiB is a design placeholder; measure on RTX 3060 before fixing"
 EIGHT_GB_VRAM_MIN_BYTES = int(7.5 * GiB)  # 8 GB 帯下限（--non-routed-nvfp4 で動作可能な最小 VRAM）
 EIGHT_GB_VRAM_MAX_BYTES = int(10.5 * GiB)  # 8 GB 帯上限（12 GB 未満は自動 --non-routed-nvfp4 対象）
+EIGHT_GB_EXTRA_RESERVE_BYTES = 512 * 2**20  # 8 GB 帯の multi-chunk prefill + CUDA Graph 断片化余裕 (+512 MiB → ~515–650 slot, ゼロ OOM)
 MID_VRAM_THRESHOLD_BYTES = 15 * GiB  # 16 GB 帯（hs_gpu_loads >= 3000 開始帯）
 HIGH_VRAM_THRESHOLD_BYTES = 20 * GiB  # 24 GB+ 帯（フル 262k + Direct-UVA 運用帯）
 MID_VRAM_EXTRA_RESERVE_BYTES = 512 * 2**20  # 16 GB 帯の hs_gpu_loads / 長文余裕 (+512 MiB → ~3,040–3,196 slot)
@@ -161,7 +162,10 @@ def resolve_placement(settings: VtrinoSettings, geometry: Geometry, hw: Hardware
             # ＋ Decode 時の未使用 Prefill staging 解放（127 MiB）＋ E-H39a Zero-Copy GDN Capture & PLE FP8 化（610 MiB のうち安全枠 296 MiB 還元）
             # ＝計 1,050 MiB 実測削減分を GPU 段へ還元（RTX 3060 12GB [実効 11.63 GiB] で約 1,695 slot、chunk=2560 Prefill でも余裕動作）
             gpu_fixed = max(0, gpu_fixed - 1050 * 2**20)
-        if hw.gpu_total_bytes >= MID_VRAM_THRESHOLD_BYTES:
+        if hw.gpu_total_bytes < EIGHT_GB_VRAM_MAX_BYTES:
+            # 8 GB 帯: multi-chunk 2560-tok prefill + CUDA Graph + allocator 断片化に対する実機校正済み安全余裕 (+512 MiB)
+            gpu_fixed += EIGHT_GB_EXTRA_RESERVE_BYTES
+        elif hw.gpu_total_bytes >= MID_VRAM_THRESHOLD_BYTES:
             # 16 GB 帯: hs_gpu_loads (>= 3000 slot) と長文コンテキスト用の追加余裕を確保
             gpu_fixed += MID_VRAM_EXTRA_RESERVE_BYTES
     elif backend == "cuda":
