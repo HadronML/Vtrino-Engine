@@ -168,7 +168,14 @@ vtrino top
 
 ### Quality (DeepSWE v1.1)
 
-- **56.64% (`64 / 113`)** resolved across all 113 tasks (`0 INVALID`; **64.29% (`63 / 98`)** on clean completions excluding 15 episodes hitting the 262k context cap), measured on `vtrino serve` (`--gpu-standin 0 --speculative 4`, `datacurve-pier 0.3.1` + `mini-swe-agent v2.4.6`, `reasoning_effort=xhigh`).
+| Model | Disk Size | Resident Weights *(excl. n-gram)* | DeepSWE v1.1 |
+|---|---:|---:|---:|
+| **Vtrino-V1-Flash** *(ours)* | 127.7 GB | **20.3 GB** *(18.8 GB w/ NVFP4)* | **56.64%** (`64 / 113`) |
+| `Qwen3.8-Flash-Next` (BF16) | 360.0 GB | ~258 GB | 58.7% *(Qwen)* / 55.8% *(Unsloth)* |
+| Unsloth `UD-IQ2_XS` | 75.8 GB | 47.0 GB | 58.4% |
+| Unsloth `UD-IQ1_S` | 66.4 GB | 37.6 GB | 54.0% |
+
+*Vtrino-V1-Flash measured on `vtrino serve` (`--gpu-standin 0 --speculative 4`, `datacurve-pier 0.3.1` + `mini-swe-agent v2.4.6`, `reasoning_effort=xhigh`, `0 INVALID`; **64.29%** (`63 / 98`) excluding 15 episodes hitting the 262k context cap). `Qwen3.8-Flash-Next` (BF16) and Unsloth GGUF scores are published by Qwen and Unsloth, respectively, and may differ in evaluation harness or sampling settings. Resident weight sizes exclude the 51B n-gram table (kept on NVMe); Vtrino additionally keeps unselected routed experts on NVMe via P2PR.*
 
 ---
 
