@@ -47,6 +47,7 @@ def test_server_exposes_api_info_without_webui(tokenizer: ChatTokenizer, templat
             assert isinstance(info["backend"], str) and info["backend"]
             assert info["max_total_tokens"] > 0
             assert info["max_output_tokens"] > 0
+            assert info["fast_mode"] is False
     finally:
         server.shutdown()
         server.server_close()
@@ -569,5 +570,93 @@ def test_live_port_conflict_and_chat_auto_attach(
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_cli_fast_mode_wiring_guards_and_info_flag(
+    tmp_path: Path, tokenizer: ChatTokenizer, template: ChatTemplate,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`vtrino run --fast` / `vtrino chat --fast` wire `fast_mode=True`, reject incompatible flags, and skip auto-attach."""
+    from vtrino_engine import launch, repl, serve
+    from vtrino_engine.engine import Engine, EngineConfig
+    from vtrino_engine.routed.dynamic_types import LAYER_THRESHOLDS_FAST, DynamicPolicy
+    from vtrino_engine.server.app import ServerConfig, make_server
+
+    # Reject ambiguous combinations
+    assert cli.main(["run", "--toy", "--fast"]) == 2
+    assert "--fast cannot be combined with --toy" in capsys.readouterr().err
+
+    assert cli.main(["chat", "--toy", "--fast"]) == 2
+    assert "--fast cannot be combined with --toy" in capsys.readouterr().err
+
+    assert cli.main(["chat", "--attach", "--fast"]) == 2
+    assert "--fast cannot be combined with --attach/--url/--port" in capsys.readouterr().err
+
+    assert cli.main(["chat", "--port", "18085", "--fast"]) == 2
+    assert "--fast cannot be combined with --attach/--url/--port" in capsys.readouterr().err
+
+    # Prepare dummy model dir with manifest to verify run/chat forwarding without network/load
+    (tmp_path / "vtrino-manifest.json").write_text("{}", encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    def fake_run(**kwargs: Any) -> int:
+        captured.clear()
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(serve, "run_distribution_server", fake_run)
+    monkeypatch.setattr(launch, "preflight_hardware_check", lambda **_kw: [])
+    monkeypatch.setattr(repl, "preflight_hardware_check", lambda **_kw: [])
+
+    assert cli.main(["run", str(tmp_path), "--backend", "mlx", "--fast", "--port", "0"]) == 0
+    assert captured["fast_mode"] is True
+    assert captured["expert_prefetch"] is False
+    assert "fast" in captured["backend_label"]
+
+    assert cli.main(["run", str(tmp_path), "--backend", "mlx", "--port", "0"]) == 0
+    assert captured["fast_mode"] is False
+    assert captured["expert_prefetch"] is True
+
+    # `vtrino chat --fast` must NOT auto-attach to a running default server
+    probe_called = False
+
+    def fail_probe(_h: str, _p: int) -> dict[str, Any] | None:
+        nonlocal probe_called
+        probe_called = True
+        return {"base_url": "http://127.0.0.1:18085", "models": ["Vtrino-V1-Flash"], "backend": "running"}
+
+    monkeypatch.setattr(repl, "probe_vtrino_server", fail_probe)
+    monkeypatch.setattr(repl, "default_model_dir", lambda: tmp_path)
+    monkeypatch.setattr(repl, "detect_default_backend", lambda: ("reference", None, "CPU reference"))
+    assert cli.main(["chat", "--fast"]) == 0
+    assert not probe_called
+    assert captured["fast_mode"] is True
+    assert "fast" in captured["backend_label"]
+
+    # `/v1/vtrino/info` reports fast_mode=True when engine uses LAYER_THRESHOLDS_FAST
+    fast_policy = DynamicPolicy(
+        threshold=0.075, token_cap=24, layer_cap=1, layer_thresholds=LAYER_THRESHOLDS_FAST,
+    )
+    fast_engine = Engine.toy(
+        tokenizer=tokenizer,
+        template=template,
+        config=EngineConfig(dynamic_policy=fast_policy, speculative=None),
+    )
+    fast_srv = make_server(fast_engine, ServerConfig(host="127.0.0.1", port=0))
+    import threading
+    t = threading.Thread(target=fast_srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        fast_port = int(fast_srv.server_address[1])
+        with urllib.request.urlopen(f"http://127.0.0.1:{fast_port}/v1/vtrino/info", timeout=5) as res:
+            info = json.loads(res.read().decode("utf-8"))
+        assert info["fast_mode"] is True
+        assert "fast" in repl.check_server_ready(f"http://127.0.0.1:{fast_port}")
+        probed = launch.probe_vtrino_server("127.0.0.1", fast_port)
+        assert probed is not None and "fast" in probed["backend"]
+    finally:
+        fast_srv.shutdown()
+        t.join(timeout=5)
+        fast_srv.server_close()
 
 

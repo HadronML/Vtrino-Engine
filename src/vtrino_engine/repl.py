@@ -178,7 +178,8 @@ def check_server_ready(base_url: str, *, timeout: float = 5.0) -> str:
         raise BlockError(f"BLOCK server at {base_url} does not list {MODEL_NAME} (HTTP {m_status}): {ids}")
     i_status, info = _http_get_json(base_url, "/v1/vtrino/info", timeout=timeout)
     if i_status == 200 and isinstance(info, dict) and info.get("backend"):
-        return str(info["backend"])
+        label = str(info["backend"])
+        return f"{label} · fast" if info.get("fast_mode") else label
     return "remote"
 
 
@@ -605,6 +606,9 @@ def main_chat(argv: list[str]) -> int:
     parser.add_argument("--toy", action="store_true", help="launch the tiny synthetic model for instant terminal chat testing")
     parser.add_argument("--speculative", default="auto", choices=["auto", "off", "1", "4", "8"],
                         help="speculative decoding block (default: auto)")
+    parser.add_argument("--fast", action="store_true",
+                        help="speed-priority P2PR preset for standalone mode (5x per-layer thresholds, layer_cap=1, token_cap=24; "
+                             "higher tok/s with slight quality tradeoff vs default exact policy)")
     parser.add_argument("--gpu-slots", type=int, default=None, help="CUDA GPU-tier expert slots override")
     parser.add_argument("--kv-placement", choices=["gpu", "ram_pinned", "unified"], default=None, help="KV cache placement override")
     parser.add_argument("--gpu-standin", type=str, default=None,
@@ -634,6 +638,9 @@ def main_chat(argv: list[str]) -> int:
         if args.toy:
             print("BLOCK --toy cannot be combined with --attach/--url/--port.", file=sys.stderr)
             return 2
+        if args.fast:
+            print("BLOCK --fast cannot be combined with --attach/--url/--port.", file=sys.stderr)
+            return 2
         base_url = args.url.rstrip("/") if args.url else f"http://{args.host}:{args.port or 18085}"
         try:
             backend_name = check_server_ready(base_url)
@@ -645,6 +652,9 @@ def main_chat(argv: list[str]) -> int:
         return run_chat_repl(session, header=header, one_shot=args.prompt)
 
     if args.toy:
+        if args.fast:
+            print("BLOCK --fast cannot be combined with --toy.", file=sys.stderr)
+            return 2
         from vtrino_engine.serve import run_toy_server
 
         spec = None if args.speculative in ("auto", "off", "1") else _speculative_option(args.speculative)
@@ -675,6 +685,7 @@ def main_chat(argv: list[str]) -> int:
         args.direct_uva is not None,
         args.config is not None,
         args.no_download,
+        args.fast,
     ))
     if not explicit_standalone:
         running = probe_vtrino_server(args.host, 18085)
@@ -760,7 +771,8 @@ def main_chat(argv: list[str]) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
-    print(f"Vtrino-Engine: loading {MODEL_NAME} on {hw_label} ...", file=sys.stderr, flush=True)
+    display_label = f"{hw_label} · fast" if args.fast else hw_label
+    print(f"Vtrino-Engine: loading {MODEL_NAME} on {display_label} ...", file=sys.stderr, flush=True)
 
     from vtrino_engine.serve import run_distribution_server
 
@@ -771,7 +783,7 @@ def main_chat(argv: list[str]) -> int:
 
     def _chat_live(port: int) -> int:
         session = _make_session(f"http://127.0.0.1:{port}")
-        header = f"{MODEL_NAME} ({hw_label}) — /? for help, /bye to exit"
+        header = f"{MODEL_NAME} ({display_label}) — /? for help, /bye to exit"
         return run_chat_repl(session, header=header, one_shot=args.prompt)
 
     return run_distribution_server(
@@ -788,7 +800,8 @@ def main_chat(argv: list[str]) -> int:
         settings_path=args.config,
         qsa_prefill_batched=is_cuda,
         malloc_policy="fixed-trim" if is_cuda else "default",
-        expert_prefetch=(is_cuda or is_mlx),
+        fast_mode=args.fast,
+        expert_prefetch=(is_cuda or (is_mlx and not args.fast)),
         mlx_dynamic_block=1,
         spec_state_capture=(is_cuda or is_mlx),
         qsa_triton_attention=is_cuda,
@@ -807,7 +820,7 @@ def main_chat(argv: list[str]) -> int:
         mlx_routed_kernel=True,
         settings_overrides=overrides,
         quiet_startup=not args.verbose,
-        backend_label=hw_label,
+        backend_label=display_label,
         ignore_hardware_check=args.ignore_hardware_check,
         emit_hardware_warnings=False,
         on_ready=_chat_live,

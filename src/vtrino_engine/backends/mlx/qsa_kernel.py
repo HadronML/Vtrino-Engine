@@ -53,7 +53,7 @@ def _build_decode_tg8_source() -> str:
     threadgroup float tg_max[8][4];
     threadgroup float tg_esum[8][4];
 
-    // Pass 1: K(E4M3->BF16) を 8 head で 1 回だけ復元し QK^T / sqrt(d) を計算
+    // Pass 1: Decode K(E4M3->BF16) once across 8 heads and compute QK^T / sqrt(d)
     {{
         float4 q0[8], q1[8];
         #pragma unroll
@@ -89,7 +89,7 @@ def _build_decode_tg8_source() -> str:
     }}
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 厳密 FP32 softmax 分母（tg_max と tg_esum を分離しレースを完全防止）
+    // Exact FP32 softmax denominator (separate tg_max and tg_esum to prevent races)
     float inv_sum[8];
     #pragma unroll
     for (uint h = 0u; h < 8u; ++h) {{
@@ -109,7 +109,7 @@ def _build_decode_tg8_source() -> str:
         inv_sum[h] = 1.0f / (tg_esum[h][0] + tg_esum[h][1] + tg_esum[h][2] + tg_esum[h][3]);
     }}
 
-    // Pass 2: prob(BF16 丸め) × V(NVFP4->BF16) を 8 head で 1 回だけ復元・累積
+    // Pass 2: Decode V(NVFP4->BF16) once across 8 heads and accumulate prob(BF16-rounded) * V
     float4 a0[8], a1[8];
     #pragma unroll
     for (uint h = 0u; h < 8u; ++h) {{ a0[h] = float4(0.0f); a1[h] = float4(0.0f); }}
@@ -136,7 +136,7 @@ def _build_decode_tg8_source() -> str:
         }}
     }}
 
-    // 4 warp 合算＋BF16 丸め＋sigmoid(gate) 乗算（tg_sc 先頭 768 float を再利用）
+    // Reduce across 4 warps + BF16 round + multiply sigmoid(gate) (reusing first 768 floats of tg_sc)
     threadgroup float* red_buf = &tg_sc[0][0];
     #pragma unroll
     for (uint h = 0u; h < 8u; ++h) {{

@@ -233,21 +233,35 @@ def _resolve_distribution_config_with_verified(
     speculative: Any, settings_path: Path | None = None,
     overrides: dict[str, Any] | None = None, history_pool: str = "c",
     p2t_mode: str = "dynamic", speculative_explicit: bool = True,
-    policy_experiment: bool = False,
+    policy_experiment: bool = False, fast_mode: bool = False,
 ) -> tuple[Any, EngineConfig, Any]:
     """配布pinを先に検査し、config/CLI/配布の値を共通planへ解決する（検証済み distribution も返す）。"""
     from dataclasses import asdict, replace
 
-    from vtrino_engine.config import VtrinoSettings, _load_file, load_settings
+    from vtrino_engine.config import VtrinoSettings, _load_file, _normalize_p2pr_keys, load_settings
     from vtrino_engine.config.resolved import ResolvedExecutionPlan, distribution_policy
     from vtrino_engine.dist.drafter_manifest import normalize_drafter_item
     from vtrino_engine.dist.preflight import preflight
+    from vtrino_engine.routed.dynamic_types import fast_mode_overrides
     from vtrino_engine.speculative import SpeculativeConfig
 
     verified = preflight(root, manifest_sha256=manifest_sha256)
     manifest = verified.manifest
     values = {} if settings_path is None else _load_file(settings_path)
-    values.update({k: v for k, v in (overrides or {}).items() if v is not None})
+    raw_overrides = {k: v for k, v in (overrides or {}).items() if v is not None}
+    if raw_overrides:
+        try:
+            values.update(_normalize_p2pr_keys(raw_overrides))
+        except ValueError as exc:
+            raise BlockError(f"invalid config: {exc}") from exc
+    if fast_mode:
+        # Apply speed-priority defaults only for fields not explicitly overridden by config/CLI.
+        # If the caller explicitly set p2t_threshold without p2t_layer_thresholds, keep layer table unset.
+        explicit_uniform = "p2t_threshold" in values and "p2t_layer_thresholds" not in values
+        for key, val in fast_mode_overrides().items():
+            if key == "p2t_layer_thresholds" and explicit_uniform:
+                continue
+            values.setdefault(key, val)
     values.update(backend="mlx" if backend == "mlx" else "torch", device=device if backend == "torch" else ("cpu" if backend == "reference" else None))
     if backend == "mlx":
         values.setdefault("pool_resident_all", True)
@@ -267,11 +281,19 @@ def _resolve_distribution_config_with_verified(
     if settings.p2t_budget_slots != manifest["budget"]:
         raise BlockError("BLOCK config policy/budget differs from the distribution")
     if settings.dynamic_policy != policy:
-        # E-H18 の実験（既定 off）: 明示した時だけ、配布と違う policy を許す。明示なしは従来どおり BLOCK
-        if not policy_experiment:
+        # E-H18 の実験（既定 off）または opt-in の --fast: 明示した時だけ、配布と違う policy を許す。明示なしは従来どおり BLOCK
+        if not (policy_experiment or fast_mode):
             raise BlockError("BLOCK config policy/budget differs from the distribution")
-        print(f"vtrino serve: EXPERIMENT routing policy {asdict(settings.dynamic_policy)} differs from the distribution "
-              f"{asdict(policy)} (--p2pr-policy-experiment; quality is only qualified for the distribution policy)", file=sys.stderr)
+        if fast_mode and not policy_experiment:
+            print(
+                f"vtrino serve: fast mode enabled (speed-priority P2PR policy: thresholds=5x, "
+                f"layer_cap={settings.dynamic_policy.layer_cap}, token_cap={settings.dynamic_policy.token_cap}; "
+                f"trades slight quality for higher tok/s)",
+                file=sys.stderr,
+            )
+        else:
+            print(f"vtrino serve: EXPERIMENT routing policy {asdict(settings.dynamic_policy)} differs from the distribution "
+                  f"{asdict(policy)} (--p2pr-policy-experiment; quality is only qualified for the distribution policy)", file=sys.stderr)
     elif policy_experiment:
         raise BlockError("BLOCK --p2pr-policy-experiment needs a policy that differs from the distribution")
     if not speculative_explicit and "speculative_block" in explicit:
@@ -302,12 +324,12 @@ def resolve_distribution_config(root: Path, *, manifest_sha256: str, backend: st
                                 speculative: Any, settings_path: Path | None = None,
                                 overrides: dict[str, Any] | None = None, history_pool: str = "c",
                                 p2t_mode: str = "dynamic", speculative_explicit: bool = True,
-                                policy_experiment: bool = False) -> tuple[Any, EngineConfig]:
+                                policy_experiment: bool = False, fast_mode: bool = False) -> tuple[Any, EngineConfig]:
     """配布pinを先に検査し、config/CLI/配布の値を共通planへ解決する。"""
     settings, config, _verified = _resolve_distribution_config_with_verified(
         root, manifest_sha256=manifest_sha256, backend=backend, device=device, speculative=speculative,
         settings_path=settings_path, overrides=overrides, history_pool=history_pool, p2t_mode=p2t_mode,
-        speculative_explicit=speculative_explicit, policy_experiment=policy_experiment,
+        speculative_explicit=speculative_explicit, policy_experiment=policy_experiment, fast_mode=fast_mode,
     )
     return settings, config
 
@@ -318,7 +340,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             speculative: Any = None, gpu_slots: int | None = None,
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
-                            malloc_policy: str = "default", policy_experiment: bool = False, expert_prefetch: bool = False,
+                            malloc_policy: str = "default", policy_experiment: bool = False, fast_mode: bool = False,
+                            expert_prefetch: bool = False,
                             mlx_dynamic_block: int = 1, mlx_fp8_kernel: bool = True,
                             mlx_gdn_kernel: bool = True, mlx_routed_kernel: bool = True,
                             spec_state_capture: bool = False,
@@ -373,6 +396,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             history_pool=history_pool, p2t_mode=p2t_mode,
             speculative_explicit=speculative_explicit,
             policy_experiment=policy_experiment,
+            fast_mode=fast_mode,
         )
         if spec_state_capture:
             if backend not in ("torch", "mlx"):
@@ -610,7 +634,10 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         if show_banner:
             from vtrino_engine.launch import format_ready_banner
 
-            print(format_ready_banner(host=host, port=actual_port, backend_label=backend_label or label), file=sys.stderr)
+            banner_label = backend_label or label
+            if fast_mode and "fast" not in banner_label.lower():
+                banner_label = f"{banner_label} · fast"
+            print(format_ready_banner(host=host, port=actual_port, backend_label=banner_label), file=sys.stderr)
     rc = _run_http_server(server, on_ready=on_ready)
     app = getattr(server, "vtrino_app", None)  # make_server の戻り値（検査の代役の server には無い）
     broken = None if app is None else app.scheduler.broken

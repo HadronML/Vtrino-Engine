@@ -88,6 +88,7 @@ Hello! How can I help you today?
 
 - Supports multi-line input (`""" ... """` or trailing `\`), live thinking display, Ctrl-C to cancel generation, and slash commands (`/?`, `/think off|low|medium|xhigh`, `/show-thinking on|off`, `/system`, `/set`, `/stats`, `/clear`, `/bye`).
 - Single-shot / pipe mode: `vtrino chat -p "Explain KV cache quantization"`
+- Speed-priority mode (opt-in): `vtrino chat --fast` (uses 5x per-layer P2PR thresholds for +25–37% faster decode with a slight quality tradeoff)
 - Attach to an already-running API server: plain `vtrino chat` auto-attaches if a server is already running on `127.0.0.1:18085` (or pass `--attach --port <PORT>` / `--url <URL>`).
 - Try the REPL immediately without downloading weights: `vtrino chat --toy`
 
@@ -151,8 +152,8 @@ vtrino top
 
 | Command | Purpose |
 |---|---|
-| `vtrino chat [MODEL_DIR]` | Interactive terminal chat (`>>> ` REPL). Auto-detects hardware, downloads & verifies the model if needed, or attaches to a running server (`--attach` / `--url`). |
-| `vtrino run [MODEL_DIR]` | Auto-configured API server (OpenAI + Anthropic). Auto-detects CUDA/MLX, runs preflight checks, pulls & verifies the official model if absent, and starts on `127.0.0.1:18085`. |
+| `vtrino chat [MODEL_DIR] [--fast]` | Interactive terminal chat (`>>> ` REPL). Auto-detects hardware, downloads & verifies the model if needed, or attaches to a running server (`--attach` / `--url`). |
+| `vtrino run [MODEL_DIR] [--fast]` | Auto-configured API server (OpenAI + Anthropic). Auto-detects CUDA/MLX, runs preflight checks, pulls & verifies the official model if absent, and starts on `127.0.0.1:18085`. Pass `--fast` for opt-in speed-priority P2PR thresholds. |
 | `vtrino serve --root PATH --manifest-sha256 SHA --backend ...` | Strict, fully configurable API server exposing every CUDA/MLX/P2PR/kernel tuning flag (no implicit defaults or auto-downloads). |
 | `vtrino pull [--dir PATH]` | Downloads `HadronML/Vtrino-V1-Flash` from Hugging Face and verifies the official manifest SHA-256 pin. |
 | `vtrino connect [--port 18085]` | Verifies a running server's health and prints OpenAI, Anthropic, `vtrino chat --url`, and `curl` connection settings. |

@@ -321,7 +321,7 @@ _PREFILL_RECUR_NW8_SRC = r"""
         const ulong base32  = (ulong)c * ch_stride_32  + (ulong)h * 1024u;
         const ulong baseg   = (ulong)c * ch_stride_g   + (ulong)h * 32u;
 
-        // 1. b_term[c, h, 32, 128] と mmat[c, h, 32, 32]・gam_last[c, h] を協調ロード
+        // 1. Cooperatively load b_term[c, h, 32, 128], mmat[c, h, 32, 32], and gam_last[c, h]
         {
             const device float4* src = (const device float4*)(b_term + base128);
             threadgroup float4* dst = (threadgroup float4*)(&tg_buf[0][0]);
@@ -335,7 +335,7 @@ _PREFILL_RECUR_NW8_SRC = r"""
         if (tid < 8u) tg_diag[tid][tid] = gam_last[(ulong)c * VH + h];
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 2. delta = a_term[c] - b_term[c] @ S（warp ごとに 32x8）
+        // 2. delta = a_term[c] - b_term[c] @ S (32x8 per warp)
         #pragma unroll
         for (uint tb = 0u; tb < 4u; ++tb) {
             simdgroup_float8x8 acc = simdgroup_float8x8(0.0f);
@@ -356,7 +356,7 @@ _PREFILL_RECUR_NW8_SRC = r"""
             }
         }
 
-        // 3. qc[c] * gam[c] を tg_buf へ協調ロードし u_c = (qc*gam) @ S + mmat @ delta を直接出力
+        // 3. Cooperatively load qc[c] * gam[c] into tg_buf and write u_c = (qc*gam) @ S + mmat @ delta directly
         threadgroup_barrier(mem_flags::mem_threadgroup);
         {
             const device float4* src = (const device float4*)(qc + base128);
@@ -390,7 +390,7 @@ _PREFILL_RECUR_NW8_SRC = r"""
             simdgroup_store(u_acc, out + ((ulong)(c * 32u + tb * 8u) * VH + h) * 128u + j_w, ulong(VH) * 128u);
         }
 
-        // 4. kw[c] を tg_buf へ協調ロードし S = gam_last * S + kw^T @ delta をレジスタ上更新
+        // 4. Cooperatively load kw[c] into tg_buf and update S = gam_last * S + kw^T @ delta in registers
         threadgroup_barrier(mem_flags::mem_threadgroup);
         {
             const device float4* src = (const device float4*)(kw + base128);

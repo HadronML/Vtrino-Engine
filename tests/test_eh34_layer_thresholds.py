@@ -22,7 +22,11 @@ from vtrino_engine.errors import BlockError
 from vtrino_engine.routed.dynamic import DynamicResident
 from vtrino_engine.routed.dynamic_runtime import DynamicRouting
 from vtrino_engine.routed.dynamic_types import (
+    FAST_MODE_LAYER_CAP,
+    FAST_MODE_THRESHOLD,
+    FAST_MODE_TOKEN_CAP,
     LAYER_THRESHOLDS_14,
+    LAYER_THRESHOLDS_FAST,
     LAYERS_COUNT,
     DynamicPolicy,
     parse_layer_thresholds,
@@ -146,3 +150,85 @@ def test_cli_and_serve_wire_layer_thresholds_14(tmp_path: Path, monkeypatch: pyt
                                              speculative=None, overrides={"p2t_layer_thresholds": "off"},
                                              policy_experiment=True)
     assert cfg_off.dynamic_policy.layer_thresholds is None
+
+
+def test_fast_preset_and_resolve_fast_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`fast` プリセットと `--fast` 解決が 5x 層別閾値・上限を適用し、明示上書き・通常時 BLOCK 契約を保つ。"""
+    from vtrino_engine import serve
+
+    assert len(LAYER_THRESHOLDS_FAST) == LAYERS_COUNT
+    assert parse_layer_thresholds("fast") == LAYER_THRESHOLDS_FAST
+    for base_v, fast_v in zip(LAYER_THRESHOLDS_14, LAYER_THRESHOLDS_FAST, strict=True):
+        assert fast_v == pytest.approx(base_v * 5.0)
+        assert 0.0 < fast_v <= 1.0
+
+    sha = write_distribution_with_drafter(tmp_path, toy_geometry(), block=4)
+
+    # Without fast_mode or policy_experiment, using 'fast' preset is still blocked
+    with pytest.raises(BlockError, match="differs from the distribution"):
+        resolve_distribution_config(
+            tmp_path, manifest_sha256=sha, backend="reference", device=None,
+            speculative=None, overrides={"p2t_layer_thresholds": "fast"},
+        )
+
+    # With fast_mode=True, applies 5x preset + caps and logs clearly to stderr
+    _, cfg_fast = resolve_distribution_config(
+        tmp_path, manifest_sha256=sha, backend="reference", device=None,
+        speculative=None, fast_mode=True,
+    )
+    assert cfg_fast.dynamic_policy.threshold == FAST_MODE_THRESHOLD
+    assert cfg_fast.dynamic_policy.layer_thresholds == LAYER_THRESHOLDS_FAST
+    assert cfg_fast.dynamic_policy.layer_cap == FAST_MODE_LAYER_CAP
+    assert cfg_fast.dynamic_policy.token_cap == FAST_MODE_TOKEN_CAP
+    assert cfg_fast.policy_experiment is True
+    assert "fast mode enabled" in capsys.readouterr().err
+
+    # Explicit overrides take precedence over fast defaults (including uniform threshold override)
+    _, cfg_custom = resolve_distribution_config(
+        tmp_path, manifest_sha256=sha, backend="reference", device=None,
+        speculative=None, overrides={"p2t_token_cap": 32}, fast_mode=True,
+    )
+    assert cfg_custom.dynamic_policy.layer_thresholds == LAYER_THRESHOLDS_FAST
+    assert cfg_custom.dynamic_policy.token_cap == 32
+    assert cfg_custom.dynamic_policy.layer_cap == FAST_MODE_LAYER_CAP
+
+    _, cfg_uniform = resolve_distribution_config(
+        tmp_path, manifest_sha256=sha, backend="reference", device=None,
+        speculative=None, overrides={"p2pr_threshold": 0.05}, fast_mode=True,
+    )
+    assert cfg_uniform.dynamic_policy.threshold == 0.05
+    assert cfg_uniform.dynamic_policy.layer_thresholds is None
+    assert cfg_uniform.dynamic_policy.token_cap == FAST_MODE_TOKEN_CAP
+
+    # `vtrino serve --fast` forwards fast_mode=True; `--fast --toy` is rejected
+    got: dict[str, Any] = {}
+
+    def fake_run(**kwargs: Any) -> int:
+        got.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(serve, "run_distribution_server", fake_run)
+    assert cli.main([
+        "serve", "--root", str(tmp_path), "--manifest-sha256", sha, "--backend", "reference", "--fast",
+    ]) == 0
+    assert got["fast_mode"] is True
+
+    # On MLX, `--fast` disables default `expert_prefetch` (94%+ hit layers), while explicit `--expert-prefetch` still wins
+    got.clear()
+    assert cli.main([
+        "serve", "--root", str(tmp_path), "--manifest-sha256", sha, "--backend", "mlx", "--fast",
+    ]) == 0
+    assert got["fast_mode"] is True
+    assert got["expert_prefetch"] is False
+
+    got.clear()
+    assert cli.main([
+        "serve", "--root", str(tmp_path), "--manifest-sha256", sha, "--backend", "mlx", "--fast", "--expert-prefetch",
+    ]) == 0
+    assert got["fast_mode"] is True
+    assert got["expert_prefetch"] is True
+
+    assert cli.main(["serve", "--toy", "--backend", "reference", "--fast"]) == 2
+    assert "--fast cannot be combined with --toy" in capsys.readouterr().err

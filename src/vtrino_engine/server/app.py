@@ -160,6 +160,8 @@ class _App:
 
     def info(self) -> dict[str, Any]:
         """クライアント・CLI 向けの軽量メタ情報（モデル名・backend・文脈上限）。"""
+        from vtrino_engine.routed.dynamic_types import LAYER_THRESHOLDS_FAST
+
         backend = getattr(self.engine, "backend", None)
         bname = type(backend).__name__ if backend is not None else "unknown"
         device = getattr(backend, "device", None)
@@ -168,12 +170,15 @@ class _App:
             "MLXBackend": "Apple Metal (MLX)",
             "ReferenceBackend": "CPU Reference",
         }
+        policy = getattr(self.engine.config, "dynamic_policy", None)
+        fast_mode = bool(policy is not None and policy.layer_thresholds == LAYER_THRESHOLDS_FAST)
         return {
             "model": MODEL_NAME,
             "backend": label_map.get(bname, bname),
             "device": str(device) if device is not None else None,
             "max_total_tokens": int(self.engine.config.max_total_tokens),
             "max_output_tokens": int(self.engine.config.max_output_tokens),
+            "fast_mode": fast_mode,
         }
 
     def submit(self, body: Any, *, api: str = "openai") -> tuple[str, NormalizedRequest, RequestHandle]:

@@ -58,7 +58,7 @@ def _serve(arguments: list[str]) -> int:
                         help="P2PR uniform expert load threshold (overrides per-layer table when changed)")
     parser.add_argument("--p2t-threshold", dest="p2t_threshold", type=float, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--p2pr-layer-thresholds", dest="p2t_layer_thresholds", metavar="P2PR_LAYER_THRESHOLDS", type=str, default=None,
-                        help="per-layer P2PR load thresholds ('14' for 14 loads/tok preset, 'off', or 48 comma-separated floats)")
+                        help="per-layer P2PR load thresholds ('14' for 14 loads/tok preset, 'fast' for 5x speed-priority preset, 'off', or 48 comma-separated floats)")
     parser.add_argument("--p2t-layer-thresholds", dest="p2t_layer_thresholds", type=str, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--p2pr-token-cap", dest="p2t_token_cap", metavar="P2PR_TOKEN_CAP", type=int, default=None,
                         help="P2PR max expert loads per token")
@@ -77,6 +77,9 @@ def _serve(arguments: list[str]) -> int:
                              "(for speed/load comparison; quality is only qualified for the distribution policy)")
     parser.add_argument("--p2t-policy-experiment", dest="p2t_policy_experiment", action="store_true",
                         default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    parser.add_argument("--fast", action="store_true",
+                        help="speed-priority P2PR preset (5x per-layer thresholds, layer_cap=1, token_cap=24; "
+                             "higher tok/s with slight quality tradeoff vs default exact policy)")
     parser.add_argument("--p2pr-budget-slots", dest="p2t_budget_slots", metavar="P2PR_BUDGET_SLOTS", type=int, default=None,
                         help="P2PR logical expert pool budget in slots (default: 5500)")
     parser.add_argument("--p2t-budget-slots", dest="p2t_budget_slots", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -256,7 +259,8 @@ def _serve(arguments: list[str]) -> int:
     drafter_shared_head = is_cuda if args.drafter_shared_head is None else args.drafter_shared_head
     routed_int8 = is_cuda if args.routed_int8 is None else args.routed_int8
     # MLX は 1 回 mx.eval 融合＋非ブロッキング先読み＋ゼロコピー blob 再利用により高命中・低帯域負荷で高速化するため既定 on
-    expert_prefetch = (is_cuda or is_mlx) if args.expert_prefetch is None else args.expert_prefetch
+    # ただし --fast 時は 94%+ の層で SSD 読込が発生せず先読みの ~80% が空振りして帯域を圧迫するため MLX では既定 off
+    expert_prefetch = (is_cuda or (is_mlx and not args.fast)) if args.expert_prefetch is None else args.expert_prefetch
     prefetch_rule = (is_cuda and expert_prefetch and ram_handshake_loads) if args.prefetch_rule is None else args.prefetch_rule
     verify_graph_opt: bool | None = (None if is_cuda else False) if args.verify_graph is None else args.verify_graph
     if args.gpu_tier_swaps is not None and (not args.gpu_tier_adaptive or args.gpu_tier_swaps < 1):
@@ -310,6 +314,9 @@ def _serve(arguments: list[str]) -> int:
     if args.toy and args.backend != "reference":
         print("BLOCK --toy supports only --backend reference (the synthetic check model is built as a CPU reference).", file=sys.stderr)
         return 2
+    if args.fast and args.toy:
+        print("BLOCK --fast cannot be combined with --toy (requires --root distribution).", file=sys.stderr)
+        return 2
     if args.host not in LOOPBACK_HOSTS and not args.allow_remote:
         print(f"BLOCK {args.host} is not loopback. External listening requires explicit --allow-remote.", file=sys.stderr)
         return 2
@@ -352,6 +359,7 @@ def _serve(arguments: list[str]) -> int:
                                        mlx_gdn_kernel=args.mlx_gdn_kernel != "off",
                                        mlx_routed_kernel=args.mlx_routed_kernel != "off",
                                        policy_experiment=args.p2t_policy_experiment,
+                                       fast_mode=args.fast,
                                        ignore_hardware_check=args.ignore_hardware_check,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_layer_thresholds", "p2t_token_cap",

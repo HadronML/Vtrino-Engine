@@ -134,13 +134,15 @@ def probe_vtrino_server(host: str, port: int, *, timeout: float = 0.5) -> dict[s
             return None
         backend_name = "running"
         with contextlib.suppress(Exception):
-            conn.request("GET", "/v1/vtrino/stats")
+            conn.request("GET", "/v1/vtrino/info")
             resp3 = conn.getresponse()
             body3 = resp3.read()
             if resp3.status == 200:
-                stats_doc = json.loads(body3.decode("utf-8"))
-                if isinstance(stats_doc, dict):
-                    backend_name = str(stats_doc.get("backend") or stats_doc.get("routing") or "running")
+                info_doc = json.loads(body3.decode("utf-8"))
+                if isinstance(info_doc, dict) and info_doc.get("backend"):
+                    backend_name = str(info_doc["backend"])
+                    if info_doc.get("fast_mode"):
+                        backend_name = f"{backend_name} · fast"
         return {
             "base_url": f"http://{target}:{port}",
             "models": ids,
@@ -528,6 +530,9 @@ def main_run(argv: list[str]) -> int:
     parser.add_argument("--allow-remote", action="store_true", help="explicitly allow listening on non-loopback interfaces")
     parser.add_argument("--speculative", default="auto", choices=["auto", "off", "1", "4", "8"],
                         help="speculative decoding block (default: auto)")
+    parser.add_argument("--fast", action="store_true",
+                        help="speed-priority P2PR preset (5x per-layer thresholds, layer_cap=1, token_cap=24; "
+                             "higher tok/s with slight quality tradeoff vs default exact policy)")
     parser.add_argument("--gpu-slots", type=int, default=None, help="CUDA GPU-tier expert slots override")
     parser.add_argument("--kv-placement", choices=["gpu", "ram_pinned", "unified"], default=None, help="KV cache placement override")
     parser.add_argument("--gpu-standin", type=str, default=None,
@@ -547,6 +552,9 @@ def main_run(argv: list[str]) -> int:
         return 2
     if args.request_timeout < 0:
         print("BLOCK --request-timeout must be >= 0 (0 = unlimited).", file=sys.stderr)
+        return 2
+    if args.toy and args.fast:
+        print("BLOCK --fast cannot be combined with --toy.", file=sys.stderr)
         return 2
     request_timeout = None if args.request_timeout == 0 else args.request_timeout
 
@@ -648,7 +656,8 @@ def main_run(argv: list[str]) -> int:
         print(str(exc), file=sys.stderr)
         return 2
 
-    print(f"Vtrino-Engine: loading {MODEL_NAME} on {hw_label} from {root} ...", file=sys.stderr, flush=True)
+    display_label = f"{hw_label} · fast" if args.fast else hw_label
+    print(f"Vtrino-Engine: loading {MODEL_NAME} on {display_label} from {root} ...", file=sys.stderr, flush=True)
 
     from vtrino_engine.serve import run_distribution_server
 
@@ -672,7 +681,8 @@ def main_run(argv: list[str]) -> int:
         settings_path=args.config,
         qsa_prefill_batched=is_cuda,
         malloc_policy="fixed-trim" if is_cuda else "default",
-        expert_prefetch=(is_cuda or is_mlx),
+        fast_mode=args.fast,
+        expert_prefetch=(is_cuda or (is_mlx and not args.fast)),
         mlx_dynamic_block=1,
         spec_state_capture=(is_cuda or is_mlx),
         qsa_triton_attention=is_cuda,
@@ -692,7 +702,7 @@ def main_run(argv: list[str]) -> int:
         settings_overrides=overrides,
         show_banner=True,
         quiet_startup=not args.verbose,
-        backend_label=hw_label,
+        backend_label=display_label,
         ignore_hardware_check=args.ignore_hardware_check,
         emit_hardware_warnings=False,
     )

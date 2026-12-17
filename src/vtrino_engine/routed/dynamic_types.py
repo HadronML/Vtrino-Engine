@@ -35,7 +35,28 @@ LAYER_THRESHOLDS_14: tuple[float, ...] = (
     0.0075, 0.015, 0.03, 0.015, 0.015, 0.02, 0.03, 0.0075,   # L32..L39
     0.0075, 0.0075, 0.02, 0.0075, 0.0075, 0.015, 0.015, 0.02,  # L40..L47
 )
-LAYER_THRESHOLD_PRESETS: dict[str, tuple[float, ...]] = {"14": LAYER_THRESHOLDS_14}
+# Speed-priority opt-in preset (`--fast` / `--p2pr-layer-thresholds fast`):
+# 5x scaled per-layer thresholds preserving the calibrated 48-layer QSA sensitivity profile.
+# Keeps rare high-confidence expert loads (avoiding rare-token degradation seen at 0 SSD loads)
+# while raising cache hit rate to ~96-99% for +25-37% higher decode tok/s on Apple Silicon (B=4).
+LAYER_THRESHOLDS_FAST: tuple[float, ...] = tuple(round(v * 5.0, 4) for v in LAYER_THRESHOLDS_14)
+FAST_MODE_THRESHOLD = 0.075
+FAST_MODE_TOKEN_CAP = 24
+FAST_MODE_LAYER_CAP = 1
+LAYER_THRESHOLD_PRESETS: dict[str, tuple[float, ...]] = {
+    "14": LAYER_THRESHOLDS_14,
+    "fast": LAYER_THRESHOLDS_FAST,
+}
+
+
+def fast_mode_overrides() -> dict[str, Any]:
+    """Return `VtrinoSettings` overrides for the opt-in `--fast` speed-priority routing preset."""
+    return {
+        "p2t_threshold": FAST_MODE_THRESHOLD,
+        "p2t_layer_thresholds": LAYER_THRESHOLDS_FAST,
+        "p2t_token_cap": FAST_MODE_TOKEN_CAP,
+        "p2t_layer_cap": FAST_MODE_LAYER_CAP,
+    }
 
 # E-H37: 48 層別 GPU stand-in プリセット（実モデル RTX 3060 48 層個別 KL 感度スキャン＋3 ドメイン汎化検証）。
 # - hiq (avg_K=3.00): 感度上位 8 層 K=6・次 8 層 K=4・残 32 層 K=2。3 ドメイン平均 KL=0.01035（均一 K=4 の 0.01285 より −19% 低 KL）。
