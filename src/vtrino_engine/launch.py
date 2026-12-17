@@ -307,6 +307,31 @@ def detect_default_backend(*, list_gpus: Any = None) -> tuple[str, str | None, s
     )
 
 
+def auto_non_routed_nvfp4_for_cuda(
+    device: str | None,
+    *,
+    list_gpus: Any = None,
+) -> tuple[bool, str | None]:
+    """Auto-enable `--non-routed-nvfp4` on 8 GB class discrete NVIDIA GPUs (`7.5 <= VRAM < 10.5 GiB`)."""
+    if not isinstance(device, str) or not device.startswith("cuda"):
+        return False, None
+    from vtrino_engine.config.hardware import cuda_device_index
+    from vtrino_engine.config.placement import EIGHT_GB_VRAM_MAX_BYTES, EIGHT_GB_VRAM_MIN_BYTES
+
+    dev_idx = cuda_device_index(device)
+    gpus = list((list_gpus or list_cuda_gpus)())
+    matched = next((g for g in gpus if g.index == dev_idx), None)
+    if matched is None:
+        return False, None
+    if EIGHT_GB_VRAM_MIN_BYTES <= matched.total_bytes < EIGHT_GB_VRAM_MAX_BYTES:
+        return True, (
+            f"WARNING: 8 GB GPU VRAM detected ({matched.name}, {matched.total_bytes / (2**30):.1f} GiB) -- "
+            "automatically enabling --non-routed-nvfp4 (-1.45 GiB VRAM; may reduce output quality vs FP8; "
+            "benchmark quality is unverified)."
+        )
+    return False, None
+
+
 def _nearest_existing_dir(path: Path) -> Path:
     """Walk upward from `path` until an existing directory is found (for disk space checks before download)."""
     cur = path.expanduser().resolve()
@@ -342,6 +367,7 @@ def preflight_hardware_check(
     gpu_slots: int | None = None,
     speculative: str = "auto",
     settings_path: Path | None = None,
+    non_routed_nvfp4: bool = False,
     ignore_hardware_check: bool = False,
     detect: Any = None,
     disk_usage: Any = None,
@@ -398,21 +424,26 @@ def preflight_hardware_check(
             execution = ResolvedExecutionPlan.from_settings(settings)
             if is_mlx:
                 hw = (detect or detect_hardware)(backend="mlx")
-                plan = compute_plan(settings, geometry, hw, execution=execution)
+                plan = compute_plan(settings, geometry, hw, execution=execution, non_routed_nvfp4=non_routed_nvfp4)
             else:
                 dev_idx = cuda_device_index(device)
                 hw = (detect or detect_hardware)(backend="cuda", device_index=dev_idx)
                 settings, _ = auto_kv_placement(
                     settings, geometry, hw, execution=execution,
                     drafter_shared_head=True, qsa_triton_attention=True,
+                    non_routed_nvfp4=non_routed_nvfp4,
                 )
                 eff_slots = (
                     gpu_slots if gpu_slots is not None else resolve_placement(
                         settings, geometry, hw, execution=execution, backend="cuda",
                         drafter_shared_head=True, qsa_triton_attention=True,
+                        non_routed_nvfp4=non_routed_nvfp4,
                     ).gpu_slots
                 )
-                plan = adjust_plan_for_gpu_slots(compute_plan(settings, geometry, hw, execution=execution), eff_slots)
+                plan = adjust_plan_for_gpu_slots(
+                    compute_plan(settings, geometry, hw, execution=execution, non_routed_nvfp4=non_routed_nvfp4),
+                    eff_slots,
+                )
             require_fits(plan)
             warnings_out.extend(hardware_warnings(plan))
 
@@ -761,6 +792,16 @@ def main_run(argv: list[str]) -> int:
                 device = None
                 hw_label = "MLX / Metal" if backend == "mlx" else "CPU reference"
 
+        is_cuda = backend == "torch" and isinstance(device, str) and device.startswith("cuda")
+        is_mlx = backend == "mlx"
+        effective_nvfp4 = bool(args.non_routed_nvfp4)
+        if is_cuda and not effective_nvfp4:
+            auto_nv4, nv4_notice = auto_non_routed_nvfp4_for_cuda(device)
+            if auto_nv4:
+                effective_nvfp4 = True
+                if nv4_notice:
+                    print(nv4_notice, file=sys.stderr)
+
         manifest_sha256_explicit = args.manifest_sha256 is not None
         effective_sha = OFFICIAL_MANIFEST_SHA256 if args.manifest_sha256 is None else args.manifest_sha256
 
@@ -780,6 +821,7 @@ def main_run(argv: list[str]) -> int:
             gpu_slots=args.gpu_slots,
             speculative=args.speculative,
             settings_path=args.config,
+            non_routed_nvfp4=effective_nvfp4,
             ignore_hardware_check=args.ignore_hardware_check,
         )
 
@@ -789,12 +831,10 @@ def main_run(argv: list[str]) -> int:
             manifest_sha256=effective_sha,
             manifest_sha256_explicit=manifest_sha256_explicit,
             no_download=args.no_download,
-            non_routed_nvfp4=args.non_routed_nvfp4,
+            non_routed_nvfp4=effective_nvfp4,
             pull_fn=pull_model,
         )
 
-        is_cuda = backend == "torch" and isinstance(device, str) and device.startswith("cuda")
-        is_mlx = backend == "mlx"
         from vtrino_engine.config.placement import is_auto_gpu_standin
 
         gpu_standin_raw = ("auto" if is_cuda else "0") if args.gpu_standin is None else args.gpu_standin
@@ -805,7 +845,7 @@ def main_run(argv: list[str]) -> int:
         return 2
 
     display_label = f"{hw_label} · fast" if args.fast else hw_label
-    if args.non_routed_nvfp4:
+    if effective_nvfp4:
         display_label = f"{display_label} · nvfp4"
     print(f"Vtrino-Engine: loading {MODEL_NAME} on {display_label} from {root} ...", file=sys.stderr, flush=True)
 
@@ -832,7 +872,7 @@ def main_run(argv: list[str]) -> int:
         qsa_prefill_batched=is_cuda,
         malloc_policy="fixed-trim" if is_cuda else "default",
         fast_mode=args.fast,
-        non_routed_nvfp4=args.non_routed_nvfp4,
+        non_routed_nvfp4=effective_nvfp4,
         expert_prefetch=(is_cuda or (is_mlx and not args.fast)),
         mlx_dynamic_block=1,
         spec_state_capture=(is_cuda or is_mlx),
@@ -865,6 +905,7 @@ __all__ = [
     "PREVIOUS_OFFICIAL_MANIFEST_SHA256S",
     "CudaGpuInfo",
     "OfflineSyncError",
+    "auto_non_routed_nvfp4_for_cuda",
     "check_port_available",
     "default_model_dir",
     "detect_default_backend",

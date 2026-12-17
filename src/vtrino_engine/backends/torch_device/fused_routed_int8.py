@@ -63,6 +63,9 @@ _DP4A_GDN_GB_FN: Any = None
 _DP4A_GDN_NG_FN: Any = None
 _DP4A_FP8_GUS_FN: Any = None
 _DP4A_BF16_GEMV_FN: Any = None
+_DP4A_NVFP4_GEMV_FN: Any = None
+_DP4A_NVFP4_GUS_FN: Any = None
+_DP4A_NVFP4_DEQ_DENSE_FN: Any = None
 _DP4A_HS_HINT_SEL_FN: Any = None
 _DP4A_QSA_POST_FN: Any = None
 _DP4A_QSA_SCORE_FN: Any = None
@@ -104,6 +107,7 @@ def _load_dp4a_lib(device: torch.device) -> Any:
     global _DP4A_LIB, _DP4A_LINEAR_FN, _DP4A_FP8_FN, _DP4A_FP8_DEQ_FN, _DP4A_GDN_CAP_FN, _DP4A_UVA_STAGE_FN
     global _DP4A_DEV_PLAN_FN, _DP4A_DEV_PLAN_V2_FN, _DP4A_DRAFTER_ATTN_FN, _DP4A_OBS_MASS_FN, _DP4A_TOP10_E512_FN, _DP4A_SILU_MUL_FN, _DP4A_MUL_SIG_FN, _DP4A_RMS_W1_FN, _DP4A_DEQ_EXP_FN, _DP4A_H2D_FN, _DP4A_BATCH_COPY_FN, _DP4A_BLK_ROUTE_FN, _DP4A_HS_FNS
     global _DP4A_GDN_CONV_FN, _DP4A_GDN_GB_FN, _DP4A_GDN_NG_FN, _DP4A_FP8_GUS_FN, _DP4A_BF16_GEMV_FN, _DP4A_HS_HINT_SEL_FN
+    global _DP4A_NVFP4_GEMV_FN, _DP4A_NVFP4_GUS_FN, _DP4A_NVFP4_DEQ_DENSE_FN
     global _DP4A_QSA_POST_FN, _DP4A_QSA_SCORE_FN, _DP4A_PREFILL_TILE_FN, _DP4A_HS_GPU_STAGE_FN, _DP4A_DIRECT_UVA_STAGE_FN
     if _DP4A_LIB is not False:
         return _DP4A_LIB
@@ -272,6 +276,21 @@ def _load_dp4a_lib(device: torch.device) -> Any:
         bf16g.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
         bf16g.restype = ctypes.c_int
         _DP4A_BF16_GEMV_FN = bf16g
+    nv4g = getattr(lib, "vt_nvfp4_gemv_run", None)
+    if nv4g is not None:
+        nv4g.argtypes = [ctypes.c_void_p] * 5 + [ctypes.c_int] * 4 + [ctypes.c_void_p]
+        nv4g.restype = ctypes.c_int
+        _DP4A_NVFP4_GEMV_FN = nv4g
+    nv4gus = getattr(lib, "vt_nvfp4_gate_up_silu_run", None)
+    if nv4gus is not None:
+        nv4gus.argtypes = [ctypes.c_void_p] * 8 + [ctypes.c_int] * 3 + [ctypes.c_void_p]
+        nv4gus.restype = ctypes.c_int
+        _DP4A_NVFP4_GUS_FN = nv4gus
+    nv4deq = getattr(lib, "vt_nvfp4_dequant_dense_bf16_run", None)
+    if nv4deq is not None:
+        nv4deq.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int, ctypes.c_void_p]
+        nv4deq.restype = ctypes.c_int
+        _DP4A_NVFP4_DEQ_DENSE_FN = nv4deq
     hsel = getattr(lib, "vt_hs_hint_select_sys_run", None)
     if hsel is not None:
         hsel.argtypes = [
@@ -1085,6 +1104,95 @@ def fp8_gate_up_silu_cuda(x: Tensor, g_codes: Tensor, g_scale: Tensor, u_codes: 
     return out
 
 
+def nvfp4_gemv_cuda(
+    x: Tensor, data: Tensor, block: Tensor, global_: Tensor, *, out_f32: bool = False,
+) -> Tensor | None:
+    """Fused BF16 x NVFP4 dense GEMV on CUDA (1 <= M <= 8, K % 16 == 0, CUDA Graph safe, zero BF16 weight alloc)."""
+    if (
+        x.device.type != "cuda" or x.dtype != BF or x.ndim != 2
+        or data.dtype != torch.uint8 or block.dtype != torch.uint8 or data.ndim != 2
+    ):
+        return None
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(data.shape[0])
+    if not (1 <= m <= 8) or (k & 15) != 0 or n < 1 or int(data.shape[1]) * 2 != k:
+        return None
+    _load_dp4a_lib(x.device)
+    fn = _DP4A_NVFP4_GEMV_FN
+    if fn is None:
+        return None
+    xc = x.contiguous()
+    dc = data.contiguous()
+    bc = block.contiguous()
+    gc = global_.reshape(1).to(device=x.device, dtype=torch.float32).contiguous()
+    if (xc.data_ptr() & 15) != 0 or (dc.data_ptr() & 7) != 0:
+        return None
+    out = torch.empty((m, n), dtype=torch.float32 if out_f32 else BF, device=x.device)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    rc = int(fn(xc.data_ptr(), dc.data_ptr(), bc.data_ptr(), gc.data_ptr(), out.data_ptr(),
+                m, n, k, 1 if out_f32 else 0, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_nvfp4_gemv_run failed (cudaError={rc})")
+    return out
+
+
+def nvfp4_gate_up_silu_cuda(
+    x: Tensor,
+    g_data: Tensor, g_block: Tensor, g_glob: Tensor,
+    u_data: Tensor, u_block: Tensor, u_glob: Tensor,
+) -> Tensor | None:
+    """Fused shared_expert NVFP4 gate_proj + up_proj + SiLU*mul in 1 CUDA kernel (1 <= M <= 8, K % 16 == 0)."""
+    if x.device.type != "cuda" or x.dtype != BF or x.ndim != 2:
+        return None
+    m, k = int(x.shape[0]), int(x.shape[1])
+    n = int(g_data.shape[0])
+    if not (1 <= m <= 8) or (k & 15) != 0 or n < 1 or tuple(g_data.shape) != tuple(u_data.shape) or int(g_data.shape[1]) * 2 != k:
+        return None
+    _load_dp4a_lib(x.device)
+    fn = _DP4A_NVFP4_GUS_FN
+    if fn is None:
+        return None
+    xc = x.contiguous()
+    gd, gb = g_data.contiguous(), g_block.contiguous()
+    ud, ub = u_data.contiguous(), u_block.contiguous()
+    gg = g_glob.reshape(1).to(device=x.device, dtype=torch.float32).contiguous()
+    ug = u_glob.reshape(1).to(device=x.device, dtype=torch.float32).contiguous()
+    if (xc.data_ptr() & 15) != 0 or (gd.data_ptr() & 7) != 0 or (ud.data_ptr() & 7) != 0:
+        return None
+    out = torch.empty((m, n), dtype=BF, device=x.device)
+    stream = int(torch.cuda.current_stream(x.device).cuda_stream)
+    rc = int(fn(xc.data_ptr(), gd.data_ptr(), gb.data_ptr(), gg.data_ptr(),
+                ud.data_ptr(), ub.data_ptr(), ug.data_ptr(), out.data_ptr(), m, n, k, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_nvfp4_gate_up_silu_run failed (cudaError={rc})")
+    return out
+
+
+def nvfp4_dequant_dense_bf16_cuda(data: Tensor, block: Tensor, global_: Tensor) -> Tensor | None:
+    """Coalesced 1-kernel NVFP4 -> BF16 dequant for dense prefill GEMM on CUDA (transient 1-matrix buffer)."""
+    if data.device.type != "cuda" or data.dtype != torch.uint8 or block.dtype != torch.uint8 or data.ndim != 2:
+        return None
+    o, k_half = int(data.shape[0]), int(data.shape[1])
+    k = k_half * 2
+    if o < 1 or (k & 15) != 0:
+        return None
+    _load_dp4a_lib(data.device)
+    fn = _DP4A_NVFP4_DEQ_DENSE_FN
+    if fn is None:
+        return None
+    dc, bc = data.contiguous(), block.contiguous()
+    gc = global_.reshape(1).to(device=data.device, dtype=torch.float32).contiguous()
+    if (dc.data_ptr() & 7) != 0:
+        return None
+    out = torch.empty((o, k), dtype=BF, device=data.device)
+    total_groups = o * (k >> 4)
+    stream = int(torch.cuda.current_stream(data.device).cuda_stream)
+    rc = int(fn(dc.data_ptr(), bc.data_ptr(), gc.data_ptr(), out.data_ptr(), total_groups, stream))
+    if rc != 0:
+        raise BlockError(f"BLOCK vt_nvfp4_dequant_dense_bf16_run failed (cudaError={rc})")
+    return out
+
+
 def gdn_conv1d_silu_capture_cuda(
     conv_ctx: Tensor, proj: Tensor, conv_w: Tensor, *, capture_all: bool, ctx_out: Tensor | None = None,
 ) -> tuple[Tensor, Tensor] | None:
@@ -1615,4 +1723,13 @@ def fused_pairs_int8_cuda(
     return out
 
 
-__all__ = ["E2M1_INT8", "fused_pairs_int8_cuda", "fused_pairs_int8_ref", "nvfp4_linear_dp4a_cuda", "quantize_q8_16"]
+__all__ = [
+    "E2M1_INT8",
+    "fused_pairs_int8_cuda",
+    "fused_pairs_int8_ref",
+    "nvfp4_dequant_dense_bf16_cuda",
+    "nvfp4_gate_up_silu_cuda",
+    "nvfp4_gemv_cuda",
+    "nvfp4_linear_dp4a_cuda",
+    "quantize_q8_16",
+]

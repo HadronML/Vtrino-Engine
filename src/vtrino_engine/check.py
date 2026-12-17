@@ -65,7 +65,9 @@ def _parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument("--target", choices=["nvidia-32gb-12gb", "nvidia-24gb-12gb", "nvidia-12gb-5070", "nvidia-32gb-8gb", "apple-32gb", "apple-36gb"],
-                   help="Design target (nvidia-32gb-8gb is retired and reports BLOCK with guidance). No model config or hardware detection. Exit code is the theoretical capacity verdict")
+                   help="Design target (nvidia-32gb-8gb requires --non-routed-nvfp4). No model config or hardware detection. Exit code is the theoretical capacity verdict")
+    p.add_argument("--non-routed-nvfp4", action="store_true",
+                   help="account for 4-bit NVFP4 non-routed layer weights (-1.45 GiB VRAM/unified; required for 8 GB VRAM GPUs)")
     p.add_argument("--config", type=Path, default=None, help="config file (JSON/YAML)")
     p.add_argument("--model-config", type=Path, default=None, help="existing model config path")
     p.add_argument("--root", type=Path, default=None,
@@ -160,6 +162,8 @@ def _build_local_recommended(
     gpu_slots: int | None,
     gpu_slots_source: str | None,
     gpus: list[dict[str, Any]],
+    non_routed_nvfp4: bool = False,
+    non_routed_nvfp4_auto: bool = False,
 ) -> dict[str, Any]:
     """Build actionable recommended settings and next-step commands for local machine checks."""
     cmd_suffix_parts: list[str] = []
@@ -197,6 +201,8 @@ def _build_local_recommended(
         rec["drafter_shared_head"] = True
         rec["routed_int8"] = True
         rec["expert_prefetch"] = True
+        rec["non_routed_nvfp4"] = non_routed_nvfp4
+        rec["non_routed_nvfp4_auto"] = non_routed_nvfp4_auto
         # Check if a second GPU + spare host RAM can run an additional instance simultaneously.
         selected_idx = cuda_device_index(settings.device)
         other_eligible = [g for g in gpus if g["index"] != selected_idx and g["free_bytes"] >= 11 * GiB]
@@ -359,10 +365,25 @@ def _run_local(
     is_cuda = selected_backend == "torch" and isinstance(selected_device, str) and selected_device.startswith("cuda")
     gpu_slots: int | None = None
     gpu_slots_source: str | None = None
+    from vtrino_engine.config.placement import should_auto_enable_non_routed_nvfp4
+
+    effective_nvfp4 = bool(args.non_routed_nvfp4)
+    auto_nvfp4 = False
+    if is_cuda and not effective_nvfp4 and should_auto_enable_non_routed_nvfp4(hw):
+        effective_nvfp4 = True
+        auto_nvfp4 = True
+        msg_nv4 = (
+            f"WARNING: 8 GB GPU VRAM detected ({hw.device_name}, {hw.gpu_total_bytes / GiB:.1f} GiB) -- "
+            "automatically enabling --non-routed-nvfp4 (-1.45 GiB VRAM; may reduce output quality vs FP8; "
+            "benchmark quality is unverified)."
+        )
+        actionable_warnings.append(msg_nv4)
+        result["warnings"].append(msg_nv4)
     if is_cuda:
         settings, auto = auto_kv_placement(
             settings, geometry, hw, execution=execution,
             drafter_shared_head=True, qsa_triton_attention=True,
+            non_routed_nvfp4=effective_nvfp4,
         )
         if auto is not None:
             result["settings"] = settings.model_dump()
@@ -370,12 +391,16 @@ def _run_local(
         placement = resolve_placement(
             settings, geometry, hw, execution=execution, backend="cuda",
             drafter_shared_head=True, qsa_triton_attention=True,
+            non_routed_nvfp4=effective_nvfp4,
         )
         gpu_slots = placement.gpu_slots
         gpu_slots_source = placement.gpu_slots_source
-        plan = adjust_plan_for_gpu_slots(compute_plan(settings, geometry, hw, execution=execution), placement.gpu_slots)
+        plan = adjust_plan_for_gpu_slots(
+            compute_plan(settings, geometry, hw, execution=execution, non_routed_nvfp4=effective_nvfp4),
+            placement.gpu_slots,
+        )
     else:
-        plan = compute_plan(settings, geometry, hw, execution=execution)
+        plan = compute_plan(settings, geometry, hw, execution=execution, non_routed_nvfp4=effective_nvfp4)
 
     result["plan"] = _plan_dict(plan)
     result["warnings"] += list(plan.warnings)
@@ -402,6 +427,8 @@ def _run_local(
         gpu_slots=gpu_slots,
         gpu_slots_source=gpu_slots_source,
         gpus=gpu_list,
+        non_routed_nvfp4=effective_nvfp4,
+        non_routed_nvfp4_auto=auto_nvfp4,
     )
 
     require_fits(plan)
@@ -504,11 +531,12 @@ def run(argv: list[str] | None = None) -> int:
             from vtrino_engine.config.placement import auto_kv_placement
 
             # E-H19: 構成から KV の置き場を選ぶ（serve と同じ規則。明示の値は変えない）
-            settings, auto = auto_kv_placement(settings, geometry, hw, execution=execution)
+            nv4_flag = bool(args.non_routed_nvfp4)
+            settings, auto = auto_kv_placement(settings, geometry, hw, execution=execution, non_routed_nvfp4=nv4_flag)
             if auto is not None:
                 result["settings"] = settings.model_dump()
                 result["warnings"].append(auto)
-            plan = compute_plan(settings, geometry, hw, execution=execution)
+            plan = compute_plan(settings, geometry, hw, execution=execution, non_routed_nvfp4=nv4_flag)
             result["plan"] = _plan_dict(plan)
             result["warnings"] += list(plan.warnings)
             require_fits(plan)
@@ -589,7 +617,12 @@ def _print_local_text(result: dict[str, Any], *, verbose: bool = False) -> None:
             standin_val = rec.get("gpu_standin", "0")
             standin_desc = "0 (exact routing)" if standin_val == "0" else f"{standin_val} (--gpu-standin 0 for exact)"
             print(f"  expert cache: {slots} / {logical} GPU slots ({tier_desc})")
-            print(f"  CUDA optimizations: verify_graph={vg}, drafter_shared_head=on, routed_int8=on, gpu_standin={standin_desc}")
+            nv4_part = (
+                ", non_routed_nvfp4=on (auto: required for 8 GB VRAM)"
+                if rec.get("non_routed_nvfp4_auto")
+                else (", non_routed_nvfp4=on" if rec.get("non_routed_nvfp4") else "")
+            )
+            print(f"  CUDA optimizations: verify_graph={vg}, drafter_shared_head=on, routed_int8=on, gpu_standin={standin_desc}{nv4_part}")
 
     warnings_to_show = result["warnings"] if verbose else result.get("actionable_warnings", [])
     for warning in warnings_to_show:

@@ -193,13 +193,41 @@ class Geometry:
         """N-gram 表の bytes（FP8 格納、幅 = ple_embed_dim / head 数）。"""
         return self.ngram_rows * (self.ple_embed_dim // self.ngram_head_count)
 
-    def non_routed_bytes(self) -> int:
+    def non_routed_nvfp4_saved_bytes(self) -> int:
+        """Exact byte reduction when layer-wise FP8 dense matrices use `non-routed-nvfp4/` (lm_head/embed/final_hc stay FP8/BF16)."""
+        h, width = self.hidden, self.hidden * self.hc_count
+        value = self.gdn_value_heads * self.gdn_value_dim
+        channels = 2 * self.gdn_key_heads * self.gdn_key_dim + value
+        q_width = self.query_heads * self.head_dim
+
+        def fp8(rows: int, cols: int) -> int:
+            return rows * cols + 4 * -(-rows // 128) * -(-cols // 128)
+
+        def nv4(rows: int, cols: int) -> int:
+            return rows * (cols // 2) + rows * (cols // 16) + 4
+
+        def delta(rows: int, cols: int) -> int:
+            return (fp8(rows, cols) - nv4(rows, cols)) if cols % 16 == 0 else 0
+
+        saved = 0
+        saved += self.num_layers * 2 * (delta(self.hc_lowrank, width) + delta(width, self.hc_lowrank))
+        saved += self.num_layers * (2 * delta(self.shared_intermediate, h) + delta(h, self.shared_intermediate))
+        for kind in self.layer_types:
+            if kind == _GDN_TYPE:
+                saved += delta(h, value) + delta(channels, h) + delta(value, h)
+            else:
+                saved += delta(2 * q_width, h) + 2 * delta(self.kv_heads * self.head_dim, h) + delta(h, q_width)
+                saved += delta((self.indexer_heads + 1) * self.indexer_head_dim, h)
+        return saved
+
+    def non_routed_bytes(self, *, nvfp4: bool = False) -> int:
         """常駐 non-routed の配布 bytes（dist_contract の `output_specs(config, 全3成分)` の非routed・非N-gram と一致させる）。
 
         最終リリースの精度（2026-11-11 決定）: 基準表の FP8 行（GDN の in_proj_qkv・out_proj、attention 射影、
         shared expert）と、dense FP8 変種の3成分（lm_head・GDN in_proj_z・HC 低ランク）を FP8＋block128 scale で持つ。
         FP8 は 1 byte/param に ModelOpt 形の F32 scale（[ob,1,ib,1]、4 byte/block）を足す。
         embedding と hc_norm・gate・norm・PLE 投影などは BF16。routed・N-gram は含まない（別項目）。
+        `nvfp4=True` は各層 FP8 行列を `non-routed-nvfp4/`（ModelOpt 2-level NVFP4）に置換した常駐サイズを返す。
         """
         h, width = self.hidden, self.hidden * self.hc_count
         value = self.gdn_value_heads * self.gdn_value_dim
@@ -240,7 +268,7 @@ class Geometry:
             total += bf16(width, self.ple_embed_dim) + bf16(h, self.ple_embed_dim) + 3 * bf16(width)
             total += bf16(width, 1, self.ple_conv_kernel)
             total += 8 * (self.ngram_size + 2 * self.ngram_head_count)
-        return total
+        return (total - self.non_routed_nvfp4_saved_bytes()) if nvfp4 else total
 
 
 def geometry_from_config(config: Mapping[str, Any]) -> Geometry:
@@ -424,7 +452,8 @@ def effective_os_reserve(settings: VtrinoSettings, hw: HardwareInfo) -> int:
 
 
 def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo, *,
-                 execution: ResolvedExecutionPlan | None = None) -> MemoryPlan:
+                 execution: ResolvedExecutionPlan | None = None,
+                 non_routed_nvfp4: bool = False) -> MemoryPlan:
     """配置別の理論peakを計算する。backend実行可否の検査や設定の縮小をしない。"""
     s, g = settings, geometry
     resolved = ResolvedExecutionPlan.from_settings(s) if execution is None else execution
@@ -447,7 +476,7 @@ def compute_plan(settings: VtrinoSettings, geometry: Geometry, hw: HardwareInfo,
     # embedding は行だけ引く host の表で、loader が file の memmap で開く（E-H19）。RAM には引いた行の page cache だけが載り、
     # OS が回収できるので、容量は NVMe 側（file の payload）に数える。Metal の上限にも数えない。
     add("embedding (memmap)", "nvme", g.embedding_bytes)
-    add("non_routed", "gpu", g.non_routed_bytes() - g.embedding_bytes)
+    add("non_routed", "gpu", g.non_routed_bytes(nvfp4=non_routed_nvfp4) - g.embedding_bytes)
     pool_place: Literal["gpu", "cpu"] = "gpu" if s.prompt_pool in ("streamed", "gpu") else "cpu"
     if s.p2t_gpu_slots > 0:
         # 2 段 cache（E-H8）: GPU 段の slot は GPU、残り（RAM 段）は既存の置き場（prompt_pool）。合計は論理 slot 数。
@@ -686,6 +715,11 @@ def require_fits(plan: MemoryPlan) -> None:
                 f"  NVIDIA CUDA requires at least 12 GB GPU VRAM for Vtrino-V1-Flash "
                 f"(detected {hw.gpu_total_bytes / GiB:.1f} GiB total, {hw.gpu_free_bytes / GiB:.1f} GiB free)."
             )
+            if hw.gpu_total_bytes >= int(7.5 * GiB):
+                lines.append(
+                    "  On 8 GB VRAM GPUs (with 32 GB+ system RAM), pass `--non-routed-nvfp4` "
+                    "to reduce dense VRAM by ~1.45 GiB."
+                )
         if cpu_fail:
             if hw.host_ram_bytes < _RECOMMENDED_RAM_BYTES:
                 lines.append(

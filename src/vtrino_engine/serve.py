@@ -121,7 +121,7 @@ def _mlx_backend(*, dynamic_block: int = 1, fp8_kernel: bool = True, gdn_kernel:
 
 
 def _torch_placement(*, root: Path, settings: Any, device: str, drafter_shared_head: bool = False,
-                     qsa_triton_attention: bool = False) -> Any:
+                     qsa_triton_attention: bool = False, non_routed_nvfp4: bool = False) -> Any:
     """backend=torch の配置（GPU 段の slot 数の式）。CUDA の device だけ式を使い、CPU は None（従来の全 slot）。
 
     配布 config の寸法と実機の VRAM（torch.cuda.mem_get_info の total）で決める。読めなければ BLOCK（黙って 0 にしない）。
@@ -138,11 +138,13 @@ def _torch_placement(*, root: Path, settings: Any, device: str, drafter_shared_h
     hw = detect_hardware(nvme_dir=settings.nvme_dir, backend="cuda", device_index=cuda_device_index(device))
     execution = ResolvedExecutionPlan.from_settings(settings)
     return resolve_placement(settings, geometry, hw, execution=execution, backend="cuda",
-                             drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention)
+                             drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention,
+                             non_routed_nvfp4=non_routed_nvfp4)
 
 
 def _auto_torch_kv(*, root: Path, settings: Any, device: str, drafter_shared_head: bool = False,
-                   qsa_triton_attention: bool = False, quiet: bool = False) -> Any:
+                   qsa_triton_attention: bool = False, non_routed_nvfp4: bool = False,
+                   quiet: bool = False) -> Any:
     """E-H19: CUDA の構成から KV の置き場を選ぶ（明示の値は変えない。check と同じ規則）。CPU の torch はそのまま。"""
     if not device.startswith("cuda"):
         return settings
@@ -157,6 +159,7 @@ def _auto_torch_kv(*, root: Path, settings: Any, device: str, drafter_shared_hea
     chosen, reason = auto_kv_placement(
         settings, geometry, hw, execution=ResolvedExecutionPlan.from_settings(settings),
         drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention,
+        non_routed_nvfp4=non_routed_nvfp4,
     )
     if reason is not None and not quiet:
         print(f"vtrino serve: {reason}", file=sys.stderr)
@@ -171,6 +174,7 @@ def cuda_capacity_gate(
     execution: Any,
     device: str = "cuda:0",
     gpu_slots: int | None = None,
+    non_routed_nvfp4: bool = False,
     detect: Any = None,
 ) -> Any:
     """CUDA の起動前容量判定。配布 config の寸法と実機 VRAM / Host RAM で計算し、足りなければ BLOCK。
@@ -188,7 +192,7 @@ def cuda_capacity_gate(
     geometry = geometry_from_config(read_json(safe_path(Path(root), "config.json")))
     dev_idx = cuda_device_index(device)
     hw = (detect or detect_hardware)(nvme_dir=settings.nvme_dir, backend="cuda", device_index=dev_idx)
-    plan = compute_plan(settings, geometry, hw, execution=execution)
+    plan = compute_plan(settings, geometry, hw, execution=execution, non_routed_nvfp4=non_routed_nvfp4)
     if gpu_slots is not None:
         plan = adjust_plan_for_gpu_slots(plan, gpu_slots)
     require_fits(plan)
@@ -206,7 +210,7 @@ def _emit_hardware_warnings(plan: Any) -> None:
 
 
 def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None,
-                      settings: Any = None, execution: Any = None) -> Any:
+                      settings: Any = None, execution: Any = None, non_routed_nvfp4: bool = False) -> Any:
     """MLX の起動前容量判定（方針 A: pool を全部常駐）。配布 config の寸法と実機の Metal 上限で計算し、足りなければ BLOCK。
 
     manifest の SHA を外部 pin と照合してから config を読む（loader と同じ順序。pin 前に配布物を読まない）。
@@ -223,7 +227,7 @@ def mlx_capacity_gate(root: Path, *, manifest_sha256: str, detect: Any = None,
     settings = load_settings(None, {"backend": "mlx", "pool_resident_all": True}) if settings is None else settings
     geometry = geometry_from_config(read_json(safe_path(Path(root), "config.json")))
     hw = (detect or detect_hardware)(backend="mlx")
-    plan = compute_plan(settings, geometry, hw, execution=execution)
+    plan = compute_plan(settings, geometry, hw, execution=execution, non_routed_nvfp4=non_routed_nvfp4)
     require_fits(plan)
     return plan
 
@@ -461,11 +465,12 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             settings = _auto_torch_kv(
                 root=Path(root), settings=settings, device=device,
                 drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention,
-                quiet=quiet_startup,
+                non_routed_nvfp4=non_routed_nvfp4, quiet=quiet_startup,
             )
             placement = _torch_placement(root=Path(root), settings=settings, device=device,
                                          drafter_shared_head=drafter_shared_head,
-                                         qsa_triton_attention=qsa_triton_attention)
+                                         qsa_triton_attention=qsa_triton_attention,
+                                         non_routed_nvfp4=non_routed_nvfp4)
             explicit_slots = gpu_slots is not None
             if gpu_slots is None and placement is not None:
                 gpu_slots = placement.gpu_slots
@@ -488,6 +493,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                         Path(root), manifest_sha256=manifest_sha256,
                         settings=settings, execution=engine_config.execution_plan,
                         device=device, gpu_slots=gpu_slots,
+                        non_routed_nvfp4=non_routed_nvfp4,
                     )
                 except BlockError as exc:
                     if not ignore_hardware_check:
@@ -604,7 +610,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 _info(f"vtrino serve: Metal wired_limit={wired_b / 2**30:.2f} GiB (prevents macOS weight compression/swap)")
             try:
                 plan = mlx_capacity_gate(Path(root), manifest_sha256=manifest_sha256,
-                                         settings=settings, execution=engine_config.execution_plan)
+                                         settings=settings, execution=engine_config.execution_plan,
+                                         non_routed_nvfp4=non_routed_nvfp4)
             except BlockError as exc:
                 if not ignore_hardware_check:
                     if "BLOCK insufficient memory" in str(exc):

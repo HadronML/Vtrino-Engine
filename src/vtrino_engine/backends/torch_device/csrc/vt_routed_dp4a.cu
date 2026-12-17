@@ -4316,3 +4316,368 @@ extern "C" int vt_top10_e512_run(
     );
     return (int)cudaGetLastError();
 }
+
+/* ---------- Non-Routed NVFP4 Dense Kernels (Decode GEMV, Fused Gate+Up+SiLU, Prefill BF16 Dequant) ---------- */
+
+__device__ __forceinline__ void init_nvfp4_f32_luts(float* s_e2m1, float* s_e4m3) {
+    const float e2m1_f[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    if (threadIdx.x < 16) s_e2m1[threadIdx.x] = e2m1_f[threadIdx.x];
+    init_e4m3_lut(s_e4m3);
+}
+
+__device__ __forceinline__ void unpack16_nvfp4_f32(uint2 w64, const float* __restrict__ s_e2m1, float* __restrict__ w) {
+    w[0]  = s_e2m1[ w64.x        & 15u];
+    w[1]  = s_e2m1[(w64.x >>  4) & 15u];
+    w[2]  = s_e2m1[(w64.x >>  8) & 15u];
+    w[3]  = s_e2m1[(w64.x >> 12) & 15u];
+    w[4]  = s_e2m1[(w64.x >> 16) & 15u];
+    w[5]  = s_e2m1[(w64.x >> 20) & 15u];
+    w[6]  = s_e2m1[(w64.x >> 24) & 15u];
+    w[7]  = s_e2m1[(w64.x >> 28) & 15u];
+    w[8]  = s_e2m1[ w64.y        & 15u];
+    w[9]  = s_e2m1[(w64.y >>  4) & 15u];
+    w[10] = s_e2m1[(w64.y >>  8) & 15u];
+    w[11] = s_e2m1[(w64.y >> 12) & 15u];
+    w[12] = s_e2m1[(w64.y >> 16) & 15u];
+    w[13] = s_e2m1[(w64.y >> 20) & 15u];
+    w[14] = s_e2m1[(w64.y >> 24) & 15u];
+    w[15] = s_e2m1[(w64.y >> 28) & 15u];
+}
+
+__device__ __forceinline__ float dot16_bf16_w(const __nv_bfloat16* __restrict__ x_ptr, const float* __restrict__ w) {
+    const uint4* xp = reinterpret_cast<const uint4*>(x_ptr);
+    uint4 xv0 = __ldg(xp);
+    uint4 xv1 = __ldg(xp + 1);
+    float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv0.x));
+    float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv0.y));
+    float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv0.z));
+    float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv0.w));
+    float2 f4 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv1.x));
+    float2 f5 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv1.y));
+    float2 f6 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv1.z));
+    float2 f7 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv1.w));
+    float s = 0.0f;
+    s = fmaf(f0.x, w[0],  s); s = fmaf(f0.y, w[1],  s);
+    s = fmaf(f1.x, w[2],  s); s = fmaf(f1.y, w[3],  s);
+    s = fmaf(f2.x, w[4],  s); s = fmaf(f2.y, w[5],  s);
+    s = fmaf(f3.x, w[6],  s); s = fmaf(f3.y, w[7],  s);
+    s = fmaf(f4.x, w[8],  s); s = fmaf(f4.y, w[9],  s);
+    s = fmaf(f5.x, w[10], s); s = fmaf(f5.y, w[11], s);
+    s = fmaf(f6.x, w[12], s); s = fmaf(f6.y, w[13], s);
+    s = fmaf(f7.x, w[14], s); s = fmaf(f7.y, w[15], s);
+    return s;
+}
+
+template <int FIXED_M, bool OUT_F32>
+__global__ void k_nvfp4_gemv_w16_u2(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ data,
+    const uint8_t* __restrict__ block,
+    const float* __restrict__ global_ptr,
+    void* __restrict__ out,
+    int M, int N, int K
+) {
+    __shared__ float s_e2m1[16];
+    __shared__ float s_e4m3[256];
+    init_nvfp4_f32_luts(s_e2m1, s_e4m3);
+
+    int half_warp = threadIdx.x >> 4;
+    int lane = threadIdx.x & 15;
+    int o = blockIdx.x * 8 + half_warp;
+    if (o >= N) return;
+
+    int G = K >> 4;
+    const uint2* wd2 = reinterpret_cast<const uint2*>(data + (int64_t)o * (K >> 1));
+    const uint8_t* ws = block + (int64_t)o * G;
+
+    float acc[FIXED_M];
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) acc[m] = 0.0f;
+
+    for (int g = lane; g < G; g += 16) {
+        uint2 w64 = __ldg(wd2 + g);
+        float sc = s_e4m3[__ldg(ws + g)];
+        float w[16];
+        unpack16_nvfp4_f32(w64, s_e2m1, w);
+        int k = g << 4;
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                acc[m] = fmaf(dot16_bf16_w(x + (int64_t)m * K + k, w), sc, acc[m]);
+            }
+        }
+    }
+
+    float gscale = __ldg(global_ptr);
+    unsigned hmask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) {
+        if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+            float v = acc[m];
+            v += __shfl_down_sync(hmask, v, 8, 16);
+            v += __shfl_down_sync(hmask, v, 4, 16);
+            v += __shfl_down_sync(hmask, v, 2, 16);
+            v += __shfl_down_sync(hmask, v, 1, 16);
+            if (lane == 0) {
+                float res = v * gscale;
+                if constexpr (OUT_F32) reinterpret_cast<float*>(out)[(int64_t)m * N + o] = res;
+                else reinterpret_cast<__nv_bfloat16*>(out)[(int64_t)m * N + o] = __float2bfloat16(res);
+            }
+        }
+    }
+}
+
+template <int FIXED_M, bool OUT_F32>
+__global__ void k_nvfp4_gemv_smalln_sk(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ data,
+    const uint8_t* __restrict__ block,
+    const float* __restrict__ global_ptr,
+    void* __restrict__ out,
+    int M, int N, int K
+) {
+    __shared__ float s_e2m1[16];
+    __shared__ float s_e4m3[256];
+    init_nvfp4_f32_luts(s_e2m1, s_e4m3);
+
+    int o = blockIdx.x;
+    if (o >= N) return;
+    int tid = threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+
+    int G = K >> 4;
+    const uint2* wd2 = reinterpret_cast<const uint2*>(data + (int64_t)o * (K >> 1));
+    const uint8_t* ws = block + (int64_t)o * G;
+
+    float acc[FIXED_M];
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) acc[m] = 0.0f;
+
+    for (int g = tid; g < G; g += 256) {
+        uint2 w64 = __ldg(wd2 + g);
+        float sc = s_e4m3[__ldg(ws + g)];
+        float w[16];
+        unpack16_nvfp4_f32(w64, s_e2m1, w);
+        int k = g << 4;
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                acc[m] = fmaf(dot16_bf16_w(x + (int64_t)m * K + k, w), sc, acc[m]);
+            }
+        }
+    }
+
+    __shared__ float s_part[8][FIXED_M];
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) {
+        if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+            float v = acc[m];
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 16);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 8);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 4);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 2);
+            v += __shfl_down_sync(0xFFFFFFFFu, v, 1);
+            if (lane == 0) s_part[wid][m] = v;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float gscale = __ldg(global_ptr);
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                float s = 0.0f;
+                #pragma unroll
+                for (int w_i = 0; w_i < 8; ++w_i) s += s_part[w_i][m];
+                float res = s * gscale;
+                if constexpr (OUT_F32) reinterpret_cast<float*>(out)[(int64_t)m * N + o] = res;
+                else reinterpret_cast<__nv_bfloat16*>(out)[(int64_t)m * N + o] = __float2bfloat16(res);
+            }
+        }
+    }
+}
+
+extern "C" int vt_nvfp4_gemv_run(
+    const void* x_bf16, const void* data_u8, const void* block_u8, const void* global_f32,
+    void* out_ptr, int M, int N, int K, int out_f32, void* stream_ptr
+) {
+    if (M < 1 || M > 8 || (K & 15) != 0 || N < 1) return -1;
+    if ((((uintptr_t)x_bf16 & 15) != 0) || (((uintptr_t)data_u8 & 7) != 0)) return -2;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(data_u8);
+    const uint8_t* block = reinterpret_cast<const uint8_t*>(block_u8);
+    const float* glob = reinterpret_cast<const float*>(global_f32);
+    bool use_sk = (N < 512) && (K >= 1024);
+    int gn8 = (N + 7) >> 3;
+    if (use_sk) {
+        if (out_f32) {
+            if (M == 1)      k_nvfp4_gemv_smalln_sk<1, true><<<N, 256, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else if (M == 4) k_nvfp4_gemv_smalln_sk<4, true><<<N, 256, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else if (M < 4)  k_nvfp4_gemv_smalln_sk<3, true><<<N, 256, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else             k_nvfp4_gemv_smalln_sk<8, true><<<N, 256, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+        } else {
+            if (M == 1)      k_nvfp4_gemv_smalln_sk<1, false><<<N, 256, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else if (M == 4) k_nvfp4_gemv_smalln_sk<4, false><<<N, 256, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else if (M < 4)  k_nvfp4_gemv_smalln_sk<3, false><<<N, 256, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else             k_nvfp4_gemv_smalln_sk<8, false><<<N, 256, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+        }
+    } else {
+        if (out_f32) {
+            if (M == 1)      k_nvfp4_gemv_w16_u2<1, true><<<gn8, 128, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else if (M == 4) k_nvfp4_gemv_w16_u2<4, true><<<gn8, 128, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else if (M < 4)  k_nvfp4_gemv_w16_u2<3, true><<<gn8, 128, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else             k_nvfp4_gemv_w16_u2<8, true><<<gn8, 128, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+        } else {
+            if (M == 1)      k_nvfp4_gemv_w16_u2<1, false><<<gn8, 128, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else if (M == 4) k_nvfp4_gemv_w16_u2<4, false><<<gn8, 128, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else if (M < 4)  k_nvfp4_gemv_w16_u2<3, false><<<gn8, 128, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+            else             k_nvfp4_gemv_w16_u2<8, false><<<gn8, 128, 0, stream>>>(x, data, block, glob, out_ptr, M, N, K);
+        }
+    }
+    return (int)cudaGetLastError();
+}
+
+template <int FIXED_M>
+__global__ void k_nvfp4_gate_up_silu_w16_u2(
+    const __nv_bfloat16* __restrict__ x,
+    const uint8_t* __restrict__ g_data, const uint8_t* __restrict__ g_block, const float* __restrict__ g_glob,
+    const uint8_t* __restrict__ u_data, const uint8_t* __restrict__ u_block, const float* __restrict__ u_glob,
+    __nv_bfloat16* __restrict__ out,
+    int M, int N, int K
+) {
+    __shared__ float s_e2m1[16];
+    __shared__ float s_e4m3[256];
+    init_nvfp4_f32_luts(s_e2m1, s_e4m3);
+
+    int half_warp = threadIdx.x >> 4;
+    int lane = threadIdx.x & 15;
+    int o = blockIdx.x * 8 + half_warp;
+    if (o >= N) return;
+
+    int G = K >> 4;
+    const uint2* gd2 = reinterpret_cast<const uint2*>(g_data + (int64_t)o * (K >> 1));
+    const uint8_t* gs = g_block + (int64_t)o * G;
+    const uint2* ud2 = reinterpret_cast<const uint2*>(u_data + (int64_t)o * (K >> 1));
+    const uint8_t* us = u_block + (int64_t)o * G;
+
+    float g_acc[FIXED_M];
+    float u_acc[FIXED_M];
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) { g_acc[m] = 0.0f; u_acc[m] = 0.0f; }
+
+    for (int g = lane; g < G; g += 16) {
+        uint2 gw64 = __ldg(gd2 + g);
+        uint2 uw64 = __ldg(ud2 + g);
+        float gsc = s_e4m3[__ldg(gs + g)];
+        float usc = s_e4m3[__ldg(us + g)];
+        float gw[16], uw[16];
+        unpack16_nvfp4_f32(gw64, s_e2m1, gw);
+        unpack16_nvfp4_f32(uw64, s_e2m1, uw);
+        int k = g << 4;
+        #pragma unroll
+        for (int m = 0; m < FIXED_M; ++m) {
+            if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+                const __nv_bfloat16* xp = x + (int64_t)m * K + k;
+                g_acc[m] = fmaf(dot16_bf16_w(xp, gw), gsc, g_acc[m]);
+                u_acc[m] = fmaf(dot16_bf16_w(xp, uw), usc, u_acc[m]);
+            }
+        }
+    }
+
+    float g_gs = __ldg(g_glob);
+    float u_gs = __ldg(u_glob);
+    unsigned hmask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    #pragma unroll
+    for (int m = 0; m < FIXED_M; ++m) {
+        if (FIXED_M == 1 || FIXED_M == 4 || m < M) {
+            float gv = g_acc[m];
+            float uv = u_acc[m];
+            gv += __shfl_down_sync(hmask, gv, 8, 16); uv += __shfl_down_sync(hmask, uv, 8, 16);
+            gv += __shfl_down_sync(hmask, gv, 4, 16); uv += __shfl_down_sync(hmask, uv, 4, 16);
+            gv += __shfl_down_sync(hmask, gv, 2, 16); uv += __shfl_down_sync(hmask, uv, 2, 16);
+            gv += __shfl_down_sync(hmask, gv, 1, 16); uv += __shfl_down_sync(hmask, uv, 1, 16);
+            if (lane == 0) {
+                gv *= g_gs;
+                uv *= u_gs;
+                float sg = __bfloat162float(__float2bfloat16(gv / (1.0f + expf(-gv))));
+                float ub = __bfloat162float(__float2bfloat16(uv));
+                out[(int64_t)m * N + o] = __float2bfloat16(sg * ub);
+            }
+        }
+    }
+}
+
+extern "C" int vt_nvfp4_gate_up_silu_run(
+    const void* x_bf16,
+    const void* g_data_u8, const void* g_block_u8, const void* g_glob_f32,
+    const void* u_data_u8, const void* u_block_u8, const void* u_glob_f32,
+    void* out_bf16, int M, int N, int K, void* stream_ptr
+) {
+    if (M < 1 || M > 8 || (K & 15) != 0 || N < 1) return -1;
+    if ((((uintptr_t)x_bf16 & 15) != 0) || (((uintptr_t)g_data_u8 & 7) != 0) || (((uintptr_t)u_data_u8 & 7) != 0)) return -2;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const __nv_bfloat16* x = reinterpret_cast<const __nv_bfloat16*>(x_bf16);
+    const uint8_t* gd = reinterpret_cast<const uint8_t*>(g_data_u8);
+    const uint8_t* gb = reinterpret_cast<const uint8_t*>(g_block_u8);
+    const float* gg = reinterpret_cast<const float*>(g_glob_f32);
+    const uint8_t* ud = reinterpret_cast<const uint8_t*>(u_data_u8);
+    const uint8_t* ub = reinterpret_cast<const uint8_t*>(u_block_u8);
+    const float* ug = reinterpret_cast<const float*>(u_glob_f32);
+    __nv_bfloat16* out = reinterpret_cast<__nv_bfloat16*>(out_bf16);
+    int gn8 = (N + 7) >> 3;
+    if (M == 1)      k_nvfp4_gate_up_silu_w16_u2<1><<<gn8, 128, 0, stream>>>(x, gd, gb, gg, ud, ub, ug, out, M, N, K);
+    else if (M == 4) k_nvfp4_gate_up_silu_w16_u2<4><<<gn8, 128, 0, stream>>>(x, gd, gb, gg, ud, ub, ug, out, M, N, K);
+    else if (M < 4)  k_nvfp4_gate_up_silu_w16_u2<3><<<gn8, 128, 0, stream>>>(x, gd, gb, gg, ud, ub, ug, out, M, N, K);
+    else             k_nvfp4_gate_up_silu_w16_u2<8><<<gn8, 128, 0, stream>>>(x, gd, gb, gg, ud, ub, ug, out, M, N, K);
+    return (int)cudaGetLastError();
+}
+
+__global__ void k_nvfp4_dequant_dense_bf16(
+    const uint8_t* __restrict__ data,
+    const uint8_t* __restrict__ block,
+    const float* __restrict__ global_ptr,
+    __nv_bfloat16* __restrict__ out,
+    int total_groups
+) {
+    __shared__ float s_e2m1[16];
+    __shared__ float s_e4m3[256];
+    init_nvfp4_f32_luts(s_e2m1, s_e4m3);
+
+    int g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= total_groups) return;
+
+    float sc = s_e4m3[__ldg(block + g)] * __ldg(global_ptr);
+    uint2 w64 = __ldg(reinterpret_cast<const uint2*>(data) + g);
+    __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(out + (int64_t)g * 16);
+    op[0] = __floats2bfloat162_rn(s_e2m1[ w64.x        & 15u] * sc, s_e2m1[(w64.x >>  4) & 15u] * sc);
+    op[1] = __floats2bfloat162_rn(s_e2m1[(w64.x >>  8) & 15u] * sc, s_e2m1[(w64.x >> 12) & 15u] * sc);
+    op[2] = __floats2bfloat162_rn(s_e2m1[(w64.x >> 16) & 15u] * sc, s_e2m1[(w64.x >> 20) & 15u] * sc);
+    op[3] = __floats2bfloat162_rn(s_e2m1[(w64.x >> 24) & 15u] * sc, s_e2m1[(w64.x >> 28) & 15u] * sc);
+    op[4] = __floats2bfloat162_rn(s_e2m1[ w64.y        & 15u] * sc, s_e2m1[(w64.y >>  4) & 15u] * sc);
+    op[5] = __floats2bfloat162_rn(s_e2m1[(w64.y >>  8) & 15u] * sc, s_e2m1[(w64.y >> 12) & 15u] * sc);
+    op[6] = __floats2bfloat162_rn(s_e2m1[(w64.y >> 16) & 15u] * sc, s_e2m1[(w64.y >> 20) & 15u] * sc);
+    op[7] = __floats2bfloat162_rn(s_e2m1[(w64.y >> 24) & 15u] * sc, s_e2m1[(w64.y >> 28) & 15u] * sc);
+}
+
+extern "C" int vt_nvfp4_dequant_dense_bf16_run(
+    const void* data_u8, const void* block_u8, const void* global_f32,
+    void* out_bf16, int total_groups, void* stream_ptr
+) {
+    if (total_groups < 1) return -1;
+    if (((uintptr_t)data_u8 & 7) != 0 || ((uintptr_t)out_bf16 & 3) != 0) return -2;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int grid = (total_groups + 255) >> 8;
+    k_nvfp4_dequant_dense_bf16<<<grid, 256, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(data_u8),
+        reinterpret_cast<const uint8_t*>(block_u8),
+        reinterpret_cast<const float*>(global_f32),
+        reinterpret_cast<__nv_bfloat16*>(out_bf16),
+        total_groups
+    );
+    return (int)cudaGetLastError();
+}

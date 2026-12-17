@@ -295,3 +295,152 @@ def test_mlx_nvfp4_dense_kernels_parity() -> None:
     mx.eval(mid_got, mid_ref, out_got, out_ref)
     assert _rel(mid_got, mid_ref) < 6e-3
     assert _rel(out_got, out_ref) < 8e-3
+
+
+def test_8gb_vram_capacity_placement_and_auto_enable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """8 GB VRAM + 32 GB RAM passes with `--non-routed-nvfp4` (~846 GPU slots) and auto-enables on run/chat/check."""
+    import hashlib
+    import json
+    from collections import namedtuple
+
+    from vtrino_engine import check, launch, repl, serve
+    from vtrino_engine.config import load_settings
+    from vtrino_engine.config.hardware import GiB, HardwareInfo, target_hardware
+    from vtrino_engine.config.memory import compute_plan, require_fits, target_geometry
+    from vtrino_engine.config.placement import auto_kv_placement, resolve_placement
+    from vtrino_engine.config.resolved import ResolvedExecutionPlan
+
+    g = target_geometry()
+    assert g.non_routed_nvfp4_saved_bytes() == 1_557_787_104
+
+    hw8 = target_hardware("nvidia-32gb-8gb")
+    hw12 = target_hardware("nvidia-32gb-12gb")
+    s_base = load_settings(None, {"backend": "torch", "device": "cuda:0"})
+    ex = ResolvedExecutionPlan.from_settings(s_base)
+
+    # Without --non-routed-nvfp4, 8 GB VRAM must still BLOCK with guidance
+    s_fp8, _ = auto_kv_placement(s_base, g, hw8, execution=ex, drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=False)
+    plan_fp8 = compute_plan(s_fp8, g, hw8, execution=ex, non_routed_nvfp4=False)
+    assert not plan_fp8.fits
+    with pytest.raises(BlockError, match="--non-routed-nvfp4"):
+        require_fits(plan_fp8)
+
+    # With --non-routed-nvfp4, 8 GB VRAM + 32 GB RAM auto-selects ram_pinned KV, passes capacity, and gets ~846 GPU slots
+    s_nv4, reason = auto_kv_placement(s_base, g, hw8, execution=ex, drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
+    assert s_nv4.kv_placement == "ram_pinned" and reason is not None
+    p8 = resolve_placement(s_nv4, g, hw8, execution=ex, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
+    assert 800 <= p8.gpu_slots <= 900
+    plan_nv4 = compute_plan(s_nv4, g, hw8, execution=ex, non_routed_nvfp4=True)
+    assert plan_nv4.fits
+
+    # Desktop 8 GB GPU with 7.0 GiB free gracefully reduces gpu_slots instead of assuming full 8 GiB free
+    hw8_desk = HardwareInfo(8 * GiB, 7 * GiB, 32 * GiB, 0, False, "RTX 4060 8GB", host_available_bytes=28 * GiB, nvme_capacity_known=False)
+    p8_desk = resolve_placement(s_nv4, g, hw8_desk, execution=ex, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
+    assert 550 <= p8_desk.gpu_slots < p8.gpu_slots
+
+    # 12 GB GPU gains +564 GPU slots with --non-routed-nvfp4
+    p12_fp8 = resolve_placement(s_nv4, g, hw12, execution=ex, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=False)
+    p12_nv4 = resolve_placement(s_nv4, g, hw12, execution=ex, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
+    assert p12_nv4.gpu_slots - p12_fp8.gpu_slots >= 550
+
+    # 8 GB VRAM + 16 GB RAM and 6 GB VRAM + 32 GB RAM must STILL BLOCK even with --non-routed-nvfp4
+    hw8_16g = HardwareInfo(8 * GiB, int(7.5 * GiB), 16 * GiB, 0, False, "RTX 4060 8GB", host_available_bytes=14 * GiB, nvme_capacity_known=False)
+    assert not compute_plan(s_nv4, g, hw8_16g, execution=ex, non_routed_nvfp4=True).fits
+    hw6 = HardwareInfo(6 * GiB, int(5.5 * GiB), 32 * GiB, 0, False, "RTX 3060 Laptop 6GB", host_available_bytes=28 * GiB, nvme_capacity_known=False)
+    assert not compute_plan(s_nv4, g, hw6, execution=ex, non_routed_nvfp4=True).fits
+
+    # `vtrino check --target nvidia-32gb-8gb` BLOCKs without flag, PASSes with --non-routed-nvfp4
+    assert check.main(["--target", "nvidia-32gb-8gb", "--capacity-only", "--json"]) == 1
+    capsys.readouterr()
+    assert check.main(["--target", "nvidia-32gb-8gb", "--capacity-only", "--non-routed-nvfp4", "--json"]) == 0
+    chk_out = json.loads(capsys.readouterr().out)
+    assert chk_out["status"] == "PASS"
+
+    # Local `vtrino check` on 8 GB GPU + 32 GB RAM auto-enables non_routed_nvfp4 and PASSes
+    _Disk = namedtuple("_Disk", ["total", "used", "free"])
+    monkeypatch.setattr(launch, "detect_default_backend", lambda: ("torch", "cuda:0", "CUDA (RTX 4060 8GB)"))
+    monkeypatch.setattr(launch, "list_cuda_gpus", lambda: [launch.CudaGpuInfo(0, "RTX 4060 8GB", int(7.6 * GiB), 8 * GiB)])
+    monkeypatch.setattr(check, "detect_hardware", lambda **_kw: hw8_desk)
+    monkeypatch.setattr(check.shutil, "disk_usage", lambda _p: _Disk(500 * GiB, 200 * GiB, 300 * GiB))
+    assert check.main(["--root", str(tmp_path / "m"), "--json"]) == 0
+    local_out = json.loads(capsys.readouterr().out)
+    assert local_out["status"] == "PASS"
+    assert local_out["recommended"]["non_routed_nvfp4"] is True
+    assert local_out["recommended"]["non_routed_nvfp4_auto"] is True
+    assert local_out["recommended"]["gpu_slots"] >= 550
+
+    # `vtrino run` and `vtrino chat` auto-enable --non-routed-nvfp4 on 8 GB GPU with clear warning
+    (tmp_path / "vtrino-manifest.json").write_text("{}", encoding="utf-8")
+    dummy_sha = hashlib.sha256(b"{}").hexdigest()
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(serve, "run_distribution_server", lambda **kw: (captured.append(kw), 0)[1])
+    monkeypatch.setattr(launch, "preflight_hardware_check", lambda **_kw: [])
+    monkeypatch.setattr(repl, "preflight_hardware_check", lambda **_kw: [])
+    monkeypatch.setattr(repl, "probe_vtrino_server", lambda _h, _p: None)
+    monkeypatch.setattr(repl, "detect_default_backend", lambda: ("torch", "cuda:0", "CUDA (RTX 4060 8GB)"))
+    monkeypatch.setattr(repl, "list_cuda_gpus", lambda: [launch.CudaGpuInfo(0, "RTX 4060 8GB", int(7.6 * GiB), 8 * GiB)])
+
+    assert cli.main(["run", str(tmp_path), "--manifest-sha256", dummy_sha, "--backend", "torch", "--device", "cuda:0", "--port", "0"]) == 0
+    assert captured[-1]["non_routed_nvfp4"] is True
+    assert "automatically enabling --non-routed-nvfp4" in capsys.readouterr().err
+
+    assert cli.main(["chat", str(tmp_path), "--manifest-sha256", dummy_sha, "--backend", "torch", "--device", "cuda:0"]) == 0
+    assert captured[-1]["non_routed_nvfp4"] is True
+    assert "automatically enabling --non-routed-nvfp4" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires NVIDIA CUDA GPU")
+def test_cuda_nvfp4_dense_kernels_parity() -> None:
+    """CUDA fused `nvfp4_gemv_cuda`, `nvfp4_gate_up_silu_cuda`, and `nvfp4_dequant_dense_bf16_cuda` match reference."""
+    from vtrino_engine.backends.reference import ops as rops
+    from vtrino_engine.backends.torch_device.fused_routed_int8 import (
+        nvfp4_dequant_dense_bf16_cuda,
+        nvfp4_gate_up_silu_cuda,
+        nvfp4_gemv_cuda,
+    )
+
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device="cpu").manual_seed(20261218)
+
+    def _mk_nv4(o: int, k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        wf = (torch.randn((o, k), generator=gen, dtype=torch.float32) * 0.2)
+        g_val = max(float(wf.abs().max().item()) / 2688.0, 1e-12)
+        g_t = torch.tensor([g_val], dtype=torch.float32)
+        packed, block = rops.nvfp4_encode(wf, g_t[0])
+        ref_bf = rops.nvfp4_decode(packed, block, g_t[0]).to(dev)
+        return packed.to(dev), block.to(dev), g_t.to(dev), ref_bf
+
+    def _rel(a: torch.Tensor, b: torch.Tensor) -> float:
+        af, bf_t = a.float(), b.float()
+        return float((af - bf_t).norm().item() / max(1e-8, float(bf_t.norm().item())))
+
+    # 1. w16_u2 (O=2560, K=2560) and smalln_sk (O=320, K=10240) across M=1, 3, 4, 8 and out_f32=False/True
+    for o, k in ((2560, 2560), (320, 10240)):
+        data, block, glob, ref_bf = _mk_nv4(o, k)
+        deq = nvfp4_dequant_dense_bf16_cuda(data, block, glob)
+        assert deq is not None
+        assert torch.equal(deq, ref_bf)
+        for m in (1, 3, 4, 8):
+            x = (torch.randn((m, k), generator=gen, dtype=torch.float32) * 0.2).to(dev, dtype=torch.bfloat16)
+            y_ref = torch.nn.functional.linear(x.float(), ref_bf.float())
+            y_f32 = nvfp4_gemv_cuda(x, data, block, glob, out_f32=True)
+            y_bf = nvfp4_gemv_cuda(x, data, block, glob, out_f32=False)
+            assert y_f32 is not None and y_bf is not None
+            assert _rel(y_f32, y_ref) < 3e-3
+            assert _rel(y_bf, y_ref.to(torch.bfloat16)) < 5e-3
+
+    # 2. Fused shared_expert gate_up_silu (O=640, K=2560) across M=1, 4
+    gd, gb, gg, gref = _mk_nv4(640, 2560)
+    ud, ub, ug, uref = _mk_nv4(640, 2560)
+    for m in (1, 4):
+        x = (torch.randn((m, 2560), generator=gen, dtype=torch.float32) * 0.2).to(dev, dtype=torch.bfloat16)
+        got = nvfp4_gate_up_silu_cuda(x, gd, gb, gg, ud, ub, ug)
+        assert got is not None
+        g_out = torch.nn.functional.linear(x.float(), gref.float())
+        u_out = torch.nn.functional.linear(x.float(), uref.float()).to(torch.bfloat16)
+        ref = (torch.nn.functional.silu(g_out).to(torch.bfloat16).float() * u_out.float()).to(torch.bfloat16)
+        assert _rel(got, ref) < 5e-3

@@ -430,6 +430,7 @@ class TorchDeviceBackend(ReferenceBackend):
         self.read_counts: dict[str, int] = {"device_slot_reads": 0, "host_staged_reads": 0, "cpu_host_reads": 0}
         self.hooks = KernelHooks()  # 高速 kernel の差し込み口（未登録は参照）
         self._fp8: dict[str, FP8Weight] = {}  # 読込み時に検査済みの FP8 重み（CUDA の W8A16 kernel が使う）
+        self._nvfp4: dict[str, tuple[Tensor, Tensor, Tensor]] = {}  # 読込み時に検査済みの非ルーテッド NVFP4 重み（CUDA 融合 GEMV/展開用）
         self._layout: Layout | None = None  # 融合 kernel の expert の layout（初回の融合呼出しで 1 回作る）
         self._host_checked: dict[int, Tensor] = {}  # 配置時に有限検査済みの host 常駐の表（id → 表。参照を持つので id は再利用されない）
         self._weights_checked: dict[int, Tensor] = {}  # 有限検査を積んだ device の重み（E-H9 の融合 HC。id → 重み）
@@ -618,17 +619,31 @@ class TorchDeviceBackend(ReferenceBackend):
                 raise ValueError("linear input must be BF16[N,I] matching the weight")
             prec = 2 if self.routed_prefill_bf16 and a.shape[0] >= ROUTED_BF16_MIN_ROWS else self.dense_prec
             return linear_cuda(a, prepared, prec=prec)
-        w = weights.get(name)
-        if (self.device.type == "cuda" and isinstance(w, Tensor) and w.dtype == torch.uint8
-                and (name + ".scale") in weights and (name + ".global") in weights):
+        nv4 = self._nvfp4.get(name) if self.device.type == "cuda" else None
+        if nv4 is None and self.device.type == "cuda":
+            w = weights.get(name)
+            if isinstance(w, Tensor) and w.dtype == torch.uint8 and (name + ".scale") in weights and (name + ".global") in weights:
+                nv4 = (
+                    self._finite(w, name),
+                    self._finite(weights[name + ".scale"], name + ".scale"),
+                    self._finite(weights[name + ".global"], name + ".global"),
+                )
+        if nv4 is not None:
             a = self._finite(x, "linear input")
-            if a.dtype != BF or a.ndim != 2 or a.shape[1] != w.shape[1] * 2:
+            w_data, w_block, w_glob = nv4
+            if a.dtype != BF or a.ndim != 2 or a.shape[1] != w_data.shape[1] * 2:
                 raise ValueError("linear input must be BF16[N,I] matching the NVFP4 weight")
-            wf_bf = nvfp4_decode(
-                self._finite(w, name),
-                self._finite(weights[name + ".scale"], name + ".scale"),
-                self._finite(weights[name + ".global"], name + ".global"),
-            )
+            if int(a.shape[0]) <= 8:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import nvfp4_gemv_cuda
+
+                fast = nvfp4_gemv_cuda(a, w_data, w_block, w_glob, out_f32=False)
+                if fast is not None:
+                    return fast
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import nvfp4_dequant_dense_bf16_cuda
+
+            wf_bf = nvfp4_dequant_dense_bf16_cuda(w_data, w_block, w_glob)
+            if wf_bf is None:
+                wf_bf = nvfp4_decode(w_data, w_block, w_glob)
             if self.routed_prefill_bf16 and int(a.shape[0]) >= ROUTED_BF16_MIN_ROWS:
                 return torch.nn.functional.linear(a, wf_bf)
             return bf(torch.nn.functional.linear(a.float(), wf_bf.float()))
@@ -657,14 +672,28 @@ class TorchDeviceBackend(ReferenceBackend):
         if prepared is not None:
             prec = 2 if prefill_tc else self.dense_prec
             return linear_cuda(x, prepared, prec=prec, out_f32=out_f32)
-        w = weights.get(name)
-        if (self.device.type == "cuda" and isinstance(w, Tensor) and w.dtype == torch.uint8
-                and (name + ".scale") in weights and (name + ".global") in weights):
-            wf_bf = nvfp4_decode(
-                self._finite(w, name),
-                self._finite(weights[name + ".scale"], name + ".scale"),
-                self._finite(weights[name + ".global"], name + ".global"),
-            )
+        nv4 = self._nvfp4.get(name) if self.device.type == "cuda" else None
+        if nv4 is None and self.device.type == "cuda":
+            w = weights.get(name)
+            if isinstance(w, Tensor) and w.dtype == torch.uint8 and (name + ".scale") in weights and (name + ".global") in weights:
+                nv4 = (
+                    self._finite(w, name),
+                    self._finite(weights[name + ".scale"], name + ".scale"),
+                    self._finite(weights[name + ".global"], name + ".global"),
+                )
+        if nv4 is not None:
+            w_data, w_block, w_glob = nv4
+            if x.dtype == BF and x.ndim == 2 and int(x.shape[0]) <= 8:
+                from vtrino_engine.backends.torch_device.fused_routed_int8 import nvfp4_gemv_cuda
+
+                fast = nvfp4_gemv_cuda(x, w_data, w_block, w_glob, out_f32=out_f32)
+                if fast is not None:
+                    return fast
+            from vtrino_engine.backends.torch_device.fused_routed_int8 import nvfp4_dequant_dense_bf16_cuda
+
+            wf_bf = nvfp4_dequant_dense_bf16_cuda(w_data, w_block, w_glob)
+            if wf_bf is None:
+                wf_bf = nvfp4_decode(w_data, w_block, w_glob)
             if prefill_tc and not out_f32:
                 return torch.nn.functional.linear(x, wf_bf)
             y_f32 = torch.nn.functional.linear(x.float(), wf_bf.float())
@@ -1053,6 +1082,7 @@ class TorchDeviceBackend(ReferenceBackend):
         from vtrino_engine.backends.torch_device.fused_routed_int8 import (
             fp8_gate_up_silu_cuda,
             mul_sigmoid_bf16_cuda,
+            nvfp4_gate_up_silu_cuda,
             silu_mul_bf16_cuda,
         )
 
@@ -1064,6 +1094,10 @@ class TorchDeviceBackend(ReferenceBackend):
             gp, up_p = self._fp8.get(g_name), self._fp8.get(u_name)
             if gp is not None and up_p is not None and a.dtype == BF and a.ndim == 2 and a.shape[1] == gp.codes.shape[1]:
                 mixed = fp8_gate_up_silu_cuda(a, gp.codes, gp.scale, up_p.codes, up_p.scale)
+            elif a.dtype == BF and a.ndim == 2 and int(a.shape[0]) <= 8:
+                gn, un = self._nvfp4.get(g_name), self._nvfp4.get(u_name)
+                if gn is not None and un is not None and a.shape[1] == gn[0].shape[1] * 2:
+                    mixed = nvfp4_gate_up_silu_cuda(a, gn[0], gn[1], gn[2], un[0], un[1], un[2])
         if mixed is None:
             gate = self.linear(a, weights, g_name)
             up = self.linear(a, weights, u_name)
@@ -1151,6 +1185,35 @@ class TorchDeviceBackend(ReferenceBackend):
         gated = bf(out * torch.sigmoid(gt.float()))
         return gated.reshape(n, cfg.query_heads * cfg.head_dim)
 
+    def _prepare_nvfp4_weights(self, placed: Mapping[str, Tensor]) -> dict[str, tuple[Tensor, Tensor, Tensor]]:
+        """Validate non-routed NVFP4 dense weight triplets once at load time (zero runtime finite-check overhead)."""
+        prepared: dict[str, tuple[Tensor, Tensor, Tensor]] = {}
+        for name, w in placed.items():
+            if w.dtype != torch.uint8 or w.ndim != 2:
+                continue
+            s_name, g_name = name + ".scale", name + ".global"
+            if s_name not in placed or g_name not in placed:
+                continue
+            scale = placed[s_name]
+            glob = placed[g_name]
+            o_dim, k_half = int(w.shape[0]), int(w.shape[1])
+            k_dim = k_half * 2
+            if scale.dtype != torch.uint8 or k_dim % 16 != 0 or tuple(scale.shape) != (o_dim, k_dim // 16):
+                raise BlockError(f"BLOCK invalid NVFP4 dense block scale shape/dtype: {s_name}")
+            if glob.dtype != torch.float32 or glob.numel() != 1:
+                raise BlockError(f"BLOCK invalid NVFP4 dense global scale shape/dtype: {g_name}")
+            if bool(((scale & 0x7F) == 0x7F).any().item()) or bool((scale & 0x80).any().item()):
+                raise BlockError(f"BLOCK NVFP4 dense block scale contains NaN or sign bit: {s_name}")
+            g_val = float(glob.reshape(()).item())
+            if not (math.isfinite(g_val) and g_val > 0.0):
+                raise BlockError(f"BLOCK NVFP4 dense global scale must be finite and positive: {g_name}")
+            prepared[name] = (
+                w.contiguous(),
+                scale.contiguous(),
+                glob.reshape(1).to(device=self.device, dtype=torch.float32).contiguous(),
+            )
+        return prepared
+
     def place_weights(self, weights: Mapping[str, Tensor]) -> tuple[dict[str, Tensor], list[str]]:
         """non-routed の重みを device へ置く。host 常駐の表（HOST_RESIDENT_SUFFIXES）は CPU のまま（行だけ引く）。
 
@@ -1170,8 +1233,9 @@ class TorchDeviceBackend(ReferenceBackend):
             else:
                 placed[name] = value if value.device == self.device else value.to(self.device)
         if self.device.type == "cuda":
-            # 読込み時の BF16 厳密性・NaN の検査を 1 回だけ行い、検査済みの FP8 重みを保持する（以後は検査しない）。
+            # 読込み時の BF16 厳密性・NaN の検査を 1 回だけ行い、検査済みの FP8 / NVFP4 重みを保持する（以後は検査しない）。
             self._fp8 = prepare_fp8_weights(placed, device=self.device)
+            self._nvfp4 = self._prepare_nvfp4_weights(placed)
         if self._qsa is not None:
             # E-H14 P1: indexer の射影の行列（FP32、層あたり 640×2,560×4 B = 6.55 MB）を配置時に 1 回だけ作る（親の決定: FP32 で常駐）
             for name in placed:
