@@ -33,6 +33,55 @@ BLOCK_FP8 = 128
 _MIN_GLOBAL = 1e-12
 
 
+def expected_non_routed_nvfp4_layout(
+    groups: dict[str, dict[str, TensorSpec]],
+) -> dict[str, dict[str, TensorSpec]]:
+    """Derive exact expected `non-routed-nvfp4/layer-*.safetensors` specs from `non-routed/` layout."""
+    overlay: dict[str, dict[str, TensorSpec]] = {}
+    for fname, specs in groups.items():
+        if not (fname.startswith("non-routed/layer-") and fname.endswith(".safetensors")):
+            continue
+        layer_specs: dict[str, TensorSpec] = {}
+        for tname, tspec in specs.items():
+            if (
+                tname.endswith(".weight")
+                and tspec.dtype in ("F8_E4M3", "U8")
+                and len(tspec.shape) == 2
+                and tspec.shape[1] % GROUP_FP4 == 0
+                and (tname + "_scale") in specs
+            ):
+                o, k = tspec.shape
+                layer_specs[tname] = TensorSpec("U8", (o, k // 2))
+                layer_specs[tname + "_scale"] = TensorSpec("F8_E4M3", (o, k // GROUP_FP4))
+                layer_specs[tname + "_scale_2"] = TensorSpec("F32", (1,))
+        if layer_specs:
+            overlay["non-routed-nvfp4/" + fname.removeprefix("non-routed/")] = layer_specs
+    return overlay
+
+
+def validate_non_routed_nvfp4_payload(
+    root: Path,
+    expected: dict[str, dict[str, TensorSpec]],
+) -> int:
+    """Validate shapes, dtypes, positive FP32 global scales, and unsigned non-NaN E4M3 block scales."""
+    count = 0
+    for fname, specs in sorted(expected.items()):
+        rows = read_tensors(safe_path(root, fname))
+        if {k: v.spec for k, v in rows.items()} != specs:
+            raise BlockError(f"BLOCK non-routed-nvfp4 tensor specs mismatch: {fname}")
+        for tname, tensor in rows.items():
+            if tname.endswith(".weight_scale_2"):
+                glob = np.frombuffer(tensor.read(0, 4), dtype="<f4")
+                if not (np.isfinite(glob).all() and float(glob[0]) > 0.0):
+                    raise BlockError(f"BLOCK NVFP4 global must be a finite positive FP32: {tname}")
+            elif tname.endswith(".weight_scale"):
+                raw = np.frombuffer(tensor.read(0, tensor.spec.size), dtype=np.uint8)
+                if (raw & 127 == 127).any() or (raw & 128).any():
+                    raise BlockError(f"BLOCK NVFP4 block scale must be a non-NaN E4M3 without a sign bit: {tname}")
+        count += len(rows)
+    return count
+
+
 def _slicer(raw: bytes) -> Callable[[int, int], bytes]:
     def _read(offset: int, size: int) -> bytes:
         return raw[offset:offset + size]

@@ -10,9 +10,14 @@ import pytest
 import torch
 
 from tests.dflash2_dist_support import write_distribution_with_drafter
+from tests.test_dist import materials as build_dist_materials
 from vtrino_engine import cli
 from vtrino_engine.backends.reference.loader import load_distribution
 from vtrino_engine.backends.reference.ops import ReferenceBackend
+from vtrino_engine.dist import build as dist_build
+from vtrino_engine.dist import verify as dist_verify
+from vtrino_engine.dist.contract import DENSE_FP8_COMPONENTS
+from vtrino_engine.dist.io import json_bytes, read_json
 from vtrino_engine.dist.non_routed_nvfp4 import convert_non_routed_nvfp4
 from vtrino_engine.dist.preflight import preflight
 from vtrino_engine.engine import Engine, EngineConfig, toy_geometry
@@ -114,6 +119,35 @@ def test_non_routed_nvfp4_convert_load_and_reference_forward(tmp_path: Path) -> 
         assert mlx_b.route_counts.get("nvfp4_dense_kernel", 0) > 0
         assert mlx_b.route_counts.get("nvfp4_dense_hc", 0) > 0
         assert mlx_b.route_counts.get("nvfp4_dense_swiglu", 0) > 0
+
+
+def test_dist_verify_non_routed_nvfp4_and_partial_rejection(tmp_path: Path) -> None:
+    """`dist.verify` accepts a complete `non-routed-nvfp4/` overlay and rejects a partial subset."""
+    import hashlib
+
+    plan, digest = build_dist_materials(tmp_path / "inputs", components=DENSE_FP8_COMPONENTS)
+    out = tmp_path / "dist"
+    dist_build(plan, expected_sha256=digest, output=out)
+    report = convert_non_routed_nvfp4(out, update_manifest=True, device="cpu")
+    assert report["files"] == 2
+    new_sha = str(report["new_manifest_sha256"])
+
+    v_res = dist_verify(out, manifest_sha256=new_sha)
+    assert v_res["status"] == "toy-verified"
+    assert v_res["manifest_sha256"] == new_sha
+
+    # Dropping a single non-routed-nvfp4 layer must still BLOCK in dist.verify
+    manifest_path = out / "vtrino-manifest.json"
+    manifest = read_json(manifest_path)
+    nv4_keys = sorted(k for k in manifest["files"] if k.startswith("non-routed-nvfp4/"))
+    drop_key = nv4_keys[-1]
+    del manifest["files"][drop_key]
+    (out / drop_key).unlink()
+    raw = json_bytes(manifest)
+    manifest_path.write_bytes(raw)
+    bad_sha = hashlib.sha256(raw).hexdigest()
+    with pytest.raises(BlockError, match="missing or extra files"):
+        dist_verify(out, manifest_sha256=bad_sha)
 
 
 def test_cli_non_routed_nvfp4_flags_and_orthogonality(

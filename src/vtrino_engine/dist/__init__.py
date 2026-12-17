@@ -725,6 +725,14 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
         wanted_files.add("provenance/router-config.json")
     if "drafter" in manifest:
         wanted_files.update({"drafter/config.json", "drafter/model.safetensors"})
+    nvfp4_overlay: dict[str, dict[str, TensorSpec]] = {}
+    if any(name.startswith("non-routed-nvfp4/") for name in files):
+        from vtrino_engine.dist.non_routed_nvfp4 import expected_non_routed_nvfp4_layout
+
+        nvfp4_overlay = expected_non_routed_nvfp4_layout(groups)
+        if not nvfp4_overlay:
+            raise BlockError("distribution has non-routed-nvfp4 files without convertible FP8 layer weights")
+        wanted_files.update(nvfp4_overlay)
     if set(files) != wanted_files:
         raise BlockError("distribution layout has missing or extra files")
     materials = manifest["materials"]
@@ -825,6 +833,10 @@ def verify(root: Path, *, manifest_sha256: str, max_router_bytes: int = 256*2**2
             if files["drafter/" + name] != materials["drafter"]["files"].get(name):
                 raise BlockError("BLOCK drafter repack material/output pin mismatch")
         validate_drafter_payload(safe_path(root, "drafter"), hidden=text(config)["hidden_size"])
+    if nvfp4_overlay:
+        from vtrino_engine.dist.non_routed_nvfp4 import validate_non_routed_nvfp4_payload
+
+        validate_non_routed_nvfp4_payload(root, nvfp4_overlay)
     return {"status": "toy-verified" if manifest["origin"] == "toy" else "verified-files-runtime-pending",
             "origin": manifest["origin"], "files": len(files)+1, "parameters": len(combined),
             "manifest_sha256": manifest_sha256, "gpu_verified": False}
