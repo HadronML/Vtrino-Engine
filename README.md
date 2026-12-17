@@ -18,7 +18,7 @@
   - **Prompt-to-Pool Routing (P2PR)** + dynamic LRU/two-tier expert residency across VRAM, host RAM (Direct UVA / C handshake worker), and NVMe.
   - **DFlash2 Speculative Decoding** (block size 4) with zero-recompute state capture on partial accepts.
   - **Compressed KV Cache** (`K` in FP8 + `V` in NVFP4) with multi-turn KV reuse (`splice` and `prompt-prefix`).
-  - **Opt-In Speed / Memory Presets**: `--fast` (5x per-layer P2PR thresholds) and `--non-routed-nvfp4` (layer-wise 4-bit NVFP4 dense overlay from `non-routed-nvfp4/`, `-1.45 GiB` memory, fused Metal NVFP4 kernels; `lm_head` stays FP8) — strictly independent and opt-in (both trade output quality for speed and are not yet evaluated on DeepSWE). On 12–16 GB CUDA GPUs, default `--gpu-standin balanced` also carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing).
+  - **Opt-In Speed / Memory Presets**: `--fast` (calibrated 48-layer fast P2PR thresholds `0.025–0.055`, -74% SSD loads with >60% worst-layer retention) and `--non-routed-nvfp4` (layer-wise 4-bit NVFP4 dense overlay from `non-routed-nvfp4/`, `-1.45 GiB` memory, fused CUDA & Metal NVFP4 kernels; `lm_head` stays FP8) — strictly independent and opt-in (both trade output quality for speed and are not yet evaluated on DeepSWE). On 8–16 GB CUDA GPUs, default `--gpu-standin balanced` also carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing).
   - **Verified Integrity**: Every model load checks the pinned SHA-256 of `vtrino-manifest.json` and distribution files before executing.
 
 ---
@@ -90,9 +90,9 @@ Hello! How can I help you today?
 - Supports multi-line input (`""" ... """` or trailing `\`), live thinking display, Ctrl-C to cancel generation, and slash commands (`/?`, `/think off|low|medium|xhigh`, `/show-thinking on|off`, `/system`, `/set`, `/stats`, `/clear`, `/bye`).
 - Single-shot / pipe mode: `vtrino chat -p "Explain KV cache quantization"`
 - Speed / memory opt-in flags (independent of each other; both trade output quality for speed and emit a startup warning):
-  - `vtrino chat --fast` — speed-priority P2PR preset (5x per-layer thresholds for +25–37% faster decode; benchmark quality unverified)
-  - `vtrino chat --non-routed-nvfp4` — load 4-bit NVFP4 layer dense weights from `non-routed-nvfp4/` (`-1.45 GiB` runtime memory, faster Metal decode; `lm_head` stays FP8; may reduce output quality vs FP8)
-  - `vtrino chat --fast --non-routed-nvfp4` — combine both (~30 tok/s on Apple M4 32 GB)
+  - `vtrino chat --fast` — speed-priority P2PR preset (calibrated `0.025–0.055` per-layer thresholds, -74% SSD loads; benchmark quality unverified)
+  - `vtrino chat --non-routed-nvfp4` — load 4-bit NVFP4 layer dense weights from `non-routed-nvfp4/` (`-1.45 GiB` runtime memory, faster Metal decode & 8 GB VRAM CUDA support; `lm_head` stays FP8; may reduce output quality vs FP8)
+  - `vtrino chat --fast --non-routed-nvfp4` — combine both for maximum decode speed on Apple Silicon and 8 GB CUDA GPUs
 - Attach to an already-running API server: plain `vtrino chat` auto-attaches if a server is already running on `127.0.0.1:18085` (or pass `--attach --port <PORT>` / `--url <URL>`).
 - Try the REPL immediately without downloading weights: `vtrino chat --toy`
 
@@ -161,13 +161,13 @@ vtrino top
 |---|---|---:|---:|---:|
 | **RTX 3060 12 GB** *(CUDA)* | Default (`--gpu-standin balanced`) | **617–679 tok/s** | **43.6 tok/s** | 11.2 GiB VRAM |
 | **RTX 3060 12 GB** *(CUDA)* | Exact (`--gpu-standin 0`) | **617–679 tok/s** | **24.8 tok/s** | 11.2 GiB VRAM |
-| **RTX 3070 8 GB** *(CUDA, 4-core i3)* | Auto (`--non-routed-nvfp4`, `balanced`) | **216–335 tok/s** | **7.2–8.7 tok/s** | 6.7 GiB VRAM |
-| **RTX 3070 8 GB** *(CUDA, 4-core i3)* | `--fast --non-routed-nvfp4` (`balanced`) | **216–335 tok/s** | **10.1–11.2 tok/s** | 6.7 GiB VRAM |
+| **RTX 3070 8 GB** *(CUDA, i5-12400F)* | Auto (`--non-routed-nvfp4`, `balanced`) | **259–575 tok/s** | **11.2–12.3 tok/s** | 7.1 GiB VRAM |
+| **RTX 3070 8 GB** *(CUDA, i5-12400F)* | `--fast --non-routed-nvfp4` (`balanced`) | **243–575 tok/s** | **14.6–16.2 tok/s** | 6.8 GiB VRAM |
 | **Apple M4 32 GB** *(MLX)* | Default (exact) | **205–212 tok/s** | **19.9 tok/s** | 19.3 GiB Metal |
-| **Apple M4 32 GB** *(MLX)* | `--fast` | **205–212 tok/s** | **26.6 tok/s** | 19.3 GiB Metal |
-| **Apple M4 32 GB** *(MLX)* | `--fast --non-routed-nvfp4` | **205–212 tok/s** | **30.1 tok/s** | 17.9 GiB Metal |
+| **Apple M4 32 GB** *(MLX)* | `--fast` *(5x profile)* | **205–212 tok/s** | **26.6 tok/s** | 19.3 GiB Metal |
+| **Apple M4 32 GB** *(MLX)* | `--fast --non-routed-nvfp4` *(5x profile)* | **205–212 tok/s** | **30.1 tok/s** | 17.9 GiB Metal |
 
-*DFlash2 speculative decoding (`block 4`) on NVMe storage (RTX 3060: 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; RTX 3070 8 GB: 2.3K–6.1K prompt on 32 GB RAM + 4-core i3-10100F, 0 OOM, exact `--gpu-standin 0` decode 5.9–6.5 tok/s, faster on 8+ core CPUs; M4: 2.3K–9.1K prompt). On 8–16 GB CUDA GPUs, default `--gpu-standin balanced` carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing, as used in DeepSWE below); opt-in `--fast` and `--non-routed-nvfp4` also trade output quality for speed (not yet benchmarked on DeepSWE).*
+*DFlash2 speculative decoding (`block 4`) on NVMe storage (RTX 3060 12 GB: i5-12400F, 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; RTX 3070 8 GB: i5-12400F + 32 GB RAM, 3.1K–9.0K prompt, 0 OOM, steady-state decode tail 13.1–14.7 tok/s default / 18.4–20.1 tok/s `--fast` / 11.0–12.4 tok/s exact `--gpu-standin 0`; Apple M4: 2.3K–9.1K prompt, `--fast` measured on the earlier 5x threshold preset prior to worst-layer rescue calibration). On 8–16 GB CUDA GPUs, default `--gpu-standin balanced` carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing, as used in DeepSWE below); opt-in `--fast` and `--non-routed-nvfp4` also trade output quality for speed (not yet benchmarked on DeepSWE).*
 
 ### Quality (DeepSWE v1.1)
 

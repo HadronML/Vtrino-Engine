@@ -62,7 +62,7 @@ def _serve(arguments: list[str]) -> int:
                         help="P2PR uniform expert load threshold (overrides per-layer table when changed)")
     parser.add_argument("--p2t-threshold", dest="p2t_threshold", type=float, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--p2pr-layer-thresholds", dest="p2t_layer_thresholds", metavar="P2PR_LAYER_THRESHOLDS", type=str, default=None,
-                        help="per-layer P2PR load thresholds ('14' for 14 loads/tok preset, 'fast' for 5x speed-priority preset, 'off', or 48 comma-separated floats)")
+                        help="per-layer P2PR load thresholds ('14' for 14 loads/tok preset, 'fast' for calibrated 0.025-0.055 speed-priority preset, 'off', or 48 comma-separated floats)")
     parser.add_argument("--p2t-layer-thresholds", dest="p2t_layer_thresholds", type=str, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--p2pr-token-cap", dest="p2t_token_cap", metavar="P2PR_TOKEN_CAP", type=int, default=None,
                         help="P2PR max expert loads per token")
@@ -82,7 +82,7 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--p2t-policy-experiment", dest="p2t_policy_experiment", action="store_true",
                         default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--fast", action="store_true",
-                        help="speed-priority P2PR preset (5x per-layer thresholds, layer_cap=1, token_cap=24; "
+                        help="speed-priority P2PR preset (calibrated 0.025-0.055 per-layer thresholds, layer_cap=1, token_cap=48; "
                              "trades output quality for higher tok/s; benchmark quality unverified)")
     parser.add_argument("--non-routed-nvfp4", action="store_true",
                         help="load 4-bit NVFP4 non-routed layer weights from non-routed-nvfp4/ (lm_head stays FP8; "

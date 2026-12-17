@@ -155,14 +155,14 @@ def test_cli_and_serve_wire_layer_thresholds_14(tmp_path: Path, monkeypatch: pyt
 def test_fast_preset_and_resolve_fast_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """`fast` プリセットと `--fast` 解決が 5x 層別閾値・上限を適用し、明示上書き・通常時 BLOCK 契約を保つ。"""
+    """`fast` プリセットと `--fast` 解決が校正済み高速層別閾値・上限を適用し、明示上書き・通常時 BLOCK 契約を保つ。"""
     from vtrino_engine import serve
 
     assert len(LAYER_THRESHOLDS_FAST) == LAYERS_COUNT
     assert parse_layer_thresholds("fast") == LAYER_THRESHOLDS_FAST
     for base_v, fast_v in zip(LAYER_THRESHOLDS_14, LAYER_THRESHOLDS_FAST, strict=True):
-        assert fast_v == pytest.approx(base_v * 5.0)
-        assert 0.0 < fast_v <= 1.0
+        assert fast_v > base_v
+        assert 0.025 <= fast_v <= 0.055
 
     sha = write_distribution_with_drafter(tmp_path, toy_geometry(), block=4)
 
@@ -173,7 +173,7 @@ def test_fast_preset_and_resolve_fast_mode(
             speculative=None, overrides={"p2t_layer_thresholds": "fast"},
         )
 
-    # With fast_mode=True, applies 5x preset + caps and logs clearly to stderr
+    # With fast_mode=True, applies calibrated fast preset + caps and logs clearly to stderr
     _, cfg_fast = resolve_distribution_config(
         tmp_path, manifest_sha256=sha, backend="reference", device=None,
         speculative=None, fast_mode=True,

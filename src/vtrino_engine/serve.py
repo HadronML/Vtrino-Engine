@@ -292,7 +292,7 @@ def _resolve_distribution_config_with_verified(
             raise BlockError("BLOCK config policy/budget differs from the distribution")
         if fast_mode and not policy_experiment:
             print(
-                f"WARNING: --fast mode enabled (5x P2PR thresholds, layer_cap={settings.dynamic_policy.layer_cap}, "
+                f"WARNING: --fast mode enabled (fast P2PR thresholds 0.025-0.055, layer_cap={settings.dynamic_policy.layer_cap}, "
                 f"token_cap={settings.dynamic_policy.token_cap}) -- trades output quality for higher tok/s; "
                 "benchmark quality is unverified.",
                 file=sys.stderr,

@@ -613,7 +613,7 @@ def main_chat(argv: list[str]) -> int:
     parser.add_argument("--speculative", default="auto", choices=["auto", "off", "1", "4", "8"],
                         help="speculative decoding block (default: auto)")
     parser.add_argument("--fast", action="store_true",
-                        help="speed-priority P2PR preset for standalone mode (5x per-layer thresholds, layer_cap=1, token_cap=24; "
+                        help="speed-priority P2PR preset for standalone mode (calibrated 0.025-0.055 per-layer thresholds, layer_cap=1, token_cap=48; "
                              "trades output quality for higher tok/s; benchmark quality unverified)")
     parser.add_argument("--non-routed-nvfp4", action="store_true",
                         help="load 4-bit NVFP4 non-routed layer weights from non-routed-nvfp4/ in standalone mode "

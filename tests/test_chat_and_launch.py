@@ -636,7 +636,7 @@ def test_cli_fast_mode_wiring_guards_and_info_flag(
 
     # `/v1/vtrino/info` reports fast_mode=True when engine uses LAYER_THRESHOLDS_FAST
     fast_policy = DynamicPolicy(
-        threshold=0.075, token_cap=24, layer_cap=1, layer_thresholds=LAYER_THRESHOLDS_FAST,
+        threshold=0.04, token_cap=48, layer_cap=1, layer_thresholds=LAYER_THRESHOLDS_FAST,
     )
     fast_engine = Engine.toy(
         tokenizer=tokenizer,

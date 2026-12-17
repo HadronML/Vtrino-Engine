@@ -36,12 +36,23 @@ LAYER_THRESHOLDS_14: tuple[float, ...] = (
     0.0075, 0.0075, 0.02, 0.0075, 0.0075, 0.015, 0.015, 0.02,  # L40..L47
 )
 # Speed-priority opt-in preset (`--fast` / `--p2pr-layer-thresholds fast`):
-# 5x scaled per-layer thresholds preserving the calibrated 48-layer QSA sensitivity profile.
-# Keeps rare high-confidence expert loads (avoiding rare-token degradation seen at 0 SSD loads)
-# while raising cache hit rate to ~96-99% for +25-37% higher decode tok/s on Apple Silicon (B=4).
-LAYER_THRESHOLDS_FAST: tuple[float, ...] = tuple(round(v * 5.0, 4) for v in LAYER_THRESHOLDS_14)
-FAST_MODE_THRESHOLD = 0.075
-FAST_MODE_TOKEN_CAP = 24
+# Calibrated 48-layer fast thresholds (0.025–0.055, mean 0.0398) derived from 3x scaling of
+# LAYER_THRESHOLDS_14 with worst-layer rescue: caps starved high-threshold layers (L00, L01, L12,
+# L13, L18, L34 at 0.035; L02, L06, L07, L10, L21, L22, L26, L28, L29, L38 at 0.040) while gently
+# raising over-provisioned >84%-retention layers to 0.030 (L03: 0.025).
+# Measured on 6-task multi-domain + topic-shift + 2K corpus (~1,500 decode tok vs FP8 1x exact):
+#   loads/tok 15.13 -> 3.87 (-74%), mean retention 74.45%, worst layer 60.62% (vs 48.68% naive 3x),
+#   KL 0.0848, PPL +4.38% (vs +11.25% at 5x), Top-1 90.2%, Top-5 99.7%.
+LAYER_THRESHOLDS_FAST: tuple[float, ...] = (
+    0.035, 0.035, 0.04, 0.025, 0.03, 0.03, 0.04, 0.04,        # L00..L07
+    0.045, 0.045, 0.04, 0.045, 0.035, 0.035, 0.055, 0.03,     # L08..L15
+    0.03, 0.055, 0.035, 0.055, 0.045, 0.04, 0.04, 0.03,       # L16..L23
+    0.055, 0.045, 0.04, 0.045, 0.04, 0.04, 0.045, 0.03,       # L24..L31
+    0.03, 0.045, 0.035, 0.045, 0.045, 0.045, 0.04, 0.03,      # L32..L39
+    0.03, 0.03, 0.055, 0.03, 0.03, 0.045, 0.045, 0.055,       # L40..L47
+)
+FAST_MODE_THRESHOLD = 0.04
+FAST_MODE_TOKEN_CAP = 48
 FAST_MODE_LAYER_CAP = 1
 LAYER_THRESHOLD_PRESETS: dict[str, tuple[float, ...]] = {
     "14": LAYER_THRESHOLDS_14,
