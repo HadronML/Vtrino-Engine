@@ -151,7 +151,7 @@ vtrino top
 | **Apple M4 32 GB** unified memory (macOS, M1–M6 supported) | Metal (`mlx`) | **205–212** *(2.3K–9.1K prompt)* | **19.9** *(exact)* / **26.6** *(`--fast`)* / **30.05** *(`--fast --non-routed-nvfp4`)* | Fused NVFP4/FP8 Metal kernels, MMA QSA prefill, `gdn_solve_tril`, DFlash2 block 4; peak Metal RAM 17.89 GiB with `--non-routed-nvfp4` (`-1.45 GiB`) |
 
 **Verified End-to-End Quality (DeepSWE v1.1)**:
-- **56.64% (`64 / 113`)** resolved across all 113 DeepSWE v1.1 tasks (`0 INVALID`; **64.29% (`63 / 98`)** on clean completions excluding 15 episodes hitting the 262k context cap; **62.50% (`20 / 32`)** on the fixed-32 subset), measured on `vtrino serve` (`--gpu-standin 0 --speculative 4`, `datacurve-pier 0.3.1` + `mini-swe-agent v2.4.6`, `reasoning_effort=xhigh`).
+- **56.64% (`64 / 113`)** resolved across all 113 DeepSWE v1.1 tasks (`0 INVALID`; **64.29% (`63 / 98`)** on clean completions excluding 15 episodes hitting the 262k context cap), measured on `vtrino serve` (`--gpu-standin 0 --speculative 4`, `datacurve-pier 0.3.1` + `mini-swe-agent v2.4.6`, `reasoning_effort=xhigh`).
 
 ---
 
