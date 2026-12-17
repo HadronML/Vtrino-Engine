@@ -518,12 +518,13 @@ class DeviceDynamicRouting(_core.DynamicRouting):
             row = lru.resident.index_select(0, layer_t).reshape(-1)
             slots = slots_2d.index_select(0, layer_t).reshape(-1)
             gpu_row: Tensor | None = None
-            if standin_rank > 0 and row_table is not None:
+            eff_standin = int(standin_layers.index_select(0, layer_t).item()) if standin_layers is not None else standin_rank
+            if eff_standin > 0 and row_table is not None:
                 gpu_row = torch.where(slots >= 0, row_table[slots.clamp(min=0)], -1) >= 0
             thr_arg = layer_thrs.index_select(0, layer_t) if layer_thrs is not None else None
             route = device_block_route(raw, resident_row=row, used=stacks.used, policy=policy, semantics=semantics,
                                        count_forced_in_used=count_forced_in_used, errors=errors,
-                                       gpu_row=gpu_row, gpu_standin_rank=standin_rank, threshold=thr_arg)
+                                       gpu_row=gpu_row, gpu_standin_rank=eff_standin, threshold=thr_arg)
             stacks.used.copy_(route.used_out)
             for name in ROUTE_FIELDS:
                 stacks.fields[name].index_copy_(0, layer_t, getattr(route, name).unsqueeze(0))
@@ -812,7 +813,8 @@ class DeviceDynamicRouting(_core.DynamicRouting):
                     installed = self.resident.commit_host_block_sparse(used_acc, loads_sparse, block.size, accepted)
                     if self.transfers is not None and adopted_keys and hasattr(self.transfers, "promote_free_rows"):
                         cand_keys = adopted_keys if promote_all else [k for k in adopted_keys if promote_keys is None or k in promote_keys]
-                        if cand_keys:
+                        has_floor = getattr(getattr(self.transfers, "segment", None), "min_per_layer", 0) > 0
+                        if cand_keys or has_floor:
                             self.transfers.promote_free_rows(cand_keys, pinned_ptrs=adopted_pinned)
                             if not deferred_dma:
                                 self.transfers.await_all(host=True)

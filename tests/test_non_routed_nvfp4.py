@@ -372,6 +372,7 @@ def test_8gb_vram_capacity_placement_and_auto_enable(
     assert local_out["recommended"]["non_routed_nvfp4"] is True
     assert local_out["recommended"]["non_routed_nvfp4_auto"] is True
     assert local_out["recommended"]["gpu_slots"] >= 400
+    assert local_out["recommended"]["gpu_standin"] == "hiq"
 
     # `vtrino run` and `vtrino chat` auto-enable --non-routed-nvfp4 on 8 GB GPU with clear warning
     (tmp_path / "vtrino-manifest.json").write_text("{}", encoding="utf-8")
@@ -404,6 +405,63 @@ def test_serve_config_resolution_preserves_unset_fields_for_auto_kv(tmp_path: Pa
     assert "kv_placement" not in settings.model_fields_set
     assert "os_reserve_bytes" not in settings.model_fields_set
     assert "p2t_gpu_slots" not in settings.model_fields_set
+
+
+def test_top_utility_policy_min_per_layer_for_8gb_standin() -> None:
+    """`TopUtilityPolicy(min_per_layer=10)` guarantees >=10 GPU slots on all 48 layers so stand-in activates everywhere."""
+    import numpy as np
+
+    from vtrino_engine.config import VtrinoSettings
+    from vtrino_engine.config.hardware import HardwareInfo
+    from vtrino_engine.config.memory import GiB, target_geometry
+    from vtrino_engine.config.placement import (
+        EIGHT_GB_PREFILL_CHUNK_TOKENS,
+        auto_8gb_prefill_chunk,
+        auto_kv_placement,
+        resolve_placement,
+    )
+    from vtrino_engine.config.resolved import ResolvedExecutionPlan
+    from vtrino_engine.routed.gpu_segment import TopUtilityPolicy
+
+    # Skewed utility where first 10 layers dominate globally -> plain TopUtilityPolicy starves >30 layers below 10 slots
+    rng = np.random.default_rng(20261218)
+    u = rng.uniform(0.0, 0.2, size=(48, 512))
+    u[:10, :60] += 5.0
+    plain = TopUtilityPolicy().choose(u, 540)
+    plain_counts = [sum(1 for l, _ in plain if l == layer) for layer in range(48)]
+    assert sum(c < 10 for c in plain_counts) >= 30
+
+    floored = TopUtilityPolicy(min_per_layer=10).choose(u, 540)
+    assert len(floored) == 540
+    floored_counts = [sum(1 for l, _ in floored if l == layer) for layer in range(48)]
+    assert min(floored_counts) >= 10
+    assert floored == TopUtilityPolicy(min_per_layer=10).choose(u, 540)  # deterministic
+
+    # Below 48*10=480 capacity, gracefully falls back to global top-utility instead of starving every layer to <10
+    small = TopUtilityPolicy(min_per_layer=10).choose(u, 200)
+    assert small == TopUtilityPolicy().choose(u, 200)
+
+    # 8 GB auto_8gb_prefill_chunk drops 2560 -> 1680 and unlocks ~+95 GPU slots; explicit override is preserved
+    g = target_geometry()
+    hw8 = HardwareInfo(int(7.7 * GiB), int(7.5 * GiB), 32 * GiB, 0, False, "RTX 3070 8GB", host_available_bytes=28 * GiB, nvme_capacity_known=False)
+    hw12 = HardwareInfo(12 * GiB, int(11.5 * GiB), 32 * GiB, 0, False, "RTX 3060 12GB", host_available_bytes=28 * GiB, nvme_capacity_known=False)
+
+    s_unset = VtrinoSettings(backend="torch", device="cuda:0")
+    s_1680, reason = auto_8gb_prefill_chunk(s_unset, hw8)
+    assert reason is not None and s_1680.prefill_chunk_tokens == EIGHT_GB_PREFILL_CHUNK_TOKENS
+    assert auto_8gb_prefill_chunk(s_unset, hw12) == (s_unset, None)
+
+    s_explicit = VtrinoSettings(backend="torch", device="cuda:0", prefill_chunk_tokens=2560)
+    assert auto_8gb_prefill_chunk(s_explicit, hw8) == (s_explicit, None)
+
+    ex2560 = ResolvedExecutionPlan.from_settings(s_unset)
+    ex1680 = ResolvedExecutionPlan.from_settings(s_1680)
+    s_kv1, _ = auto_kv_placement(s_unset, g, hw8, execution=ex2560, drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
+    s_kv2, _ = auto_kv_placement(s_1680, g, hw8, execution=ex1680, drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
+    p2560 = resolve_placement(s_kv1, g, hw8, execution=ex2560, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
+    p1680 = resolve_placement(s_kv2, g, hw8, execution=ex1680, backend="cuda", drafter_shared_head=True, qsa_triton_attention=True, non_routed_nvfp4=True)
+    assert p1680.gpu_slots - p2560.gpu_slots >= 90
+    assert p1680.gpu_slots >= 600
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires NVIDIA CUDA GPU")

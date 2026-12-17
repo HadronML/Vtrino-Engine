@@ -198,3 +198,57 @@ def test_over_budget_segment_promotes_only_accepted_keys_and_recycles_evicted_ro
     assert not mirror.is_gpu(r.slot_of((0, 1)))
     mirror.await_all(host=True)
     r.end_reserve()
+
+
+def test_min_per_layer_floor_blocks_cross_layer_theft_and_refills_from_ram() -> None:
+    """When `min_per_layer > 0`, evicting a floor-layer GPU expert must never donate its row to another layer; refill restores floor."""
+    # 2 layers, 8 experts, cache=8 (4 per layer), GPU segment capacity=5 with min_per_layer=2 (layer 0 starts at 2, layer 1 at 3).
+    u = np.zeros((LAYERS, EXPERTS), dtype=np.float64)
+    u[1, 0], u[1, 1], u[1, 2] = 10.0, 9.0, 8.0
+    u[0, 0], u[0, 1] = 7.0, 6.0
+    r = DynamicResident(capacity=8, layers=LAYERS, experts=EXPERTS, loader=_bytes, expert_bytes=NB, reserve_slots=2)
+    seg = GpuSegment(layers=LAYERS, experts=EXPERTS, capacity=5, policy=TopUtilityPolicy(min_per_layer=2))
+    seg.begin_turn(u)
+    assert seg.layer_counts == (2, 3)
+    stage = _Stage(5, NB)
+    mirror = DeviceSlotMirror(r, stage, segment=seg, release_host=True)  # type: ignore[arg-type]
+
+    # Fill LRU: layer 0 has (0,0),(0,1) on GPU and (0,2),(0,3) on RAM; layer 1 has (1,0),(1,1),(1,2) on GPU and (1,3) on RAM.
+    # Insert (0,0) oldest so the next admit evicts (0,0) (a floor-layer GPU expert!).
+    for key in [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2), (1, 3)]:
+        r.admit(key)
+    mirror.await_all(host=True)
+    assert mirror.rows_in_use() == 5
+
+    # Evict (0, 0) by admitting a new layer-1 expert (1, 4), and attempt cross-layer promotion of (1, 4).
+    r.admit((1, 4))
+    assert (0, 0) not in r._lru
+    assert len(mirror._free_rows) == 1
+    # Promote (1, 4): layer 0 is at floor (2 == min_per_layer), so (1, 4) MUST NOT steal (0, 0)'s dead GPU slot!
+    # Instead, `_refill_under_floor_layers()` refills layer 0 with its live RAM-tier LRU expert ((0, 3) or (0, 2)).
+    promoted = mirror.promote_free_rows([(1, 4)])
+    mirror.await_all(host=True)
+    assert promoted == 1
+    assert not mirror.is_gpu(r.slot_of((1, 4)))
+    live_counts = [0, 0]
+    for slot in mirror._row_of:
+        live_counts[mirror._key_of[slot][0]] += 1
+    assert live_counts == [2, 3]
+    assert seg.layer_counts == (2, 3)
+
+    # Now evict (1, 0) (layer 1 is ABOVE floor: 3 > 2): layer 0 IS allowed to take that dead row.
+    # Touch layer-0 keys and (1,1),(1,2),(1,3),(1,4) so (1, 0) becomes oldest in LRU.
+    for key in [(0, 1), (0, 2), (0, 3), (1, 1), (1, 2), (1, 3), (1, 4)]:
+        if key in r._lru:
+            r._lru.move_to_end(key)
+    r.admit((0, 4))
+    assert (1, 0) not in r._lru
+    promoted2 = mirror.promote_free_rows([(0, 4)])
+    mirror.await_all(host=True)
+    assert promoted2 == 1
+    assert mirror.is_gpu(r.slot_of((0, 4)))
+    live_counts2 = [0, 0]
+    for slot in mirror._row_of:
+        live_counts2[mirror._key_of[slot][0]] += 1
+    assert live_counts2 == [3, 2]
+    assert seg.layer_counts == (3, 2)

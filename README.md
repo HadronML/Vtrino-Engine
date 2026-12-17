@@ -18,7 +18,7 @@
   - **Prompt-to-Pool Routing (P2PR)** + dynamic LRU/two-tier expert residency across VRAM, host RAM (Direct UVA / C handshake worker), and NVMe.
   - **DFlash2 Speculative Decoding** (block size 4) with zero-recompute state capture on partial accepts.
   - **Compressed KV Cache** (`K` in FP8 + `V` in NVFP4) with multi-turn KV reuse (`splice` and `prompt-prefix`).
-  - **Opt-In Speed / Memory Presets**: `--fast` (calibrated 48-layer fast P2PR thresholds `0.025–0.055`, -74% SSD loads with >60% worst-layer retention) and `--non-routed-nvfp4` (layer-wise 4-bit NVFP4 dense overlay from `non-routed-nvfp4/`, `-1.45 GiB` memory, fused CUDA & Metal NVFP4 kernels; `lm_head` stays FP8) — strictly independent and opt-in (both trade output quality for speed and are not yet evaluated on DeepSWE). On 8–16 GB CUDA GPUs, default `--gpu-standin balanced` also carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing).
+  - **Opt-In Speed / Memory Presets**: `--fast` (calibrated 48-layer fast P2PR thresholds `0.025–0.055`, -74% SSD loads with >60% worst-layer retention) and `--non-routed-nvfp4` (layer-wise 4-bit NVFP4 dense overlay from `non-routed-nvfp4/`, `-1.45 GiB` memory, fused CUDA & Metal NVFP4 kernels; `lm_head` stays FP8) — strictly independent and opt-in (both trade output quality for speed and are not yet evaluated on DeepSWE). On 8–16 GB CUDA GPUs, default GPU stand-in (`hiq` on 8 GB, `balanced` on 12–16 GB) also carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing).
   - **Verified Integrity**: Every model load checks the pinned SHA-256 of `vtrino-manifest.json` and distribution files before executing.
 
 ---
@@ -161,13 +161,11 @@ vtrino top
 |---|---|---:|---:|---:|
 | **RTX 3060 12 GB** *(CUDA)* | Default (`--gpu-standin balanced`) | **617–679 tok/s** | **43.6 tok/s** | 11.2 GiB VRAM |
 | **RTX 3060 12 GB** *(CUDA)* | Exact (`--gpu-standin 0`) | **617–679 tok/s** | **24.8 tok/s** | 11.2 GiB VRAM |
-| **RTX 3070 8 GB** *(CUDA, i5-12400F)* | Auto (`--non-routed-nvfp4`, `balanced`) | **259–575 tok/s** | **11.2–12.3 tok/s** | 7.1 GiB VRAM |
-| **RTX 3070 8 GB** *(CUDA, i5-12400F)* | `--fast --non-routed-nvfp4` (`balanced`) | **243–575 tok/s** | **14.6–16.2 tok/s** | 6.8 GiB VRAM |
+| **RTX 3070 8 GB** *(CUDA, i5-12400F)* | Auto (`--non-routed-nvfp4`, `hiq`) | **331–353 tok/s** | **15.8–17.5 tok/s** | 6.9 GiB VRAM |
+| **RTX 3070 8 GB** *(CUDA, i5-12400F)* | `--fast --non-routed-nvfp4` (`hiq`) | **322–380 tok/s** | **16.6–20.6 tok/s** | 6.9 GiB VRAM |
 | **Apple M4 32 GB** *(MLX)* | Default (exact) | **205–212 tok/s** | **19.9 tok/s** | 19.3 GiB Metal |
-| **Apple M4 32 GB** *(MLX)* | `--fast` *(5x profile)* | **205–212 tok/s** | **26.6 tok/s** | 19.3 GiB Metal |
-| **Apple M4 32 GB** *(MLX)* | `--fast --non-routed-nvfp4` *(5x profile)* | **205–212 tok/s** | **30.1 tok/s** | 17.9 GiB Metal |
 
-*DFlash2 speculative decoding (`block 4`) on NVMe storage (RTX 3060 12 GB: i5-12400F, 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; RTX 3070 8 GB: i5-12400F + 32 GB RAM, 3.1K–9.0K prompt, 0 OOM, steady-state decode tail 13.1–14.7 tok/s default / 18.4–20.1 tok/s `--fast` / 11.0–12.4 tok/s exact `--gpu-standin 0`; Apple M4: 2.3K–9.1K prompt, `--fast` measured on the earlier 5x threshold preset prior to worst-layer rescue calibration). On 8–16 GB CUDA GPUs, default `--gpu-standin balanced` carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing, as used in DeepSWE below); opt-in `--fast` and `--non-routed-nvfp4` also trade output quality for speed (not yet benchmarked on DeepSWE).*
+*DFlash2 speculative decoding (`block 4`) on NVMe storage (RTX 3060 12 GB: i5-12400F, 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; RTX 3070 8 GB: i5-12400F + 32 GB RAM, 636 GPU slots with 48/48-layer stand-in floor and auto `chunk=1680`, 2.5K–8.2K prompts, 0 OOM, steady-state decode tail 17.8–21.5 tok/s default `hiq` / 20.4–25.0 tok/s `--fast` / 13.9–15.0 tok/s exact `--gpu-standin 0` [11.4–11.9 tok/s overall]; Apple M4: 2.3K–9.1K prompt, `18.2 GiB` peak Metal memory with `--non-routed-nvfp4`). On 8–16 GB CUDA GPUs, default GPU stand-in (`hiq` on 8 GB, `balanced` on 12–16 GB) carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing, as used in DeepSWE below); opt-in `--fast` and `--non-routed-nvfp4` also trade output quality for speed (not yet benchmarked on DeepSWE).*
 
 ### Quality (DeepSWE v1.1)
 
@@ -227,7 +225,7 @@ flowchart LR
 ```
 
 - **Distribution Format**: Safetensors weights with NVFP4 routed experts, NVFP4 DFlash2 drafter, BF16 / block-128 FP8 dense projections (`non-routed/`), and an opt-in layer-wise NVFP4 dense overlay (`non-routed-nvfp4/`).
-- **Default Execution Policy**: 48 per-layer P2PR load thresholds (`LAYER_THRESHOLDS_14`, ~14 expert loads/tok), 5,500-slot logical LRU budget, 2,560-token prefill chunking, K-FP8 / V-NVFP4 KV cache (`ram_pinned` auto-selected on <32 GB CUDA GPUs).
+- **Default Execution Policy**: 48 per-layer P2PR load thresholds (`LAYER_THRESHOLDS_14`, ~14 expert loads/tok), 5,500-slot logical LRU budget, 2,560-token prefill chunking (`1,680` auto-selected on 8 GB CUDA GPUs), K-FP8 / V-NVFP4 KV cache (`ram_pinned` auto-selected on <32 GB CUDA GPUs).
 - **HTTP Endpoints**:
   - `GET /health`, `GET /v1/models` — Health & model listing
   - `POST /v1/chat/completions` — OpenAI Chat Completions (streaming & non-streaming, tools, `reasoning_effort`)

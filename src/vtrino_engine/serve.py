@@ -150,12 +150,15 @@ def _auto_torch_kv(*, root: Path, settings: Any, device: str, drafter_shared_hea
         return settings
     from vtrino_engine.config.hardware import cuda_device_index, detect_hardware
     from vtrino_engine.config.memory import geometry_from_config
-    from vtrino_engine.config.placement import auto_kv_placement
+    from vtrino_engine.config.placement import auto_8gb_prefill_chunk, auto_kv_placement
     from vtrino_engine.config.resolved import ResolvedExecutionPlan
     from vtrino_engine.dist.io import read_json, safe_path
 
     geometry = geometry_from_config(read_json(safe_path(root, "config.json")))
     hw = detect_hardware(nvme_dir=settings.nvme_dir, backend="cuda", device_index=cuda_device_index(device))
+    settings, chunk_reason = auto_8gb_prefill_chunk(settings, hw)
+    if chunk_reason is not None and not quiet:
+        print(f"vtrino serve: {chunk_reason}", file=sys.stderr)
     chosen, reason = auto_kv_placement(
         settings, geometry, hw, execution=ResolvedExecutionPlan.from_settings(settings),
         drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention,
@@ -471,6 +474,17 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 drafter_shared_head=drafter_shared_head, qsa_triton_attention=qsa_triton_attention,
                 non_routed_nvfp4=non_routed_nvfp4, quiet=quiet_startup,
             )
+            if settings.prefill_chunk_tokens != engine_config.prefill_chunk_tokens:
+                new_exec = (
+                    dataclasses.replace(engine_config.execution_plan, prefill_chunk_tokens=settings.prefill_chunk_tokens)
+                    if engine_config.execution_plan is not None
+                    else None
+                )
+                engine_config = dataclasses.replace(
+                    engine_config,
+                    prefill_chunk_tokens=settings.prefill_chunk_tokens,
+                    execution_plan=new_exec,
+                )
             placement = _torch_placement(root=Path(root), settings=settings, device=device,
                                          drafter_shared_head=drafter_shared_head,
                                          qsa_triton_attention=qsa_triton_attention,
@@ -482,7 +496,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 resolved_standin = default_gpu_standin(gpu_slots) if str(device).startswith("cuda") else "0"
                 standin_rank, standin_layers = parse_gpu_standin(resolved_standin)
                 gpu_standin = resolved_standin
-                if resolved_standin == "0" and str(device).startswith("cuda"):
+                if resolved_standin == "0" and str(device).startswith("cuda") and (gpu_slots or 0) >= AUTO_STANDIN_EXACT_SLOTS:
                     _info(
                         f"vtrino serve: gpu_standin=0 (auto: exact routing for gpu_slots={gpu_slots} >= {AUTO_STANDIN_EXACT_SLOTS})"
                     )

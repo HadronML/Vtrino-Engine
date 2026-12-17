@@ -402,6 +402,96 @@ class DeviceSlotMirror:
         if self.release_host:
             self.resident._values[slot] = OnDevice(row)
 
+    def _pick_dead_gpu_key(self, target_layer: int) -> Key | None:
+        """Pick an evicted (dead) key from `segment` that can be replaced by a key in `target_layer`.
+
+        When `segment.min_per_layer > 0` (e.g. 10 for `--gpu-standin`), never steal a GPU slot from
+        another layer whose count is at or below `min_per_layer` (preventing `s_gpu_cnt < 10` mid-turn).
+        """
+        seg = self.segment
+        assert seg is not None
+        seg_keys = seg._keys_set
+        lru_map = self.resident._lru
+        res_map = self.resident._reserve
+        floor_k = seg.min_per_layer
+        counts = seg._layer_counts
+
+        def _is_dead(k: Key) -> bool:
+            return k in seg_keys and k not in lru_map and k not in res_map
+
+        def _can_take(k: Key) -> bool:
+            return floor_k <= 0 or k[0] == target_layer or counts[k[0]] > floor_k
+
+        # Prune stale entries and prefer same-layer dead keys first.
+        same_layer: Key | None = None
+        other_layer: Key | None = None
+        stale: list[Key] = []
+        for cand in self._evicted_gpu_keys:
+            if not _is_dead(cand):
+                stale.append(cand)
+                continue
+            if cand[0] == target_layer:
+                same_layer = cand
+                break
+            if other_layer is None and _can_take(cand):
+                other_layer = cand
+        for s in stale:
+            self._evicted_gpu_keys.discard(s)
+        chosen = same_layer if same_layer is not None else other_layer
+        if chosen is not None:
+            self._evicted_gpu_keys.discard(chosen)
+            return chosen
+        for cand in seg_keys:
+            if _is_dead(cand) and _can_take(cand):
+                self._evicted_gpu_keys.discard(cand)
+                return cand
+        return None
+
+    def _refill_under_floor_layers(self) -> int:
+        """Refill any layer whose live GPU rows dropped below `segment.min_per_layer` from its own RAM-tier LRU experts."""
+        seg = self.segment
+        if seg is None or not seg.in_turn or seg.min_per_layer <= 0 or not self._free_rows:
+            return 0
+        seg_keys = seg._keys_set
+        lru_map = self.resident._lru
+        res_map = self.resident._reserve
+        # Find dead keys still in `seg_keys` (each represents a freed GPU row owned by that layer).
+        dead_by_layer: dict[int, list[Key]] = {}
+        for k in list(self._evicted_gpu_keys):
+            if k in seg_keys and k not in lru_map and k not in res_map:
+                dead_by_layer.setdefault(k[0], []).append(k)
+            else:
+                self._evicted_gpu_keys.discard(k)
+        if not dead_by_layer:
+            return 0
+        # Walk LRU from most-recently-used to oldest to pick live RAM-tier replacements in the same layer.
+        need_layers = {layer for layer, dlist in dead_by_layer.items() if dlist}
+        ram_cands: dict[int, list[tuple[Key, int]]] = {layer: [] for layer in need_layers}
+        remaining_need = sum(len(dead_by_layer[l]) for l in need_layers)
+        for key, slot in reversed(lru_map.items()):
+            layer = key[0]
+            if (
+                layer in need_layers
+                and slot not in self._row_of
+                and key not in seg_keys
+                and len(ram_cands[layer]) < len(dead_by_layer[layer])
+            ):
+                ram_cands[layer].append((key, slot))
+                remaining_need -= 1
+                if remaining_need <= 0:
+                    break
+        promoted = 0
+        for layer, dlist in dead_by_layer.items():
+            for dead_key, (live_key, slot) in zip(dlist, ram_cands[layer], strict=False):
+                if not self._free_rows:
+                    return promoted
+                self._evicted_gpu_keys.discard(dead_key)
+                seg.adjust(frozenset((live_key,)), frozenset((dead_key,)))
+                self._set_row(slot, self._take_row(slot))
+                self.issue(live_key, slot)
+                promoted += 1
+        return promoted
+
     def _place(self, slot: int, layer: int, expert: int) -> None:
         """置き場が expert を slot に入れた時の hook（発行のみ。完了は await_all）。RAM 段は発行しない（host の bytes を CPU が読む）。"""
         key = (layer, expert)
@@ -422,19 +512,7 @@ class DeviceSlotMirror:
                 if len(seg_keys) < seg.capacity:
                     seg.adjust(frozenset((key,)), frozenset())
                 else:
-                    dead: Key | None = None
-                    lru_map = self.resident._lru
-                    res_map = self.resident._reserve
-                    while self._evicted_gpu_keys:
-                        cand = self._evicted_gpu_keys.pop()
-                        if cand in seg_keys and cand not in lru_map and cand not in res_map:
-                            dead = cand
-                            break
-                    if dead is None:
-                        for cand in seg_keys:
-                            if cand not in lru_map and cand not in res_map:
-                                dead = cand
-                                break
+                    dead = self._pick_dead_gpu_key(layer)
                     if dead is not None:
                         seg.adjust(frozenset((key,)), frozenset((dead,)))
         if self._tier(slot, key) != "gpu":
@@ -455,11 +533,10 @@ class DeviceSlotMirror:
         commit 完了直後に空き row を埋め切ることで RAM 段滞留（単一スレッド memcpy + 再 UVA 転送）を 0 に保つ。
         """
         seg = self.segment
-        if seg is None or not seg.in_turn or not self._free_rows or not keys:
+        if seg is None or not seg.in_turn or not self._free_rows or (not keys and seg.min_per_layer <= 0):
             return 0
         seg_keys = seg._keys_set
         lru_map = self.resident._lru
-        res_map = self.resident._reserve
         prev_ptrs = self._adopt_pinned_ptrs
         if pinned_ptrs:
             self._adopt_pinned_ptrs = pinned_ptrs
@@ -478,23 +555,15 @@ class DeviceSlotMirror:
                     if len(seg_keys) < seg.capacity:
                         seg.adjust(frozenset((key,)), frozenset())
                     else:
-                        dead: Key | None = None
-                        while self._evicted_gpu_keys:
-                            cand = self._evicted_gpu_keys.pop()
-                            if cand in seg_keys and cand not in lru_map and cand not in res_map:
-                                dead = cand
-                                break
+                        dead = self._pick_dead_gpu_key(key[0])
                         if dead is None:
-                            for cand in seg_keys:
-                                if cand not in lru_map and cand not in res_map:
-                                    dead = cand
-                                    break
-                        if dead is None:
-                            break
+                            continue
                         seg.adjust(frozenset((key,)), frozenset((dead,)))
                 self._set_row(slot, self._take_row(slot))
                 self.issue(key, slot)
                 promoted += 1
+            if self._free_rows and seg.min_per_layer > 0:
+                promoted += self._refill_under_floor_layers()
         finally:
             if not was_batch:
                 self.set_table_batch(False)

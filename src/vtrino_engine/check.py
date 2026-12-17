@@ -365,7 +365,9 @@ def _run_local(
     is_cuda = selected_backend == "torch" and isinstance(selected_device, str) and selected_device.startswith("cuda")
     gpu_slots: int | None = None
     gpu_slots_source: str | None = None
-    from vtrino_engine.config.placement import should_auto_enable_non_routed_nvfp4
+    from dataclasses import replace as dc_replace
+
+    from vtrino_engine.config.placement import auto_8gb_prefill_chunk, should_auto_enable_non_routed_nvfp4
 
     effective_nvfp4 = bool(args.non_routed_nvfp4)
     auto_nvfp4 = False
@@ -380,6 +382,11 @@ def _run_local(
         actionable_warnings.append(msg_nv4)
         result["warnings"].append(msg_nv4)
     if is_cuda:
+        settings, chunk_auto = auto_8gb_prefill_chunk(settings, hw)
+        if chunk_auto is not None:
+            execution = dc_replace(execution, prefill_chunk_tokens=settings.prefill_chunk_tokens)
+            result["settings"] = settings.model_dump()
+            result["warnings"].append(chunk_auto)
         settings, auto = auto_kv_placement(
             settings, geometry, hw, execution=execution,
             drafter_shared_head=True, qsa_triton_attention=True,

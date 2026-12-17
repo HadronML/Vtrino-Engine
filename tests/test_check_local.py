@@ -266,6 +266,10 @@ def test_cuda_placement_scales_safely_across_12gb_16gb_24gb_32gb() -> None:
 
     assert is_auto_gpu_standin("auto") and is_auto_gpu_standin(" AUTO ")
     assert not is_auto_gpu_standin("balanced") and not is_auto_gpu_standin(0)
+    assert default_gpu_standin(0) == "0"
+    assert default_gpu_standin(636) == "hiq"
+    assert default_gpu_standin(999) == "hiq"
+    assert default_gpu_standin(1000) == "balanced"
     assert default_gpu_standin(4999) == "balanced"
     assert default_gpu_standin(5000) == "0"
 

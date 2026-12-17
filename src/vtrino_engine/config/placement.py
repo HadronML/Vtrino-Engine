@@ -24,11 +24,14 @@ DEFAULT_MARGIN_BYTES = GiB  # 仮値（判断 7）。12GB 帯の既定マージ�
 MARGIN_NOTE = "provisional: 1 GiB is a design placeholder; measure on RTX 3060 before fixing"
 EIGHT_GB_VRAM_MIN_BYTES = int(7.5 * GiB)  # 8 GB 帯下限（--non-routed-nvfp4 で動作可能な最小 VRAM）
 EIGHT_GB_VRAM_MAX_BYTES = int(10.5 * GiB)  # 8 GB 帯上限（12 GB 未満は自動 --non-routed-nvfp4 対象）
-EIGHT_GB_EXTRA_RESERVE_BYTES = 512 * 2**20  # 8 GB 帯の multi-chunk prefill + CUDA Graph 断片化余裕 (+512 MiB → ~515–650 slot, ゼロ OOM)
+EIGHT_GB_PREFILL_CHUNK_TOKENS = 1680  # 8 GB 帯既定の prefill chunk（2560→1680 で活性化 VRAM を約 256 MiB 削減し GPU 枠を拡大）
+EIGHT_GB_COMPACT_RESERVE_BYTES = 256 * 2**20  # 8 GB 帯 (chunk <= 1680): +256 MiB 安全余裕（~635 slot、ゼロ OOM）
+EIGHT_GB_EXTRA_RESERVE_BYTES = 512 * 2**20  # 8 GB 帯 (chunk > 1680): +512 MiB 安全余裕（~539 slot、ゼロ OOM）
 MID_VRAM_THRESHOLD_BYTES = 15 * GiB  # 16 GB 帯（hs_gpu_loads >= 3000 開始帯）
 HIGH_VRAM_THRESHOLD_BYTES = 20 * GiB  # 24 GB+ 帯（フル 262k + Direct-UVA 運用帯）
 MID_VRAM_EXTRA_RESERVE_BYTES = 512 * 2**20  # 16 GB 帯の hs_gpu_loads / 長文余裕 (+512 MiB → ~3,040–3,196 slot)
 HIGH_VRAM_EXTRA_RESERVE_BYTES = 768 * 2**20  # 24 GB+ 帯の Direct-UVA ステージ＋262k 断片化余裕 (+768 MiB → 24GB で ~5,347 slot)
+AUTO_STANDIN_HIQ_MAX_SLOTS = 1000  # 8 GB 帯 (<1000 GPU slot) は hiq (avg_K=3.0) が balanced より高品質かつ高 tok/s
 AUTO_STANDIN_EXACT_SLOTS = 5000  # GPU スロット >= 5000（24 GB+）は既定で厳密ルーティング（gpu_standin=0）
 
 
@@ -37,14 +40,41 @@ def should_auto_enable_non_routed_nvfp4(hw: HardwareInfo) -> bool:
     return not hw.unified and EIGHT_GB_VRAM_MIN_BYTES <= hw.gpu_total_bytes < EIGHT_GB_VRAM_MAX_BYTES
 
 
+def auto_8gb_prefill_chunk(settings: VtrinoSettings, hw: HardwareInfo) -> tuple[VtrinoSettings, str | None]:
+    """Use compact `prefill_chunk_tokens=1680` by default on 8 GB VRAM GPUs to reclaim ~256 MiB for extra GPU expert slots."""
+    if (
+        "prefill_chunk_tokens" in settings.model_fields_set
+        or hw.unified
+        or settings.backend == "mlx"
+        or not should_auto_enable_non_routed_nvfp4(hw)
+        or settings.prefill_chunk_tokens <= EIGHT_GB_PREFILL_CHUNK_TOKENS
+    ):
+        return settings, None
+    chosen = settings.model_copy(update={"prefill_chunk_tokens": EIGHT_GB_PREFILL_CHUNK_TOKENS})
+    return (
+        chosen,
+        f"prefill_chunk_tokens={EIGHT_GB_PREFILL_CHUNK_TOKENS} (auto: saves ~256 MiB prefill VRAM on 8 GB GPUs for extra GPU expert slots)",
+    )
+
+
 def is_auto_gpu_standin(value: object) -> bool:
     """Return True if `--gpu-standin` requests automatic selection (`'auto'`)."""
     return isinstance(value, str) and value.strip().lower() == "auto"
 
 
 def default_gpu_standin(gpu_slots: int | None) -> str:
-    """Select default CUDA Strata-HotRod stand-in from resolved `gpu_slots` (`0` for >=5000 slots / 24GB+, else `balanced`)."""
-    return "0" if (gpu_slots or 0) >= AUTO_STANDIN_EXACT_SLOTS else "balanced"
+    """Select default CUDA Strata-HotRod stand-in from resolved `gpu_slots`.
+
+    - `0` (exact) for `>= 5000` slots (24 GB+ VRAM) or `0` slots
+    - `hiq` (`avg_K=3.0`) for `1..999` slots (8 GB VRAM, where fewer slots/layer make `hiq` both faster and lower-KL than `balanced`)
+    - `balanced` (`avg_K=2.67`) for `1000..4999` slots (12–16 GB VRAM)
+    """
+    slots = gpu_slots or 0
+    if slots <= 0 or slots >= AUTO_STANDIN_EXACT_SLOTS:
+        return "0"
+    if slots < AUTO_STANDIN_HIQ_MAX_SLOTS:
+        return "hiq"
+    return "balanced"
 
 
 def default_gpu_slots(*, vram_bytes: int, fixed_gpu_bytes: int, expert_bytes: int, cap: int,
@@ -163,8 +193,13 @@ def resolve_placement(settings: VtrinoSettings, geometry: Geometry, hw: Hardware
             # ＝計 1,050 MiB 実測削減分を GPU 段へ還元（RTX 3060 12GB [実効 11.63 GiB] で約 1,695 slot、chunk=2560 Prefill でも余裕動作）
             gpu_fixed = max(0, gpu_fixed - 1050 * 2**20)
         if hw.gpu_total_bytes < EIGHT_GB_VRAM_MAX_BYTES:
-            # 8 GB 帯: multi-chunk 2560-tok prefill + CUDA Graph + allocator 断片化に対する実機校正済み安全余裕 (+512 MiB)
-            gpu_fixed += EIGHT_GB_EXTRA_RESERVE_BYTES
+            # 8 GB 帯: chunk <= 1680 は +256 MiB（~635 slot）、chunk > 1680 は +512 MiB（~539 slot）の安全余裕
+            extra_8gb = (
+                EIGHT_GB_COMPACT_RESERVE_BYTES
+                if execution.prefill_chunk_tokens <= EIGHT_GB_PREFILL_CHUNK_TOKENS
+                else EIGHT_GB_EXTRA_RESERVE_BYTES
+            )
+            gpu_fixed += extra_8gb
         elif hw.gpu_total_bytes >= MID_VRAM_THRESHOLD_BYTES:
             # 16 GB 帯: hs_gpu_loads (>= 3000 slot) と長文コンテキスト用の追加余裕を確保
             gpu_fixed += MID_VRAM_EXTRA_RESERVE_BYTES

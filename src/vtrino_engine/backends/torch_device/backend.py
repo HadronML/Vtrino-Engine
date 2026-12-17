@@ -397,6 +397,7 @@ class TorchDeviceBackend(ReferenceBackend):
         self.gpu_slots = gpu_slots
         self.ram_tier_kernel = ram_tier_kernel
         self.ram_tier_cpu_max_tokens = ram_tier_cpu_max_tokens
+        self._explicit_segment_policy = segment_policy is not None
         self._segment_policy: SegmentPolicy = TopUtilityPolicy() if segment_policy is None else segment_policy
         self._segment: GpuSegment | None = None  # 2 段 cache の GPU 段（attach_residency で作る）
 
@@ -1554,7 +1555,13 @@ class TorchDeviceBackend(ReferenceBackend):
             raise BlockError("BLOCK device slots are attached to the dynamic cache only (a fixed pool is comparison-only)")
         if self.gpu_slots is not None:
             # 2 段 cache（E-H10）: device の row は GPU 段の容量だけ。段は GpuSegment（turn の始まりに選ぶ）。
-            segment = GpuSegment(layers=resident.layers, experts=resident.experts, capacity=self.gpu_slots, policy=self._segment_policy)
+            # `--gpu-standin` 有効かつ 48×10=480 枠以上ある構成（8 GB/12 GB/16 GB）では、全層に最低 10 GPU 枠を
+            # 保証しないと偏った層で `s_gpu_cnt < 10` となり stand-in が無効化されるため min_per_layer=10 を使う。
+            standin_active = self.gpu_standin_rank > 0 or self.gpu_standin_layers is not None
+            seg_policy = self._segment_policy
+            if not self._explicit_segment_policy and standin_active and self.gpu_slots >= resident.layers * 10:
+                seg_policy = TopUtilityPolicy(min_per_layer=10)
+            segment = GpuSegment(layers=resident.layers, experts=resident.experts, capacity=self.gpu_slots, policy=seg_policy)
             stage = (self._stage_factory(resident) if self._stage_factory is not None
                      else open_device_slots(self.device, resident, rows=self.gpu_slots))
             self._transfers = DeviceSlotMirror(resident, stage, segment=segment, release_host=True)

@@ -26,16 +26,39 @@ class SegmentPolicy(Protocol):
 
 
 class TopUtilityPolicy:
-    """既定: 有用度（D1）の高い順に capacity 件。同点は (層, expert) の小さい順（決定的）。"""
+    """既定: 有用度（D1）の高い順に capacity 件。同点は (層, expert) の小さい順（決定的）。
+
+    `min_per_layer > 0` かつ `capacity >= layers * min_per_layer` の時は、各層の上位 `min_per_layer` 件を先に
+    確保してから残り枠を全層横断の有用度順で配る（`--gpu-standin` 有効時に 8 GB VRAM 等で特定層が 10 枠未満へ
+    飢えて stand-in が黙って無効化される現象を防ぐ）。
+    """
+
+    def __init__(self, *, min_per_layer: int = 0) -> None:
+        if type(min_per_layer) is not int or min_per_layer < 0:
+            raise BlockError("BLOCK min_per_layer must be a non-negative integer")
+        self.min_per_layer = min_per_layer
 
     def choose(self, utility: np.ndarray, capacity: int) -> frozenset[Key]:
         """有用度の上位 capacity 件の (層, expert) の集合。capacity が 0 なら空。"""
         if capacity == 0:
             return frozenset()
+        layers, experts = utility.shape
+        floor_k = min(self.min_per_layer, experts)
+        if floor_k > 0 and capacity >= layers * floor_k:
+            u = np.asarray(utility, dtype=np.float64)
+            per_layer_order = np.argsort(-u, axis=1, kind="stable")[:, :floor_k]
+            picked = np.zeros((layers, experts), dtype=bool)
+            picked[np.arange(layers)[:, None], per_layer_order] = True
+            rem = capacity - layers * floor_k
+            if rem > 0:
+                rest = np.where(picked, -np.inf, u).reshape(-1)
+                extra = np.lexsort((np.arange(rest.size), -rest))[:rem]
+                picked.reshape(-1)[extra] = True
+            ys, xs = np.nonzero(picked)
+            return frozenset((int(y), int(x)) for y, x in zip(ys, xs, strict=True))
         flat = utility.reshape(-1)
         # 有用度の降順、同点は添字（層×expert の行優先）の昇順。lexsort は最後のキーが主。
         order = np.lexsort((np.arange(flat.size), -flat))[:capacity]
-        experts = utility.shape[1]
         return frozenset((int(i // experts), int(i % experts)) for i in order)
 
 
@@ -52,7 +75,18 @@ class GpuSegment:
         self._policy = policy
         self._keys_set: set[Key] = set()
         self._keys_frozen: frozenset[Key] | None = frozenset()
+        self._layer_counts: list[int] = [0] * layers
         self._in_turn = False
+
+    @property
+    def min_per_layer(self) -> int:
+        """Per-layer GPU slot floor enforced by the active segment policy (0 when disabled)."""
+        return int(getattr(self._policy, "min_per_layer", 0))
+
+    @property
+    def layer_counts(self) -> tuple[int, ...]:
+        """Current number of keys assigned to each layer in this segment."""
+        return tuple(self._layer_counts)
 
     @property
     def gpu_keys(self) -> frozenset[Key]:
@@ -92,6 +126,10 @@ class GpuSegment:
                 raise BlockError("BLOCK policy chose a key outside the layer/expert range")
         self._keys_set = set(chosen)
         self._keys_frozen = frozenset(chosen)
+        counts = [0] * self._layers
+        for layer, _ in chosen:
+            counts[layer] += 1
+        self._layer_counts = counts
         self._in_turn = True
 
     def adjust(self, add: frozenset[Key], remove: frozenset[Key]) -> None:
@@ -111,6 +149,10 @@ class GpuSegment:
             raise BlockError("BLOCK GPU segment adjust exceeds the capacity")
         ks.difference_update(remove)
         ks.update(add)
+        for layer, _ in remove:
+            self._layer_counts[layer] -= 1
+        for layer, _ in add:
+            self._layer_counts[layer] += 1
         self._keys_frozen = None
 
     def end_turn(self) -> None:
