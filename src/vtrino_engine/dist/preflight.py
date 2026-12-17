@@ -220,7 +220,7 @@ def preflight(root: Path, *, manifest_sha256: str, use_cache: bool = True,
 
         def _verify_one(entry: tuple[str, Path, dict[str, Any]]) -> str | None:
             fname, fpath, expected = entry
-            drop = fname.startswith(("routed/", "non-routed/", "drafter/"))
+            drop = fname.startswith(("routed/", "non-routed/", "non-routed-nvfp4/", "drafter/"))
             return None if file_pin(fpath, drop_cache=drop) == expected else fname
 
         if workers > 1 and len(ordered) > 1:

@@ -86,6 +86,7 @@ class EngineConfig:
     # E-H18（実験、既定 off）: 配布の routing_policy と違う policy（CLI の明示値）で動かすことを許す。速さ・読込みの比較用。
     # 配布の品質の保証は配布の policy だけ。結果の dynamic_cache.policy に実際の値が出る。budget の一致は外さない。
     policy_experiment: bool = False
+    non_routed_nvfp4: bool = False
     execution_plan: ResolvedExecutionPlan | None = None
 
     @classmethod
@@ -126,6 +127,8 @@ class EngineConfig:
         auto はここでは解決しない（配布の manifest の block が要るため from_distribution が解決する）。
         """
         _check_history_pool(self.history_pool)
+        if type(self.non_routed_nvfp4) is not bool:
+            raise BlockError("BLOCK non_routed_nvfp4 must be a bool")
         if self.p2t_mode not in ("dynamic", "fixed"):
             raise BlockError("BLOCK p2t_mode must be dynamic or fixed")
         if not isinstance(self.dynamic_policy, DynamicPolicy):
@@ -458,7 +461,8 @@ class Engine:
                                    dynamic_factory=dyn_factory if dynamic and callable(dyn_factory) else None,
                                    reserve_slots=config.reserve_slots,
                                    procedural_routed=procedural_routed, allow_legacy_policy=config.allow_legacy_policy,
-                                   verified=verified, load_drafter=not is_mlx_backend(chosen))
+                                   verified=verified, load_drafter=not is_mlx_backend(chosen),
+                                   non_routed_nvfp4=config.non_routed_nvfp4)
         if (loaded.cfg.layers, loaded.cfg.experts) != (LAYERS, EXPERTS):
             raise BlockError(f"BLOCK P2T requires {LAYERS} layers ×{EXPERTS} experts fixed (distribution uses {loaded.cfg.layers}×{loaded.cfg.experts})")
         attach = getattr(chosen, "attach_residency", None)

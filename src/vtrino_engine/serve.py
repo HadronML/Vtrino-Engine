@@ -341,6 +341,7 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                             settings_path: Path | None = None, settings_overrides: dict[str, Any] | None = None,
                             speculative_explicit: bool = True, qsa_prefill_batched: bool = False,
                             malloc_policy: str = "default", policy_experiment: bool = False, fast_mode: bool = False,
+                            non_routed_nvfp4: bool = False,
                             expert_prefetch: bool = False,
                             mlx_dynamic_block: int = 1, mlx_fp8_kernel: bool = True,
                             mlx_gdn_kernel: bool = True, mlx_routed_kernel: bool = True,
@@ -411,6 +412,9 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
         if expert_prefetch:
             engine_config = dataclasses.replace(engine_config, expert_prefetch=True)
             _info("vtrino serve: expert_prefetch=on (read next-layer experts ahead; values unchanged)")
+        if non_routed_nvfp4:
+            engine_config = dataclasses.replace(engine_config, non_routed_nvfp4=True)
+            _info("vtrino serve: non-routed NVFP4 enabled (using non-routed-nvfp4/ overlay weights; lm_head stays FP8)")
         if gpu_slots is None and "p2t_gpu_slots" in settings.model_fields_set and settings.p2t_gpu_slots > 0:
             gpu_slots = settings.p2t_gpu_slots
         chosen: Any = None
@@ -637,6 +641,8 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             banner_label = backend_label or label
             if fast_mode and "fast" not in banner_label.lower():
                 banner_label = f"{banner_label} · fast"
+            if non_routed_nvfp4 and "nvfp4" not in banner_label.lower():
+                banner_label = f"{banner_label} · nvfp4"
             print(format_ready_banner(host=host, port=actual_port, backend_label=banner_label), file=sys.stderr)
     rc = _run_http_server(server, on_ready=on_ready)
     app = getattr(server, "vtrino_app", None)  # make_server の戻り値（検査の代役の server には無い）

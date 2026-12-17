@@ -386,7 +386,8 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
                       resident_factory: ResidentFactory | None = None, dynamic: bool = False,
                       dynamic_factory: DynamicFactory | None = None, reserve_slots: int = 0,
                       procedural_routed: bool = False, allow_legacy_policy: bool = False,
-                      verified: Any = None, load_drafter: bool = True) -> LoadedModel:
+                      verified: Any = None, load_drafter: bool = True,
+                      non_routed_nvfp4: bool = False) -> LoadedModel:
     """配布物を読み、実行器の重み一式を返す。manifest の SHA を外部 pin で照合してから読む（不一致は BLOCK）。
 
     resident_slots を与えると pool を常駐させる置き場（slot 数＝P2T budget）を作る（`LoadedModel.resident`）。
@@ -420,11 +421,59 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
     scales: dict[str, Tensor] = {}
     checked: dict[str, Tensor] = {}
     table_name, rows, width, _parts = ngram_geometry(config)
+    nv4_entries: dict[str, tuple[DistTensor, DistTensor, DistTensor, str, tuple[int, int]]] = {}
+    if non_routed_nvfp4:
+        nv4_files = sorted(f for f in files if f.startswith("non-routed-nvfp4/") and f.endswith(".safetensors"))
+        if not nv4_files:
+            raise BlockError(
+                "BLOCK distribution does not contain non-routed-nvfp4/ weights; "
+                "generate them with `python -m vtrino_engine.dist.non_routed_nvfp4 <root> --update-manifest`",
+            )
+        for fname in nv4_files:
+            nv_tensors = read_tensors(safe_path(root, fname))
+            bases: set[str] = set()
+            for tname in nv_tensors:
+                if tname.endswith(".weight_scale_2"):
+                    bases.add(tname.removesuffix("_scale_2"))
+                elif tname.endswith(".weight_scale"):
+                    bases.add(tname.removesuffix("_scale"))
+                elif tname.endswith(".weight"):
+                    bases.add(tname)
+                else:
+                    raise BlockError(f"BLOCK unexpected tensor in non-routed-nvfp4/: {tname}")
+            for base in sorted(bases):
+                if base not in nv_tensors or (base + "_scale") not in nv_tensors or (base + "_scale_2") not in nv_tensors:
+                    raise BlockError(f"BLOCK incomplete NVFP4 triplet in {fname}: {base}")
+                wt, st, gt = nv_tensors[base], nv_tensors[base + "_scale"], nv_tensors[base + "_scale_2"]
+                if wt.spec.dtype != "U8" or len(wt.spec.shape) != 2:
+                    raise BlockError(f"BLOCK invalid NVFP4 weight dtype/shape in {fname}: {base}")
+                o_dim, k_half = wt.spec.shape
+                k_dim = k_half * 2
+                if k_dim % 16 != 0:
+                    raise BlockError(f"BLOCK NVFP4 width must be divisible by 16 in {fname}: {base}")
+                if st.spec.dtype != "F8_E4M3" or st.spec.shape != (o_dim, k_dim // 16):
+                    raise BlockError(f"BLOCK invalid NVFP4 block scale in {fname}: {base}")
+                if gt.spec.dtype != "F32" or gt.spec.shape != (1,):
+                    raise BlockError(f"BLOCK invalid NVFP4 global scale in {fname}: {base}")
+                target = executor_name(base)
+                if target is None or base in nv4_entries:
+                    raise BlockError(f"BLOCK invalid or duplicate NVFP4 overlay target: {base}")
+                nv4_entries[base] = (wt, st, gt, target, (o_dim, k_dim))
+    matched_nv4: set[str] = set()
     for name in sorted(f for f in files if f.startswith("non-routed/") and f.endswith(".safetensors")):
         path = safe_path(root, name)
         for tname, tensor in read_tensors(path).items():
+            if tname in nv4_entries:
+                exp_shape = nv4_entries[tname][4]
+                if tensor.spec.dtype not in ("F8_E4M3", "U8") or tensor.spec.shape != exp_shape:
+                    raise BlockError(f"BLOCK NVFP4 overlay target is not a matching FP8 matrix: {tname}")
+                matched_nv4.add(tname)
+                continue
             if tname.endswith(".weight_scale"):
-                scales[tname.removesuffix("_scale")] = _torch(tensor)
+                base_name = tname.removesuffix("_scale")
+                if base_name in nv4_entries:
+                    continue
+                scales[base_name] = _torch(tensor)
                 continue
             target = executor_name(tname)
             if target is None:
@@ -442,6 +491,18 @@ def load_distribution(root: Path, *, manifest_sha256: str, expert_cache_bytes: i
             if target in weights:
                 raise BlockError(f"BLOCK duplicate executor weight name: {target}")
             weights[target] = value
+    if matched_nv4 != set(nv4_entries):
+        extra_nv4 = sorted(set(nv4_entries) - matched_nv4)
+        raise BlockError(f"BLOCK NVFP4 overlay has targets not present in non-routed/: {extra_nv4[:3]}")
+    for base, (wt, st, gt, target, _shape) in nv4_entries.items():
+        if target in weights:
+            raise BlockError(f"BLOCK duplicate executor weight name from NVFP4 overlay: {target}")
+        g_t = _torch(gt).reshape(1)
+        if not bool(torch.isfinite(g_t).all().item()) or float(g_t.item()) <= 0.0:
+            raise BlockError(f"BLOCK non-finite or non-positive NVFP4 global scale: {base}")
+        weights[target] = _torch(wt)
+        weights[target + ".scale"] = _torch(st)
+        weights[target + ".global"] = g_t
     for base, scale in scales.items():
         target = executor_name(base)
         if target is None or target not in weights or weights[target].dtype != torch.uint8:

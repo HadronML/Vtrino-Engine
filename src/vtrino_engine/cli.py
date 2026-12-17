@@ -80,6 +80,9 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--fast", action="store_true",
                         help="speed-priority P2PR preset (5x per-layer thresholds, layer_cap=1, token_cap=24; "
                              "higher tok/s with slight quality tradeoff vs default exact policy)")
+    parser.add_argument("--non-routed-nvfp4", action="store_true",
+                        help="load NVFP4 non-routed layer weights from non-routed-nvfp4/ (lm_head stays FP8; "
+                             "independent of --fast)")
     parser.add_argument("--p2pr-budget-slots", dest="p2t_budget_slots", metavar="P2PR_BUDGET_SLOTS", type=int, default=None,
                         help="P2PR logical expert pool budget in slots (default: 5500)")
     parser.add_argument("--p2t-budget-slots", dest="p2t_budget_slots", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -317,6 +320,9 @@ def _serve(arguments: list[str]) -> int:
     if args.fast and args.toy:
         print("BLOCK --fast cannot be combined with --toy (requires --root distribution).", file=sys.stderr)
         return 2
+    if args.non_routed_nvfp4 and args.toy:
+        print("BLOCK --non-routed-nvfp4 cannot be combined with --toy (requires --root distribution).", file=sys.stderr)
+        return 2
     if args.host not in LOOPBACK_HOSTS and not args.allow_remote:
         print(f"BLOCK {args.host} is not loopback. External listening requires explicit --allow-remote.", file=sys.stderr)
         return 2
@@ -360,6 +366,7 @@ def _serve(arguments: list[str]) -> int:
                                        mlx_routed_kernel=args.mlx_routed_kernel != "off",
                                        policy_experiment=args.p2t_policy_experiment,
                                        fast_mode=args.fast,
+                                       non_routed_nvfp4=args.non_routed_nvfp4,
                                        ignore_hardware_check=args.ignore_hardware_check,
                                        settings_overrides={name: getattr(args, name) for name in
                                                            ("p2t_threshold", "p2t_layer_thresholds", "p2t_token_cap",

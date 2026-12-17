@@ -33,6 +33,7 @@ from vtrino_engine.backends.base import Capabilities, Geometry, Route, Sampling
 from vtrino_engine.backends.handles import StateHandle, TensorHandle
 from vtrino_engine.backends.mlx import fp8_kernel as fk
 from vtrino_engine.backends.mlx import gdn_kernel as gk
+from vtrino_engine.backends.mlx import nvfp4_dense_kernel as nkd
 from vtrino_engine.backends.mlx import nvfp4_moe_kernel as nk
 from vtrino_engine.backends.mlx import qsa_kernel as qk
 from vtrino_engine.backends.mlx import quant as q
@@ -831,6 +832,8 @@ class MLXBackend:
         self.hooks = KernelHooks(known=KNOWN_MLX_HOOKS)
         # 名前 → (codes, scale, codes_u32) の同一 object で「厳密 BF16 に復元できる」と確かめた記録（同じ配列では再検査しない）。
         self._exact_fp8: dict[str, tuple[mx.array, mx.array, mx.array | None]] = {}
+        # 名前 → (w_u8, scale_u8, global_f32, w_u32, global_1d) の検査済み NVFP4 dense 重み記録。
+        self._exact_nvfp4: dict[str, tuple[mx.array, mx.array, mx.array, mx.array, mx.array]] = {}
         # spec_state_capture 用: 直近の qsa_index が処理した未圧縮 key 射影（qsa_truncate での tail 復元用、st.data には置かない）
         self._idx_recent: dict[tuple[int, int], tuple[mx.array, tuple[int, ...]]] = {}
         # qsa_index が返した selection の控え（同じ層・位置の qsa_attention で GPU→CPU 同期を省く）
@@ -885,24 +888,44 @@ class MLXBackend:
             # 起動時に全 FP8 行列の非 NaN・BF16 厳密表現可能性と uint32 ビューを 1 回の mx.eval で一括検証・登録する
             # （不合格の行列は未登録のまま残し、初回 linear/_dense_bf16 呼出時に従来通りの ValueError を送出する）。
             verify_items: list[tuple[str, mx.array, mx.array, mx.array, mx.array]] = []
+            nv4_verify_items: list[tuple[str, mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]] = []
             for name, arr in placed.items():
-                if not isinstance(arr, mx.array) or arr.dtype != U8 or arr.ndim != 2:
+                if name.endswith((".scale", ".global")) or not isinstance(arr, mx.array) or arr.dtype != U8 or arr.ndim != 2:
+                    continue
+                sc = placed.get(name + ".scale")
+                g_arr = placed.get(name + ".global")
+                if (isinstance(sc, mx.array) and sc.dtype == U8 and sc.ndim == 2
+                        and isinstance(g_arr, mx.array) and g_arr.dtype == F32 and g_arr.size == 1):
+                    o_nv, k_half = int(arr.shape[0]), int(arr.shape[1])
+                    k_nv = k_half * 2
+                    if o_nv > 0 and k_nv > 0 and k_nv % 16 == 0 and tuple(sc.shape) == (o_nv, k_nv // 16):
+                        wu32 = mx.contiguous(arr).view(mx.uint32)
+                        g1 = mx.contiguous(g_arr).reshape(1)
+                        nflag = nkd.nvfp4_verify_scales(sc, g1)
+                        nv4_verify_items.append((name, arr, sc, g_arr, wu32, g1, nflag))
                     continue
                 o_dim, k_dim = int(arr.shape[0]), int(arr.shape[1])
                 if o_dim <= 0 or k_dim <= 0 or k_dim % 4 != 0:
                     continue
-                sc = placed.get(name + ".scale")
                 if (not isinstance(sc, mx.array) or sc.dtype != BF or sc.ndim != 2
                         or tuple(sc.shape) != (-(-o_dim // q.BLOCK_FP8), -(-k_dim // q.BLOCK_FP8))):
                     continue
                 cu32 = mx.contiguous(arr).view(mx.uint32)
                 flag = fk.fp8_verify_exact_bf16(cu32, sc, o=o_dim, k=k_dim)
                 verify_items.append((name, arr, sc, cu32, flag))
-            if verify_items:
-                mx.eval(*(it[3] for it in verify_items), *(it[4] for it in verify_items))
+            eval_all: list[mx.array] = []
+            for it in verify_items:
+                eval_all.extend((it[3], it[4]))
+            for nit in nv4_verify_items:
+                eval_all.extend((nit[4], nit[5], nit[6]))
+            if eval_all:
+                mx.eval(*eval_all)
                 for name, arr, sc, cu32, flag in verify_items:
                     if flag.item() == 0:
                         self._exact_fp8[name] = (arr, sc, cu32)
+                for name, arr, sc, g_arr, wu32, g1, nflag in nv4_verify_items:
+                    if nflag.item() == 0:
+                        self._exact_nvfp4[name] = (arr, sc, g_arr, wu32, g1)
         if release_source:
             mx.clear_cache()
         return placed, kept
@@ -985,6 +1008,52 @@ class MLXBackend:
         self._exact_fp8[name] = (w, scale, cu32)
         return cu32
 
+    def _cache_exact_nvfp4(
+        self,
+        name: str,
+        w: mx.array,
+        scale: mx.array,
+        global_: mx.array,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array]:
+        """Validate and cache a dense NVFP4 weight triplet `(w_u8, scale_u8, global_f32, w_u32, global_1d)`."""
+        if w.ndim != 2 or scale.dtype != U8 or scale.ndim != 2 or global_.dtype != F32 or global_.size != 1:
+            raise ValueError(f"{name}: invalid NVFP4 dense weight/scale/global")
+        o_dim, k_half = int(w.shape[0]), int(w.shape[1])
+        k_dim = k_half * 2
+        if o_dim <= 0 or k_dim <= 0 or k_dim % 16 != 0 or tuple(scale.shape) != (o_dim, k_dim // 16):
+            raise ValueError(f"{name}: invalid NVFP4 dense weight shape")
+        wu32 = mx.contiguous(w).view(mx.uint32)
+        g1 = mx.contiguous(global_).reshape(1)
+        if mx.default_device().type == mx.DeviceType.gpu:
+            flag = nkd.nvfp4_verify_scales(scale, g1)
+            mx.eval(wu32, g1, flag)
+            if flag.item() != 0:
+                raise ValueError(f"{name}: NVFP4 block scale NaN or non-positive/non-finite global scale")
+        else:
+            q.e4m3_decode(scale)
+            gv = float(np.asarray(g1).reshape(()).item())
+            if not math.isfinite(gv) or gv <= 0.0:
+                raise ValueError(f"{name}: non-finite or non-positive NVFP4 global scale")
+            mx.eval(wu32, g1)
+        entry = (w, scale, global_, wu32, g1)
+        self._exact_nvfp4[name] = entry
+        return entry
+
+    def _verified_nvfp4(
+        self,
+        weights: Mapping[str, TensorHandle],
+        name: str,
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array, mx.array] | None:
+        """Return cached verified NVFP4 dense entry `(w, scale, global, w_u32, g1)` if exact objects match."""
+        exact = self._exact_nvfp4.get(name)
+        if exact is None:
+            return None
+        if (weights.get(name) is not exact[0]
+                or weights.get(name + ".scale") is not exact[1]
+                or weights.get(name + ".global") is not exact[2]):
+            return None
+        return exact
+
     def _dense_bf16(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
         """行列として読む重みを BF16（厳密）で返す。BF16 はそのまま、E4M3 code は block128 scale で復元し、BF16 で厳密に表せる時だけ受理。"""
         w = as_mx(weights[name])
@@ -996,6 +1065,14 @@ class MLXBackend:
             if name + ".scale" not in weights:
                 raise ValueError(f"{name}: FP8 code has no block scale")
             scale = as_mx(weights[name + ".scale"])
+            if (name + ".global") in weights:
+                global_ = as_mx(weights[name + ".global"])
+                nv4 = self._verified_nvfp4(weights, name)
+                if nv4 is None:
+                    nv4 = self._cache_exact_nvfp4(name, w, scale, global_)
+                if mx.default_device().type == mx.DeviceType.gpu:
+                    return nkd.nvfp4_dequant_bf16(nv4[3], nv4[1], nv4[4], o=int(nv4[0].shape[0]), k=int(nv4[0].shape[1]) * 2)
+                return q.nvfp4_decode(nv4[0], nv4[1], nv4[4])
             if scale.dtype != BF:
                 raise ValueError(f"{name}: FP8 block scale must be BF16")
             exact = self._exact_fp8.get(name)
@@ -1034,6 +1111,14 @@ class MLXBackend:
             if fp8 is not None and fk.supported(x.shape[0], x.shape[1]) and fp8[0].shape[1] == x.shape[1]:
                 self.route_counts[route] = self.route_counts.get(route, 0) + 1
                 return fk.fp8_linear(x, fp8[0], fp8[1], out_dtype=F32, codes_u32=fp8[2])
+            if mx.default_device().type == mx.DeviceType.gpu and (name + ".global") in weights:
+                nv4 = self._verified_nvfp4(weights, name)
+                if nv4 is None:
+                    nv4 = self._cache_exact_nvfp4(name, as_mx(weights[name]), as_mx(weights[name + ".scale"]), as_mx(weights[name + ".global"]))
+                k_nv = int(nv4[0].shape[1]) * 2
+                if nkd.supported(x.shape[0], x.shape[1]) and k_nv == int(x.shape[1]):
+                    self.route_counts["nvfp4_dense_kernel"] = self.route_counts.get("nvfp4_dense_kernel", 0) + 1
+                    return nkd.nvfp4_linear(x, nv4[3], nv4[1], nv4[4], o=int(nv4[0].shape[0]), k=k_nv, out_dtype=F32)
         return mx.matmul(_f(x), self._dense_f32(weights, name).T)
 
     def _dense_f32(self, weights: Mapping[str, TensorHandle], name: str) -> mx.array:
@@ -1053,6 +1138,27 @@ class MLXBackend:
         if self.hooks.resolve("linear_fp8_metal") == "registered":
             out: mx.array = self.hooks.call("linear_fp8_metal", a, weights, name)
             return out
+        nv4 = self._verified_nvfp4(weights, name)
+        if nv4 is not None or ((name + ".global") in weights and (name + ".scale") in weights):
+            if nv4 is None:
+                nv4 = self._cache_exact_nvfp4(name, as_mx(weights[name]), as_mx(weights[name + ".scale"]), as_mx(weights[name + ".global"]))
+            w_nv, sc_nv, _g_nv, wu32_nv, g1_nv = nv4
+            o_nv, k_nv = int(w_nv.shape[0]), int(w_nv.shape[1]) * 2
+            if int(a.shape[1]) != k_nv:
+                raise ValueError("linear inner dimensions do not match")
+            if mx.default_device().type == mx.DeviceType.gpu:
+                if self.fp8_kernel and nkd.supported(int(a.shape[0]), k_nv):
+                    self.route_counts["nvfp4_dense_kernel"] = self.route_counts.get("nvfp4_dense_kernel", 0) + 1
+                    return nkd.nvfp4_linear(a, wu32_nv, sc_nv, g1_nv, o=o_nv, k=k_nv)
+                if o_nv <= DENSE_TILE_ROWS:
+                    return mx.matmul(a, nkd.nvfp4_dequant_bf16(wu32_nv, sc_nv, g1_nv, o=o_nv, k=k_nv).T)
+                nv_parts: list[mx.array] = []
+                for r0 in range(0, o_nv, DENSE_TILE_ROWS):
+                    r1 = min(o_nv, r0 + DENSE_TILE_ROWS)
+                    wb_nv = nkd.nvfp4_dequant_bf16(wu32_nv[r0:r1], sc_nv[r0:r1], g1_nv, o=r1 - r0, k=k_nv)
+                    nv_parts.append(mx.matmul(a, wb_nv.T))
+                return mx.concatenate(nv_parts, axis=1)
+            return mx.matmul(a, q.nvfp4_decode(w_nv, sc_nv, g1_nv).T)
         exact = self._exact_fp8.get(name)
         if exact is not None and weights.get(name) is exact[0] and weights.get(name + ".scale") is exact[1]:
             w, scale, cu32 = exact
@@ -1136,6 +1242,8 @@ class MLXBackend:
         # 既定 on の fp8_kernel（E-H18 B）では、検査済みの FP8 down+SiLU（非 final は inject も 1 launch 融合）と up+sigmoid+stream平均 を実行
         use_fused = self.fp8_kernel and 1 <= n <= fk.MAX_TOKENS
         dn_fp8 = self._verified_fp8(weights, prefix + "down") if use_fused else None
+        dn_nv4 = (self._verified_nvfp4(weights, prefix + "down")
+                  if (use_fused and dn_fp8 is None and mx.default_device().type == mx.DeviceType.gpu) else None)
         injection: mx.array | None = None
         if dn_fp8 is not None and dn_fp8[2] is not None and width % 16 == 0 and int(dn_fp8[0].shape[1]) == width:
             self.route_counts["fp8_kernel_hc"] = self.route_counts.get("fp8_kernel_hc", 0) + 1
@@ -1148,17 +1256,38 @@ class MLXBackend:
                 )
             else:
                 s1 = fk.fp8_hc_down_silu(normed, dn_fp8[2], dn_fp8[1], o=int(dn_fp8[0].shape[0]), k=width, streams=cfg.streams)
+        elif (dn_nv4 is not None and width % 16 == 0 and int(dn_nv4[0].shape[1]) * 2 == width
+              and int(dn_nv4[0].shape[0]) % 2 == 0):
+            self.route_counts["nvfp4_dense_hc"] = self.route_counts.get("nvfp4_dense_hc", 0) + 1
+            inj_w = weights.get(prefix + "inject") if not final else None
+            if (not final and isinstance(inj_w, mx.array) and inj_w.dtype == BF
+                    and tuple(inj_w.shape) == (cfg.streams, width) and (prefix + "inject.scale") not in weights):
+                s1, injection = nkd.nvfp4_hc_down_silu_inject(
+                    normed, dn_nv4[3], dn_nv4[1], dn_nv4[4], inj_w,
+                    o=int(dn_nv4[0].shape[0]), k=width, streams=cfg.streams,
+                )
+            else:
+                s1 = nkd.nvfp4_hc_down_silu(
+                    normed, dn_nv4[3], dn_nv4[1], dn_nv4[4],
+                    o=int(dn_nv4[0].shape[0]), k=width, streams=cfg.streams,
+                )
         elif n > fk.MAX_TOKENS and pow2_streams:
             # 2 の冪 stream の prefill: BF16 GEMM（FP32 累積・RNE-BF16）後に /streams しても仮数丸めは完全一致（1.60× 高速）
             s1 = _hc_down_silu_c(_f(self.linear(normed, weights, prefix + "down")), streams_f)
         else:
             s1 = _hc_down_silu_c(self._matmul_f32(normed, weights, prefix + "down", route="fp8_kernel_hc"), streams_f)
         up_fp8 = self._verified_fp8(weights, prefix + "up") if use_fused else None
+        up_nv4 = (self._verified_nvfp4(weights, prefix + "up")
+                  if (use_fused and up_fp8 is None and mx.default_device().type == mx.DeviceType.gpu) else None)
         s1_k = int(s1.shape[1])
         if (up_fp8 is not None and up_fp8[2] is not None and s1_k % 16 == 0
                 and int(up_fp8[0].shape[0]) == width and int(up_fp8[0].shape[1]) == s1_k):
             self.route_counts["fp8_kernel_hc"] = self.route_counts.get("fp8_kernel_hc", 0) + 1
             mixed = fk.fp8_hc_up_mix(s1, up_fp8[2], up_fp8[1], normed, hidden=cfg.hidden, k=s1_k, streams=cfg.streams)
+        elif (up_nv4 is not None and s1_k % 16 == 0 and s1_k <= 512 and cfg.hidden % 2 == 0
+              and int(up_nv4[0].shape[0]) == width and int(up_nv4[0].shape[1]) * 2 == s1_k):
+            self.route_counts["nvfp4_dense_hc"] = self.route_counts.get("nvfp4_dense_hc", 0) + 1
+            mixed = nkd.nvfp4_hc_up_mix(s1, up_nv4[3], up_nv4[1], up_nv4[4], normed, hidden=cfg.hidden, k=s1_k, streams=cfg.streams)
         elif n > fk.MAX_TOKENS:
             mix_pre = self.linear(s1, weights, prefix + "up")
             if (mix_pre.dtype == BF and normed.dtype == BF and cfg.hidden % 4 == 0
@@ -1292,6 +1421,17 @@ class MLXBackend:
                         a, f1[2], f1[1], f2[2], f2[1],
                         o1=int(f1[0].shape[0]), o2=int(f2[0].shape[0]), k=k,
                     )
+                if mx.default_device().type == mx.DeviceType.gpu:
+                    v1 = self._verified_nvfp4(weights, n1)
+                    v2 = self._verified_nvfp4(weights, n2)
+                    if (v1 is not None and v2 is not None
+                            and int(v1[0].shape[1]) * 2 == k and int(v2[0].shape[1]) * 2 == k
+                            and int(v1[0].shape[0]) % 2 == 0 and int(v2[0].shape[0]) % 2 == 0):
+                        self.route_counts["nvfp4_dense_kernel"] = self.route_counts.get("nvfp4_dense_kernel", 0) + 2
+                        return nkd.nvfp4_linear_pair(
+                            a, v1[3], v1[1], v1[4], v2[3], v2[1], v2[4],
+                            o1=int(v1[0].shape[0]), o2=int(v2[0].shape[0]), k=k,
+                        )
             if (n1 + ".scale") not in weights and (n2 + ".scale") not in weights:
                 w1, w2 = as_mx(weights[n1]), as_mx(weights[n2])
                 if (w1.dtype == BF and w2.dtype == BF and w1.ndim == 2 and w2.ndim == 2
@@ -1334,6 +1474,18 @@ class MLXBackend:
                     a, f1[2], f1[1], f2[2], f2[1], f3[2], f3[1],
                     o1=int(f1[0].shape[0]), o2=int(f2[0].shape[0]), o3=int(f3[0].shape[0]), k=k,
                 )
+            if mx.default_device().type == mx.DeviceType.gpu:
+                v1 = self._verified_nvfp4(weights, n1)
+                v2 = self._verified_nvfp4(weights, n2)
+                v3 = self._verified_nvfp4(weights, n3)
+                if (v1 is not None and v2 is not None and v3 is not None
+                        and int(v1[0].shape[1]) * 2 == k and int(v2[0].shape[1]) * 2 == k and int(v3[0].shape[1]) * 2 == k
+                        and int(v1[0].shape[0]) % 2 == 0 and int(v2[0].shape[0]) % 2 == 0 and int(v3[0].shape[0]) % 2 == 0):
+                    self.route_counts["nvfp4_dense_kernel"] = self.route_counts.get("nvfp4_dense_kernel", 0) + 3
+                    return nkd.nvfp4_linear_triple(
+                        a, v1[3], v1[1], v1[4], v2[3], v2[1], v2[4], v3[3], v3[1], v3[4],
+                        o1=int(v1[0].shape[0]), o2=int(v2[0].shape[0]), o3=int(v3[0].shape[0]), k=k,
+                    )
         return self.linear(a, weights, n1), self.linear(a, weights, n2), self.linear(a, weights, n3)
 
     def gdn(self, x: TensorHandle, weights: Mapping[str, TensorHandle], state: StateHandle, layer: int,
@@ -3432,6 +3584,29 @@ class MLXBackend:
                     a, g_fp8[2], g_fp8[1], u_fp8[2], u_fp8[1],
                     o=inter_o, k=int(a.shape[1]),
                 )
+            elif mx.default_device().type == mx.DeviceType.gpu:
+                g_nv4 = self._verified_nvfp4(weights, g_name)
+                u_nv4 = self._verified_nvfp4(weights, u_name)
+                d_nv4 = self._verified_nvfp4(weights, d_name)
+                sg_w = weights.get(sg_name)
+                if (g_nv4 is not None and u_nv4 is not None and d_nv4 is not None
+                        and g_nv4[0].shape == u_nv4[0].shape
+                        and int(g_nv4[0].shape[1]) * 2 == int(a.shape[1])
+                        and int(g_nv4[0].shape[0]) % 16 == 0
+                        and int(d_nv4[0].shape[1]) * 2 == int(g_nv4[0].shape[0])
+                        and int(d_nv4[0].shape[0]) % 2 == 0
+                        and isinstance(sg_w, mx.array) and sg_w.dtype == BF
+                        and tuple(sg_w.shape) == (1, int(a.shape[1])) and (sg_name + ".scale") not in weights):
+                    inter_nv = int(g_nv4[0].shape[0])
+                    self.route_counts["nvfp4_dense_swiglu"] = self.route_counts.get("nvfp4_dense_swiglu", 0) + 1
+                    mixed_nv, gate_sig_nv = nkd.nvfp4_swiglu_with_gate(
+                        a, g_nv4[3], g_nv4[1], g_nv4[4], u_nv4[3], u_nv4[1], u_nv4[4], sg_w,
+                        o=inter_nv, k=int(a.shape[1]),
+                    )
+                    return nkd.nvfp4_linear_gated(
+                        mixed_nv, d_nv4[3], d_nv4[1], d_nv4[4], gate_sig_nv,
+                        o=int(d_nv4[0].shape[0]), k=inter_nv,
+                    )
         if mixed is None:
             gate = self.linear(a, weights, g_name)
             up = self.linear(a, weights, u_name)

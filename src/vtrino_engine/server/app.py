@@ -179,6 +179,7 @@ class _App:
             "max_total_tokens": int(self.engine.config.max_total_tokens),
             "max_output_tokens": int(self.engine.config.max_output_tokens),
             "fast_mode": fast_mode,
+            "non_routed_nvfp4": bool(getattr(self.engine.config, "non_routed_nvfp4", False)),
         }
 
     def submit(self, body: Any, *, api: str = "openai") -> tuple[str, NormalizedRequest, RequestHandle]:

@@ -38,6 +38,7 @@ from vtrino_engine.backends.reference.ops import (
     e4m3_decode_unchecked,
     group_rms,
     matmul_rows,
+    nvfp4_decode,
     packed_linear,
 )
 from vtrino_engine.backends.reference.state import FiniteGuard, RefState, check_handle, check_state, check_tensor
@@ -618,6 +619,19 @@ class TorchDeviceBackend(ReferenceBackend):
             prec = 2 if self.routed_prefill_bf16 and a.shape[0] >= ROUTED_BF16_MIN_ROWS else self.dense_prec
             return linear_cuda(a, prepared, prec=prec)
         w = weights.get(name)
+        if (self.device.type == "cuda" and isinstance(w, Tensor) and w.dtype == torch.uint8
+                and (name + ".scale") in weights and (name + ".global") in weights):
+            a = self._finite(x, "linear input")
+            if a.dtype != BF or a.ndim != 2 or a.shape[1] != w.shape[1] * 2:
+                raise ValueError("linear input must be BF16[N,I] matching the NVFP4 weight")
+            wf_bf = nvfp4_decode(
+                self._finite(w, name),
+                self._finite(weights[name + ".scale"], name + ".scale"),
+                self._finite(weights[name + ".global"], name + ".global"),
+            )
+            if self.routed_prefill_bf16 and int(a.shape[0]) >= ROUTED_BF16_MIN_ROWS:
+                return torch.nn.functional.linear(a, wf_bf)
+            return bf(torch.nn.functional.linear(a.float(), wf_bf.float()))
         if self.device.type == "cuda" and isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
             # E-H35e: M<=8 は BF16→FP32 積和の直接 GEMV で `w.float()` 一時確保＋SGEMM を完全排除する。
             a = self._finite(x, "linear input")
@@ -643,6 +657,18 @@ class TorchDeviceBackend(ReferenceBackend):
         if prepared is not None:
             prec = 2 if prefill_tc else self.dense_prec
             return linear_cuda(x, prepared, prec=prec, out_f32=out_f32)
+        w = weights.get(name)
+        if (self.device.type == "cuda" and isinstance(w, Tensor) and w.dtype == torch.uint8
+                and (name + ".scale") in weights and (name + ".global") in weights):
+            wf_bf = nvfp4_decode(
+                self._finite(w, name),
+                self._finite(weights[name + ".scale"], name + ".scale"),
+                self._finite(weights[name + ".global"], name + ".global"),
+            )
+            if prefill_tc and not out_f32:
+                return torch.nn.functional.linear(x, wf_bf)
+            y_f32 = torch.nn.functional.linear(x.float(), wf_bf.float())
+            return y_f32 if out_f32 else bf(y_f32)
         w = weights[name]
         if isinstance(w, Tensor) and w.dtype == BF and name + ".scale" not in weights:
             wt = self._finite(w, name)

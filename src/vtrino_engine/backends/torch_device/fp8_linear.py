@@ -89,10 +89,12 @@ def prepare_fp8_weights(weights: Mapping[str, Any], *, device: torch.device) -> 
     """
     out: dict[str, FP8Weight] = {}
     for name, value in weights.items():
-        if name.endswith(".scale") or not isinstance(value, Tensor) or value.dtype != torch.uint8:
+        if name.endswith((".scale", ".global")) or not isinstance(value, Tensor) or value.dtype != torch.uint8:
             continue
         if name.endswith(_HOST_TABLE_SUFFIXES):  # host 常駐の表（N-gram 等）は線形ではない。block scale も持たない
             continue
+        if name + ".global" in weights:
+            continue  # NVFP4 dense overlay weight (not FP8 block128)
         if name + ".scale" not in weights:
             raise BlockError(f"BLOCK {name}: FP8 code has no block scale")
         codes = check_tensor(value, name, device)

@@ -179,7 +179,11 @@ def check_server_ready(base_url: str, *, timeout: float = 5.0) -> str:
     i_status, info = _http_get_json(base_url, "/v1/vtrino/info", timeout=timeout)
     if i_status == 200 and isinstance(info, dict) and info.get("backend"):
         label = str(info["backend"])
-        return f"{label} · fast" if info.get("fast_mode") else label
+        if info.get("fast_mode"):
+            label = f"{label} · fast"
+        if info.get("non_routed_nvfp4"):
+            label = f"{label} · nvfp4"
+        return label
     return "remote"
 
 
@@ -609,6 +613,9 @@ def main_chat(argv: list[str]) -> int:
     parser.add_argument("--fast", action="store_true",
                         help="speed-priority P2PR preset for standalone mode (5x per-layer thresholds, layer_cap=1, token_cap=24; "
                              "higher tok/s with slight quality tradeoff vs default exact policy)")
+    parser.add_argument("--non-routed-nvfp4", action="store_true",
+                        help="load NVFP4 non-routed layer weights from non-routed-nvfp4/ in standalone mode "
+                             "(lm_head stays FP8; independent of --fast)")
     parser.add_argument("--gpu-slots", type=int, default=None, help="CUDA GPU-tier expert slots override")
     parser.add_argument("--kv-placement", choices=["gpu", "ram_pinned", "unified"], default=None, help="KV cache placement override")
     parser.add_argument("--gpu-standin", type=str, default=None,
@@ -641,6 +648,9 @@ def main_chat(argv: list[str]) -> int:
         if args.fast:
             print("BLOCK --fast cannot be combined with --attach/--url/--port.", file=sys.stderr)
             return 2
+        if args.non_routed_nvfp4:
+            print("BLOCK --non-routed-nvfp4 cannot be combined with --attach/--url/--port.", file=sys.stderr)
+            return 2
         base_url = args.url.rstrip("/") if args.url else f"http://{args.host}:{args.port or 18085}"
         try:
             backend_name = check_server_ready(base_url)
@@ -654,6 +664,9 @@ def main_chat(argv: list[str]) -> int:
     if args.toy:
         if args.fast:
             print("BLOCK --fast cannot be combined with --toy.", file=sys.stderr)
+            return 2
+        if args.non_routed_nvfp4:
+            print("BLOCK --non-routed-nvfp4 cannot be combined with --toy.", file=sys.stderr)
             return 2
         from vtrino_engine.serve import run_toy_server
 
@@ -772,6 +785,8 @@ def main_chat(argv: list[str]) -> int:
         return 2
 
     display_label = f"{hw_label} · fast" if args.fast else hw_label
+    if args.non_routed_nvfp4:
+        display_label = f"{display_label} · nvfp4"
     print(f"Vtrino-Engine: loading {MODEL_NAME} on {display_label} ...", file=sys.stderr, flush=True)
 
     from vtrino_engine.serve import run_distribution_server
@@ -801,6 +816,7 @@ def main_chat(argv: list[str]) -> int:
         qsa_prefill_batched=is_cuda,
         malloc_policy="fixed-trim" if is_cuda else "default",
         fast_mode=args.fast,
+        non_routed_nvfp4=args.non_routed_nvfp4,
         expert_prefetch=(is_cuda or (is_mlx and not args.fast)),
         mlx_dynamic_block=1,
         spec_state_capture=(is_cuda or is_mlx),

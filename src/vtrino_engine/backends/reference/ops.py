@@ -867,6 +867,11 @@ def dense_matrix(weights: Mapping[str, TensorHandle], name: str, device: torch.d
         if name + ".scale" not in weights:
             raise ValueError(f"{name}: FP8 code has no block scale")
         scale = check_tensor(weights[name + ".scale"], name + ".scale", w.device)
+        if name + ".global" in weights:
+            global_ = check_tensor(weights[name + ".global"], name + ".global", w.device)
+            if scale.dtype != torch.uint8 or global_.dtype != F32:
+                raise ValueError(f"{name}: NVFP4 block scale must be U8 and global scale must be F32")
+            return nvfp4_decode(w, scale, global_).float()
         if scale.dtype != BF:
             raise ValueError(f"{name}: FP8 block scale must be BF16")
         wf = block_dequant(w, scale)
