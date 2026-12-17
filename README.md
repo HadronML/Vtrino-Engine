@@ -143,15 +143,32 @@ vtrino top
 
 ---
 
-## Supported Hardware & Benchmarks
+## Supported Hardware
 
-| Hardware | Backend | Prefill (tok/s) | Decode (tok/s) | Notes |
-|---|---|---:|---:|---|
-| **NVIDIA RTX 3060 12 GB** + 32 GB+ RAM (Linux / Windows WSL2, NVMe) | CUDA (`torch`) | **617–679** *(main chunk 677–737)* | **43.6** *(default `balanced`)* / **24.8** *(exact `K=0`)* | Two-tier VRAM/RAM cache, CUDA graphs, Triton QSA, DFlash2 block 4; peak VRAM 10.6–11.2 GiB |
-| **Apple M4 32 GB** unified memory (macOS, M1–M6 supported) | Metal (`mlx`) | **205–212** *(2.3K–9.1K prompt)* | **19.9** *(exact)* / **26.6** *(`--fast`)* / **30.05** *(`--fast --non-routed-nvfp4`)* | Fused NVFP4/FP8 Metal kernels, MMA QSA prefill, `gdn_solve_tril`, DFlash2 block 4; peak Metal RAM 17.89 GiB with `--non-routed-nvfp4` (`-1.45 GiB`) |
+| Hardware | Backend | Requirements |
+|---|---|---|
+| **NVIDIA GPU (Linux / Windows WSL2)** | CUDA (`torch`) | 12 GB+ VRAM (Ampere `sm_80`+: RTX 30/40/50), 32 GB+ RAM, ~135 GB NVMe SSD |
+| **Apple Silicon (macOS)** | Metal (`mlx`) | M1–M6 with 32 GB+ unified memory, ~135 GB SSD |
 
-**Verified End-to-End Quality (DeepSWE v1.1)**:
-- **56.64% (`64 / 113`)** resolved across all 113 DeepSWE v1.1 tasks (`0 INVALID`; **64.29% (`63 / 98`)** on clean completions excluding 15 episodes hitting the 262k context cap), measured on `vtrino serve` (`--gpu-standin 0 --speculative 4`, `datacurve-pier 0.3.1` + `mini-swe-agent v2.4.6`, `reasoning_effort=xhigh`).
+---
+
+## Benchmarks
+
+### Speed
+
+| Hardware | Mode | Prefill | Decode | Peak Memory |
+|---|---|---:|---:|---:|
+| **RTX 3060 12 GB** *(CUDA)* | Default (`--gpu-standin balanced`) | **617–679 tok/s** | **43.6 tok/s** | 11.2 GiB VRAM |
+| **RTX 3060 12 GB** *(CUDA)* | Exact (`--gpu-standin 0`) | **617–679 tok/s** | **24.8 tok/s** | 11.2 GiB VRAM |
+| **Apple M4 32 GB** *(MLX)* | Default (exact) | **205–212 tok/s** | **19.9 tok/s** | 19.3 GiB Metal |
+| **Apple M4 32 GB** *(MLX)* | `--fast` | **205–212 tok/s** | **26.6 tok/s** | 19.3 GiB Metal |
+| **Apple M4 32 GB** *(MLX)* | `--fast --non-routed-nvfp4` | **205–212 tok/s** | **30.1 tok/s** | 17.9 GiB Metal |
+
+*DFlash2 speculative decoding (`block 4`) on NVMe storage (CUDA: 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; M4: 2.3K–9.1K prompt).*
+
+### Quality (DeepSWE v1.1)
+
+- **56.64% (`64 / 113`)** resolved across all 113 tasks (`0 INVALID`; **64.29% (`63 / 98`)** on clean completions excluding 15 episodes hitting the 262k context cap), measured on `vtrino serve` (`--gpu-standin 0 --speculative 4`, `datacurve-pier 0.3.1` + `mini-swe-agent v2.4.6`, `reasoning_effort=xhigh`).
 
 ---
 
