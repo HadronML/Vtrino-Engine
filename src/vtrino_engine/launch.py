@@ -667,14 +667,15 @@ def main_run(argv: list[str]) -> int:
                         help="speculative decoding block (default: auto)")
     parser.add_argument("--fast", action="store_true",
                         help="speed-priority P2PR preset (5x per-layer thresholds, layer_cap=1, token_cap=24; "
-                             "higher tok/s with slight quality tradeoff vs default exact policy)")
+                             "trades output quality for higher tok/s; benchmark quality unverified)")
     parser.add_argument("--non-routed-nvfp4", action="store_true",
-                        help="load NVFP4 non-routed layer weights from non-routed-nvfp4/ (lm_head stays FP8; "
-                             "independent of --fast)")
+                        help="load 4-bit NVFP4 non-routed layer weights from non-routed-nvfp4/ (lm_head stays FP8; "
+                             "independent of --fast; may reduce output quality vs FP8, benchmark quality unverified)")
     parser.add_argument("--gpu-slots", type=int, default=None, help="CUDA GPU-tier expert slots override")
     parser.add_argument("--kv-placement", choices=["gpu", "ram_pinned", "unified"], default=None, help="KV cache placement override")
     parser.add_argument("--gpu-standin", type=str, default=None,
-                        help="GPU-resident expert stand-in on CUDA (default: auto — 0/exact on 24GB+ [>=5000 slots], balanced on 12-16GB)")
+                        help="GPU-resident expert stand-in on CUDA (default: auto — 0/exact on 24GB+ [>=5000 slots], "
+                             "balanced on 12-16GB with slight quality tradeoff; pass 0 for exact routing)")
     parser.add_argument("--direct-uva", action=argparse.BooleanOptionalAction, default=None,
                         help="CUDA Direct UVA toggle (default: auto)")
     parser.add_argument("--max-queue", type=int, default=4, help="queue limit (default: 4)")

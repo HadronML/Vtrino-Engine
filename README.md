@@ -18,7 +18,7 @@
   - **Prompt-to-Pool Routing (P2PR)** + dynamic LRU/two-tier expert residency across VRAM, host RAM (Direct UVA / C handshake worker), and NVMe.
   - **DFlash2 Speculative Decoding** (block size 4) with zero-recompute state capture on partial accepts.
   - **Compressed KV Cache** (`K` in FP8 + `V` in NVFP4) with multi-turn KV reuse (`splice` and `prompt-prefix`).
-  - **Opt-In Speed / Memory Presets**: `--fast` (5x per-layer P2PR thresholds) and `--non-routed-nvfp4` (layer-wise NVFP4 dense overlay from `non-routed-nvfp4/`, `-1.45 GiB` memory, fused Metal NVFP4 kernels; `lm_head` stays FP8) — strictly independent and opt-in.
+  - **Opt-In Speed / Memory Presets**: `--fast` (5x per-layer P2PR thresholds) and `--non-routed-nvfp4` (layer-wise 4-bit NVFP4 dense overlay from `non-routed-nvfp4/`, `-1.45 GiB` memory, fused Metal NVFP4 kernels; `lm_head` stays FP8) — strictly independent and opt-in (both trade output quality for speed and are not yet evaluated on DeepSWE). On 12–16 GB CUDA GPUs, default `--gpu-standin balanced` also carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing).
   - **Verified Integrity**: Every model load checks the pinned SHA-256 of `vtrino-manifest.json` and distribution files before executing.
 
 ---
@@ -89,9 +89,9 @@ Hello! How can I help you today?
 
 - Supports multi-line input (`""" ... """` or trailing `\`), live thinking display, Ctrl-C to cancel generation, and slash commands (`/?`, `/think off|low|medium|xhigh`, `/show-thinking on|off`, `/system`, `/set`, `/stats`, `/clear`, `/bye`).
 - Single-shot / pipe mode: `vtrino chat -p "Explain KV cache quantization"`
-- Speed / memory opt-in flags (independent of each other):
-  - `vtrino chat --fast` — speed-priority P2PR preset (5x per-layer thresholds for +25–37% faster decode with a slight quality tradeoff)
-  - `vtrino chat --non-routed-nvfp4` — load NVFP4 layer dense weights from `non-routed-nvfp4/` (`-1.45 GiB` runtime memory, faster Metal decode; `lm_head` stays FP8)
+- Speed / memory opt-in flags (independent of each other; both trade output quality for speed and emit a startup warning):
+  - `vtrino chat --fast` — speed-priority P2PR preset (5x per-layer thresholds for +25–37% faster decode; benchmark quality unverified)
+  - `vtrino chat --non-routed-nvfp4` — load 4-bit NVFP4 layer dense weights from `non-routed-nvfp4/` (`-1.45 GiB` runtime memory, faster Metal decode; `lm_head` stays FP8; may reduce output quality vs FP8)
   - `vtrino chat --fast --non-routed-nvfp4` — combine both (~30 tok/s on Apple M4 32 GB)
 - Attach to an already-running API server: plain `vtrino chat` auto-attaches if a server is already running on `127.0.0.1:18085` (or pass `--attach --port <PORT>` / `--url <URL>`).
 - Try the REPL immediately without downloading weights: `vtrino chat --toy`
@@ -164,7 +164,7 @@ vtrino top
 | **Apple M4 32 GB** *(MLX)* | `--fast` | **205–212 tok/s** | **26.6 tok/s** | 19.3 GiB Metal |
 | **Apple M4 32 GB** *(MLX)* | `--fast --non-routed-nvfp4` | **205–212 tok/s** | **30.1 tok/s** | 17.9 GiB Metal |
 
-*DFlash2 speculative decoding (`block 4`) on NVMe storage (CUDA: 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; M4: 2.3K–9.1K prompt).*
+*DFlash2 speculative decoding (`block 4`) on NVMe storage (CUDA: 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; M4: 2.3K–9.1K prompt). On 12–16 GB CUDA GPUs, default `--gpu-standin balanced` carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing, as used in DeepSWE below); opt-in `--fast` and `--non-routed-nvfp4` also trade output quality for speed (not yet benchmarked on DeepSWE).*
 
 ### Quality (DeepSWE v1.1)
 

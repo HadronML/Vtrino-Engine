@@ -286,9 +286,9 @@ def _resolve_distribution_config_with_verified(
             raise BlockError("BLOCK config policy/budget differs from the distribution")
         if fast_mode and not policy_experiment:
             print(
-                f"vtrino serve: fast mode enabled (speed-priority P2PR policy: thresholds=5x, "
-                f"layer_cap={settings.dynamic_policy.layer_cap}, token_cap={settings.dynamic_policy.token_cap}; "
-                f"trades slight quality for higher tok/s)",
+                f"WARNING: --fast mode enabled (5x P2PR thresholds, layer_cap={settings.dynamic_policy.layer_cap}, "
+                f"token_cap={settings.dynamic_policy.token_cap}) -- trades output quality for higher tok/s; "
+                "benchmark quality is unverified.",
                 file=sys.stderr,
             )
         else:
@@ -414,7 +414,11 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
             _info("vtrino serve: expert_prefetch=on (read next-layer experts ahead; values unchanged)")
         if non_routed_nvfp4:
             engine_config = dataclasses.replace(engine_config, non_routed_nvfp4=True)
-            _info("vtrino serve: non-routed NVFP4 enabled (using non-routed-nvfp4/ overlay weights; lm_head stays FP8)")
+            print(
+                "WARNING: --non-routed-nvfp4 enabled (4-bit NVFP4 dense layers; lm_head stays FP8) -- "
+                "may reduce output quality vs default FP8; benchmark quality is unverified.",
+                file=sys.stderr,
+            )
         if gpu_slots is None and "p2t_gpu_slots" in settings.model_fields_set and settings.p2t_gpu_slots > 0:
             gpu_slots = settings.p2t_gpu_slots
         chosen: Any = None
@@ -526,11 +530,19 @@ def run_distribution_server(*, root: str, manifest_sha256: str, host: str, port:
                 chosen.gpu_standin_layers = standin_layers
                 if standin_layers is not None:
                     avg_k = sum(standin_layers) / len(standin_layers)
-                    _info(f"vtrino serve: gpu_standin_layers={gpu_standin} (avg_K={avg_k:.2f}, per-layer "
-                          "GPU-resident expert stand-in; values change)")
+                    print(
+                        f"WARNING: --gpu-standin {gpu_standin} active (avg_K={avg_k:.2f}, per-layer GPU-resident expert "
+                        "stand-in) -- slight quality tradeoff for higher tok/s on 12-16 GB GPUs "
+                        "(pass --gpu-standin 0 for exact routing).",
+                        file=sys.stderr,
+                    )
                 else:
-                    _info(f"vtrino serve: gpu_standin={standin_rank} (GPU-resident expert stand-in; keeps top-{standin_rank} "
-                          "ranks exact and substitutes lower-rank VRAM misses with GPU-resident experts; values change)")
+                    print(
+                        f"WARNING: --gpu-standin {standin_rank} active (keeps top-{standin_rank} ranks exact and "
+                        "substitutes lower-rank VRAM misses with GPU-resident experts) -- slight quality tradeoff "
+                        "for higher tok/s (pass --gpu-standin 0 for exact routing).",
+                        file=sys.stderr,
+                    )
             if routed_int8:
                 if not str(device).startswith("cuda"):
                     raise BlockError("BLOCK --routed-int8 needs CUDA")

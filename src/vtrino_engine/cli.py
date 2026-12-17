@@ -79,10 +79,10 @@ def _serve(arguments: list[str]) -> int:
                         default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     parser.add_argument("--fast", action="store_true",
                         help="speed-priority P2PR preset (5x per-layer thresholds, layer_cap=1, token_cap=24; "
-                             "higher tok/s with slight quality tradeoff vs default exact policy)")
+                             "trades output quality for higher tok/s; benchmark quality unverified)")
     parser.add_argument("--non-routed-nvfp4", action="store_true",
-                        help="load NVFP4 non-routed layer weights from non-routed-nvfp4/ (lm_head stays FP8; "
-                             "independent of --fast)")
+                        help="load 4-bit NVFP4 non-routed layer weights from non-routed-nvfp4/ (lm_head stays FP8; "
+                             "independent of --fast; may reduce output quality vs FP8, benchmark quality unverified)")
     parser.add_argument("--p2pr-budget-slots", dest="p2t_budget_slots", metavar="P2PR_BUDGET_SLOTS", type=int, default=None,
                         help="P2PR logical expert pool budget in slots (default: 5500)")
     parser.add_argument("--p2t-budget-slots", dest="p2t_budget_slots", type=int, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -153,8 +153,9 @@ def _serve(arguments: list[str]) -> int:
                         help="experimental (default 0.0, CUDA; needs --ram-handshake --ram-handshake-loads): fraction [0, 1] of "
                              "RAM-tier experts computed on the GPU via UVA from pinned host buffers. Values change by rounding")
     parser.add_argument("--gpu-standin", type=str, default=None,
-                        help="GPU-resident expert stand-in on CUDA (default: auto — 0/exact for >=5000 GPU slots [24GB+], balanced for 12-16GB): "
-                             "'auto', 0/off, rank K in [0, 9], per-layer preset ('hiq', 'balanced', 'fast'), or 48 comma-separated ints in [0, 9]")
+                        help="GPU-resident expert stand-in on CUDA (default: auto — 0/exact for >=5000 GPU slots [24GB+], balanced for 12-16GB; "
+                             "slight quality tradeoff for higher tok/s vs 0/exact): 'auto', 0/off, rank K in [0, 9], "
+                             "per-layer preset ('hiq', 'balanced', 'fast'), or 48 comma-separated ints in [0, 9]")
     parser.add_argument("--routed-int8", action=argparse.BooleanOptionalAction, default=None,
                         help="compute GPU-tier routed MoE with q8_16 int8 dp4a integer dot products (CUDA default: on; "
                              "use --no-routed-int8 to disable)")
