@@ -2139,6 +2139,53 @@ def fp8_verify_exact_bf16(codes_u32: mx.array, scale: mx.array, *, o: int, k: in
     return out
 
 
+_SOURCE_HC_MIX_POST_BF16 = r"""
+    const uint c4 = thread_position_in_grid.x;
+    const uint tok = thread_position_in_grid.y;
+    const uint h4 = uint(HIDDEN) >> 2u;
+    const uint n = uconsts[0];
+    if (c4 >= h4 || tok >= n) return;
+    const ulong row_base = (ulong)tok * uint(STREAMS) * uint(HIDDEN);
+    float4 acc = float4(0.0f);
+    #pragma unroll
+    for (uint s = 0u; s < uint(STREAMS); ++s) {
+        const ulong off = row_base + (ulong)s * uint(HIDDEN) + (c4 << 2u);
+        const float4 mp = float4(*(const device bfloat4*)(mix_pre + off));
+        const float4 nm = float4(*(const device bfloat4*)(normed + off));
+        const float4 sg = float4(bfloat4(1.0f / (1.0f + metal::exp(-mp))));
+        acc += sg * nm;
+    }
+    const float inv_s = 1.0f / float(STREAMS);
+    *(device bfloat4*)(out + (ulong)tok * uint(HIDDEN) + (c4 << 2u)) = bfloat4(acc * inv_s);
+"""
+
+_kernel_hc_mix_post: Any = None
+
+
+def hc_mix_post_bf16(mix_pre: mx.array, normed: mx.array, *, streams: int, hidden: int) -> mx.array:
+    """HC mix post-projection sigmoid + BF16 round + stream mean as 1 coalesced bfloat4 Metal kernel (bit-exact)."""
+    global _kernel_hc_mix_post
+    if _kernel_hc_mix_post is None:
+        _kernel_hc_mix_post = mx.fast.metal_kernel(
+            name="vt_hc_mix_post_bf16",
+            input_names=["mix_pre", "normed", "uconsts"],
+            output_names=["out"],
+            source=_SOURCE_HC_MIX_POST_BF16,
+        )
+    n = int(mix_pre.shape[0])
+    h4 = hidden // 4
+    tg_x = 128 if h4 >= 128 else (64 if h4 >= 64 else max(1, h4))
+    out: mx.array = _kernel_hc_mix_post(
+        inputs=[mx.contiguous(mix_pre), mx.contiguous(normed), mx.array([n], dtype=mx.uint32)],
+        template=[("STREAMS", streams), ("HIDDEN", hidden)],
+        grid=(h4, n, 1),
+        threadgroup=(tg_x, 1, 1),
+        output_shapes=[(n, hidden)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
 __all__ = [
     "MAX_TOKENS",
     "cnm_predict_bf16",
@@ -2155,5 +2202,6 @@ __all__ = [
     "fp8_verify_exact_bf16",
     "group_rms_bf16",
     "hc_combine_group_rms_bf16",
+    "hc_mix_post_bf16",
     "supported",
 ]

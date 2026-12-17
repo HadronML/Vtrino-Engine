@@ -2059,3 +2059,190 @@ def test_phase9_unified_arena_pool_and_gpu_autonomous_moe_parity() -> None:
     y_pf_b = b_ref.routed_moe(x_pf, Route(ids_pf, w_pf), store_no_arena.layer(0), emap)
     mx.eval(y_pf_a, y_pf_b)
     assert float(mx.max(mx.abs(y_pf_a.astype(mx.float32) - y_pf_b.astype(mx.float32))).item()) == 0.0
+
+
+@metal_only
+def test_phase10_prefill_gpu_route_multi8_qsa_mma_hc_and_gdn_fused_parity() -> None:
+    """Phase 10 prefill 最適化（GPU prefill routing・multi8 combine・QSA 2-pass MMA/SDPA・HC mix_post・GDN ゼロコピー融合）の厳密一致。"""
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.mlx import dynamic_route as dr
+    from vtrino_engine.backends.mlx import fp8_kernel as fk
+    from vtrino_engine.backends.mlx import gdn_kernel as gk
+    from vtrino_engine.backends.mlx import nvfp4_moe_kernel as nk
+    from vtrino_engine.backends.mlx.backend import MLXBackend, _gdn_post_c, _gdn_pre_c, _gdn_scan, _hc_mix_post_c
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+    from vtrino_engine.routed.dynamic_runtime import DynamicRouting
+    from vtrino_engine.routed.dynamic_types import DynamicPolicy
+
+    rng = np.random.default_rng(1010)
+    b = MLXBackend(dynamic_block=1, fp8_kernel=True, gdn_kernel=True, routed_kernel=True)
+
+    # 1. GPU prefill routing (FP32/BF16, ties, forced top-1 rescue, all-kept, NaN fallback, DynamicStats O(1), observe sum)
+    for dt_mx, cap in ((mx.float32, 32), (mx.bfloat16, 32), (mx.float32, 0)):
+        n_rt = 96
+        lg_np = (rng.standard_normal((n_rt, 512)) * 2.0).astype(np.float32)
+        lg_np[0, 10:25] = 4.5  # tie-break test
+        lg_np[1, :] = -20.0
+        lg_np[1, 500] = 6.0  # non-resident forced top-1 rescue
+        lg_mx = mx.array(lg_np).astype(dt_mx)
+        lg_ref = np.array(lg_mx.astype(mx.float32))
+        res_ids = tuple(sorted(rng.choice(480, size=80, replace=False).tolist()))
+        mask_arr = np.zeros((512,), dtype=np.uint8)
+        mask_arr[list(res_ids)] = 1
+        pol = DynamicPolicy(prefill_cap=cap, selection="refill")
+        got_rt = b.eval_prefill_route(lg_mx, mask_arr, prefill_cap=cap, selection="refill")
+        ref_rt = dr.prefill_route(lg_ref, res_ids, pol)
+        assert got_rt is not None and got_rt.is_summary
+        assert np.array_equal(got_rt.ids, ref_rt.ids)
+        assert np.allclose(got_rt.weights, ref_rt.weights, rtol=0.0, atol=1e-6)
+        assert got_rt.loads == ref_rt.loads
+        assert got_rt.kept == ref_rt.kept
+        assert got_rt.n_tokens == n_rt
+        assert got_rt.forced_sum == sum(int(f) for f in ref_rt.forced)
+        assert got_rt.hits_sum == sum(int(h) for h in ref_rt.hits)
+        assert got_rt.misses_sum == sum(int(m) for m in ref_rt.misses)
+        assert got_rt.refilled_sum == sum(int(r) for r in ref_rt.refilled)
+        assert abs(got_rt.dropped_sum - sum(ref_rt.dropped)) < 1e-4
+        # Cached top-10 sum observation matches direct observe sum
+        got_sum = b.observe_stack_host_array([b.observe_mass_sum(lg_mx)])
+        want_sum = np.asarray(b.observe(lg_mx), dtype=np.float64).sum(axis=0)
+        np.testing.assert_allclose(got_sum[0, 0], want_sum, rtol=0.0, atol=1e-5)
+        b.clear_observed_logits()
+
+    # DynamicRouting.route_prefill_layer_precomputed + NaN fallback -> None
+    store_d = MLXDynamicStore(
+        capacity=80, layers=48, experts=512,
+        get_expert=lambda _l, _e: {
+            k: (np.ones((1,), dtype=np.float32) if k.endswith(".global")
+                else np.zeros((16, 1) if k.endswith(".scale") else (16, 8), dtype=np.uint8))
+            for k in ("gate", "gate.scale", "gate.global", "up", "up.scale", "up.global", "down", "down.scale", "down.global")
+        },
+        block=1, read_workers=2,
+    )
+    store_d.resident.fill([(0, e) for e in range(80)])
+    dyn = DynamicRouting(resident=store_d.resident, policy=DynamicPolicy(prefill_cap=8), route_fn=dr.dynamic_route, overlap="sync")
+    lg_ok = mx.array((rng.standard_normal((16, 512)) * 2.0).astype(np.float32))
+    m_np = np.zeros((512,), dtype=np.uint8)
+    m_np[:80] = 1
+    pre = b.eval_prefill_route(lg_ok, m_np, prefill_cap=8, selection="refill")
+    assert pre is not None
+    dyn.begin_token(16)
+    rt_pre = dyn.route_prefill_layer_precomputed(0, pre, defer_admit=True)
+    assert np.array_equal(rt_pre.ids, pre.ids)
+    assert dyn.pending_prefill_loads(0) == frozenset(pre.loads)
+    dyn.finish_deferred_admit()
+    dyn.await_loads()
+    lg_nan = mx.array(np.full((8, 512), np.nan, dtype=np.float32))
+    assert b.eval_prefill_route(lg_nan, m_np, prefill_cap=8, selection="refill") is None
+
+    # 2. moe_gather_sum_multi8_bf16 & moe_gather_sum_multi8_hc_combine exact 0.0 diff vs cat
+    n_m8, h_m8 = 64, 256
+    sizes_m8 = [100, 140, 80, 120, 90, 110]
+    contribs_m8 = [mx.array(rng.normal(0, 0.5, size=(s, h_m8)).astype(np.float32)) for s in sizes_m8]
+    perm_m8 = rng.permutation(n_m8 * 10)
+    br_m8 = np.empty(n_m8 * 10, dtype=np.uint32)
+    inv_m8 = np.empty(n_m8 * 10, dtype=np.int32)
+    pos_m8 = 0
+    for bi, s in enumerate(sizes_m8):
+        orig = perm_m8[pos_m8:pos_m8 + s]
+        br_m8[orig] = np.arange(s, dtype=np.uint32) | np.uint32(bi << 29)
+        inv_m8[orig] = np.arange(pos_m8, pos_m8 + s, dtype=np.int32)
+        pos_m8 += s
+    cat_m8 = mx.concatenate(contribs_m8, axis=0)
+    sh_m8 = mx.array(rng.normal(0, 0.5, size=(n_m8, h_m8)).astype(np.float32)).astype(mx.bfloat16)
+    st_m8 = mx.array(rng.normal(0, 0.5, size=(n_m8, 4 * h_m8)).astype(np.float32)).astype(mx.bfloat16)
+    r_cat = nk.moe_gather_sum_cat_bf16(cat_m8, mx.array(inv_m8), n_m8)
+    r_m8 = nk.moe_gather_sum_multi8_bf16(contribs_m8, mx.array(br_m8), n_m8)
+    mx.eval(r_cat, r_m8)
+    assert float(mx.max(mx.abs(r_cat.astype(mx.float32) - r_m8.astype(mx.float32))).item()) == 0.0
+    for coef_dt in (mx.bfloat16, mx.float32):
+        cf_m8 = mx.array(rng.uniform(0.1, 1.5, size=(n_m8, 4)).astype(np.float32)).astype(coef_dt)
+        hc_cat = nk.moe_gather_sum_cat_hc_combine(cat_m8, mx.array(inv_m8), sh_m8, st_m8, cf_m8, n_m8, 4)
+        hc_m8 = nk.moe_gather_sum_multi8_hc_combine(contribs_m8, mx.array(br_m8), sh_m8, st_m8, cf_m8, n_m8, 4)
+        mx.eval(hc_cat, hc_m8)
+        assert float(mx.max(mx.abs(hc_cat.astype(mx.float32) - hc_m8.astype(mx.float32))).item()) == 0.0
+
+    # 3. QSA 2-pass exact BF16-prob MMA (multi-tile n=80 > 64, grp=12) + dense causal SDPA (start=0 & start=40)
+    kvh_q, grp_q, d_q = 2, 12, 256
+    cfg_q = replace(Geometry.toy(), query_heads=kvh_q * grp_q, kv_heads=kvh_q, head_dim=d_q, block_budget=512)
+    b_qref = MLXBackend(fp8_kernel=False)
+    kv_len_q = 1280
+    st_q = b.new_state(cfg_q, "qsa-p10")
+    k_in_q = mx.array((rng.standard_normal((kv_len_q, kvh_q, d_q)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    v_in_q = mx.array((rng.standard_normal((kv_len_q, kvh_q, d_q)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    b.kv_append(st_q, 0, k_in_q, v_in_q, k_scale=0.5)
+    width_q = cfg_q.block_budget * 4 + 4
+
+    # 3a. Sparse multi-tile (n=80, counts=128..1200) -> 2-pass MMA, rel_l2 < 5e-4
+    n_sp = 80
+    sel_sp = np.zeros((n_sp, width_q), dtype=np.int32)
+    cnts_sp = np.linspace(128, 1200, n_sp, dtype=np.int32)
+    for ri, ci in enumerate(cnts_sp.tolist()):
+        sel_sp[ri, :ci] = np.arange(ci, dtype=np.int32)
+        sel_sp[ri, -1] = ci
+    pos_sp = tuple(kv_len_q - n_sp + i for i in range(n_sp))
+    q_sp = mx.array((rng.standard_normal((n_sp, kvh_q * grp_q, d_q)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+    g_sp = mx.array((rng.standard_normal((n_sp, kvh_q * grp_q, d_q)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+    y_sp_f = b.qsa_attention(q_sp, g_sp, sel_sp, st_q, 0, pos_sp, cfg_q)
+    y_sp_r = b_qref.qsa_attention(q_sp, g_sp, sel_sp, st_q, 0, pos_sp, cfg_q)
+    mx.eval(y_sp_f, y_sp_r)
+    sp_f, sp_r = np.array(y_sp_f.astype(mx.float32)), np.array(y_sp_r.astype(mx.float32))
+    assert float(np.linalg.norm(sp_f - sp_r) / max(1e-8, float(np.linalg.norm(sp_r)))) < 5e-4
+
+    # 3b. Dense causal prefix (start=0 and start=40, n=48 >= 32) -> SDPA fast path
+    for start_d in (0, 40):
+        n_dn = 48
+        sel_dn = np.zeros((n_dn, width_q), dtype=np.int32)
+        for ri in range(n_dn):
+            c_i = start_d + ri + 1
+            sel_dn[ri, :c_i] = np.arange(c_i, dtype=np.int32)
+            sel_dn[ri, -1] = c_i
+        pos_dn = tuple(range(start_d, start_d + n_dn))
+        q_dn = mx.array((rng.standard_normal((n_dn, kvh_q * grp_q, d_q)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+        g_dn = mx.array((rng.standard_normal((n_dn, kvh_q * grp_q, d_q)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+        y_dn_f = b.qsa_attention(q_dn, g_dn, sel_dn, st_q, 0, pos_dn, cfg_q)
+        y_dn_r = b_qref.qsa_attention(q_dn, g_dn, sel_dn, st_q, 0, pos_dn, cfg_q)
+        mx.eval(y_dn_f, y_dn_r)
+        dn_f, dn_r = np.array(y_dn_f.astype(mx.float32)), np.array(y_dn_r.astype(mx.float32))
+        assert float(np.linalg.norm(dn_f - dn_r) / max(1e-8, float(np.linalg.norm(dn_r)))) < 3e-3
+
+    # 4. hc_mix_post_bf16 bit-exact 0.0 diff vs _hc_mix_post_c
+    for n_hc, h_hc in ((17, 128), (64, 256)):
+        mp_hc = mx.array((rng.standard_normal((n_hc, 4 * h_hc)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+        nm_hc = mx.array((rng.standard_normal((n_hc, 4 * h_hc)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+        y_hc_ref = _hc_mix_post_c(mp_hc.reshape(n_hc, 4, h_hc), nm_hc.reshape(n_hc, 4, h_hc))
+        y_hc_got = fk.hc_mix_post_bf16(mp_hc, nm_hc, streams=4, hidden=h_hc)
+        mx.eval(y_hc_ref, y_hc_got)
+        assert float(mx.max(mx.abs(y_hc_ref.astype(mx.float32) - y_hc_got.astype(mx.float32))).item()) == 0.0
+
+    # 5. gdn_prefill_fused: non-zero s0 & conv_ctx, single-chunk (n=19), multi-chunk (n=75), and 2-chunk continuation
+    kh_g, vh_g, kd_g, vd_g = 4, 12, 128, 128
+    ch_g = 2 * kh_g * kd_g + vh_g * vd_g
+    cw_g = mx.array((rng.standard_normal((ch_g, 4)) * 0.2).astype(np.float32))
+    alog_g = mx.array((rng.standard_normal((vh_g,)) * 0.5).astype(np.float32))
+    dtb_g = mx.array((rng.standard_normal((vh_g,)) * 0.5).astype(np.float32))
+    nw_g = mx.array((rng.standard_normal((vd_g,)) * 0.5).astype(np.float32))
+    eps_g = 1e-6
+
+    s0_r = mx.array((rng.standard_normal((vh_g, kd_g, vd_g)) * 0.1).astype(np.float32))
+    ctx_r = mx.array((rng.standard_normal((ch_g, 3)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+    s0_f, ctx_f = s0_r, ctx_r
+    for n_g in (19, 75, 27):
+        proj_g = mx.array((rng.standard_normal((n_g, ch_g)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+        ap_g = mx.array((rng.standard_normal((n_g, vh_g)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+        bp_g = mx.array((rng.standard_normal((n_g, vh_g)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+        zr_g = mx.array((rng.standard_normal((n_g, vh_g * vd_g)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+
+        qf_r, kf_r, vf_r, g_r, b_r, ctx_r = _gdn_pre_c(proj_g, ctx_r, cw_g, ap_g, bp_g, alog_g, dtb_g, kh_g, kd_g, vh_g, vd_g, eps_g)
+        uf_r, s0_r = _gdn_scan(qf_r, kf_r, vf_r, g_r, b_r, s0_r, 32)
+        y_g_r = _gdn_post_c(uf_r, zr_g, nw_g, eps_g)
+
+        y_g_f, s0_f, ctx_f = gk.gdn_prefill_fused(
+            proj_g, ctx_f, cw_g, ap_g, bp_g, zr_g, alog_g, dtb_g, nw_g, s0_f, kh=kh_g, vh=vh_g, eps=eps_g,
+        )
+        mx.eval(y_g_r, s0_r, ctx_r, y_g_f, s0_f, ctx_f)
+        yr_np, yf_np = np.array(y_g_r.astype(mx.float32)), np.array(y_g_f.astype(mx.float32))
+        sr_np, sf_np = np.array(s0_r), np.array(s0_f)
+        assert float(np.linalg.norm(yf_np - yr_np) / max(1e-8, float(np.linalg.norm(yr_np)))) < 5e-4
+        assert float(np.linalg.norm(sf_np - sr_np) / max(1e-8, float(np.linalg.norm(sr_np)))) < 1e-5
+        assert np.array_equal(np.array(ctx_f.astype(mx.float32)), np.array(ctx_r.astype(mx.float32)))

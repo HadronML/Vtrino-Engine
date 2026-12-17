@@ -229,6 +229,8 @@ _k_gather_sum: Any = None
 _k_gather_sum_hc: Any = None
 _k_gather_sum_cat: Any = None
 _k_gather_sum_cat_hc: Any = None
+_k_gather_sum_multi8: Any = None
+_k_gather_sum_multi8_hc: Any = None
 _k_gu_arena_var4: Any = None
 _k_gu_arena_var4_2r: Any = None
 _k_dn_arena_var4: Any = None
@@ -922,6 +924,74 @@ _SRC_MOE_GATHER_SUM_CAT_HC_COMBINE = r"""
     for (uint r = 0u; r < 10u; ++r) {
         uint idx = uint(inv_idx[base + r]);
         acc += ((const device float4*)(cat + (ulong)idx * uint(H)))[col4];
+    }
+    float4 routed_bf = float4(bfloat4(acc));
+    float4 sh_v = float4(((const device bfloat4*)(shared + (ulong)tok * uint(H)))[col4]);
+    float4 moe_bf = float4(bfloat4(routed_bf + sh_v));
+    ulong sbase = (ulong)tok * (uint(STREAMS) * uint(H));
+    ulong ibase = (ulong)tok * uint(STREAMS);
+    #pragma unroll
+    for (uint s = 0u; s < uint(STREAMS); ++s) {
+        float cv = float(coef[ibase + s]);
+        float4 sv = float4(((const device bfloat4*)(stream + sbase + (ulong)s * uint(H)))[col4]);
+        ((device bfloat4*)(out + sbase + (ulong)s * uint(H)))[col4] = bfloat4(sv + moe_bf * cv);
+    }
+"""
+
+# Multi-buffer float4 gather-sum for prefill (1..8 FP32 contrib buffers, zero mx.concatenate).
+# br_packed layout: bits[31:29] = buffer index (0..7), bits[28:0] = row index (< 536M rows).
+_SRC_MOE_GATHER_SUM_MULTI8_BF16 = r"""
+    uint col4 = thread_position_in_grid.x;
+    uint tok = thread_position_in_grid.y;
+    uint h4 = uint(H) >> 2;
+    if (col4 >= h4) return;
+    ulong base = (ulong)tok * 10u;
+    float4 acc = float4(0.0f);
+    #pragma unroll
+    for (uint r = 0u; r < 10u; ++r) {
+        uint pk = br_packed[base + r];
+        uint bi = pk >> 29u;
+        ulong row = (ulong)(pk & 0x1FFFFFFFu);
+        const device float* src;
+        switch (bi) {
+            case 0u: src = c0; break;
+            case 1u: src = c1; break;
+            case 2u: src = c2; break;
+            case 3u: src = c3; break;
+            case 4u: src = c4; break;
+            case 5u: src = c5; break;
+            case 6u: src = c6; break;
+            default: src = c7; break;
+        }
+        acc += ((const device float4*)(src + row * uint(H)))[col4];
+    }
+    ((device bfloat4*)(out + (ulong)tok * uint(H)))[col4] = bfloat4(acc);
+"""
+
+_SRC_MOE_GATHER_SUM_MULTI8_HC_COMBINE = r"""
+    uint col4 = thread_position_in_grid.x;
+    uint tok = thread_position_in_grid.y;
+    uint h4 = uint(H) >> 2;
+    if (col4 >= h4) return;
+    ulong base = (ulong)tok * 10u;
+    float4 acc = float4(0.0f);
+    #pragma unroll
+    for (uint r = 0u; r < 10u; ++r) {
+        uint pk = br_packed[base + r];
+        uint bi = pk >> 29u;
+        ulong row = (ulong)(pk & 0x1FFFFFFFu);
+        const device float* src;
+        switch (bi) {
+            case 0u: src = c0; break;
+            case 1u: src = c1; break;
+            case 2u: src = c2; break;
+            case 3u: src = c3; break;
+            case 4u: src = c4; break;
+            case 5u: src = c5; break;
+            case 6u: src = c6; break;
+            default: src = c7; break;
+        }
+        acc += ((const device float4*)(src + row * uint(H)))[col4];
     }
     float4 routed_bf = float4(bfloat4(acc));
     float4 sh_v = float4(((const device bfloat4*)(shared + (ulong)tok * uint(H)))[col4]);
@@ -2365,7 +2435,7 @@ def expert_ffn_weighted_blob_batch(
     return out
 
 
-BLOB_GEMM_MAX_M = 512  # prefill 1-blob simdgroup_matrix<bfloat,8,8> GEMM の適用上限 span（13..512 で 1.15–1.44× 高速）
+BLOB_GEMM_MAX_M = 65536  # prefill 1-blob/arena simdgroup_matrix<bfloat,8,8> GEMM (beats deq+matmul through M=2048+)
 
 
 def supported_blob_gemm(hidden: int, inter: int) -> bool:
@@ -2564,6 +2634,72 @@ def moe_gather_sum_cat_hc_combine(
     h = int(cat.shape[1])
     out: mx.array = _k_gather_sum_cat_hc(
         inputs=[mx.contiguous(cat), mx.contiguous(inv_idx), mx.contiguous(shared), mx.contiguous(stream), mx.contiguous(coef)],
+        template=[("H", h), ("STREAMS", streams)],
+        grid=(h // 4, n_tokens, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n_tokens, streams * h)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
+def moe_gather_sum_multi8_bf16(
+    contribs: list[mx.array],
+    br_packed: mx.array,
+    n_tokens: int,
+) -> mx.array:
+    """Prefill multi-buffer float4 top-10 sum across 1..8 FP32 buffers without `mx.concatenate`."""
+    global _k_gather_sum_multi8
+    if _k_gather_sum_multi8 is None:
+        _k_gather_sum_multi8 = mx.fast.metal_kernel(
+            name="vt_moe_gather_sum_multi8_bf16",
+            input_names=["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "br_packed"],
+            output_names=["out"],
+            source=_SRC_MOE_GATHER_SUM_MULTI8_BF16,
+        )
+    if not (1 <= len(contribs) <= 8):
+        raise ValueError("moe_gather_sum_multi8_bf16 expects 1..8 contrib buffers")
+    h = int(contribs[0].shape[1])
+    padded = [mx.contiguous(c) for c in contribs]
+    while len(padded) < 8:
+        padded.append(padded[0])
+    out: mx.array = _k_gather_sum_multi8(
+        inputs=[*padded, mx.contiguous(br_packed)],
+        template=[("H", h)],
+        grid=(h // 4, n_tokens, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(n_tokens, h)],
+        output_dtypes=[mx.bfloat16],
+    )[0]
+    return out
+
+
+def moe_gather_sum_multi8_hc_combine(
+    contribs: list[mx.array],
+    br_packed: mx.array,
+    shared: mx.array,
+    stream: mx.array,
+    coef: mx.array,
+    n_tokens: int,
+    streams: int,
+) -> mx.array:
+    """Prefill multi-buffer float4 top-10 sum + shared + hc_combine across 1..8 FP32 buffers without `mx.concatenate`."""
+    global _k_gather_sum_multi8_hc
+    if _k_gather_sum_multi8_hc is None:
+        _k_gather_sum_multi8_hc = mx.fast.metal_kernel(
+            name="vt_moe_gather_sum_multi8_hc_combine",
+            input_names=["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "br_packed", "shared", "stream", "coef"],
+            output_names=["out"],
+            source=_SRC_MOE_GATHER_SUM_MULTI8_HC_COMBINE,
+        )
+    if not (1 <= len(contribs) <= 8):
+        raise ValueError("moe_gather_sum_multi8_hc_combine expects 1..8 contrib buffers")
+    h = int(contribs[0].shape[1])
+    padded = [mx.contiguous(c) for c in contribs]
+    while len(padded) < 8:
+        padded.append(padded[0])
+    out: mx.array = _k_gather_sum_multi8_hc(
+        inputs=[*padded, mx.contiguous(br_packed), mx.contiguous(shared), mx.contiguous(stream), mx.contiguous(coef)],
         template=[("H", h), ("STREAMS", streams)],
         grid=(h // 4, n_tokens, 1),
         threadgroup=(128, 1, 1),
@@ -3097,6 +3233,8 @@ __all__ = [
     "moe_gather_sum_cat_bf16",
     "moe_gather_sum_cat_hc_combine",
     "moe_gather_sum_hc_combine",
+    "moe_gather_sum_multi8_bf16",
+    "moe_gather_sum_multi8_hc_combine",
     "nvfp4_linear_f32",
     "supported",
     "supported_blob_gemm",

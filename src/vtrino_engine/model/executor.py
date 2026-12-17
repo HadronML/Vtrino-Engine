@@ -471,16 +471,32 @@ class Executor:
                 # MLX 経路: 1 回の mx.eval で logits を確定後、直ちに shared_expert を GPU 投入しつつ背景 SSD 読込＋常駐 routed_moe を重ねる
                 can_mlx_defer = self._phase == "prefill" and callable(getattr(self.dynamic, "pending_prefill_loads", None))
                 pred_mx: TensorHandle | None = None
-                if (self.prefetch and self._phase == "decode" and layer + 1 < cfg.layers
-                        and getattr(self.dynamic.resident, "prefetcher", None) is not None):
-                    pred_mx = b.linear(mixed_m, w, f"layers.{layer + 1}.mlp.gate.weight")
-                if callable(eval_router):
-                    dyn_logits, pred_np = eval_router(logits, pred_mx)
+                pred_np: Any = None
+                eval_prefill = getattr(b, "eval_prefill_route", None) if self._phase == "prefill" else None
+                res_mask_fn = getattr(self.dynamic.resident, "resident_mask", None)
+                route_precomp = getattr(self.dynamic, "route_prefill_layer_precomputed", None)
+                gpu_pf_summary: Any = None
+                if callable(eval_prefill) and callable(res_mask_fn) and callable(route_precomp):
+                    l_pol = self.dynamic.policy_for(layer)
+                    gpu_pf_summary = eval_prefill(
+                        logits,
+                        res_mask_fn(layer),
+                        prefill_cap=l_pol.prefill_cap,
+                        selection=l_pol.selection,
+                    )
+                if gpu_pf_summary is not None and callable(route_precomp):
+                    route = route_precomp(layer, gpu_pf_summary, defer_admit=can_mlx_defer)
                 else:
-                    dyn_logits = self._dynamic_logits(logits)
-                    pred_np = None
-                route = (self.dynamic.route_layer(layer, dyn_logits, self._phase, defer_admit=True)
-                         if can_mlx_defer else self.dynamic.route_layer(layer, dyn_logits, self._phase))
+                    if (self.prefetch and self._phase == "decode" and layer + 1 < cfg.layers
+                            and getattr(self.dynamic.resident, "prefetcher", None) is not None):
+                        pred_mx = b.linear(mixed_m, w, f"layers.{layer + 1}.mlp.gate.weight")
+                    if callable(eval_router):
+                        dyn_logits, pred_np = eval_router(logits, pred_mx)
+                    else:
+                        dyn_logits = self._dynamic_logits(logits)
+                        pred_np = None
+                    route = (self.dynamic.route_layer(layer, dyn_logits, self._phase, defer_admit=True)
+                             if can_mlx_defer else self.dynamic.route_layer(layer, dyn_logits, self._phase))
                 shared = b.shared_expert(mixed_m, w, p + "mlp.")
                 if callable(async_submit) and not (can_mlx_defer and self.dynamic.pending_prefill_loads(layer)):
                     async_submit(shared)
@@ -511,6 +527,7 @@ class Executor:
                             finish_pending=(self.dynamic.finish_deferred_admit if pending else None),
                             extra_async=((shared,) if pending else ()),
                             on_after_resident_submit=(do_pref if pending else None),
+                            trusted=(gpu_pf_summary is not None),
                         )
                         if pending:
                             do_pref_ran = True

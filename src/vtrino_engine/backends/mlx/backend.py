@@ -80,7 +80,7 @@ QSA_GROUP_BLOCK = 256
 QSA_ATTN_TILE = 32
 # 第3段: FP8 block128 の dense 重みは行 tile ごとに BF16 へ復元して matmul する（全体の復元を作らない）。
 # 行数は block128 の倍数（scale の格子に揃える）。既定 256 行（2 格子）。
-DENSE_TILE_ROWS = 2048  # block128 の倍数（2048×6144 BF16 ≈ 24 MiB。prefill の tile 起動数を 8× 削減）
+DENSE_TILE_ROWS = 12288  # block128 の倍数（非 lm_head 全射影を 1 タイル化し prefill の 17 GB mx.concatenate を排除；lm_head も 60 MiB/tile）
 # routed の 1 回の gather_qmm に入れる (token, expert) 対の上限。MLX 0.32.4 の sorted_indices=True は、1 回の対が
 # 128 以上だと結果を誤るため（最小再現: 昇順・乱順とも P>=128 で誤差。127 以下は正解と一致）。127 で分割する。
 GATHER_PAIRS = 127
@@ -1058,7 +1058,7 @@ class MLXBackend:
             w, scale, cu32 = exact
             if a.shape[1] != w.shape[1]:
                 raise ValueError("linear inner dimensions do not match")
-            if DENSE_TILE_ROWS != 2048:
+            if DENSE_TILE_ROWS != 12288:
                 check_dense_tile(DENSE_TILE_ROWS)
             if self.fp8_kernel and fk.supported(a.shape[0], a.shape[1]):
                 self.route_counts["fp8_kernel"] = self.route_counts.get("fp8_kernel", 0) + 1
@@ -1161,7 +1161,11 @@ class MLXBackend:
             mixed = fk.fp8_hc_up_mix(s1, up_fp8[2], up_fp8[1], normed, hidden=cfg.hidden, k=s1_k, streams=cfg.streams)
         elif n > fk.MAX_TOKENS:
             mix_pre = self.linear(s1, weights, prefix + "up")
-            mixed = _hc_mix_post_c(mix_pre.reshape(n, cfg.streams, cfg.hidden), normed.reshape(n, cfg.streams, cfg.hidden))
+            if (mix_pre.dtype == BF and normed.dtype == BF and cfg.hidden % 4 == 0
+                    and mx.default_device().type == mx.DeviceType.gpu):
+                mixed = fk.hc_mix_post_bf16(mix_pre, normed, streams=cfg.streams, hidden=cfg.hidden)
+            else:
+                mixed = _hc_mix_post_c(mix_pre.reshape(n, cfg.streams, cfg.hidden), normed.reshape(n, cfg.streams, cfg.hidden))
         else:
             mix_pre = _bf(self._matmul_f32(s1, weights, prefix + "up", route="fp8_kernel_hc"))
             mixed = _hc_mix_post_c(mix_pre.reshape(n, cfg.streams, cfg.hidden), normed.reshape(n, cfg.streams, cfg.hidden))
@@ -1374,11 +1378,18 @@ class MLXBackend:
         norm_w = self._f32_weight(weights, p + "norm.weight")
         conv_w = self._f32_weight(weights, p + "conv1d.weight")
         if cfg.conv_width == 4 and conv_ctx.shape[1] == 3:
-            qf, kf, vf, g, beta, new_ctx = _gdn_pre_c(
-                proj, conv_ctx, conv_w, a_proj_raw, b_proj_raw, a_log, dt_bias, kh, kd, vh, vd, cfg.eps,
-            )
-            u_f, state_s = _gdn_scan(qf, kf, vf, g, beta, recur, _gdn_chunk_for(n))
-            y_flat = _gdn_post_c(u_f, z_raw, norm_w, cfg.eps)
+            gdn_chunk = _gdn_chunk_for(n)
+            if gk.supported_prefill_fused(n, gdn_chunk, kh, kd, vh, vd):
+                y_flat, state_s, new_ctx = gk.gdn_prefill_fused(
+                    proj, conv_ctx, conv_w, a_proj_raw, b_proj_raw, z_raw,
+                    a_log, dt_bias, norm_w, recur, kh=kh, vh=vh, eps=cfg.eps,
+                )
+            else:
+                qf, kf, vf, g, beta, new_ctx = _gdn_pre_c(
+                    proj, conv_ctx, conv_w, a_proj_raw, b_proj_raw, a_log, dt_bias, kh, kd, vh, vd, cfg.eps,
+                )
+                u_f, state_s = _gdn_scan(qf, kf, vf, g, beta, recur, gdn_chunk)
+                y_flat = _gdn_post_c(u_f, z_raw, norm_w, cfg.eps)
         else:
             hist = mx.concatenate([_f(conv_ctx).T, _f(proj)], axis=0)
             raw = mx.zeros((n, channels), dtype=F32)
@@ -1764,7 +1775,7 @@ class MLXBackend:
                         and qk.supported_prefill(n, cfg.kv_heads, group, d, max_c)):
                     self.route_counts["qsa_flash_prefill"] = self.route_counts.get("qsa_flash_prefill", 0) + 1
                     return qk.qsa_flash_prefill_bf16(
-                        qt, gt, k_all, v_all, sel_mx, counts, kvh=cfg.kv_heads, grp=group,
+                        qt, gt, k_all, v_all, sel_mx, counts, kvh=cfg.kv_heads, grp=group, positions=positions,
                     )
             for tile_i, t0 in enumerate(range(0, n, QSA_ATTN_TILE)):
                 t1 = min(n, t0 + QSA_ATTN_TILE)
@@ -1824,7 +1835,7 @@ class MLXBackend:
                         and qk.supported_prefill(n, cfg.kv_heads, group, d, max_c)):
                     self.route_counts["qsa_flash_prefill"] = self.route_counts.get("qsa_flash_prefill", 0) + 1
                     return qk.qsa_flash_prefill_bf16(
-                        qt, gt, k_all, v_all, mx.array(sel), counts, kvh=cfg.kv_heads, grp=group,
+                        qt, gt, k_all, v_all, mx.array(sel), counts, kvh=cfg.kv_heads, grp=group, positions=positions,
                     )
             for tile_i, t0 in enumerate(range(0, n, QSA_ATTN_TILE)):
                 t1 = min(n, t0 + QSA_ATTN_TILE)
@@ -2073,6 +2084,36 @@ class MLXBackend:
                     cnm = _cnm_predict_c(h_mx, as_mx(norm_w), cfg.streams, cfg.hidden, cfg.eps)
                 return self.linear(cnm, weights, gate_key)
         return self.linear(mixed_m, weights, gate_key)
+
+    def eval_prefill_route(
+        self,
+        logits: TensorHandle,
+        res_mask: np.ndarray,
+        *,
+        prefill_cap: int,
+        selection: str,
+    ) -> Any | None:
+        """Metal GPU 上で prefill 1 層の routing（top-10・需要集計・refill）を厳密実行する（非対応・境界時は None）。"""
+        from vtrino_engine.backends.mlx import prefill_route_kernel as prk
+
+        lg_mx = as_mx(logits)
+        if lg_mx.ndim != 2 or not prk.supported(int(lg_mx.shape[0]), int(lg_mx.shape[1]), lg_mx.dtype, selection):
+            return None
+        extra = self._pending_state_eval
+        if extra:
+            self._pending_state_eval = []
+        got = prk.run_prefill_route_metal(
+            lg_mx,
+            res_mask,
+            prefill_cap=prefill_cap,
+            extra_eval=tuple(extra),
+        )
+        if got is None:
+            return None
+        summary, before_i64, topv_f32 = got
+        self._obs_top10[id(lg_mx)] = (lg_mx, before_i64, topv_f32, int(lg_mx.shape[1]))
+        self.route_counts["prefill_route_gpu"] = self.route_counts.get("prefill_route_gpu", 0) + 1
+        return summary
 
     def eval_verify_route(
         self,
@@ -2369,22 +2410,33 @@ class MLXBackend:
             from vtrino_engine.backends.mlx.dynamic_route import pop_prefill_top10
 
             l_cnt = len(items)
-            first = self._resolve_obs_np(items[0][1])
-            e_dim = int(first.shape[1])
+            first_lg = items[0][1]
+            pf_first_hit = self._obs_top10.get(id(first_lg))
+            if pf_first_hit is not None and pf_first_hit[0] is first_lg:
+                e_dim = pf_first_hit[3]
+                first_np: np.ndarray | None = None
+            else:
+                first_np = self._resolve_obs_np(first_lg)
+                e_dim = int(first_np.shape[1])
             out = np.zeros((l_cnt, 1, e_dim), dtype=np.float64)
             for idx, (_tag, lg) in enumerate(items):
-                arr = first if idx == 0 else self._resolve_obs_np(lg)
-                cached = pop_prefill_top10(arr)
-                if cached is not None:
-                    top, tv = cached
+                pf_hit = self._obs_top10.get(id(lg))
+                if pf_hit is not None and pf_hit[0] is lg:
+                    top, tv = pf_hit[1], pf_hit[2]
                     vals = tv.astype(np.float64, copy=False)
                 else:
-                    if arr.dtype not in (np.float32, np.float64):
-                        arr = arr.astype(np.float64)
-                    if not np.isfinite(arr).all():
-                        raise ValueError("observe logits must be finite")
-                    top = _top10_stable_nd(arr)
-                    vals = np.take_along_axis(arr, top, axis=-1).astype(np.float64, copy=False)
+                    arr = first_np if (idx == 0 and first_np is not None) else self._resolve_obs_np(lg)
+                    cached = pop_prefill_top10(arr)
+                    if cached is not None:
+                        top, tv = cached
+                        vals = tv.astype(np.float64, copy=False)
+                    else:
+                        if arr.dtype not in (np.float32, np.float64):
+                            arr = arr.astype(np.float64)
+                        if not np.isfinite(arr).all():
+                            raise ValueError("observe logits must be finite")
+                        top = _top10_stable_nd(arr)
+                        vals = np.take_along_axis(arr, top, axis=-1).astype(np.float64, copy=False)
                 e = np.exp(vals - vals.max(axis=-1, keepdims=True))
                 probs = e / e.sum(axis=-1, keepdims=True)
                 out[idx, 0] = np.bincount(top.reshape(-1), weights=probs.reshape(-1), minlength=e_dim)
@@ -2940,7 +2992,7 @@ class MLXBackend:
                         while gi < n_gemm:
                             s0, s1 = gemm_spans[gi]
                             m_e = s1 - s0
-                            if a_idxs_g and m_acc + m_e > 4096:
+                            if a_idxs_g and m_acc + m_e > 32768:
                                 break
                             blk = blocks_list[slots_list[s0]]
                             if blk is None:
@@ -3038,6 +3090,10 @@ class MLXBackend:
             self.route_counts["nvfp4_routed_kernel_gemm"] = self.route_counts.get("nvfp4_routed_kernel_gemm", 0) + n_blob_gemm_batches
         if big_spans:
             self.route_counts["nvfp4_routed_deq_mm"] = self.route_counts.get("nvfp4_routed_deq_mm", 0) + len(big_spans)
+        if rem_big_spans:
+            self.route_counts["nvfp4_routed_fallback_deq_mm"] = (
+                self.route_counts.get("nvfp4_routed_fallback_deq_mm", 0) + len(rem_big_spans)
+            )
 
     def _routed_moe_resident(
         self,
@@ -3124,6 +3180,36 @@ class MLXBackend:
                         contribs, br_mx, None, sh_mx, s_mx, coef, n_tok, streams,
                     )
                 return nk.moe_gather_sum_bf16(contribs, br_mx, None, n_tok)
+            if (2 <= len(contribs) <= 8
+                    and int(contribs[0].shape[1]) % 4 == 0
+                    and all(c.dtype == F32 for c in contribs)
+                    and mx.default_device().type == mx.DeviceType.gpu):
+                total_p = n_tok * 10
+                br_arr = np.empty(total_p, dtype=np.uint32)
+                p_idx = 0
+                for ci, c_arr in enumerate(contribs):
+                    c_len = int(c_arr.shape[0])
+                    if c_len == len(out_order_parts[p_idx]):
+                        orig = out_order_parts[p_idx]
+                        p_idx += 1
+                    else:
+                        sub_parts_m: list[np.ndarray] = []
+                        acc_len_m = 0
+                        while acc_len_m < c_len:
+                            sub_parts_m.append(out_order_parts[p_idx])
+                            acc_len_m += len(out_order_parts[p_idx])
+                            p_idx += 1
+                        orig = np.concatenate(sub_parts_m)
+                    br_arr[orig] = np.arange(c_len, dtype=np.uint32) | np.uint32(ci << 29)
+                br_mx = mx.array(br_arr)
+                if hc_fuse is not None:
+                    sh_mx, s_mx, coef, streams = hc_fuse
+                    if sh_mx.dtype == BF and s_mx.dtype == BF and coef.dtype in (BF, F32):
+                        return nk.moe_gather_sum_multi8_hc_combine(
+                            contribs, br_mx, sh_mx, s_mx, coef, n_tok, streams,
+                        )
+                else:
+                    return nk.moe_gather_sum_multi8_bf16(contribs, br_mx, n_tok)
             cat = contribs[0] if len(contribs) == 1 else mx.concatenate(contribs, axis=0)
             out_order = np.concatenate(out_order_parts)
             inv = np.empty(out_order.size, dtype=np.int32)

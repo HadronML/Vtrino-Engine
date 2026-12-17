@@ -48,10 +48,22 @@ class DynamicStats:
     forwards: list[dict[str, Any]] = field(default_factory=list)
 
     def add(self, layer: int, out: Any, *, loaded_bytes: int) -> None:
-        """1 層ぶんの結果を加える（token ごとの値は tuple で届く）。"""
+        """1 層ぶんの結果を加える（token ごとの値は tuple、または GPU prefill 集計サマリで届く）。"""
         n_loads = len(out.loads)
         self.loads += n_loads
         self.load_bytes += loaded_bytes
+        if getattr(out, "is_summary", False):
+            self.forced += out.forced_sum
+            self.hits += out.hits_sum
+            self.misses += out.misses_sum
+            self.dropped_mass += out.dropped_sum
+            self.refilled += out.refilled_sum
+            self.per_layer_loads[layer] += n_loads
+            if not self.per_token_loads:
+                self.per_token_loads = [0] * out.n_tokens
+            elif len(self.per_token_loads) != out.n_tokens:
+                raise ValueError("per_token_loads length mismatch")
+            return
         self.forced += sum(out.forced)
         self.hits += sum(out.hits)
         self.misses += sum(out.misses)
@@ -332,6 +344,35 @@ class DynamicRouting:
                 self._deferred_admit = (layer, frozenset(out.loads), finish_fn, cancel_fn)
             else:
                 self.resident.admit_many(keys, protect=kept_resident)  # 発行は置き場の hook（device slot があれば copy を積む）
+        self._pending = keys
+        if self.overlap_mode == "sync" and self._deferred_admit is None:
+            self.await_loads()
+        self.stats.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
+        self._forward.add(layer, out, loaded_bytes=len(out.loads) * self.expert_bytes)
+        return Route(ids=out.ids, weights=out.weights)
+
+    def route_prefill_layer_precomputed(self, layer: int, out: Any, *, defer_admit: bool = False) -> Route:
+        """GPU 等で厳密計算済みの prefill routing 結果を 1 層として登録し、欠損読込を発行する。"""
+        if self._block is not None:
+            raise BlockError("BLOCK a verify block is open (use route_block_layer; the immediate route is not allowed)")
+        if self._pending or self._deferred_admit is not None:
+            raise BlockError("BLOCK previous layer loads are not awaited (the next layer must not start before the wait)")
+        mask_fn = getattr(self.resident, "resident_mask", None)
+        if callable(mask_fn):
+            res_mask = mask_fn(layer)
+            kept_resident: list[Key] = [(layer, e) for e in out.kept if res_mask[e]]
+        else:
+            kept_resident = [(layer, e) for e in out.kept if self.resident.contains((layer, e))]
+        self.resident.touch(kept_resident)
+        keys: list[Key] = [(layer, e) for e in out.loads]
+        if keys:
+            begin_async = getattr(self.resident, "begin_admit_async", None)
+            if (defer_admit and callable(begin_async)
+                    and getattr(self.resident, "_read_pool", None) is not None):
+                finish_fn, cancel_fn = begin_async(keys, protect=kept_resident)
+                self._deferred_admit = (layer, frozenset(out.loads), finish_fn, cancel_fn)
+            else:
+                self.resident.admit_many(keys, protect=kept_resident)
         self._pending = keys
         if self.overlap_mode == "sync" and self._deferred_admit is None:
             self.await_loads()
