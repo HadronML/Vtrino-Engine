@@ -147,16 +147,15 @@ _SOURCE_VEC4 = r"""
 
 _kernel_v16: Any = None
 _kernel_v16_2r: Any = None
-_kernel_v16_4r: Any = None
 _kernel_v4: Any = None
 _kernel_swiglu: Any = None
 _kernel_swiglu_gate: Any = None
 _kernel_linear_gated: Any = None
 _kernel_linear_gated_2r: Any = None
 _kernel_linear_pair: Any = None
-_kernel_linear_pair_4r: Any = None
+_kernel_linear_pair_2r: Any = None
 _kernel_linear_triple: Any = None
-_kernel_linear_triple_4r: Any = None
+_kernel_linear_triple_2r: Any = None
 _kernel_deq_bf16: Any = None
 _kernel_hc_down: Any = None
 _kernel_hc_down_inj: Any = None
@@ -464,187 +463,106 @@ _SOURCE_CNM_PREDICT_BF16 = r"""
     }
 """
 
-# 大形状（2<=NT<=4・O%128==0・2048<=K<=4096）向け 4 行/スレッド + uint4 x 共有 + 512B half LUT（16 lane）
-_SOURCE_4ROW_LR_H16 = r"""
+# 大形状（2<=NT<=4・O%128==0・2048<=K<=4096）向け 2 行/スレッド + half E4M3_H（8 lane・低レジスタ高占有）
+_SOURCE_LINEAR_PAIR_2R = r"""
     uint tid = thread_position_in_threadgroup.x;
-    uint sub_lane = tid & 15u;
-    uint row0 = (threadgroup_position_in_grid.y * 8u + (tid >> 4u)) * 4u;
-    if (row0 >= O) return;
-    float4 acc[NT];
-    const device uint4* xp[NT];
-    #pragma unroll
-    for (int t = 0; t < NT; ++t) { acc[t] = float4(0.0f); xp[t] = (const device uint4*)(x + (ulong)t * K); }
-    uint sw = K >> 2;
-    auto wr0 = (const device uint4*)(codes + (ulong)(row0 + 0u) * sw);
-    auto wr1 = (const device uint4*)(codes + (ulong)(row0 + 1u) * sw);
-    auto wr2 = (const device uint4*)(codes + (ulong)(row0 + 2u) * sw);
-    auto wr3 = (const device uint4*)(codes + (ulong)(row0 + 3u) * sw);
-    auto sr = scale + (ulong)(row0 >> 7) * KB;
-    uint n16 = K >> 4;
-    for (uint i16 = sub_lane; i16 < n16; i16 += 16u) {
-        uint k8 = i16 << 1;
-        float s = float(sr[i16 >> 3]);
-        uint4 p0 = wr0[i16], p1 = wr1[i16], p2 = wr2[i16], p3 = wr3[i16];
-        float4 x0[NT], x1[NT], x2[NT], x3[NT];
-        #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            uint4 xu0 = xp[t][k8], xu1 = xp[t][k8 + 1u];
-            x0[t] = float4(as_type<bfloat4>(xu0.xy)); x1[t] = float4(as_type<bfloat4>(xu0.zw));
-            x2[t] = float4(as_type<bfloat4>(xu1.xy)); x3[t] = float4(as_type<bfloat4>(xu1.zw));
-        }
-        { float4 wa = e4m3_h4(p0.x), wb = e4m3_h4(p0.y), wc = e4m3_h4(p0.z), wd = e4m3_h4(p0.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].x = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].x); }
-        { float4 wa = e4m3_h4(p1.x), wb = e4m3_h4(p1.y), wc = e4m3_h4(p1.z), wd = e4m3_h4(p1.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].y = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].y); }
-        { float4 wa = e4m3_h4(p2.x), wb = e4m3_h4(p2.y), wc = e4m3_h4(p2.z), wd = e4m3_h4(p2.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].z = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].z); }
-        { float4 wa = e4m3_h4(p3.x), wb = e4m3_h4(p3.y), wc = e4m3_h4(p3.z), wd = e4m3_h4(p3.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].w = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].w); }
-    }
-    #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        float4 v = acc[t];
-        v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2);
-        v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 8);
-        if (sub_lane == 0u) {
-            out[(ulong)t * O + row0 + 0u] = static_cast<OutT>(v.x);
-            out[(ulong)t * O + row0 + 1u] = static_cast<OutT>(v.y);
-            out[(ulong)t * O + row0 + 2u] = static_cast<OutT>(v.z);
-            out[(ulong)t * O + row0 + 3u] = static_cast<OutT>(v.w);
-        }
-    }
-"""
-
-_SOURCE_LINEAR_PAIR_4R = r"""
-    uint tid = thread_position_in_threadgroup.x;
-    uint sub_lane = tid & 15u;
-    uint grow0 = (threadgroup_position_in_grid.y * 8u + (tid >> 4u)) * 4u;
+    uint sub_lane = tid & (LANES - 1u);
+    uint grow0 = (threadgroup_position_in_grid.y * ROWS + (tid / LANES)) * 2u;
     if (grow0 >= O1 + O2) return;
     bool is2 = grow0 >= O1;
     uint row0 = is2 ? (grow0 - O1) : grow0;
     const device uint* c_ptr = is2 ? c2 : c1;
     uint sw = K >> 2;
-    auto wr0 = (const device uint4*)(c_ptr + (ulong)(row0 + 0u) * sw);
-    auto wr1 = (const device uint4*)(c_ptr + (ulong)(row0 + 1u) * sw);
-    auto wr2 = (const device uint4*)(c_ptr + (ulong)(row0 + 2u) * sw);
-    auto wr3 = (const device uint4*)(c_ptr + (ulong)(row0 + 3u) * sw);
+    auto w0 = (const device uint4*)(c_ptr + (ulong)(row0 + 0u) * sw);
+    auto w1 = (const device uint4*)(c_ptr + (ulong)(row0 + 1u) * sw);
     ulong s_base = (ulong)(row0 >> 7) * KB;
-    float4 acc[NT];
-    const device uint4* xp[NT];
+    float2 acc[NT];
     #pragma unroll
-    for (int t = 0; t < NT; ++t) { acc[t] = float4(0.0f); xp[t] = (const device uint4*)(x + (ulong)t * K); }
+    for (int t = 0; t < NT; ++t) acc[t] = float2(0.0f);
     uint n16 = K >> 4;
-    for (uint i16 = sub_lane; i16 < n16; i16 += 16u) {
-        uint k8 = i16 << 1;
+    for (uint i16 = sub_lane; i16 < n16; i16 += LANES) {
+        uint k4 = i16 << 2;
         ulong si = s_base + (i16 >> 3);
         float s = float(is2 ? s2[si] : s1[si]);
-        uint4 p0 = wr0[i16], p1 = wr1[i16], p2 = wr2[i16], p3 = wr3[i16];
-        float4 x0[NT], x1[NT], x2[NT], x3[NT];
+        uint4 p0 = w0[i16], p1 = w1[i16];
+        float4 u00 = e4m3_h4(p0.x), u01 = e4m3_h4(p0.y), u02 = e4m3_h4(p0.z), u03 = e4m3_h4(p0.w);
+        float4 u10 = e4m3_h4(p1.x), u11 = e4m3_h4(p1.y), u12 = e4m3_h4(p1.z), u13 = e4m3_h4(p1.w);
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            uint4 xu0 = xp[t][k8], xu1 = xp[t][k8 + 1u];
-            x0[t] = float4(as_type<bfloat4>(xu0.xy)); x1[t] = float4(as_type<bfloat4>(xu0.zw));
-            x2[t] = float4(as_type<bfloat4>(xu1.xy)); x3[t] = float4(as_type<bfloat4>(xu1.zw));
+            auto xr = (const device bfloat4*)(x + (ulong)t * K);
+            float4 x0 = float4(xr[k4]), x1 = float4(xr[k4 + 1u]), x2 = float4(xr[k4 + 2u]), x3 = float4(xr[k4 + 3u]);
+            acc[t].x = fma(s, dot(x0, u00) + dot(x1, u01) + dot(x2, u02) + dot(x3, u03), acc[t].x);
+            acc[t].y = fma(s, dot(x0, u10) + dot(x1, u11) + dot(x2, u12) + dot(x3, u13), acc[t].y);
         }
-        { float4 wa = e4m3_h4(p0.x), wb = e4m3_h4(p0.y), wc = e4m3_h4(p0.z), wd = e4m3_h4(p0.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].x = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].x); }
-        { float4 wa = e4m3_h4(p1.x), wb = e4m3_h4(p1.y), wc = e4m3_h4(p1.z), wd = e4m3_h4(p1.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].y = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].y); }
-        { float4 wa = e4m3_h4(p2.x), wb = e4m3_h4(p2.y), wc = e4m3_h4(p2.z), wd = e4m3_h4(p2.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].z = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].z); }
-        { float4 wa = e4m3_h4(p3.x), wb = e4m3_h4(p3.y), wc = e4m3_h4(p3.z), wd = e4m3_h4(p3.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].w = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].w); }
     }
     #pragma unroll
     for (int t = 0; t < NT; ++t) {
-        float4 v = acc[t];
-        v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2);
-        v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 8);
+        float2 v = acc[t];
+        if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+        if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+        if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+        if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
         if (sub_lane == 0u) {
             if (!is2) {
                 ulong ob = (ulong)t * O1 + row0;
                 out1[ob + 0u] = bfloat16_t(v.x); out1[ob + 1u] = bfloat16_t(v.y);
-                out1[ob + 2u] = bfloat16_t(v.z); out1[ob + 3u] = bfloat16_t(v.w);
             } else {
                 ulong ob = (ulong)t * O2 + row0;
                 out2[ob + 0u] = bfloat16_t(v.x); out2[ob + 1u] = bfloat16_t(v.y);
-                out2[ob + 2u] = bfloat16_t(v.z); out2[ob + 3u] = bfloat16_t(v.w);
             }
         }
     }
 """
 
-_SOURCE_LINEAR_TRIPLE_4R = r"""
+_SOURCE_LINEAR_TRIPLE_2R = r"""
     uint tid = thread_position_in_threadgroup.x;
-    uint sub_lane = tid & 15u;
-    uint grow0 = (threadgroup_position_in_grid.y * 8u + (tid >> 4u)) * 4u;
+    uint sub_lane = tid & (LANES - 1u);
+    uint grow0 = (threadgroup_position_in_grid.y * ROWS + (tid / LANES)) * 2u;
     uint o12 = O1 + O2;
     if (grow0 >= o12 + O3) return;
     uint which = (grow0 < O1) ? 0u : ((grow0 < o12) ? 1u : 2u);
     uint row0 = (which == 0u) ? grow0 : ((which == 1u) ? (grow0 - O1) : (grow0 - o12));
     const device uint* c_ptr = (which == 0u) ? c1 : ((which == 1u) ? c2 : c3);
     uint sw = K >> 2;
-    auto wr0 = (const device uint4*)(c_ptr + (ulong)(row0 + 0u) * sw);
-    auto wr1 = (const device uint4*)(c_ptr + (ulong)(row0 + 1u) * sw);
-    auto wr2 = (const device uint4*)(c_ptr + (ulong)(row0 + 2u) * sw);
-    auto wr3 = (const device uint4*)(c_ptr + (ulong)(row0 + 3u) * sw);
+    auto w0 = (const device uint4*)(c_ptr + (ulong)(row0 + 0u) * sw);
+    auto w1 = (const device uint4*)(c_ptr + (ulong)(row0 + 1u) * sw);
     ulong s_base = (ulong)(row0 >> 7) * KB;
-    float4 acc[NT];
-    const device uint4* xp[NT];
+    float2 acc[NT];
     #pragma unroll
-    for (int t = 0; t < NT; ++t) { acc[t] = float4(0.0f); xp[t] = (const device uint4*)(x + (ulong)t * K); }
+    for (int t = 0; t < NT; ++t) acc[t] = float2(0.0f);
     uint n16 = K >> 4;
-    for (uint i16 = sub_lane; i16 < n16; i16 += 16u) {
-        uint k8 = i16 << 1;
+    for (uint i16 = sub_lane; i16 < n16; i16 += LANES) {
+        uint k4 = i16 << 2;
         ulong si = s_base + (i16 >> 3);
         float s = float((which == 0u) ? s1[si] : ((which == 1u) ? s2[si] : s3[si]));
-        uint4 p0 = wr0[i16], p1 = wr1[i16], p2 = wr2[i16], p3 = wr3[i16];
-        float4 x0[NT], x1[NT], x2[NT], x3[NT];
+        uint4 p0 = w0[i16], p1 = w1[i16];
+        float4 u00 = e4m3_h4(p0.x), u01 = e4m3_h4(p0.y), u02 = e4m3_h4(p0.z), u03 = e4m3_h4(p0.w);
+        float4 u10 = e4m3_h4(p1.x), u11 = e4m3_h4(p1.y), u12 = e4m3_h4(p1.z), u13 = e4m3_h4(p1.w);
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            uint4 xu0 = xp[t][k8], xu1 = xp[t][k8 + 1u];
-            x0[t] = float4(as_type<bfloat4>(xu0.xy)); x1[t] = float4(as_type<bfloat4>(xu0.zw));
-            x2[t] = float4(as_type<bfloat4>(xu1.xy)); x3[t] = float4(as_type<bfloat4>(xu1.zw));
+            auto xr = (const device bfloat4*)(x + (ulong)t * K);
+            float4 x0 = float4(xr[k4]), x1 = float4(xr[k4 + 1u]), x2 = float4(xr[k4 + 2u]), x3 = float4(xr[k4 + 3u]);
+            acc[t].x = fma(s, dot(x0, u00) + dot(x1, u01) + dot(x2, u02) + dot(x3, u03), acc[t].x);
+            acc[t].y = fma(s, dot(x0, u10) + dot(x1, u11) + dot(x2, u12) + dot(x3, u13), acc[t].y);
         }
-        { float4 wa = e4m3_h4(p0.x), wb = e4m3_h4(p0.y), wc = e4m3_h4(p0.z), wd = e4m3_h4(p0.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].x = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].x); }
-        { float4 wa = e4m3_h4(p1.x), wb = e4m3_h4(p1.y), wc = e4m3_h4(p1.z), wd = e4m3_h4(p1.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].y = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].y); }
-        { float4 wa = e4m3_h4(p2.x), wb = e4m3_h4(p2.y), wc = e4m3_h4(p2.z), wd = e4m3_h4(p2.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].z = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].z); }
-        { float4 wa = e4m3_h4(p3.x), wb = e4m3_h4(p3.y), wc = e4m3_h4(p3.z), wd = e4m3_h4(p3.w);
-          #pragma unroll
-          for (int t = 0; t < NT; ++t) acc[t].w = fma(s, dot(x0[t], wa) + dot(x1[t], wb) + dot(x2[t], wc) + dot(x3[t], wd), acc[t].w); }
     }
     #pragma unroll
     for (int t = 0; t < NT; ++t) {
-        float4 v = acc[t];
-        v += simd_shuffle_xor(v, 1); v += simd_shuffle_xor(v, 2);
-        v += simd_shuffle_xor(v, 4); v += simd_shuffle_xor(v, 8);
+        float2 v = acc[t];
+        if (LANES >= 2u)  v += simd_shuffle_xor(v, 1);
+        if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
+        if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
+        if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
         if (sub_lane == 0u) {
             if (which == 0u) {
                 ulong ob = (ulong)t * O1 + row0;
                 out1[ob + 0u] = bfloat16_t(v.x); out1[ob + 1u] = bfloat16_t(v.y);
-                out1[ob + 2u] = bfloat16_t(v.z); out1[ob + 3u] = bfloat16_t(v.w);
             } else if (which == 1u) {
                 ulong ob = (ulong)t * O2 + row0;
                 out2[ob + 0u] = bfloat16_t(v.x); out2[ob + 1u] = bfloat16_t(v.y);
-                out2[ob + 2u] = bfloat16_t(v.z); out2[ob + 3u] = bfloat16_t(v.w);
             } else {
                 ulong ob = (ulong)t * O3 + row0;
                 out3[ob + 0u] = bfloat16_t(v.x); out3[ob + 1u] = bfloat16_t(v.y);
-                out3[ob + 2u] = bfloat16_t(v.z); out3[ob + 3u] = bfloat16_t(v.w);
             }
         }
     }
@@ -1084,22 +1002,29 @@ _SOURCE_HC_DOWN_SILU_INJECT_2R = r"""
     if (tgy >= G_DOWN) {
         uint s = tgy - G_DOWN;
         uint lane = tid & 31u, warp = tid >> 5u;
-        const device bfloat4* wp = (const device bfloat4*)(w_inj + (ulong)s * K);
+        const device uint4* wp = (const device uint4*)(w_inj + (ulong)s * K);
         float acc[NT];
         #pragma unroll
         for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
-        uint n4 = K >> 2;
-        for (uint i = tid; i < n4; i += 128u) {
-            float4 wv = float4(wp[i]);
+        uint n8 = K >> 3;
+        for (uint i = tid; i < n8; i += TG) {
+            uint4 wu = wp[i];
+            float4 w0 = float4(as_type<bfloat4>(wu.xy)), w1 = float4(as_type<bfloat4>(wu.zw));
             #pragma unroll
-            for (int t = 0; t < NT; ++t) acc[t] += dot(float4(((const device bfloat4*)(x + (ulong)t * K))[i]), wv);
+            for (int t = 0; t < NT; ++t) {
+                uint4 xu = ((const device uint4*)(x + (ulong)t * K))[i];
+                acc[t] += dot(float4(as_type<bfloat4>(xu.xy)), w0) + dot(float4(as_type<bfloat4>(xu.zw)), w1);
+            }
         }
         threadgroup float sm[NT][4];
         #pragma unroll
         for (int t = 0; t < NT; ++t) { float sv = simd_sum(acc[t]); if (lane == 0u) sm[t][warp] = sv; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < uint(NT)) {
-            float v = float(bfloat16_t((sm[tid][0] + sm[tid][1] + sm[tid][2] + sm[tid][3]) / float(STREAMS)));
+            float tot = sm[tid][0];
+            if (TG >= 64u) tot += sm[tid][1];
+            if (TG >= 128u) tot += sm[tid][2] + sm[tid][3];
+            float v = float(bfloat16_t(tot / float(STREAMS)));
             out_inj[tid * uint(STREAMS) + s] = bfloat16_t(2.0f / (1.0f + metal::exp(-v)));
         }
         return;
@@ -1108,23 +1033,25 @@ _SOURCE_HC_DOWN_SILU_INJECT_2R = r"""
     uint row0 = (tgy * ROWS + (tid / LANES)) * 2u;
     if (row0 >= O) return;
     float2 acc[NT];
+    const device uint4* xp[NT];
     #pragma unroll
-    for (int t = 0; t < NT; ++t) acc[t] = float2(0.0f);
+    for (int t = 0; t < NT; ++t) { acc[t] = float2(0.0f); xp[t] = (const device uint4*)(x + (ulong)t * K); }
     uint ks = K >> 2;
     auto w0 = (const device uint4*)(codes + (ulong)(row0 + 0u) * ks);
     auto w1 = (const device uint4*)(codes + (ulong)(row0 + 1u) * ks);
     auto sr = scale + (ulong)(row0 >> 7) * KB;
     uint n16 = K >> 4;
     for (uint i16 = sub_lane; i16 < n16; i16 += LANES) {
-        uint k4 = i16 << 2;
+        uint k8 = i16 << 1;
         float s = float(sr[i16 >> 3]);
         uint4 p0 = w0[i16], p1 = w1[i16];
         float4 u00 = e4m3_h4(p0.x), u01 = e4m3_h4(p0.y), u02 = e4m3_h4(p0.z), u03 = e4m3_h4(p0.w);
         float4 u10 = e4m3_h4(p1.x), u11 = e4m3_h4(p1.y), u12 = e4m3_h4(p1.z), u13 = e4m3_h4(p1.w);
         #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            auto xr = (const device bfloat4*)(x + (ulong)t * K);
-            float4 x0 = float4(xr[k4]), x1 = float4(xr[k4 + 1u]), x2 = float4(xr[k4 + 2u]), x3 = float4(xr[k4 + 3u]);
+            uint4 xu0 = xp[t][k8], xu1 = xp[t][k8 + 1u];
+            float4 x0 = float4(as_type<bfloat4>(xu0.xy)), x1 = float4(as_type<bfloat4>(xu0.zw));
+            float4 x2 = float4(as_type<bfloat4>(xu1.xy)), x3 = float4(as_type<bfloat4>(xu1.zw));
             acc[t].x = fma(s, dot(x0, u00) + dot(x1, u01) + dot(x2, u02) + dot(x3, u03), acc[t].x);
             acc[t].y = fma(s, dot(x0, u10) + dot(x1, u11) + dot(x2, u12) + dot(x3, u13), acc[t].y);
         }
@@ -1137,6 +1064,7 @@ _SOURCE_HC_DOWN_SILU_INJECT_2R = r"""
         if (LANES >= 4u)  v += simd_shuffle_xor(v, 2);
         if (LANES >= 8u)  v += simd_shuffle_xor(v, 4);
         if (LANES >= 16u) v += simd_shuffle_xor(v, 8);
+        if (LANES >= 32u) v += simd_shuffle_xor(v, 16);
         if (sub_lane == 0u) {
             float b0 = float(bfloat16_t(v.x * inv_st)), b1 = float(bfloat16_t(v.y * inv_st));
             out_down[(ulong)t * O + row0 + 0u] = bfloat16_t(b0 / (1.0f + metal::exp(-b0)));
@@ -1415,7 +1343,7 @@ def fp8_linear(
     out_dtype は BF16（`linear` と同じ丸め）か FP32（FP32 の和をそのまま返す。HC の mixer のように和を割ってから丸める式用）。
     `codes_u32` が渡されれば毎回の `mx.contiguous(codes).view(mx.uint32)` を省く。
     """
-    global _kernel_v16, _kernel_v16_2r, _kernel_v16_4r, _kernel_v4
+    global _kernel_v16, _kernel_v16_2r, _kernel_v4
     if _kernel_v16 is None:
         _kernel_v16 = mx.fast.metal_kernel(
             name="vt_fp8_gemv_lr_v16", input_names=["x", "codes", "scale"], output_names=["out"],
@@ -1424,10 +1352,6 @@ def fp8_linear(
         _kernel_v16_2r = mx.fast.metal_kernel(
             name="vt_fp8_gemv_2r_h16", input_names=["x", "codes", "scale"], output_names=["out"],
             source=_SOURCE_2ROW_LR_H16, header=_HEADER,
-        )
-        _kernel_v16_4r = mx.fast.metal_kernel(
-            name="vt_fp8_gemv_4r_h16", input_names=["x", "codes", "scale"], output_names=["out"],
-            source=_SOURCE_4ROW_LR_H16, header=_HEADER,
         )
         _kernel_v4 = mx.fast.metal_kernel(
             name="vt_fp8_gemv_v4", input_names=["x", "codes", "scale"], output_names=["out"],
@@ -1441,7 +1365,7 @@ def fp8_linear(
         raise ValueError("fp8_linear: unsupported shape")
     cu32 = codes_u32 if codes_u32 is not None else mx.contiguous(codes).view(mx.uint32)
     if k % 16 == 0:
-        if 2 <= n <= 4 and o % 128 == 0 and ((o >= 100_000 and k >= 2048) or (o >= 2048 and k >= 4096)):
+        if 2 <= n <= 4 and o % 128 == 0 and ((o >= 4096 and k >= 2048) or (o >= 2048 and k >= 4096)):
             lanes_2r = 16 if (o < 100_000 and k == 4096) else 8
             rows_2r = TG_THREADS // lanes_2r
             out_2r: mx.array = _kernel_v16_2r(
@@ -1456,16 +1380,6 @@ def fp8_linear(
                 output_dtypes=[out_dtype],
             )[0]
             return out_2r
-        if 2 <= n <= 4 and o >= 4096 and o % 128 == 0 and 2048 <= k <= 4096:
-            out_4r: mx.array = _kernel_v16_4r(
-                inputs=[mx.contiguous(x), cu32, scale],
-                template=[("NT", n), ("O", o), ("K", k), ("KB", scale.shape[1]), ("OutT", out_dtype)],
-                grid=(TG_THREADS, -(-(o // 4) // 8), 1),
-                threadgroup=(TG_THREADS, 1, 1),
-                output_shapes=[(n, o)],
-                output_dtypes=[out_dtype],
-            )[0]
-            return out_4r
         lanes = _choose_lanes(o, k)
         rows = TG_THREADS // lanes
         out: mx.array = _kernel_v16(
@@ -1676,17 +1590,17 @@ def fp8_hc_down_silu_inject(
     if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0 and streams > 0):
         raise ValueError("fp8_hc_down_silu_inject: unsupported shape")
     if 2 <= n <= 4 and o >= 128 and o % 2 == 0 and k >= 4096:
-        lanes2 = 8
-        rows2 = TG_THREADS // lanes2
+        tg2, lanes2 = (64, 32) if (o <= 512 and k >= 8192) else (TG_THREADS, 8)
+        rows2 = tg2 // lanes2
         g_down2 = -(-(o // 2) // rows2)
         outs2 = _kernel_hc_down_inj_2r(
             inputs=[mx.contiguous(x), codes_u32, scale, mx.contiguous(w_inj)],
             template=[
                 ("NT", n), ("O", o), ("K", k), ("KB", int(scale.shape[1])),
-                ("ROWS", rows2), ("LANES", lanes2), ("STREAMS", streams), ("G_DOWN", g_down2),
+                ("ROWS", rows2), ("LANES", lanes2), ("STREAMS", streams), ("G_DOWN", g_down2), ("TG", tg2),
             ],
-            grid=(TG_THREADS, g_down2 + streams, 1),
-            threadgroup=(TG_THREADS, 1, 1),
+            grid=(tg2, g_down2 + streams, 1),
+            threadgroup=(tg2, 1, 1),
             output_shapes=[(n, o), (n, streams)],
             output_dtypes=[mx.bfloat16, mx.bfloat16],
         )
@@ -1720,7 +1634,7 @@ def fp8_linear_pair(
     k: int,
 ) -> tuple[mx.array, mx.array]:
     """同一入力 `x[N,K]` に対する 2 本の FP8 線形（BF16 出力）を重みコピー無し 1 launch で計算する。"""
-    global _kernel_linear_pair, _kernel_linear_pair_4r
+    global _kernel_linear_pair, _kernel_linear_pair_2r
     if _kernel_linear_pair is None:
         _kernel_linear_pair = mx.fast.metal_kernel(
             name="vt_fp8_linear_pair_v16",
@@ -1729,26 +1643,31 @@ def fp8_linear_pair(
             source=_SOURCE_LINEAR_PAIR,
             header=_HEADER,
         )
-        _kernel_linear_pair_4r = mx.fast.metal_kernel(
-            name="vt_fp8_linear_pair_4r_h16",
+        _kernel_linear_pair_2r = mx.fast.metal_kernel(
+            name="vt_fp8_linear_pair_2r_h16",
             input_names=["x", "c1", "s1", "c2", "s2"],
             output_names=["out1", "out2"],
-            source=_SOURCE_LINEAR_PAIR_4R,
+            source=_SOURCE_LINEAR_PAIR_2R,
             header=_HEADER,
         )
     n = int(x.shape[0])
     if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0 and o1 > 0 and o2 > 0):
         raise ValueError("fp8_linear_pair: unsupported shape")
     if 2 <= n <= 4 and (o1 + o2) >= 8192 and o1 % 128 == 0 and o2 % 128 == 0 and 2048 <= k <= 4096:
-        outs4 = _kernel_linear_pair_4r(
+        lanes2 = 16 if k == 4096 else 8
+        rows2 = TG_THREADS // lanes2
+        outs2 = _kernel_linear_pair_2r(
             inputs=[mx.contiguous(x), c1_u32, s1, c2_u32, s2],
-            template=[("NT", n), ("O1", o1), ("O2", o2), ("K", k), ("KB", int(s1.shape[1]))],
-            grid=(TG_THREADS, -(-((o1 + o2) // 4) // 8), 1),
+            template=[
+                ("NT", n), ("O1", o1), ("O2", o2), ("K", k), ("KB", int(s1.shape[1])),
+                ("ROWS", rows2), ("LANES", lanes2),
+            ],
+            grid=(TG_THREADS, -(-((o1 + o2) // 2) // rows2), 1),
             threadgroup=(TG_THREADS, 1, 1),
             output_shapes=[(n, o1), (n, o2)],
             output_dtypes=[mx.bfloat16, mx.bfloat16],
         )
-        return outs4[0], outs4[1]
+        return outs2[0], outs2[1]
     lanes = _choose_lanes(o1 + o2, k)
     rows = TG_THREADS // lanes
     outs = _kernel_linear_pair(
@@ -1780,7 +1699,7 @@ def fp8_linear_triple(
     k: int,
 ) -> tuple[mx.array, mx.array, mx.array]:
     """同一入力 `x[N,K]` に対する 3 本の FP8 線形（BF16 出力）を重みコピー無し 1 launch で計算する。"""
-    global _kernel_linear_triple, _kernel_linear_triple_4r
+    global _kernel_linear_triple, _kernel_linear_triple_2r
     if _kernel_linear_triple is None:
         _kernel_linear_triple = mx.fast.metal_kernel(
             name="vt_fp8_linear_triple_v16",
@@ -1789,26 +1708,31 @@ def fp8_linear_triple(
             source=_SOURCE_LINEAR_TRIPLE,
             header=_HEADER,
         )
-        _kernel_linear_triple_4r = mx.fast.metal_kernel(
-            name="vt_fp8_linear_triple_4r_h16",
+        _kernel_linear_triple_2r = mx.fast.metal_kernel(
+            name="vt_fp8_linear_triple_2r_h16",
             input_names=["x", "c1", "s1", "c2", "s2", "c3", "s3"],
             output_names=["out1", "out2", "out3"],
-            source=_SOURCE_LINEAR_TRIPLE_4R,
+            source=_SOURCE_LINEAR_TRIPLE_2R,
             header=_HEADER,
         )
     n = int(x.shape[0])
     if not (1 <= n <= MAX_TOKENS and k % 16 == 0 and k > 0 and o1 > 0 and o2 > 0 and o3 > 0):
         raise ValueError("fp8_linear_triple: unsupported shape")
     if 2 <= n <= 4 and (o1 + o2 + o3) >= 8192 and o1 % 128 == 0 and o2 % 128 == 0 and o3 % 128 == 0 and 2048 <= k <= 4096:
-        outs4 = _kernel_linear_triple_4r(
+        lanes2 = 16 if k == 4096 else 8
+        rows2 = TG_THREADS // lanes2
+        outs2 = _kernel_linear_triple_2r(
             inputs=[mx.contiguous(x), c1_u32, s1, c2_u32, s2, c3_u32, s3],
-            template=[("NT", n), ("O1", o1), ("O2", o2), ("O3", o3), ("K", k), ("KB", int(s1.shape[1]))],
-            grid=(TG_THREADS, -(-((o1 + o2 + o3) // 4) // 8), 1),
+            template=[
+                ("NT", n), ("O1", o1), ("O2", o2), ("O3", o3), ("K", k), ("KB", int(s1.shape[1])),
+                ("ROWS", rows2), ("LANES", lanes2),
+            ],
+            grid=(TG_THREADS, -(-((o1 + o2 + o3) // 2) // rows2), 1),
             threadgroup=(TG_THREADS, 1, 1),
             output_shapes=[(n, o1), (n, o2), (n, o3)],
             output_dtypes=[mx.bfloat16, mx.bfloat16, mx.bfloat16],
         )
-        return outs4[0], outs4[1], outs4[2]
+        return outs2[0], outs2[1], outs2[2]
     lanes = _choose_lanes(o1 + o2 + o3, k)
     rows = TG_THREADS // lanes
     outs = _kernel_linear_triple(

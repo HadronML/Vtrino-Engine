@@ -2256,3 +2256,43 @@ def test_phase10_prefill_gpu_route_multi8_qsa_mma_hc_and_gdn_fused_parity() -> N
         ref_tk = b_qref._qsa_topk(q_tk, k_tk, av_tk, g_tk, b_tk, 128)
         mx.eval(got_tk, ref_tk)
         assert np.array_equal(np.array(got_tk), np.array(ref_tk))
+
+    # 7. FP8 2R large-shape decode pair/triple and TG=64 LANES=32 hc_down_silu_inject parity
+    def _mk_fp8_2r(o_d: int, k_d: int) -> tuple[mx.array, mx.array, mx.array]:
+        cd = mx.array(rng.integers(0, 120, size=(o_d, k_d), dtype=np.uint8))
+        exps = rng.integers(-2, 2, size=(-(-o_d // 128), -(-k_d // 128)))
+        sc = mx.array(np.ldexp(1.0, exps).astype(np.float32)).astype(mx.bfloat16)
+        return cd, sc, mx.contiguous(cd).view(mx.uint32)
+
+    x_2r = mx.array((rng.standard_normal((4, 2560)) * 0.25).astype(np.float32)).astype(mx.bfloat16)
+    c1_2r, s1_2r, cu1_2r = _mk_fp8_2r(4096, 2560)
+    c2_2r, s2_2r, cu2_2r = _mk_fp8_2r(4096, 2560)
+    c3_2r, s3_2r, cu3_2r = _mk_fp8_2r(1024, 2560)
+    p1_got, p2_got = fk.fp8_linear_pair(x_2r, cu1_2r, s1_2r, cu2_2r, s2_2r, o1=4096, o2=4096, k=2560)
+    p1_ref = fk.fp8_linear(x_2r, c1_2r, s1_2r, codes_u32=cu1_2r)
+    p2_ref = fk.fp8_linear(x_2r, c2_2r, s2_2r, codes_u32=cu2_2r)
+    t1_got, t2_got, t3_got = fk.fp8_linear_triple(
+        x_2r, cu1_2r, s1_2r, cu2_2r, s2_2r, cu3_2r, s3_2r, o1=4096, o2=4096, o3=1024, k=2560,
+    )
+    t3_ref = mx.matmul(x_2r, fk.fp8_dequant_bf16(c3_2r, s3_2r, codes_u32=cu3_2r).T)
+    mx.eval(p1_got, p2_got, p1_ref, p2_ref, t1_got, t2_got, t3_got, t3_ref)
+    assert np.array_equal(np.array(p1_got.astype(mx.float32)), np.array(p1_ref.astype(mx.float32)))
+    assert np.array_equal(np.array(p2_got.astype(mx.float32)), np.array(p2_ref.astype(mx.float32)))
+    assert np.array_equal(np.array(t1_got.astype(mx.float32)), np.array(p1_ref.astype(mx.float32)))
+    assert np.array_equal(np.array(t2_got.astype(mx.float32)), np.array(p2_ref.astype(mx.float32)))
+    t3g, t3r = np.array(t3_got.astype(mx.float32)), np.array(t3_ref.astype(mx.float32))
+    assert float(np.linalg.norm(t3g - t3r) / max(1e-8, float(np.linalg.norm(t3r)))) < 1e-3
+
+    x_hcd = mx.array((rng.standard_normal((4, 10240)) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+    cd_h, sd_h, cud_h = _mk_fp8_2r(320, 10240)
+    winj_h = mx.array((rng.standard_normal((4, 10240)) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+    s1_h, inj_h = fk.fp8_hc_down_silu_inject(x_hcd, cud_h, sd_h, winj_h, o=320, k=10240, streams=4)
+    w_h_bf = fk.fp8_dequant_bf16(cd_h, sd_h, codes_u32=cud_h)
+    z_h_ref = (mx.matmul(x_hcd, w_h_bf.T).astype(mx.float32) * 0.25).astype(mx.bfloat16).astype(mx.float32)
+    s1_h_ref = (z_h_ref * mx.sigmoid(z_h_ref)).astype(mx.bfloat16)
+    inj_h_ref = (2.0 * mx.sigmoid((mx.matmul(x_hcd, winj_h.T).astype(mx.float32) * 0.25).astype(mx.bfloat16).astype(mx.float32))).astype(mx.bfloat16)
+    mx.eval(s1_h, inj_h, s1_h_ref, inj_h_ref)
+    sh_g, sh_r = np.array(s1_h.astype(mx.float32)), np.array(s1_h_ref.astype(mx.float32))
+    ih_g, ih_r = np.array(inj_h.astype(mx.float32)), np.array(inj_h_ref.astype(mx.float32))
+    assert float(np.linalg.norm(sh_g - sh_r) / max(1e-8, float(np.linalg.norm(sh_r)))) < 2e-3
+    assert float(np.linalg.norm(ih_g - ih_r) / max(1e-8, float(np.linalg.norm(ih_r)))) < 2e-3
