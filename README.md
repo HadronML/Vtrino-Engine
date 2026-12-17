@@ -168,14 +168,14 @@ For reproducible scripts, benchmarks, or multi-GPU deployments where every flag 
 # NVIDIA CUDA
 uv run vtrino serve \
   --root /path/to/Vtrino-V1-Flash \
-  --manifest-sha256 81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f \
+  --manifest-sha256 7375acb9d7de93a80509629f91be10a29decae0d8896bd7df20440603f18bffc \
   --backend torch --device cuda:0 \
   --malloc fixed-trim
 
 # Apple Silicon (MLX)
 uv run vtrino serve \
   --root /path/to/Vtrino-V1-Flash \
-  --manifest-sha256 81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f \
+  --manifest-sha256 7375acb9d7de93a80509629f91be10a29decae0d8896bd7df20440603f18bffc \
   --backend mlx
 ```
 

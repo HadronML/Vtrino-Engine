@@ -26,7 +26,7 @@ from vtrino_engine.chat.request import MODEL_NAME
 from vtrino_engine.errors import BlockError
 
 OFFICIAL_REPO_ID = "HadronML/Vtrino-V1-Flash"
-OFFICIAL_MANIFEST_SHA256 = "81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f"
+OFFICIAL_MANIFEST_SHA256 = "7375acb9d7de93a80509629f91be10a29decae0d8896bd7df20440603f18bffc"
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _SECOND_GPU_MIN_FREE_VRAM_BYTES = 11 * 2**30
 _SECOND_GPU_MIN_FREE_RAM_BYTES = 20 * 2**30
