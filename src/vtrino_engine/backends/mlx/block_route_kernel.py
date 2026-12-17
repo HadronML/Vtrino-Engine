@@ -475,6 +475,7 @@ def run_block_route_metal(
     res_mask_next_mx: mx.array | None = None,
     threshold_next: float = 0.0,
     pred_cap: int = PRED_K,
+    extra_async: tuple[mx.array, ...] = (),
 ) -> tuple[BlockRoute, np.ndarray, np.ndarray, list[int]] | None:
     """Metal GPU で `block_route`（＋任意で次層先読み候補抽出）を実行し `(BlockRoute, lanes_i64, topv_f32, pred_cands)` を返す。
 
@@ -524,6 +525,9 @@ def run_block_route_metal(
         output_shapes=[(1 + n * I32_STRIDE + PRED_K,), (n * F32_STRIDE,)],
         output_dtypes=[mx.int32, mx.float32],
     )
+    if extra_async:
+        mx.async_eval(out_i32, out_f32)  # type: ignore[no-untyped-call]
+        mx.async_eval(*extra_async)  # type: ignore[no-untyped-call]
     mx.eval(out_i32, out_f32)
     i32_np = np.asarray(out_i32)
     if int(i32_np[0]) != 0:

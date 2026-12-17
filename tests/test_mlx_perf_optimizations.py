@@ -1638,3 +1638,211 @@ def test_phase7_qsa_flash_hc_combine_rms_prefill_bf16_and_residency_keepalive(mo
     assert blk0 is not None
     assert blk0.w["gate"].shape == (1, inter_s, hidden_s // 8)
     assert float(blk0.g["gate"].item()) == pytest.approx(0.25 * 2688.0, rel=1e-6)
+
+
+@metal_only
+def test_phase8_gdn_prefill_recurrence_nvfp4_gemm_var2r_shared_overlap_and_cat_combine() -> None:
+    """Phase 8 最適化 5 点（GDN 1-launch 再帰・var4_2r/dn4r・prefill blob GEMM・extra_async・cat combine）の厳密一致検証。"""
+    import struct
+
+    from vtrino_engine.backends.mlx import block_route_kernel as brk
+    from vtrino_engine.backends.mlx import gdn_kernel as gk
+    from vtrino_engine.backends.mlx import nvfp4_moe_kernel as nk
+    from vtrino_engine.backends.mlx.backend import (
+        MLXBackend,
+        _combine_large_c,
+        _combine_large_hc_c,
+        _gdn_scan,
+        _pack_blob_gemm_meta,
+        _pack_blob_meta,
+        _shared_swiglu_c,
+    )
+    from vtrino_engine.backends.mlx.resident import ExpertBlobLayout, _Block, pack_expert_blob
+
+    rng = np.random.default_rng(808)
+
+    # 1. GDN prefill 1-launch simdgroup_float8x8 recurrence (n=64: nc=2 exact, n=75: nc=3 with padding; nc=1 stays bit-exact)
+    assert not gk.supported_prefill_recurrence(32, 128, 128, 1)
+    assert gk.supported_prefill_recurrence(32, 128, 128, 2)
+    for n_gdn in (64, 75):
+        vh, kd, vd = 4, 128, 128
+        qf = (rng.standard_normal((n_gdn, vh, kd)) * 0.1).astype(np.float32)
+        kf = (rng.standard_normal((n_gdn, vh, kd)) * 0.1).astype(np.float32)
+        vf = (rng.standard_normal((n_gdn, vh, vd)) * 0.2).astype(np.float32)
+        g_arr = (-rng.uniform(0.01, 0.2, size=(n_gdn, vh))).astype(np.float32)
+        beta = rng.uniform(0.05, 0.6, size=(n_gdn, vh)).astype(np.float32)
+        s0 = (rng.standard_normal((vh, kd, vd)) * 0.05).astype(np.float32)
+        out_mx, s_mx = _gdn_scan(mx.array(qf), mx.array(kf), mx.array(vf), mx.array(g_arr), mx.array(beta), mx.array(s0), 32)
+        mx.eval(out_mx, s_mx)
+        s_ref = s0.copy()
+        o_ref = np.zeros((n_gdn, vh, vd), dtype=np.float32)
+        for t in range(n_gdn):
+            s_ref = np.exp(g_arr[t])[:, None, None] * s_ref
+            pred = np.einsum("hk,hkv->hv", kf[t], s_ref)
+            delta = beta[t][:, None] * (vf[t] - pred)
+            s_ref = s_ref + np.einsum("hk,hv->hkv", kf[t], delta)
+            o_ref[t] = np.einsum("hk,hkv->hv", qf[t], s_ref)
+        o_got, s_got = np.array(out_mx), np.array(s_mx)
+        assert float(np.linalg.norm(o_got - o_ref) / max(1e-8, float(np.linalg.norm(o_ref)))) < 1e-5
+        assert float(np.linalg.norm(s_got - s_ref) / max(1e-8, float(np.linalg.norm(s_ref)))) < 1e-5
+
+    # 2 & 3. NVFP4 blob var4_2r/dn4r (m=2..4) and prefill blob_gemm32 (m=13..45) for both g_is_raw=False & True
+    h_dim, i_dim = 64, 32
+    assert nk.supported_blob_gemm(h_dim, i_dim)
+
+    def _mk_blk(seed: int, *, raw: bool) -> _Block:
+        r = np.random.default_rng(seed)
+        if not raw:
+            exp: dict[str, np.ndarray] = {}
+            for proj, (o_d, i_d) in (("gate", (i_dim, h_dim)), ("up", (i_dim, h_dim)), ("down", (h_dim, i_dim))):
+                exp[proj] = r.integers(0, 256, size=(o_d, i_d // 2), dtype=np.uint8)
+                exp[proj + ".scale"] = r.integers(20, 70, size=(o_d, i_d // 16), dtype=np.uint8)
+                exp[proj + ".global"] = np.array([0.05], dtype=np.float32)
+            buf, lay, gf = pack_expert_blob(exp)
+            return _Block(blob=mx.array(buf), blob_layout=lay, g_f=gf)
+        parts: list[bytes] = []
+        offs: dict[str, int] = {}
+        cur = 0
+        gf_r: dict[str, float] = {}
+        for proj, (o_d, i_d) in (("gate", (i_dim, h_dim)), ("up", (i_dim, h_dim)), ("down", (h_dim, i_dim))):
+            ww = r.integers(0, 256, size=(o_d, i_d // 2), dtype=np.uint8)
+            ss = r.integers(20, 70, size=(o_d, i_d // 16), dtype=np.uint8)
+            gv = 0.05
+            gf_r[proj] = gv * 2688.0
+            offs[proj + "_w"] = cur
+            parts.append(ww.tobytes())
+            cur += ww.nbytes
+            offs[proj + "_s"] = cur
+            parts.append(ss.tobytes())
+            cur += ss.nbytes
+            offs[proj + "_g"] = cur
+            parts.append(struct.pack("<f", gv))
+            cur += 4
+        lay_r = ExpertBlobLayout(
+            w_shapes={"gate": (i_dim, h_dim // 8), "up": (i_dim, h_dim // 8), "down": (h_dim, i_dim // 8)},
+            s_shapes={"gate": (i_dim, h_dim // 16), "up": (i_dim, h_dim // 16), "down": (h_dim, i_dim // 16)},
+            off_wg=offs["gate_w"], off_sg=offs["gate_s"],
+            off_wu=offs["up_w"], off_su=offs["up_s"],
+            off_wd=offs["down_w"], off_sd=offs["down_s"],
+            off_g=offs["gate_g"], total_bytes=cur,
+            off_gg=offs["gate_g"], off_gu=offs["up_g"], off_gd=offs["down_g"],
+            g_is_raw=True,
+        )
+        return _Block(blob=mx.array(np.frombuffer(b"".join(parts), dtype=np.uint8).copy()), blob_layout=lay_r, g_f=gf_r)
+
+    def _ref_ffn(x_m: mx.array, blk: _Block, tidx: np.ndarray, rw_v: np.ndarray) -> mx.array:
+        xr = mx.take(x_m, mx.array(tidx.astype(np.int64)), axis=0)
+        wg = mx.dequantize(blk.w["gate"][0], blk.s["gate"][0], None, group_size=16, bits=4, mode="nvfp4", global_scale=blk.g["gate"][0], dtype=mx.bfloat16)
+        wu = mx.dequantize(blk.w["up"][0], blk.s["up"][0], None, group_size=16, bits=4, mode="nvfp4", global_scale=blk.g["up"][0], dtype=mx.bfloat16)
+        wd = mx.dequantize(blk.w["down"][0], blk.s["down"][0], None, group_size=16, bits=4, mode="nvfp4", global_scale=blk.g["down"][0], dtype=mx.bfloat16)
+        mid = _shared_swiglu_c(mx.matmul(xr, wg.T), mx.matmul(xr, wu.T))
+        return mx.matmul(mid, wd.T).astype(mx.float32) * mx.array(rw_v)[:, None]
+
+    x_m = mx.array((rng.standard_normal((64, h_dim)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    mx.eval(x_m)
+    for raw_flag in (False, True):
+        blks = [_mk_blk(810 + i + (10 if raw_flag else 0), raw=raw_flag) for i in range(4)]
+        # Decode var4_2r + low-reg dn_4r_tgx (max_m=2,3,4) — must match generic blob_var (max_m=5) bit-for-bit
+        for ms_v in ([2, 1, 2], [3, 2, 1, 3], [4, 2, 4, 3]):
+            offs_v = [0]
+            tp_v: list[np.ndarray] = []
+            rp_v: list[np.ndarray] = []
+            for m_e in ms_v:
+                offs_v.append(offs_v[-1] + m_e)
+                tp_v.append(rng.integers(0, 64, size=(m_e,), dtype=np.uint32))
+                rp_v.append(rng.uniform(0.05, 0.25, size=(m_e,)).astype(np.float32))
+            m_gu_v, m_dn_v = _pack_blob_meta(offs_v, 0, np.concatenate(tp_v), np.concatenate(rp_v))
+            got_v = nk.expert_ffn_weighted_blob_batch(
+                x_m, None, None, None, blks[:len(ms_v)],
+                max_m=max(ms_v), meta_gu_u32=m_gu_v, meta_dn_u32=m_dn_v, m_tot=offs_v[-1],
+            )
+            ref_v = nk.expert_ffn_weighted_blob_batch(
+                x_m, None, None, None, blks[:len(ms_v)],
+                max_m=5, meta_gu_u32=m_gu_v, meta_dn_u32=m_dn_v, m_tot=offs_v[-1],
+            )
+            mx.eval(got_v, ref_v)
+            assert np.array_equal(np.array(got_v), np.array(ref_v))
+
+        # Prefill blob_gemm32 (mixed spans m=13, 31, 32, 45)
+        ms_g = [13, 31, 32, 45]
+        offs_g = [0]
+        tp_g: list[np.ndarray] = []
+        rp_g: list[np.ndarray] = []
+        refs_g: list[mx.array] = []
+        for bi, m_e in enumerate(ms_g):
+            tidx = rng.integers(0, 64, size=(m_e,), dtype=np.uint32)
+            rw_v = rng.uniform(0.05, 0.25, size=(m_e,)).astype(np.float32)
+            offs_g.append(offs_g[-1] + m_e)
+            tp_g.append(tidx)
+            rp_g.append(rw_v)
+            refs_g.append(_ref_ffn(x_m, blks[bi], tidx, rw_v))
+        m_gu_g, m_dn_g, n_tiles = _pack_blob_gemm_meta(offs_g, np.concatenate(tp_g), np.concatenate(rp_g))
+        got_g = nk.expert_ffn_weighted_blob_gemm_batch(x_m, m_gu_g, m_dn_g, blks, n_tiles=n_tiles, m_tot=offs_g[-1])
+        ref_g = mx.concatenate(refs_g, axis=0)
+        mx.eval(got_g, ref_g)
+        gg_np, rg_np = np.array(got_g), np.array(ref_g)
+        assert np.isfinite(gg_np).all()
+        assert float(np.linalg.norm(gg_np - rg_np) / max(1e-8, float(np.linalg.norm(rg_np)))) < 2e-3
+
+    # 4. eval_verify_route / run_block_route_metal with extra_async (shared_expert overlap)
+    lg_r = mx.array((rng.standard_normal((4, 512)) * 2.0).astype(np.float32)).astype(mx.bfloat16)
+    mask_r = mx.array((rng.random((1, 512)) < 0.3).astype(np.uint8))
+    sh_lazy = mx.matmul(x_m[:4], x_m[:4].T)
+    sh_ref = mx.matmul(x_m[:4], x_m[:4].T)
+    b_ev = MLXBackend()
+    r_no = b_ev.eval_verify_route(
+        lg_r, mask_r, 0, (0, 0, 0, 0),
+        threshold=0.01, token_cap=40, layer_cap=4, semantics="union", count_forced_in_used=True, selection="refill",
+    )
+    r_ex = b_ev.eval_verify_route(
+        lg_r, mask_r, 0, (0, 0, 0, 0),
+        threshold=0.01, token_cap=40, layer_cap=4, semantics="union", count_forced_in_used=True, selection="refill",
+        extra_async=(sh_lazy,),
+    )
+    assert r_no is not None and r_ex is not None
+    assert np.array_equal(r_no[0].ids, r_ex[0].ids)
+    assert np.allclose(r_no[0].weights, r_ex[0].weights, atol=1e-7)
+    mx.eval(sh_lazy, sh_ref)
+    assert np.array_equal(np.array(sh_lazy.astype(mx.float32)), np.array(sh_ref.astype(mx.float32)))
+    # Also test run_block_route_metal directly with extra_async
+    got_direct = brk.run_block_route_metal(
+        lg_r, mask_r[0], (0, 0, 0, 0),
+        threshold=0.01, token_cap=40, layer_cap=4, semantics="union", count_forced_in_used=True,
+        extra_async=(sh_lazy,),
+    )
+    assert got_direct is not None and np.array_equal(got_direct[0].ids, r_no[0].ids)
+
+    # 5. moe_gather_sum_cat_bf16 & moe_gather_sum_cat_hc_combine (both BF16 & F32 coef, exact sequential r=0..9 sum)
+    for n_cat in (16, 64):
+        m_cat = n_cat * 10
+        cat_np = (rng.standard_normal((m_cat, h_dim)) * 0.25).astype(np.float32)
+        cat_mx = mx.array(cat_np)
+        perm = rng.permutation(m_cat).astype(np.int32)
+        inv_mx = mx.array(perm)
+        y_cat = nk.moe_gather_sum_cat_bf16(cat_mx, inv_mx, n_cat)
+        flat_ref = cat_np[perm].reshape(n_cat, 10, h_dim)
+        seq_acc = flat_ref[:, 0].copy()
+        for r_i in range(1, 10):
+            seq_acc = seq_acc + flat_ref[:, r_i]
+        y_seq_ref = mx.array(seq_acc).astype(mx.bfloat16)
+        y_cat_ref = _combine_large_c(cat_mx, inv_mx, n_cat)
+        mx.eval(y_cat, y_seq_ref, y_cat_ref)
+        assert np.array_equal(np.array(y_cat.astype(mx.float32)), np.array(y_seq_ref.astype(mx.float32)))
+        assert float(np.linalg.norm(np.array(y_cat.astype(mx.float32)) - np.array(y_cat_ref.astype(mx.float32)))) < 1e-2
+        sh_c = mx.array((rng.standard_normal((n_cat, h_dim)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+        st_c = mx.array((rng.standard_normal((n_cat, 4 * h_dim)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+        for coef_dt in (mx.bfloat16, mx.float32):
+            cf_c = mx.array((rng.standard_normal((n_cat, 4)) * 0.5).astype(np.float32)).astype(coef_dt)
+            hc_got = nk.moe_gather_sum_cat_hc_combine(cat_mx, inv_mx, sh_c, st_c, cf_c, n_cat, 4)
+            moe_seq = (y_seq_ref.astype(mx.float32) + sh_c.astype(mx.float32)).astype(mx.bfloat16).astype(mx.float32)
+            st_r = st_c.reshape(n_cat, 4, h_dim).astype(mx.float32)
+            hc_seq = (st_r + moe_seq[:, None, :] * cf_c.astype(mx.float32)[:, :, None]).astype(mx.bfloat16).reshape(n_cat, 4 * h_dim)
+            hc_ref = _combine_large_hc_c(cat_mx, inv_mx, sh_c, st_c, cf_c, n_cat)
+            mx.eval(hc_got, hc_seq, hc_ref)
+            ga, gs, gb = (
+                np.array(hc_got.astype(mx.float32)),
+                np.array(hc_seq.astype(mx.float32)),
+                np.array(hc_ref.astype(mx.float32)),
+            )
+            assert float(np.linalg.norm(ga - gs) / max(1e-8, float(np.linalg.norm(gs)))) < 1e-4
+            assert float(np.linalg.norm(ga - gb) / max(1e-8, float(np.linalg.norm(gb)))) < 1e-3

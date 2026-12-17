@@ -483,6 +483,31 @@ def _pack_blob_meta(offs_slice: list[int], base_off: int, tok_slice: np.ndarray,
     return mx.array(meta_gu), mx.array(meta_dn)
 
 
+def _pack_blob_gemm_meta(offs_list: list[int], tok_slice: np.ndarray, rw_slice: np.ndarray) -> tuple[mx.array, mx.array, int]:
+    """`expert_ffn_weighted_blob_gemm_batch` 用の結合 meta（`[tile_off, data_off, offs..., tile_map..., data...]`）を構築する。"""
+    k_exp = len(offs_list) - 1
+    tiles: list[int] = []
+    for e in range(k_exp):
+        m_e = offs_list[e + 1] - offs_list[e]
+        nt = (m_e + 31) // 32
+        base = e << 16
+        for tm in range(nt):
+            tiles.append(base | tm)
+    n_tiles = len(tiles)
+    m_len = int(tok_slice.size)
+    tile_off = k_exp + 3
+    data_off = tile_off + n_tiles
+    meta_gu = np.empty(data_off + m_len, dtype=np.uint32)
+    meta_gu[0] = tile_off
+    meta_gu[1] = data_off
+    meta_gu[2:tile_off] = offs_list
+    meta_gu[tile_off:data_off] = tiles
+    meta_gu[data_off:] = tok_slice
+    meta_dn = meta_gu.copy()
+    meta_dn[data_off:] = np.ascontiguousarray(rw_slice, dtype=np.float32).view(np.uint32)
+    return mx.array(meta_gu), mx.array(meta_dn), n_tiles
+
+
 def _desc_key(values: mx.array) -> mx.array:
     """値の降順・同点は添字の昇順になる int64 の鍵（末尾軸）。-0.0 は +0.0 と同じ扱い（参照の比較と一致）。
 
@@ -503,6 +528,19 @@ def _asc_u32(values: mx.array) -> mx.array:
     bits = v.view(mx.uint32)
     neg = (bits >> 31) != 0
     return mx.where(neg, mx.array(0xFFFFFFFF, dtype=U32) - bits, bits | mx.array(0x80000000, dtype=U32))
+
+
+_GDN_MASK_CACHE: dict[int, tuple[mx.array, mx.array]] = {}
+
+
+def _gdn_tril_masks(chunk: int) -> tuple[mx.array, mx.array]:
+    hit = _GDN_MASK_CACHE.get(chunk)
+    if hit is not None:
+        return hit
+    incl = mx.array(np.tril(np.ones((chunk, chunk), dtype=np.float32)))
+    strict = mx.array(np.tril(np.ones((chunk, chunk), dtype=np.float32), k=-1))
+    _GDN_MASK_CACHE[chunk] = (incl, strict)
+    return incl, strict
 
 
 def _gdn_scan(qf: mx.array, kf: mx.array, vf: mx.array, g: mx.array, beta: mx.array, s0: mx.array,
@@ -539,8 +577,7 @@ def _gdn_scan(qf: mx.array, kf: mx.array, vf: mx.array, g: mx.array, beta: mx.ar
     cum = mx.cumsum(gc, axis=-1)  # log γ（chunk 内の累積）
     gam = mx.exp(cum)
     diff = cum[..., :, None] - cum[..., None, :]  # [nc, vh, C(t), C(s)] = log(γ_t/γ_s)
-    incl = mx.array(np.tril(np.ones((chunk, chunk), dtype=np.float32)))
-    strict = mx.array(np.tril(np.ones((chunk, chunk), dtype=np.float32), k=-1))
+    incl, strict = _gdn_tril_masks(chunk)
     dec = mx.exp(mx.where(incl > 0, diff, mx.array(-1e30, dtype=F32)))  # s ≤ t の γ_t/γ_s（上三角は 0）
     kk = mx.matmul(kc, mx.swapaxes(kc, -1, -2))
     qk = mx.matmul(qc, mx.swapaxes(kc, -1, -2))
@@ -552,7 +589,14 @@ def _gdn_scan(qf: mx.array, kf: mx.array, vf: mx.array, g: mx.array, beta: mx.ar
     b_term = mx.matmul(tinv, (bc * gam)[..., None] * kc)  # δ = a_term − b_term S_c
     gam_last = gam[..., -1]
     w = mx.exp(cum[..., -1:] - cum)  # γ_C/γ_s
-    kw_t = mx.swapaxes(kc * w[..., None], -1, -2)  # [nc, vh, kd, C]
+    kw = kc * w[..., None]  # [nc, vh, C, kd]
+    if gk.supported_prefill_recurrence(chunk, int(qf.shape[-1]), int(vd), nc):
+        out_pad, s_end = gk.gdn_prefill_recurrence(s0, a_term, b_term, qc, kw, mmat, gam, gam_last)
+        out = out_pad[:n]
+        if out.shape != (n, vh, vd):
+            raise ValueError("GDN scan output shape mismatch")
+        return out, s_end
+    kw_t = mx.swapaxes(kw, -1, -2)  # [nc, vh, kd, C]
     s = s0
     outs: list[mx.array] = []
     for c in range(nc):
@@ -1987,6 +2031,7 @@ class MLXBackend:
         pred_next: TensorHandle | None = None,
         threshold_next: float = 0.0,
         pred_cap: int = 5,
+        extra_async: tuple[TensorHandle, ...] = (),
     ) -> tuple[Any, list[int]] | None:
         """Metal GPU 上で `block_route`＋次層先読み候補抽出を 1 回の `mx.eval` で完結させる（境界・非対応時は None）。"""
         from vtrino_engine.backends.mlx import block_route_kernel as brk
@@ -1996,6 +2041,7 @@ class MLXBackend:
             return None
         pr_mx = as_mx(pred_next) if pred_next is not None else None
         res_next = res_mask_all[layer + 1] if (pr_mx is not None and layer + 1 < int(res_mask_all.shape[0])) else None
+        extra_mx = tuple(t for t in extra_async if isinstance(t, mx.array))
         got = brk.run_block_route_metal(
             lg_mx,
             res_mask_all[layer],
@@ -2009,6 +2055,7 @@ class MLXBackend:
             res_mask_next_mx=res_next,
             threshold_next=threshold_next,
             pred_cap=pred_cap,
+            extra_async=extra_mx,
         )
         if got is None:
             return None
@@ -2528,8 +2575,52 @@ class MLXBackend:
                         max_m=max_m,
                     ))
                     n_var += 1
-        inv_g = mx.array(1.0 / q.NVFP4_GLOBAL_DIVISOR, dtype=F32) if big_spans else None
-        for s0, s1 in big_spans:
+        n_blob_gemm_batches = 0
+        rem_big_spans = big_spans
+        if big_spans and has_blob and blks_all:
+            lay0 = blks_all[0].blob_layout
+            if lay0 is not None and nk.supported_blob_gemm(lay0.w_shapes["down"][0], lay0.w_shapes["gate"][0]):
+                gemm_spans: list[tuple[int, int]] = []
+                huge_spans: list[tuple[int, int]] = []
+                for sp in big_spans:
+                    if sp[1] - sp[0] <= nk.BLOB_GEMM_MAX_M:
+                        gemm_spans.append(sp)
+                    else:
+                        huge_spans.append(sp)
+                rem_big_spans = huge_spans
+                gi = 0
+                n_gemm = len(gemm_spans)
+                while gi < n_gemm:
+                    blks_g: list[Any] = []
+                    offs_g: list[int] = [0]
+                    tok_g: list[np.ndarray] = []
+                    rw_g: list[np.ndarray] = []
+                    m_acc = 0
+                    while gi < n_gemm and len(blks_g) < nk.BLOB_MULTI_EXP:
+                        s0, s1 = gemm_spans[gi]
+                        m_e = s1 - s0
+                        if blks_g and m_acc + m_e > 4096:
+                            break
+                        blk = blocks_list[slots_list[s0]]
+                        if blk is None:
+                            raise BlockError("BLOCK resident block is empty (pool miss)")
+                        blks_g.append(blk)
+                        m_acc += m_e
+                        offs_g.append(m_acc)
+                        tok_g.append(tok_np[s0:s1])
+                        rw_g.append(rw_np[s0:s1])
+                        out_order_parts.append(orig_s[s0:s1])
+                        gi += 1
+                    tok_cat = tok_g[0] if len(tok_g) == 1 else np.concatenate(tok_g)
+                    rw_cat = rw_g[0] if len(rw_g) == 1 else np.concatenate(rw_g)
+                    m_gu, m_dn, n_tiles = _pack_blob_gemm_meta(offs_g, tok_cat, rw_cat)
+                    contribs.append(nk.expert_ffn_weighted_blob_gemm_batch(
+                        a_contig, m_gu, m_dn, blks_g, n_tiles=n_tiles, m_tot=m_acc,
+                    ))
+                    n_blob_gemm_batches += 1
+                    n_blob_batches += 1
+        inv_g = mx.array(1.0 / q.NVFP4_GLOBAL_DIVISOR, dtype=F32) if rem_big_spans else None
+        for s0, s1 in rem_big_spans:
             blk = blocks_list[int(slots_s[s0])]
             if blk is None:
                 raise BlockError("BLOCK resident block is empty (pool miss)")
@@ -2570,6 +2661,8 @@ class MLXBackend:
             self.route_counts["nvfp4_routed_kernel_var"] = self.route_counts.get("nvfp4_routed_kernel_var", 0) + n_var
         if n_blob_batches:
             self.route_counts["nvfp4_routed_kernel_blob"] = self.route_counts.get("nvfp4_routed_kernel_blob", 0) + n_blob_batches
+        if n_blob_gemm_batches:
+            self.route_counts["nvfp4_routed_kernel_gemm"] = self.route_counts.get("nvfp4_routed_kernel_gemm", 0) + n_blob_gemm_batches
         if big_spans:
             self.route_counts["nvfp4_routed_deq_mm"] = self.route_counts.get("nvfp4_routed_deq_mm", 0) + len(big_spans)
 
@@ -2663,9 +2756,18 @@ class MLXBackend:
             inv = np.empty(out_order.size, dtype=np.int32)
             inv[out_order] = np.arange(out_order.size, dtype=np.int32)
             inv_mx = mx.array(inv)
+            use_cat_k = (
+                int(cat.shape[1]) % 4 == 0
+                and cat.dtype == F32
+                and mx.default_device().type == mx.DeviceType.gpu
+            )
             if hc_fuse is not None:
-                sh_mx, s_mx, coef, _streams = hc_fuse
+                sh_mx, s_mx, coef, streams = hc_fuse
+                if use_cat_k and sh_mx.dtype == BF and s_mx.dtype == BF and coef.dtype in (BF, F32):
+                    return nk.moe_gather_sum_cat_hc_combine(cat, inv_mx, sh_mx, s_mx, coef, n_tok, streams)
                 return _combine_large_hc_c(cat, inv_mx, sh_mx, s_mx, coef, n_tok)
+            if use_cat_k:
+                return nk.moe_gather_sum_cat_bf16(cat, inv_mx, n_tok)
             return _combine_large_c(cat, inv_mx, n_tok)
 
         # 層内分割オーバーラップ経路（MLX block=1 + NVFP4 カーネル）: 常駐 expert 群と shared_expert を GPU へ非同期先行投入し、

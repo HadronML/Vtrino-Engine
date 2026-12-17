@@ -464,7 +464,6 @@ class Executor:
             defer_check = getattr(b, "supports_deferred_prefill_admit", None)
             can_defer = (self.dynamic.overlap_mode == "overlap" and self._phase == "prefill"
                          and callable(defer_check) and bool(defer_check(mixed_m)))
-            dyn_logits = self._dynamic_logits(logits)
             routed_split = getattr(b, "routed_moe_split", None)
             async_submit = getattr(b, "async_submit", None)
             eval_router = getattr(b, "eval_router_logits", None)
@@ -542,6 +541,7 @@ class Executor:
                 if not do_pref_ran and do_pref is not None:
                     do_pref()
                 return h_out
+            dyn_logits = self._dynamic_logits(logits)
             if self.dynamic.overlap_mode != "overlap" and callable(async_submit):
                 # MLX 経路（分割未対応バックエンド向け）: logits 確定直後に shared_expert を GPU へ非同期投入
                 shared = b.shared_expert(mixed_m, w, p + "mlp.")
@@ -1028,11 +1028,14 @@ class Executor:
             layer_pool = getattr(layer_experts, "pool", None)
             mask_gpu_fn = getattr(layer_pool, "resident_mask_gpu", None)
             route_precomp_fn = getattr(self.dynamic, "route_block_layer_precomputed", None)
+            shared_pre: TensorHandle | None = None
             if (callable(eval_verify_route) and callable(mask_gpu_fn) and callable(route_precomp_fn)
                     and getattr(getattr(self.dynamic, "_block_route_fn", None), "_vtrino_mlx_default", False)):
                 pol_l = self.dynamic.policy_for(layer)
                 thr_scale = 0.85 if callable(pred_next_fn) else 1.0
                 thr_next = float(self.dynamic.policy_for(layer + 1).threshold) * thr_scale if has_pref_v else 0.0
+                # shared_expert は route 非依存のため block_route の直後へ非同期投入し、CPU 側 routing/MoE 準備の GPU 空白を埋める
+                shared_pre = b.shared_expert(mixed_m, w, p + "mlp.")
                 gpu_routed = eval_verify_route(
                     logits,
                     mask_gpu_fn(),
@@ -1046,13 +1049,13 @@ class Executor:
                     selection=pol_l.selection,
                     pred_next=pred_mx_v,
                     threshold_next=thr_next,
+                    extra_async=(shared_pre,),
                 )
             do_pref_v: Callable[[], None] | None = None
             if gpu_routed is not None and callable(route_precomp_fn):
                 precomp_route, pred_cands_v = gpu_routed
-                # 欠損 NVMe 読込を最優先で開始し、直後の shared_expert グラフ構築（~1 ms/step）と重ねる
                 routed_block = route_precomp_fn(layer, precomp_route, defer_reserve=True)
-                shared = b.shared_expert(mixed_m, w, p + "mlp.")
+                shared = shared_pre if shared_pre is not None else b.shared_expert(mixed_m, w, p + "mlp.")
                 if has_pref_v:
                     _dyn_ref_g = self.dynamic
                     _cands_ref_g = pred_cands_v
@@ -1061,15 +1064,15 @@ class Executor:
                         _dyn_ref_g.prefetch_candidates(layer + 1, _cands_ref_g)
 
                     do_pref_v = _do_pref_gpu
-                extra_async_v: tuple[TensorHandle, ...] = (shared,)
+                extra_async_v: tuple[TensorHandle, ...] = () if shared_pre is not None else (shared,)
             else:
                 if callable(eval_router):
                     dyn_logits, pred_np_v = eval_router(logits, pred_mx_v)
                 else:
                     dyn_logits = self._dynamic_logits(logits)
                     pred_np_v = None
-                shared = b.shared_expert(mixed_m, w, p + "mlp.")
-                if callable(async_submit):
+                shared = shared_pre if shared_pre is not None else b.shared_expert(mixed_m, w, p + "mlp.")
+                if shared_pre is None and callable(async_submit):
                     async_submit(shared)
                 routed_block = self.dynamic.route_block_layer(layer, dyn_logits, defer_reserve=True)
                 if pred_np_v is not None:
