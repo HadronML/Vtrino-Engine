@@ -242,11 +242,15 @@ class _Block:
             sn = ss[0] * ss[1]
             w[proj] = blob[off_w:off_w + wn].view(mx.uint32).reshape((1,) + ws)
             s[proj] = blob[off_s:off_s + sn].reshape((1,) + ss)
-            goff = lay.g_offset(proj)
-            g_arr = blob[goff:goff + 4].view(mx.float32)
             if lay.g_is_raw:
-                g_arr = g_arr * mx.array(q.NVFP4_GLOBAL_DIVISOR, dtype=mx.float32)
-            g[proj] = g_arr
+                if self.g_f is not None and proj in self.g_f:
+                    g[proj] = mx.array([self.g_f[proj]], dtype=mx.float32)
+                else:
+                    goff = lay.g_offset(proj)
+                    g[proj] = blob[goff:goff + 4].view(mx.float32) * mx.array(q.NVFP4_GLOBAL_DIVISOR, dtype=mx.float32)
+            else:
+                goff = lay.g_offset(proj)
+                g[proj] = blob[goff:goff + 4].view(mx.float32)
         mx.eval(*w.values(), *s.values(), *g.values())
         self._w, self._s, self._g = w, s, g
 

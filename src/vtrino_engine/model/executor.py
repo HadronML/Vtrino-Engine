@@ -450,8 +450,12 @@ class Executor:
             attn = b.linear(core, w, p + "self_attn.o_proj.weight")
         else:
             attn = b.gdn(mixed_a, w, self.state, layer, cfg)
-        h = b.hc_combine(h, attn, inj_a, cfg)
-        mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
+        hc_comb_mix = getattr(b, "hc_combine_and_mix", None)
+        if callable(hc_comb_mix):
+            h, mixed_m, inj_m = hc_comb_mix(h, attn, inj_a, w, cfg, p + "mlp_hc.")
+        else:
+            h = b.hc_combine(h, attn, inj_a, cfg)
+            mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
         logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
         self._defer_observe(layer, logits)  # mask 前の観測は forward の終わりに層順で 1 回だけ取り出す（P2T の意味は同じ）
         if self.dynamic is not None:
@@ -981,16 +985,23 @@ class Executor:
                                      lambda x, _j: b.gdn(x, w, self.state, layer, cfg), len(tokens))
         else:
             attn = b.gdn(mixed_a, w, self.state, layer, cfg)
-        h = b.hc_combine(h, attn, inj_a, cfg)
         region = getattr(b, "ffn_region", None)
         if callable(region):
+            h = b.hc_combine(h, attn, inj_a, cfg)
             # E-H22（実験・既定 off）: FFN 側を backend の区間の graph で（同じ演算・同じ順。条件が合わなければ None で今の経路）
             got = region(h, w, cfg, layer, prefetch=bool(self.prefetch))
             if got is not None:
                 h_out, logits, mass = got
                 self._pending_observe.append((layer, mass, logits))
                 return h_out  # type: ignore[no-any-return]
-        mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
+            mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
+        else:
+            hc_comb_mix = getattr(b, "hc_combine_and_mix", None)
+            if callable(hc_comb_mix):
+                h, mixed_m, inj_m = hc_comb_mix(h, attn, inj_a, w, cfg, p + "mlp_hc.")
+            else:
+                h = b.hc_combine(h, attn, inj_a, cfg)
+                mixed_m, inj_m = b.hc_mix(h, w, cfg, p + "mlp_hc.")
         logits = b.linear(mixed_m, w, p + "mlp.gate.weight")
         self._defer_observe(layer, logits)
         routed_split = getattr(b, "routed_moe_split", None)
@@ -1017,7 +1028,8 @@ class Executor:
             layer_pool = getattr(layer_experts, "pool", None)
             mask_gpu_fn = getattr(layer_pool, "resident_mask_gpu", None)
             route_precomp_fn = getattr(self.dynamic, "route_block_layer_precomputed", None)
-            if callable(eval_verify_route) and callable(mask_gpu_fn) and callable(route_precomp_fn):
+            if (callable(eval_verify_route) and callable(mask_gpu_fn) and callable(route_precomp_fn)
+                    and getattr(getattr(self.dynamic, "_block_route_fn", None), "_vtrino_mlx_default", False)):
                 pol_l = self.dynamic.policy_for(layer)
                 thr_scale = 0.85 if callable(pred_next_fn) else 1.0
                 thr_next = float(self.dynamic.policy_for(layer + 1).threshold) * thr_scale if has_pref_v else 0.0

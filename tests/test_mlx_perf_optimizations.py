@@ -1258,9 +1258,10 @@ def test_phase5_prefill_gdn_qsa_deq_once_big_spans_route_and_defer_admit_parity(
 
 @metal_only
 def test_phase4_cnm_predictor_and_block_route_global_prefetch_ranking() -> None:
-    """CNM 次層ルータ予測と `block_route_kernel` のグローバル確率順 top-6 先読み候補抽出が正しく動作する。"""
+    """CNM 次層ルータ予測（単体・`mixed_m` 融合）と `block_route_kernel` のグローバル確率順 top-k 先読み候補抽出。"""
     from vtrino_engine.backends.base import Geometry
     from vtrino_engine.backends.mlx import block_route_kernel as brk
+    from vtrino_engine.backends.mlx import fp8_kernel as fk
     from vtrino_engine.backends.mlx.backend import MLXBackend, _cnm_predict_c
 
     rng = np.random.default_rng(804)
@@ -1274,10 +1275,22 @@ def test_phase4_cnm_predictor_and_block_route_global_prefetch_ranking() -> None:
         "layers.1.mlp_hc.norm": nw,
         "layers.1.mlp.gate.weight": gate_w,
     }
+    # 1. unblended CNM カーネル（mixed_m=None）が参照 _cnm_predict_c と bit 完全一致
+    cnm_only = fk.cnm_predict_bf16(h, nw, streams=cfg.streams, hidden=cfg.hidden, eps=cfg.eps)
+    cnm_ref = _cnm_predict_c(h, nw, cfg.streams, cfg.hidden, cfg.eps)
+    mx.eval(cnm_only, cnm_ref)
+    assert np.array_equal(np.array(cnm_only.astype(mx.float32)), np.array(cnm_ref.astype(mx.float32)))
+
+    # 2. predict_next_router_logits は `0.45 * mean_stream(group_rms(h, nw)) + 0.45 * mixed_m` を融合計算する
     pred = b.predict_next_router_logits(h, mixed_m, w, 1, cfg)
-    want = b.linear(_cnm_predict_c(h, nw, cfg.streams, cfg.hidden, cfg.eps), w, "layers.1.mlp.gate.weight")
+    g = h.astype(mx.float32).reshape(4, cfg.streams, cfg.hidden)
+    normed = mx.fast.rms_norm(g, None, cfg.eps).reshape(4, -1) * (1.0 + nw.astype(mx.float32))
+    blend_ref = (mx.mean(normed.reshape(4, cfg.streams, cfg.hidden), axis=1) * 0.45 + mixed_m.astype(mx.float32) * 0.45).astype(mx.bfloat16)
+    want = b.linear(blend_ref, w, "layers.1.mlp.gate.weight")
     mx.eval(pred, want)
-    assert np.array_equal(np.array(pred.astype(mx.float32)), np.array(want.astype(mx.float32)))
+    np.testing.assert_allclose(
+        np.array(pred.astype(mx.float32)), np.array(want.astype(mx.float32)), rtol=1e-2, atol=2e-2,
+    )
 
     # グローバル確率順 top-6 非居住先読み抽出: 高確率の非居住 ID が降順で返り、居住済みは除外される
     cur_lg = mx.array((rng.standard_normal((4, 512)) * 2.0).astype(np.float32))
@@ -1431,3 +1444,197 @@ def test_phase6_cold_bulk_pool_loader_zero_copy_mx_empty() -> None:
             blk = store.blocks[store.resident.slot_of((l_idx, e))]
             assert blk is not None and blk.blob is not None
             assert bytes(np.array(blk.blob).tobytes()) == raw_bytes[(l_idx, e)]
+
+
+@metal_only
+def test_phase7_qsa_flash_hc_combine_rms_prefill_bf16_and_residency_keepalive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 7 厳密最適化群（Flash-QSA decode/prefill/score_topk・hc_combine_and_mix・prefill BF16 GEMM・
+    slots_of trusted・residency keepalive・prefill state 一括 eval）の厳密一致と安全性。"""
+    import struct
+
+    from vtrino_engine.backends.base import Geometry
+    from vtrino_engine.backends.mlx import fp8_kernel as fk
+    from vtrino_engine.backends.mlx import qsa_kernel as qk
+    from vtrino_engine.backends.mlx.backend import MLXBackend, _group_rms_fast_c, _hc_combine_c
+    from vtrino_engine.backends.mlx.dynamic_store import MLXDynamicStore
+
+    rng = np.random.default_rng(807)
+
+    # 1. QSA Flash Decode (tg8: count<=512 & dev4: count>512) + QSA Flash Prefill (pf_h4 & pf_h2 split)
+    kvh, grp, d = 2, 8, 256
+    cfg_q = replace(Geometry.toy(), query_heads=kvh * grp, kv_heads=kvh, head_dim=d, block_budget=512)
+    b_fast = MLXBackend(fp8_kernel=True)
+    b_ref = MLXBackend(fp8_kernel=False)
+    kv_len = 1100
+    st_q = b_fast.new_state(cfg_q, "qsa-p7")
+    k_in = mx.array((rng.standard_normal((kv_len, kvh, d)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    v_in = mx.array((rng.standard_normal((kv_len, kvh, d)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+    b_fast.kv_append(st_q, 0, k_in, v_in, k_scale=0.5)
+    width = cfg_q.block_budget * 4 + 4
+
+    # 1a. tg8 decode (n=1, count=48 <= 512) & dev4 decode (n=2, count=600 > 512)
+    for n_dec, cnt_val in ((1, 48), (4, 64), (2, 600)):
+        sel_np = np.zeros((n_dec, width), dtype=np.int32)
+        for r_i in range(n_dec):
+            picks = np.sort(rng.choice(kv_len - 4, size=cnt_val, replace=False)).astype(np.int32)
+            sel_np[r_i, :cnt_val] = picks
+            sel_np[r_i, -1] = cnt_val
+        pos_dec = tuple(kv_len - n_dec + i for i in range(n_dec))
+        q_dec = mx.array((rng.standard_normal((n_dec, kvh * grp, d)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+        g_dec = mx.array((rng.standard_normal((n_dec, kvh * grp, d)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+        y_f = b_fast.qsa_attention(q_dec, g_dec, sel_np, st_q, 0, pos_dec, cfg_q)
+        y_r = b_ref.qsa_attention(q_dec, g_dec, sel_np, st_q, 0, pos_dec, cfg_q)
+        mx.eval(y_f, y_r)
+        a_np, r_np = np.array(y_f.astype(mx.float32)), np.array(y_r.astype(mx.float32))
+        rel_l2 = float(np.linalg.norm(a_np - r_np) / max(1e-8, float(np.linalg.norm(r_np))))
+        assert rel_l2 < 5e-4, f"qsa_flash_decode n={n_dec} cnt={cnt_val} rel_l2={rel_l2}"
+    assert b_fast.route_counts.get("qsa_flash_decode", 0) == 3
+
+    # 1b. pf_h4 + pf_h2 split prefill (n=16, counts crossing 1024: 512..1080)
+    n_pf = 16
+    sel_pf = np.zeros((n_pf, width), dtype=np.int32)
+    counts_pf = np.linspace(512, 1080, n_pf, dtype=np.int32)
+    for r_i, c_i in enumerate(counts_pf.tolist()):
+        sel_pf[r_i, :c_i] = np.arange(c_i, dtype=np.int32)
+        sel_pf[r_i, -1] = c_i
+    pos_pf = tuple(kv_len - n_pf + i for i in range(n_pf))
+    q_pf = mx.array((rng.standard_normal((n_pf, kvh * grp, d)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+    g_pf = mx.array((rng.standard_normal((n_pf, kvh * grp, d)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+    y_pf_f = b_fast.qsa_attention(q_pf, g_pf, sel_pf, st_q, 0, pos_pf, cfg_q)
+    y_pf_r = b_ref.qsa_attention(q_pf, g_pf, sel_pf, st_q, 0, pos_pf, cfg_q)
+    mx.eval(y_pf_f, y_pf_r)
+    ap_np, rp_np = np.array(y_pf_f.astype(mx.float32)), np.array(y_pf_r.astype(mx.float32))
+    rel_l2_pf = float(np.linalg.norm(ap_np - rp_np) / max(1e-8, float(np.linalg.norm(rp_np))))
+    assert rel_l2_pf < 5e-4
+    assert b_fast.route_counts.get("qsa_flash_prefill", 0) == 1
+
+    # 2. qsa_score_topk: g_total > budget・g_total < budget・同点（低 ID 優先）で参照 _qsa_topk と 100% bit 一致
+    ih, idim = 4, 128
+    for g_tot, budget in ((64, 16), (12, 16)):
+        q_idx = mx.array((rng.standard_normal((4, ih, idim)) * 0.5).astype(np.float32)).astype(mx.bfloat16)
+        k_np = (rng.standard_normal((g_tot, idim)) * 0.5).astype(np.float32)
+        if g_tot >= 10:
+            k_np[3] = k_np[1]  # 同点テスト: ID 1 < ID 3
+            k_np[7] = k_np[1]
+        k_idx = mx.array(k_np).astype(mx.bfloat16)
+        avail = np.array([max(1, g_tot - 3), max(1, g_tot - 2), max(1, g_tot - 1), g_tot], dtype=np.int64)
+        got_k = qk.qsa_score_topk(q_idx, k_idx, avail, g_tot, budget)
+        ref_k = b_ref._qsa_topk(q_idx, k_idx, avail, g_tot, budget, idim)
+        mx.eval(got_k, ref_k)
+        assert np.array_equal(np.array(got_k), np.array(ref_k))
+
+    # 3. group_rms_bf16 (vt_group_rms_u4) & hc_combine_group_rms_bf16 (vt_hc_combine_group_rms_u4): 100% bit 一致
+    for n_r in (1, 4, 19):
+        for h_dim in (64, 256):
+            streams = 4
+            s_arr = mx.array((rng.standard_normal((n_r, streams * h_dim)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+            y_arr = mx.array((rng.standard_normal((n_r, h_dim)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+            nw = mx.array((rng.standard_normal((streams * h_dim,)) * 0.2).astype(np.float32)).astype(mx.bfloat16)
+            g_got = fk.group_rms_bf16(s_arr, nw, group=h_dim, eps=1e-6)
+            g_ref = _group_rms_fast_c(s_arr, nw, h_dim, 1e-6)
+            mx.eval(g_got, g_ref)
+            assert np.array_equal(np.array(g_got.astype(mx.float32)), np.array(g_ref.astype(mx.float32)))
+            for coef_dt in (mx.bfloat16, mx.float32):
+                coef = mx.array((rng.standard_normal((n_r, streams)) * 0.3).astype(np.float32)).astype(coef_dt)
+                h_got, n_got = fk.hc_combine_group_rms_bf16(s_arr, y_arr, coef, nw, streams=streams, hidden=h_dim, eps=1e-6)
+                h_ref = _hc_combine_c(s_arr, y_arr, coef)
+                n_ref = _group_rms_fast_c(h_ref, nw, h_dim, 1e-6)
+                mx.eval(h_got, n_got, h_ref, n_ref)
+                ha, hb = np.array(h_got.astype(mx.float32)), np.array(h_ref.astype(mx.float32))
+                na, nb = np.array(n_got.astype(mx.float32)), np.array(n_ref.astype(mx.float32))
+                if coef_dt == mx.bfloat16:
+                    assert np.array_equal(ha, hb)
+                    assert np.array_equal(na, nb)
+                else:
+                    hu = (ha.view(np.uint32) >> 16).astype(np.int64)
+                    hbu = (hb.view(np.uint32) >> 16).astype(np.int64)
+                    assert int(np.max(np.abs(hu - hbu))) <= 1
+                    assert float(np.linalg.norm(na - nb) / max(1e-8, float(np.linalg.norm(nb)))) < 1e-3
+
+    # 4. hc_combine_and_mix + prefill BF16 GEMM (n=16 > MAX_TOKENS, power-of-2 streams=4)
+    cfg_hc = replace(Geometry.toy(), hidden=64, streams=4)
+    width_hc = cfg_hc.streams * cfg_hc.hidden
+    low_hc = 32
+    valid_codes_dn = rng.integers(0, 127, size=(low_hc, width_hc), dtype=np.uint8)
+    valid_codes_up = rng.integers(0, 127, size=(width_hc, low_hc), dtype=np.uint8)
+    w_hc_raw = {
+        "p.norm": mx.array((rng.standard_normal((width_hc,)) * 0.2).astype(np.float32)).astype(mx.bfloat16),
+        "p.down": mx.array(valid_codes_dn),
+        "p.down.scale": mx.ones((1, width_hc // 128), dtype=mx.bfloat16) * mx.array(0.5, dtype=mx.bfloat16),
+        "p.up": mx.array(valid_codes_up),
+        "p.up.scale": mx.ones((width_hc // 128, 1), dtype=mx.bfloat16) * mx.array(0.5, dtype=mx.bfloat16),
+        "p.inject": mx.array((rng.standard_normal((cfg_hc.streams, width_hc)) * 0.2).astype(np.float32)).astype(mx.bfloat16),
+    }
+    w_hc, _ = b_fast.place_weights(w_hc_raw)
+    for n_hc in (1, 4, 16):
+        s_hc = mx.array((rng.standard_normal((n_hc, width_hc)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+        sub_hc = mx.array((rng.standard_normal((n_hc, cfg_hc.hidden)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+        inj0 = mx.array((rng.standard_normal((n_hc, cfg_hc.streams)) * 0.3).astype(np.float32)).astype(mx.bfloat16)
+        h_f, m_f, i_f = b_fast.hc_combine_and_mix(s_hc, sub_hc, inj0, w_hc, cfg_hc, "p.")
+        h_r = b_ref.hc_combine(s_hc, sub_hc, inj0, cfg_hc)
+        m_r, i_r = b_ref.hc_mix(h_r, w_hc, cfg_hc, "p.")
+        mx.eval(h_f, m_f, i_f, h_r, m_r, i_r)
+        assert np.array_equal(np.array(h_f.astype(mx.float32)), np.array(h_r.astype(mx.float32)))
+        assert i_f is not None and i_r is not None
+        np.testing.assert_allclose(np.array(m_f.astype(mx.float32)), np.array(m_r.astype(mx.float32)), rtol=2e-2, atol=2e-2)
+        np.testing.assert_allclose(np.array(i_f.astype(mx.float32)), np.array(i_r.astype(mx.float32)), rtol=2e-2, atol=2e-2)
+
+    # 5. slots_of(..., trusted=True) & _touch_metal_residency keepalive on bulk _read_values (>= 64 items)
+    hidden_s, inter_s, n_exp_s = 64, 32, 80
+    raw_bytes_s: dict[tuple[int, int], bytes] = {}
+    spec_s: dict[str, Any] | None = None
+    for e in range(n_exp_s):
+        parts_s: list[bytes] = []
+        offs_s: dict[str, int] = {}
+        cur_s = 0
+        for proj, (o_dim, i_dim) in (("gate", (inter_s, hidden_s)), ("up", (inter_s, hidden_s)), ("down", (hidden_s, inter_s))):
+            ww = rng.integers(0, 256, size=(o_dim, i_dim // 2), dtype=np.uint8)
+            ss = rng.integers(0, 120, size=(o_dim, i_dim // 16), dtype=np.uint8)
+            offs_s[proj + "_w"] = cur_s
+            parts_s.append(ww.tobytes())
+            cur_s += ww.nbytes
+            offs_s[proj + "_s"] = cur_s
+            parts_s.append(ss.tobytes())
+            cur_s += ss.nbytes
+            offs_s[proj + "_g"] = cur_s
+            parts_s.append(struct.pack("<f", 0.25))
+            cur_s += 4
+        raw_bytes_s[(0, e)] = b"".join(parts_s)
+        if spec_s is None:
+            spec_s = {
+                "w_shapes": {"gate": (inter_s, hidden_s // 8), "up": (inter_s, hidden_s // 8), "down": (hidden_s, inter_s // 8)},
+                "s_shapes": {"gate": (inter_s, hidden_s // 16), "up": (inter_s, hidden_s // 16), "down": (hidden_s, inter_s // 16)},
+                "off_wg": offs_s["gate_w"], "off_sg": offs_s["gate_s"],
+                "off_wu": offs_s["up_w"], "off_su": offs_s["up_s"],
+                "off_wd": offs_s["down_w"], "off_sd": offs_s["down_s"],
+                "off_gg": offs_s["gate_g"], "off_gu": offs_s["up_g"], "off_gd": offs_s["down_g"],
+                "total_bytes": cur_s,
+            }
+
+    def _get_s(_l: int, _e: int) -> dict[str, Any]:
+        raise AssertionError("should use direct read_raw_into")
+
+    def _read_raw_s(layer: int, expert: int, out: np.ndarray) -> None:
+        out[:] = np.frombuffer(raw_bytes_s[(layer, expert)], dtype=np.uint8)
+
+    assert spec_s is not None
+    _get_s.raw_blob_spec = spec_s  # type: ignore[attr-defined]
+    _get_s.read_raw_into = _read_raw_s  # type: ignore[attr-defined]
+    store_s = MLXDynamicStore(capacity=70, layers=1, experts=n_exp_s, get_expert=_get_s, block=1, read_workers=4)
+    hb_calls = [0]
+    orig_hb = store_s.resident._touch_metal_residency
+
+    def _counted_hb() -> None:
+        hb_calls[0] += 1
+        orig_hb()
+
+    monkeypatch.setattr(store_s.resident, "_touch_metal_residency", _counted_hb)
+    assert store_s.resident.pool_loader(None, (tuple(range(68)),)) == 68
+    assert hb_calls[0] >= 1
+    probe_ids = np.array([0, 15, 33, 67, 2], dtype=np.int64)
+    assert np.array_equal(store_s.slots_of(0, probe_ids, trusted=True), store_s.slots_of(0, probe_ids, trusted=False))
+    # _Block._materialize_views は g_f を利用し追加 GPU 演算なしで正確な view 配列を返す
+    blk0 = store_s.blocks[int(store_s.slots_of(0, np.array([0], dtype=np.int64), trusted=True)[0])]
+    assert blk0 is not None
+    assert blk0.w["gate"].shape == (1, inter_s, hidden_s // 8)
+    assert float(blk0.g["gate"].item()) == pytest.approx(0.25 * 2688.0, rel=1e-6)

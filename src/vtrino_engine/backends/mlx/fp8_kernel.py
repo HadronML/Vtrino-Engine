@@ -164,8 +164,13 @@ _kernel_hc_down_inj_2r: Any = None
 _kernel_hc_up_mix: Any = None
 _kernel_hc_up_mix_2r: Any = None
 _kernel_group_rms: Any = None
+_kernel_group_rms_u4: Any = None
+_kernel_hc_comb_grms_u4: Any = None
 _kernel_cnm_predict: Any = None
+_kernel_cnm_predict_u4: Any = None
+_kernel_cnm_blend_u4: Any = None
 _eps_f32_cache: dict[float, mx.array] = {}
+_cnm_blend_params_cache: dict[tuple[float, float, float], mx.array] = {}
 
 
 def _eps_arr(eps: float) -> mx.array:
@@ -176,6 +181,220 @@ def _eps_arr(eps: float) -> mx.array:
             _eps_f32_cache[eps] = arr
     return arr
 
+
+_SOURCE_GROUP_RMS_U4 = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint gy = threadgroup_position_in_grid.y;
+    uint tok = gy / STREAMS;
+    uint s = gy - tok * STREAMS;
+    ulong base = ((ulong)tok * STREAMS + s) * H;
+    ulong wbase = (ulong)s * H;
+    auto xp = (const device uint4*)(x + base);
+    auto wp = (const device uint4*)(w + wbase);
+    auto op = (device uint4*)(out + base);
+    uint h8 = H >> 3;
+    uint4 r0 = uint4(0u), r1 = uint4(0u);
+    float ss = 0.0f;
+    if (tid < h8) {
+        r0 = xp[tid];
+        float4 v0 = float4(as_type<bfloat4>(r0.xy));
+        float4 v1 = float4(as_type<bfloat4>(r0.zw));
+        ss += dot(v0, v0) + dot(v1, v1);
+    }
+    if (tid + 256u < h8) {
+        r1 = xp[tid + 256u];
+        float4 v0 = float4(as_type<bfloat4>(r1.xy));
+        float4 v1 = float4(as_type<bfloat4>(r1.zw));
+        ss += dot(v0, v0) + dot(v1, v1);
+    }
+    ss = simd_sum(ss);
+    threadgroup float red[8];
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    if (lane == 0u) red[warp] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = metal::rsqrt(tot / float(H) + eps[0]);
+    if (tid < h8) {
+        uint4 wu = wp[tid];
+        float4 w0 = 1.0f + float4(as_type<bfloat4>(wu.xy));
+        float4 w1 = 1.0f + float4(as_type<bfloat4>(wu.zw));
+        uint4 ou;
+        ou.xy = as_type<uint2>(bfloat4(float4(as_type<bfloat4>(r0.xy)) * inv * w0));
+        ou.zw = as_type<uint2>(bfloat4(float4(as_type<bfloat4>(r0.zw)) * inv * w1));
+        op[tid] = ou;
+    }
+    if (tid + 256u < h8) {
+        uint4 wu = wp[tid + 256u];
+        float4 w0 = 1.0f + float4(as_type<bfloat4>(wu.xy));
+        float4 w1 = 1.0f + float4(as_type<bfloat4>(wu.zw));
+        uint4 ou;
+        ou.xy = as_type<uint2>(bfloat4(float4(as_type<bfloat4>(r1.xy)) * inv * w0));
+        ou.zw = as_type<uint2>(bfloat4(float4(as_type<bfloat4>(r1.zw)) * inv * w1));
+        op[tid + 256u] = ou;
+    }
+"""
+
+_SOURCE_HC_COMBINE_GROUP_RMS_U4 = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint gy = threadgroup_position_in_grid.y;
+    uint tok = gy / STREAMS;
+    uint s = gy - tok * STREAMS;
+    ulong base = ((ulong)tok * STREAMS + s) * H;
+    ulong ybase = (ulong)tok * H;
+    ulong wbase = (ulong)s * H;
+    float cv = float(coef[(ulong)tok * STREAMS + s]);
+    auto sp = (const device uint4*)(stream + base);
+    auto yp = (const device uint4*)(sub + ybase);
+    auto wp = (const device uint4*)(w + wbase);
+    auto hp = (device uint4*)(h_out + base);
+    auto np = (device uint4*)(normed + base);
+    uint h8 = H >> 3;
+    float4 v0a = float4(0.0f), v0b = float4(0.0f), v1a = float4(0.0f), v1b = float4(0.0f);
+    float ss = 0.0f;
+    if (tid < h8) {
+        uint4 su = sp[tid], yu = yp[tid];
+        bfloat4 b0 = bfloat4(float4(as_type<bfloat4>(su.xy)) + float4(as_type<bfloat4>(yu.xy)) * cv);
+        bfloat4 b1 = bfloat4(float4(as_type<bfloat4>(su.zw)) + float4(as_type<bfloat4>(yu.zw)) * cv);
+        uint4 hu;
+        hu.xy = as_type<uint2>(b0);
+        hu.zw = as_type<uint2>(b1);
+        hp[tid] = hu;
+        v0a = float4(b0);
+        v0b = float4(b1);
+        ss += dot(v0a, v0a) + dot(v0b, v0b);
+    }
+    if (tid + 256u < h8) {
+        uint4 su = sp[tid + 256u], yu = yp[tid + 256u];
+        bfloat4 b0 = bfloat4(float4(as_type<bfloat4>(su.xy)) + float4(as_type<bfloat4>(yu.xy)) * cv);
+        bfloat4 b1 = bfloat4(float4(as_type<bfloat4>(su.zw)) + float4(as_type<bfloat4>(yu.zw)) * cv);
+        uint4 hu;
+        hu.xy = as_type<uint2>(b0);
+        hu.zw = as_type<uint2>(b1);
+        hp[tid + 256u] = hu;
+        v1a = float4(b0);
+        v1b = float4(b1);
+        ss += dot(v1a, v1a) + dot(v1b, v1b);
+    }
+    ss = simd_sum(ss);
+    threadgroup float red[8];
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    if (lane == 0u) red[warp] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = red[0] + red[1] + red[2] + red[3] + red[4] + red[5] + red[6] + red[7];
+    float inv = metal::rsqrt(tot / float(H) + eps[0]);
+    if (tid < h8) {
+        uint4 wu = wp[tid];
+        float4 w0 = 1.0f + float4(as_type<bfloat4>(wu.xy));
+        float4 w1 = 1.0f + float4(as_type<bfloat4>(wu.zw));
+        uint4 ou;
+        ou.xy = as_type<uint2>(bfloat4(v0a * inv * w0));
+        ou.zw = as_type<uint2>(bfloat4(v0b * inv * w1));
+        np[tid] = ou;
+    }
+    if (tid + 256u < h8) {
+        uint4 wu = wp[tid + 256u];
+        float4 w0 = 1.0f + float4(as_type<bfloat4>(wu.xy));
+        float4 w1 = 1.0f + float4(as_type<bfloat4>(wu.zw));
+        uint4 ou;
+        ou.xy = as_type<uint2>(bfloat4(v1a * inv * w0));
+        ou.zw = as_type<uint2>(bfloat4(v1b * inv * w1));
+        np[tid + 256u] = ou;
+    }
+"""
+
+_SOURCE_CNM_BLEND_U4 = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint tok = threadgroup_position_in_grid.y;
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    uint h8 = H >> 3;
+    threadgroup float red[8][8];
+    float inv[8];
+    for (uint s = 0u; s < STREAMS; ++s) {
+        auto xp = (const device uint4*)(x + ((ulong)tok * STREAMS + s) * H);
+        float ss = 0.0f;
+        for (uint i = tid; i < h8; i += 256u) {
+            uint4 u = xp[i];
+            float4 v0 = float4(as_type<bfloat4>(u.xy));
+            float4 v1 = float4(as_type<bfloat4>(u.zw));
+            ss += dot(v0, v0) + dot(v1, v1);
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) red[s][warp] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0u; s < STREAMS; ++s) {
+        float tot = red[s][0] + red[s][1] + red[s][2] + red[s][3] + red[s][4] + red[s][5] + red[s][6] + red[s][7];
+        inv[s] = metal::rsqrt(tot / float(H) + params[0]);
+    }
+    auto mp = (const device uint4*)(mm + (ulong)tok * H);
+    auto op = (device uint4*)(out + (ulong)tok * H);
+    float sc = params[1] / float(STREAMS);
+    float bm = params[2];
+    for (uint i = tid; i < h8; i += 256u) {
+        float4 a0 = float4(0.0f), a1 = float4(0.0f);
+        for (uint s = 0u; s < STREAMS; ++s) {
+            uint4 xu = ((const device uint4*)(x + ((ulong)tok * STREAMS + s) * H))[i];
+            uint4 wu = ((const device uint4*)(w + (ulong)s * H))[i];
+            float4 x0 = float4(as_type<bfloat4>(xu.xy)), x1 = float4(as_type<bfloat4>(xu.zw));
+            float4 w0 = 1.0f + float4(as_type<bfloat4>(wu.xy)), w1 = 1.0f + float4(as_type<bfloat4>(wu.zw));
+            a0 += x0 * inv[s] * w0;
+            a1 += x1 * inv[s] * w1;
+        }
+        uint4 mu = mp[i];
+        float4 m0 = float4(as_type<bfloat4>(mu.xy)), m1 = float4(as_type<bfloat4>(mu.zw));
+        uint4 out_u;
+        out_u.xy = as_type<uint2>(bfloat4(a0 * sc + m0 * bm));
+        out_u.zw = as_type<uint2>(bfloat4(a1 * sc + m1 * bm));
+        op[i] = out_u;
+    }
+"""
+
+_SOURCE_CNM_PREDICT_U4 = r"""
+    uint tid = thread_position_in_threadgroup.x;
+    uint tok = threadgroup_position_in_grid.y;
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    uint h8 = H >> 3;
+    threadgroup float red[8][8];
+    float inv[8];
+    for (uint s = 0u; s < STREAMS; ++s) {
+        auto xp = (const device uint4*)(x + ((ulong)tok * STREAMS + s) * H);
+        float ss = 0.0f;
+        for (uint i = tid; i < h8; i += 256u) {
+            uint4 u = xp[i];
+            float4 v0 = float4(as_type<bfloat4>(u.xy));
+            float4 v1 = float4(as_type<bfloat4>(u.zw));
+            ss += dot(v0, v0) + dot(v1, v1);
+        }
+        ss = simd_sum(ss);
+        if (lane == 0u) red[s][warp] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0u; s < STREAMS; ++s) {
+        float tot = red[s][0] + red[s][1] + red[s][2] + red[s][3] + red[s][4] + red[s][5] + red[s][6] + red[s][7];
+        inv[s] = metal::rsqrt(tot / float(H) + eps[0]);
+    }
+    auto op = (device uint4*)(out + (ulong)tok * H);
+    float scale = 0.72f / float(STREAMS);
+    for (uint i = tid; i < h8; i += 256u) {
+        float4 a0 = float4(0.0f), a1 = float4(0.0f);
+        for (uint s = 0u; s < STREAMS; ++s) {
+            uint4 xu = ((const device uint4*)(x + ((ulong)tok * STREAMS + s) * H))[i];
+            uint4 wu = ((const device uint4*)(w + (ulong)s * H))[i];
+            float4 x0 = float4(as_type<bfloat4>(xu.xy)), x1 = float4(as_type<bfloat4>(xu.zw));
+            float4 w0 = 1.0f + float4(as_type<bfloat4>(wu.xy)), w1 = 1.0f + float4(as_type<bfloat4>(wu.zw));
+            a0 += x0 * inv[s] * w0;
+            a1 += x1 * inv[s] * w1;
+        }
+        uint4 out_u;
+        out_u.xy = as_type<uint2>(bfloat4(a0 * scale));
+        out_u.zw = as_type<uint2>(bfloat4(a1 * scale));
+        op[i] = out_u;
+    }
+"""
 
 _SOURCE_GROUP_RMS_BF16 = r"""
     uint tid = thread_position_in_threadgroup.x;
@@ -1701,7 +1920,27 @@ def fp8_linear_gated(
 
 def group_rms_bf16(x: mx.array, weight: mx.array, *, group: int, eps: float) -> mx.array:
     """group 単位の Gemma RMSNorm (`1+w`) を 1-launch Metal カーネルで実行する（`_group_rms_fast_c` と bit 完全一致）。"""
-    global _kernel_group_rms
+    global _kernel_group_rms, _kernel_group_rms_u4
+    n, width = int(x.shape[0]), int(x.shape[1])
+    streams = width // group
+    w_bf = weight if weight.dtype == mx.bfloat16 else weight.astype(mx.bfloat16)
+    if group % 8 == 0 and 64 <= group <= 4096:
+        if _kernel_group_rms_u4 is None:
+            _kernel_group_rms_u4 = mx.fast.metal_kernel(
+                name="vt_group_rms_u4",
+                input_names=["x", "w", "eps"],
+                output_names=["out"],
+                source=_SOURCE_GROUP_RMS_U4,
+            )
+        out_u4: mx.array = _kernel_group_rms_u4(
+            inputs=[mx.contiguous(x), mx.contiguous(w_bf), _eps_arr(eps)],
+            template=[("STREAMS", streams), ("H", group)],
+            grid=(256, streams * n, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n, width)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        return out_u4
     if _kernel_group_rms is None:
         _kernel_group_rms = mx.fast.metal_kernel(
             name="vt_group_rms_bf16",
@@ -1709,11 +1948,9 @@ def group_rms_bf16(x: mx.array, weight: mx.array, *, group: int, eps: float) -> 
             output_names=["out"],
             source=_SOURCE_GROUP_RMS_BF16,
         )
-    n, width = int(x.shape[0]), int(x.shape[1])
-    streams = width // group
     tg = 128
     out: mx.array = _kernel_group_rms(
-        inputs=[mx.contiguous(x), mx.contiguous(weight.astype(mx.bfloat16)), _eps_arr(eps)],
+        inputs=[mx.contiguous(x), mx.contiguous(w_bf), _eps_arr(eps)],
         template=[("STREAMS", streams), ("H", group), ("TG", tg)],
         grid=(tg, streams, n),
         threadgroup=(tg, 1, 1),
@@ -1723,9 +1960,100 @@ def group_rms_bf16(x: mx.array, weight: mx.array, *, group: int, eps: float) -> 
     return out
 
 
-def cnm_predict_bf16(x: mx.array, weight: mx.array, *, streams: int, hidden: int, eps: float) -> mx.array:
-    """次層先読み用 `0.72 * mean_stream(group_rms(x, w))` を 1-launch Metal カーネルで実行する（値・routing 不変）。"""
-    global _kernel_cnm_predict
+def hc_combine_group_rms_bf16(
+    stream: mx.array,
+    sub: mx.array,
+    coef: mx.array,
+    weight: mx.array,
+    *,
+    streams: int,
+    hidden: int,
+    eps: float,
+) -> tuple[mx.array, mx.array]:
+    """`hc_combine(stream, sub, coef)` と直後の `group_rms_bf16(h_out, weight)` を 1-launch で融合し `(h_out, normed)` を返す。"""
+    global _kernel_hc_comb_grms_u4
+    if hidden % 8 != 0 or not (64 <= hidden <= 4096):
+        raise ValueError("hc_combine_group_rms_bf16: unsupported hidden dimension")
+    if _kernel_hc_comb_grms_u4 is None:
+        _kernel_hc_comb_grms_u4 = mx.fast.metal_kernel(
+            name="vt_hc_combine_group_rms_u4",
+            input_names=["stream", "sub", "coef", "w", "eps"],
+            output_names=["h_out", "normed"],
+            source=_SOURCE_HC_COMBINE_GROUP_RMS_U4,
+        )
+    n = int(stream.shape[0])
+    width = streams * hidden
+    w_bf = weight if weight.dtype == mx.bfloat16 else weight.astype(mx.bfloat16)
+    outs = _kernel_hc_comb_grms_u4(
+        inputs=[mx.contiguous(stream), mx.contiguous(sub), mx.contiguous(coef), mx.contiguous(w_bf), _eps_arr(eps)],
+        template=[("CoefT", coef.dtype), ("STREAMS", streams), ("H", hidden)],
+        grid=(256, streams * n, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(n, width), (n, width)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16],
+    )
+    return outs[0], outs[1]
+
+
+def cnm_predict_bf16(
+    x: mx.array,
+    weight: mx.array,
+    *,
+    streams: int,
+    hidden: int,
+    eps: float,
+    mixed_m: mx.array | None = None,
+    cnm_weight: float = 0.45,
+    mixed_weight: float = 0.45,
+) -> mx.array:
+    """次層先読み用入力を 1-launch Metal カーネルで生成する（値・routing 不変）。
+
+    `mixed_m` 指定時（通常 decode）は `cnm_weight * mean_stream(group_rms(x, w)) + mixed_weight * mixed_m` を
+    1 カーネルで融合計算して先読み精度と SSD 効率を高める。未指定時は従来の `0.72 * mean_stream(group_rms(x, w))`。
+    """
+    global _kernel_cnm_predict, _kernel_cnm_predict_u4, _kernel_cnm_blend_u4
+    n = int(x.shape[0])
+    w_bf = weight if weight.dtype == mx.bfloat16 else weight.astype(mx.bfloat16)
+    if mixed_m is not None and hidden % 8 == 0 and hidden >= 64 and mixed_m.dtype == mx.bfloat16:
+        if _kernel_cnm_blend_u4 is None:
+            _kernel_cnm_blend_u4 = mx.fast.metal_kernel(
+                name="vt_cnm_blend_u4",
+                input_names=["x", "mm", "w", "params"],
+                output_names=["out"],
+                source=_SOURCE_CNM_BLEND_U4,
+            )
+        pkey = (float(eps), float(cnm_weight), float(mixed_weight))
+        p_arr = _cnm_blend_params_cache.get(pkey)
+        if p_arr is None:
+            p_arr = mx.array([pkey[0], pkey[1], pkey[2]], dtype=mx.float32)
+            if len(_cnm_blend_params_cache) < 16:
+                _cnm_blend_params_cache[pkey] = p_arr
+        out_b: mx.array = _kernel_cnm_blend_u4(
+            inputs=[mx.contiguous(x), mx.contiguous(mixed_m), mx.contiguous(w_bf), p_arr],
+            template=[("STREAMS", streams), ("H", hidden)],
+            grid=(256, n, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n, hidden)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        return out_b
+    if hidden % 8 == 0 and hidden >= 64:
+        if _kernel_cnm_predict_u4 is None:
+            _kernel_cnm_predict_u4 = mx.fast.metal_kernel(
+                name="vt_cnm_predict_u4",
+                input_names=["x", "w", "eps"],
+                output_names=["out"],
+                source=_SOURCE_CNM_PREDICT_U4,
+            )
+        out_u4: mx.array = _kernel_cnm_predict_u4(
+            inputs=[mx.contiguous(x), mx.contiguous(w_bf), _eps_arr(eps)],
+            template=[("STREAMS", streams), ("H", hidden)],
+            grid=(256, n, 1),
+            threadgroup=(256, 1, 1),
+            output_shapes=[(n, hidden)],
+            output_dtypes=[mx.bfloat16],
+        )[0]
+        return out_u4
     if _kernel_cnm_predict is None:
         _kernel_cnm_predict = mx.fast.metal_kernel(
             name="vt_cnm_predict_bf16",
@@ -1733,10 +2061,9 @@ def cnm_predict_bf16(x: mx.array, weight: mx.array, *, streams: int, hidden: int
             output_names=["out"],
             source=_SOURCE_CNM_PREDICT_BF16,
         )
-    n = int(x.shape[0])
     tg = 128
     out: mx.array = _kernel_cnm_predict(
-        inputs=[mx.contiguous(x), mx.contiguous(weight.astype(mx.bfloat16)), _eps_arr(eps)],
+        inputs=[mx.contiguous(x), mx.contiguous(w_bf), _eps_arr(eps)],
         template=[("STREAMS", streams), ("H", hidden), ("TG", tg)],
         grid=(tg, n, 1),
         threadgroup=(tg, 1, 1),
@@ -1827,5 +2154,6 @@ __all__ = [
     "fp8_swiglu_with_gate",
     "fp8_verify_exact_bf16",
     "group_rms_bf16",
+    "hc_combine_group_rms_bf16",
     "supported",
 ]

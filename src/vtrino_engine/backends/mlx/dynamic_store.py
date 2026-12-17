@@ -22,6 +22,7 @@ import math
 import queue
 import struct
 import threading
+import time
 import weakref
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Future
@@ -338,6 +339,7 @@ class _MLXDynamicResident(DynamicResident):
         self._to_arrays = to_arrays
         self._default_loader = loader
         self._record_key = record_key
+        self._residency_hb: mx.array | None = None
         self.prefetcher: ExpertPrefetcher | None = None
         if read_workers > 1:
             self.set_parallel_reads(read_workers)
@@ -353,7 +355,21 @@ class _MLXDynamicResident(DynamicResident):
         if workers > 1:
             self._read_pool = _PriorityReadPool(workers, thread_name_prefix="vtrino-mlx-read")  # type: ignore[assignment]
 
+    def _touch_metal_residency(self) -> None:
+        """大量読込（pool_loader 等）の純 CPU I/O 中に 1 要素の極小 Metal 評価を挟み、macOS IOGPU による
+        MTLResidencySet 自動 unwire（~2 秒無操作で ~20 GiB が圧縮→次回 GPU で 3〜10 秒停止）を防ぐ。
+        """
+        if mx.default_device().type != mx.DeviceType.gpu:
+            return
+        hb = self._residency_hb
+        if hb is None:
+            hb = mx.zeros((1,), dtype=mx.float32)
+            self._residency_hb = hb
+        mx.eval(hb + 1.0)
+
     def _before_bulk_evict(self, load_count: int) -> None:
+        if load_count >= 64:
+            self._touch_metal_residency()
         if (load_count > 0 and self._pack_blobs and self._loader is self._default_loader
                 and self.begin_safe_recycle is not None):
             self.begin_safe_recycle()
@@ -593,9 +609,16 @@ class _MLXDynamicResident(DynamicResident):
             rk = self._record_key
             order = sorted(missing_idx, key=lambda i: rk(keys[i][0], keys[i][1])) if rk is not None else missing_idx
             futures = [(idx, pool.submit(self._read_raw, keys[idx][0], keys[idx][1])) for idx in order]
+            keepalive = len(missing_idx) >= 64
+            last_hb = time.monotonic() if keepalive else 0.0
             try:
                 for idx, f in futures:
                     raw_out[idx] = f.result()
+                    if keepalive:
+                        now = time.monotonic()
+                        if now - last_hb >= 0.4:
+                            self._touch_metal_residency()
+                            last_hb = now
             except BaseException:
                 for _, f in futures:
                     f.cancel()
@@ -603,6 +626,8 @@ class _MLXDynamicResident(DynamicResident):
                     if not f.cancelled():
                         f.exception()
                 raise
+            if keepalive:
+                self._touch_metal_residency()
         out: list[Any] = []
         for idx, raw in enumerate(raw_out):
             if raw is not None:
@@ -732,7 +757,7 @@ class MLXDynamicStore:
             self._gpu_mask_mut = mut
         return self._gpu_mask_mx
 
-    def slots_of(self, layer: int, experts: np.ndarray) -> np.ndarray:
+    def slots_of(self, layer: int, experts: np.ndarray, *, trusted: bool = False) -> np.ndarray:
         """(層, expert の配列) の置き場 slot。常駐でも予備（検証 block 中の読込み）でもない expert が 1 つでもあれば BLOCK（黙って 0 にしない）。
 
         物理 slot の対応表（`DynamicResident.slot_of` と 1:1 同期する `_phys_slot`）は常駐と予備の両方を O(1) ベクトル引きする。
@@ -742,13 +767,13 @@ class MLXDynamicStore:
             raise BlockError("BLOCK layer out of range")
         if experts.size == 0:
             return np.empty(0, dtype=np.int64)
-        if int(experts.min()) < 0 or int(experts.max()) >= self.experts:
+        if not trusted and (int(experts.min()) < 0 or int(experts.max()) >= self.experts):
             raise BlockError(f"BLOCK routed expert out of range: layer={layer}")
         slots: np.ndarray = self._phys_slot[layer, experts]
         if bool((slots < 0).any()):
             bad = int(experts[slots < 0][0])
             raise BlockError(f"BLOCK routed expert is not resident (dynamic cache miss): layer={layer} expert={bad}")
-        return np.array(slots, dtype=np.int64, copy=False)
+        return slots if slots.dtype == np.int64 else np.array(slots, dtype=np.int64, copy=False)
 
     @property
     def blocks(self) -> list[_Block | None]:

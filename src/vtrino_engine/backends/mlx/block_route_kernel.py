@@ -525,10 +525,10 @@ def run_block_route_metal(
         output_dtypes=[mx.int32, mx.float32],
     )
     mx.eval(out_i32, out_f32)
-    i32_np = np.array(out_i32, dtype=np.int32)
+    i32_np = np.asarray(out_i32)
     if int(i32_np[0]) != 0:
         return None
-    f32_np = np.array(out_f32, dtype=np.float32)
+    f32_np = np.asarray(out_f32)
 
     i_end = 1 + n * I32_STRIDE
     i_rows = i32_np[1:i_end].reshape(n, I32_STRIDE)
