@@ -17,7 +17,7 @@ import platform
 import shutil
 import socket
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,9 +27,55 @@ from vtrino_engine.errors import BlockError
 
 OFFICIAL_REPO_ID = "HadronML/Vtrino-V1-Flash"
 OFFICIAL_MANIFEST_SHA256 = "7375acb9d7de93a80509629f91be10a29decae0d8896bd7df20440603f18bffc"
+# Verified previous official release manifest SHA-256 pins (for safe offline / --no-download fallback).
+PREVIOUS_OFFICIAL_MANIFEST_SHA256S: frozenset[str] = frozenset({
+    "81b670ddc3798efb66a0b4f52d9a632bc5cd97ca2870cdbc6c5f1a4ef6d75b4f",
+})
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 _SECOND_GPU_MIN_FREE_VRAM_BYTES = 11 * 2**30
 _SECOND_GPU_MIN_FREE_RAM_BYTES = 20 * 2**30
+_OFFLINE_EXC_NAMES = frozenset({
+    "OfflineModeIsEnabled",
+    "LocalEntryNotFoundError",
+    "TransportError",
+    "NetworkError",
+    "ConnectError",
+    "ConnectTimeout",
+    "ReadTimeout",
+    "WriteTimeout",
+    "PoolTimeout",
+    "TimeoutException",
+    "ProxyError",
+    "ConnectionError",
+    "TimeoutError",
+    "Timeout",
+    "MaxRetryError",
+    "NameResolutionError",
+    "NewConnectionError",
+    "gaierror",
+})
+_HTTP_RESPONSE_EXC_NAMES = frozenset({"HfHubHTTPError", "HTTPStatusError"})
+
+
+class OfflineSyncError(BlockError):
+    """Raised when syncing the model distribution from Hugging Face fails due to offline/network unavailability."""
+
+
+def _is_network_unreachable(exc: BaseException) -> bool:
+    """Return True if `exc` (or its cause chain) indicates offline/network unreachability rather than HTTP/disk errors."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    for _ in range(12):
+        if cur is None or id(cur) in seen:
+            break
+        seen.add(id(cur))
+        mro_names = {cls.__name__ for cls in type(cur).__mro__}
+        if mro_names & _HTTP_RESPONSE_EXC_NAMES:
+            return False
+        if isinstance(cur, (ConnectionError, TimeoutError, socket.gaierror)) or (mro_names & _OFFLINE_EXC_NAMES):
+            return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
 
 
 @dataclass(frozen=True)
@@ -416,6 +462,9 @@ def pull_model(
             file=sys.stderr,
         )
 
+    if os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
+        raise OfflineSyncError(f"BLOCK cannot sync {repo_id} while offline (HF_HUB_OFFLINE is enabled).")
+
     if importlib.util.find_spec("huggingface_hub") is None:
         raise BlockError(
             "BLOCK `huggingface_hub` is required to download models automatically. "
@@ -438,7 +487,16 @@ def pull_model(
                 file=sys.stderr,
             )
     print(f"vtrino pull: downloading {repo_id} -> {dest}", file=sys.stderr)
-    snapshot_download(repo_id=repo_id, local_dir=str(dest))
+    try:
+        snapshot_download(repo_id=repo_id, local_dir=str(dest))
+    except BlockError:
+        raise
+    except Exception as exc:
+        if _is_network_unreachable(exc):
+            raise OfflineSyncError(
+                f"BLOCK cannot reach {repo_id} (offline or network unavailable): {exc}"
+            ) from exc
+        raise BlockError(f"BLOCK failed to download {repo_id}: {exc}") from exc
     if not manifest_path.is_file():
         raise BlockError(f"BLOCK downloaded directory is missing vtrino-manifest.json: {dest}")
     actual = file_pin(safe_path(dest, "vtrino-manifest.json"))["sha256"]
@@ -448,6 +506,81 @@ def pull_model(
         )
     print(f"vtrino pull: verified {dest} (manifest {actual[:12]}...)", file=sys.stderr)
     return dest
+
+
+def _has_nvfp4_overlay_files(root: Path) -> bool:
+    overlay_dir = root / "non-routed-nvfp4"
+    return overlay_dir.is_dir() and any(
+        p.is_file() and p.name.startswith("layer-") and p.name.endswith(".safetensors")
+        for p in overlay_dir.iterdir()
+    )
+
+
+def sync_model_for_launch(
+    *,
+    root: Path,
+    repo_id: str,
+    manifest_sha256: str,
+    manifest_sha256_explicit: bool,
+    no_download: bool,
+    non_routed_nvfp4: bool,
+    pull_fn: Callable[..., Path] | None = None,
+) -> tuple[Path, str]:
+    """Ensure `root` has a verified manifest matching `manifest_sha256`, syncing deltas when online.
+
+    - Matching local manifest: zero network access.
+    - Missing local manifest: downloads via `pull_model` (fails cleanly if offline).
+    - Outdated local manifest: attempts delta sync via `pull_model`. If offline (or `--no-download`),
+      safely falls back ONLY when the local manifest matches a verified previous official release pin
+      and satisfies requested options (e.g. `--non-routed-nvfp4`); unknown/tampered manifests always BLOCK.
+    """
+    from vtrino_engine.dist.io import file_pin, safe_path
+
+    pull = pull_fn or pull_model
+    manifest_path = root / "vtrino-manifest.json"
+    if not manifest_path.is_file():
+        synced = pull(repo_id=repo_id, target_dir=root, manifest_sha256=manifest_sha256)
+        return synced, manifest_sha256
+
+    local_sha = file_pin(safe_path(root, "vtrino-manifest.json"))["sha256"]
+    if local_sha == manifest_sha256:
+        return root, manifest_sha256
+
+    can_fallback_prev = (
+        not manifest_sha256_explicit
+        and manifest_sha256 == OFFICIAL_MANIFEST_SHA256
+        and repo_id == OFFICIAL_REPO_ID
+        and local_sha in PREVIOUS_OFFICIAL_MANIFEST_SHA256S
+    )
+
+    def _fallback_or_block(reason: str) -> tuple[Path, str]:
+        if can_fallback_prev:
+            if non_routed_nvfp4 and not _has_nvfp4_overlay_files(root):
+                raise BlockError(
+                    f"BLOCK {reason}: local model is verified previous release ({local_sha[:12]}...), "
+                    "which does not include non-routed-nvfp4/ weights. "
+                    "Reconnect and run `vtrino pull`, or omit `--non-routed-nvfp4` to run the existing FP8 weights offline."
+                )
+            print(
+                f"WARNING: {reason}; continuing with verified previous official release ({local_sha[:12]}...). "
+                f"Run `vtrino pull` when online to sync the latest release ({manifest_sha256[:12]}...).",
+                file=sys.stderr,
+            )
+            return root, local_sha
+        raise BlockError(
+            f"BLOCK {reason}: local manifest SHA ({local_sha[:12]}...) does not match pinned SHA "
+            f"({manifest_sha256[:12]}...). Run `vtrino pull` when online to sync, or pass "
+            f"`--manifest-sha256 {local_sha}` if you intentionally want to run a custom local distribution."
+        )
+
+    if no_download:
+        return _fallback_or_block("--no-download specified")
+
+    try:
+        synced = pull(repo_id=repo_id, target_dir=root, manifest_sha256=manifest_sha256)
+    except OfflineSyncError:
+        return _fallback_or_block(f"offline (cannot reach {repo_id})")
+    return synced, manifest_sha256
 
 
 def format_ready_banner(
@@ -519,10 +652,10 @@ def main_run(argv: list[str]) -> int:
     parser.add_argument("model_dir", nargs="?", type=Path, default=None,
                         help="local model directory (default: $VTRINO_MODEL_DIR or ~/.cache/vtrino/Vtrino-V1-Flash)")
     parser.add_argument("--root", type=Path, default=None, help="alias for model_dir")
-    parser.add_argument("--manifest-sha256", default=OFFICIAL_MANIFEST_SHA256,
+    parser.add_argument("--manifest-sha256", default=None,
                         help="SHA-256 pin of vtrino-manifest.json (defaults to official Vtrino-V1-Flash release pin)")
     parser.add_argument("--repo-id", default=OFFICIAL_REPO_ID, help=f"Hugging Face repo for auto-download (default: {OFFICIAL_REPO_ID})")
-    parser.add_argument("--no-download", action="store_true", help="fail instead of auto-downloading if model_dir is missing")
+    parser.add_argument("--no-download", action="store_true", help="do not access Hugging Face to download or sync updates")
     parser.add_argument("--backend", choices=["auto", "torch", "mlx", "reference"], default="auto",
                         help="compute backend (default: auto-detect NVIDIA CUDA or Apple Metal MLX)")
     parser.add_argument("--device", default=None, help="torch device (default: CUDA GPU with the most free VRAM)")
@@ -627,6 +760,9 @@ def main_run(argv: list[str]) -> int:
                 device = None
                 hw_label = "MLX / Metal" if backend == "mlx" else "CPU reference"
 
+        manifest_sha256_explicit = args.manifest_sha256 is not None
+        effective_sha = OFFICIAL_MANIFEST_SHA256 if args.manifest_sha256 is None else args.manifest_sha256
+
         has_manifest = (root / "vtrino-manifest.json").is_file()
         if not has_manifest and args.no_download:
             raise BlockError(
@@ -646,12 +782,15 @@ def main_run(argv: list[str]) -> int:
             ignore_hardware_check=args.ignore_hardware_check,
         )
 
-        if not has_manifest:
-            root = pull_model(
-                repo_id=args.repo_id,
-                target_dir=root,
-                manifest_sha256=args.manifest_sha256,
-            )
+        root, effective_sha = sync_model_for_launch(
+            root=root,
+            repo_id=args.repo_id,
+            manifest_sha256=effective_sha,
+            manifest_sha256_explicit=manifest_sha256_explicit,
+            no_download=args.no_download,
+            non_routed_nvfp4=args.non_routed_nvfp4,
+            pull_fn=pull_model,
+        )
 
         is_cuda = backend == "torch" and isinstance(device, str) and device.startswith("cuda")
         is_mlx = backend == "mlx"
@@ -678,7 +817,7 @@ def main_run(argv: list[str]) -> int:
 
     return run_distribution_server(
         root=str(root),
-        manifest_sha256=args.manifest_sha256,
+        manifest_sha256=effective_sha,
         host=args.host,
         port=args.port,
         max_queue=args.max_queue,
@@ -722,7 +861,9 @@ def main_run(argv: list[str]) -> int:
 __all__ = [
     "OFFICIAL_MANIFEST_SHA256",
     "OFFICIAL_REPO_ID",
+    "PREVIOUS_OFFICIAL_MANIFEST_SHA256S",
     "CudaGpuInfo",
+    "OfflineSyncError",
     "check_port_available",
     "default_model_dir",
     "detect_default_backend",
@@ -736,4 +877,5 @@ __all__ = [
     "pull_model",
     "select_best_cuda_device",
     "suggest_second_gpu_instance",
+    "sync_model_for_launch",
 ]

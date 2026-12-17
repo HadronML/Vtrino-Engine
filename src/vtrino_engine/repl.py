@@ -33,6 +33,7 @@ from vtrino_engine.launch import (
     probe_vtrino_server,
     pull_model,
     select_best_cuda_device,
+    sync_model_for_launch,
 )
 
 THINK_LEVELS = ("off", "low", "medium", "xhigh")
@@ -600,10 +601,10 @@ def main_chat(argv: list[str]) -> int:
     parser.add_argument("--top-p", type=float, default=None, help="nucleus sampling top_p")
     parser.add_argument("--max-tokens", type=int, default=None, help="max output tokens per turn")
     parser.add_argument("--root", type=Path, default=None, help="alias for model_dir (standalone mode)")
-    parser.add_argument("--manifest-sha256", default=OFFICIAL_MANIFEST_SHA256,
+    parser.add_argument("--manifest-sha256", default=None,
                         help="SHA-256 pin of vtrino-manifest.json (defaults to official release pin)")
     parser.add_argument("--repo-id", default=OFFICIAL_REPO_ID, help=f"Hugging Face repo for auto-download (default: {OFFICIAL_REPO_ID})")
-    parser.add_argument("--no-download", action="store_true", help="fail instead of auto-downloading if model_dir is missing")
+    parser.add_argument("--no-download", action="store_true", help="do not access Hugging Face to download or sync updates")
     parser.add_argument("--backend", choices=["auto", "torch", "mlx", "reference"], default="auto",
                         help="compute backend for standalone mode (default: auto-detect CUDA or MLX)")
     parser.add_argument("--device", default=None, help="torch device for standalone mode (default: CUDA GPU with the most free VRAM)")
@@ -747,6 +748,9 @@ def main_chat(argv: list[str]) -> int:
                 device = None
                 hw_label = "MLX / Metal" if backend == "mlx" else "CPU reference"
 
+        manifest_sha256_explicit = args.manifest_sha256 is not None
+        effective_sha = OFFICIAL_MANIFEST_SHA256 if args.manifest_sha256 is None else args.manifest_sha256
+
         has_manifest = (root / "vtrino-manifest.json").is_file()
         if not has_manifest and args.no_download:
             raise BlockError(
@@ -766,12 +770,15 @@ def main_chat(argv: list[str]) -> int:
             ignore_hardware_check=args.ignore_hardware_check,
         )
 
-        if not has_manifest:
-            root = pull_model(
-                repo_id=args.repo_id,
-                target_dir=root,
-                manifest_sha256=args.manifest_sha256,
-            )
+        root, effective_sha = sync_model_for_launch(
+            root=root,
+            repo_id=args.repo_id,
+            manifest_sha256=effective_sha,
+            manifest_sha256_explicit=manifest_sha256_explicit,
+            no_download=args.no_download,
+            non_routed_nvfp4=args.non_routed_nvfp4,
+            pull_fn=pull_model,
+        )
 
         is_cuda = backend == "torch" and isinstance(device, str) and device.startswith("cuda")
         is_mlx = backend == "mlx"
@@ -803,7 +810,7 @@ def main_chat(argv: list[str]) -> int:
 
     return run_distribution_server(
         root=str(root),
-        manifest_sha256=args.manifest_sha256,
+        manifest_sha256=effective_sha,
         host="127.0.0.1",
         port=0,
         max_queue=2,

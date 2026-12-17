@@ -595,8 +595,9 @@ def test_cli_fast_mode_wiring_guards_and_info_flag(
     assert cli.main(["chat", "--port", "18085", "--fast"]) == 2
     assert "--fast cannot be combined with --attach/--url/--port" in capsys.readouterr().err
 
-    # Prepare dummy model dir with manifest to verify run/chat forwarding without network/load
+    # Prepare dummy model dir with matching manifest pin to verify run/chat forwarding without network/load
     (tmp_path / "vtrino-manifest.json").write_text("{}", encoding="utf-8")
+    dummy_sha = hashlib.sha256(b"{}").hexdigest()
     captured: dict[str, Any] = {}
 
     def fake_run(**kwargs: Any) -> int:
@@ -608,12 +609,12 @@ def test_cli_fast_mode_wiring_guards_and_info_flag(
     monkeypatch.setattr(launch, "preflight_hardware_check", lambda **_kw: [])
     monkeypatch.setattr(repl, "preflight_hardware_check", lambda **_kw: [])
 
-    assert cli.main(["run", str(tmp_path), "--backend", "mlx", "--fast", "--port", "0"]) == 0
+    assert cli.main(["run", str(tmp_path), "--manifest-sha256", dummy_sha, "--backend", "mlx", "--fast", "--port", "0"]) == 0
     assert captured["fast_mode"] is True
     assert captured["expert_prefetch"] is False
     assert "fast" in captured["backend_label"]
 
-    assert cli.main(["run", str(tmp_path), "--backend", "mlx", "--port", "0"]) == 0
+    assert cli.main(["run", str(tmp_path), "--manifest-sha256", dummy_sha, "--backend", "mlx", "--port", "0"]) == 0
     assert captured["fast_mode"] is False
     assert captured["expert_prefetch"] is True
 
@@ -628,7 +629,7 @@ def test_cli_fast_mode_wiring_guards_and_info_flag(
     monkeypatch.setattr(repl, "probe_vtrino_server", fail_probe)
     monkeypatch.setattr(repl, "default_model_dir", lambda: tmp_path)
     monkeypatch.setattr(repl, "detect_default_backend", lambda: ("reference", None, "CPU reference"))
-    assert cli.main(["chat", "--fast"]) == 0
+    assert cli.main(["chat", "--manifest-sha256", dummy_sha, "--fast"]) == 0
     assert not probe_called
     assert captured["fast_mode"] is True
     assert "fast" in captured["backend_label"]
@@ -659,4 +660,107 @@ def test_cli_fast_mode_wiring_guards_and_info_flag(
         t.join(timeout=5)
         fast_srv.server_close()
 
+
+def test_run_and_chat_auto_sync_and_safe_offline_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`vtrino run` / `vtrino chat` auto-sync outdated manifests online and safely fall back only for verified previous releases offline."""
+    import huggingface_hub
+
+    from vtrino_engine import launch, repl, serve
+
+    old_bytes = b'{"release":"v1-old"}\n'
+    new_bytes = b'{"release":"v1-new"}\n'
+    tampered_bytes = b'{"release":"tampered"}\n'
+    old_sha = hashlib.sha256(old_bytes).hexdigest()
+    new_sha = hashlib.sha256(new_bytes).hexdigest()
+    tampered_sha = hashlib.sha256(tampered_bytes).hexdigest()
+
+    monkeypatch.setattr(launch, "OFFICIAL_MANIFEST_SHA256", new_sha)
+    monkeypatch.setattr(repl, "OFFICIAL_MANIFEST_SHA256", new_sha)
+    monkeypatch.setattr(launch, "PREVIOUS_OFFICIAL_MANIFEST_SHA256S", frozenset({old_sha}))
+    monkeypatch.setattr(launch, "preflight_hardware_check", lambda **_kw: [])
+    monkeypatch.setattr(repl, "preflight_hardware_check", lambda **_kw: [])
+    monkeypatch.setattr(repl, "probe_vtrino_server", lambda _h, _p: None)
+
+    captured: list[dict[str, Any]] = []
+
+    def fake_run(**kwargs: Any) -> int:
+        captured.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(serve, "run_distribution_server", fake_run)
+
+    # 1. Online: outdated official local manifest triggers delta sync via snapshot_download and launches with new SHA
+    d_online = tmp_path / "online"
+    d_online.mkdir()
+    (d_online / "vtrino-manifest.json").write_bytes(old_bytes)
+    dl_calls: list[str] = []
+
+    def fake_sync(*, repo_id: str, local_dir: str, **_kw: Any) -> str:
+        dl_calls.append(repo_id)
+        (Path(local_dir) / "vtrino-manifest.json").write_bytes(new_bytes)
+        return local_dir
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_sync)
+    assert cli.main(["run", str(d_online), "--backend", "reference", "--port", "0"]) == 0
+    assert len(dl_calls) == 1
+    assert captured[-1]["manifest_sha256"] == new_sha
+
+    # 2. Already up-to-date: zero network calls even when offline (HF_HUB_OFFLINE=1)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    assert cli.main(["run", str(d_online), "--backend", "reference", "--port", "0"]) == 0
+    assert len(dl_calls) == 1
+    assert captured[-1]["manifest_sha256"] == new_sha
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+
+    # 3. Offline (network error) + verified previous official release -> warns and continues with previous pin
+    d_prev = tmp_path / "prev"
+    d_prev.mkdir()
+    (d_prev / "vtrino-manifest.json").write_bytes(old_bytes)
+
+    def fake_offline(*, repo_id: str, local_dir: str, **_kw: Any) -> str:
+        del repo_id, local_dir
+        raise ConnectionError("network is unreachable")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_offline)
+    capsys.readouterr()
+    assert cli.main(["run", str(d_prev), "--backend", "reference", "--port", "0"]) == 0
+    assert captured[-1]["manifest_sha256"] == old_sha
+    assert "continuing with verified previous official release" in capsys.readouterr().err
+
+    assert cli.main(["chat", str(d_prev), "--backend", "reference"]) == 0
+    assert captured[-1]["manifest_sha256"] == old_sha
+    assert "continuing with verified previous official release" in capsys.readouterr().err
+
+    # 4. Offline + verified previous release + --non-routed-nvfp4 (missing overlay) -> clear BLOCK
+    assert cli.main(["run", str(d_prev), "--backend", "reference", "--non-routed-nvfp4", "--port", "0"]) == 2
+    err_nv4 = capsys.readouterr().err
+    assert "does not include non-routed-nvfp4/" in err_nv4
+    assert "omit `--non-routed-nvfp4`" in err_nv4
+
+    # 5. --no-download + verified previous release -> zero network calls, runs with previous pin
+    def fail_if_downloaded(**_kw: Any) -> str:
+        raise AssertionError("snapshot_download must not be called with --no-download")
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fail_if_downloaded)
+    assert cli.main(["run", str(d_prev), "--backend", "reference", "--no-download", "--port", "0"]) == 0
+    assert captured[-1]["manifest_sha256"] == old_sha
+
+    # 6. Offline / --no-download + UNKNOWN/TAMPERED local manifest -> strictly BLOCK (never silently trust)
+    d_bad = tmp_path / "tampered"
+    d_bad.mkdir()
+    (d_bad / "vtrino-manifest.json").write_bytes(tampered_bytes)
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fake_offline)
+    assert cli.main(["run", str(d_bad), "--backend", "reference", "--port", "0"]) == 2
+    err_bad = capsys.readouterr().err
+    assert tampered_sha[:12] in err_bad
+    assert "does not match pinned SHA" in err_bad
+
+    assert cli.main(["run", str(d_bad), "--backend", "reference", "--no-download", "--port", "0"]) == 2
+    assert "does not match pinned SHA" in capsys.readouterr().err
+
+    # 7. Offline + explicit --manifest-sha256 mismatch -> strictly BLOCK (never weaken explicit pin)
+    assert cli.main(["run", str(d_prev), "--backend", "reference", "--manifest-sha256", new_sha, "--port", "0"]) == 2
+    assert "does not match pinned SHA" in capsys.readouterr().err
 
