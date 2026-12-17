@@ -1685,6 +1685,9 @@ class MLXBackend:
         if (self.fp8_kernel and q.dtype == BF and keys_bf.dtype == BF
                 and qk.supported_score_topk(int(n), int(q.shape[1]), idim, g_total)):
             return qk.qsa_score_topk(q, keys_bf, avail, g_total, budget)
+        if (self.fp8_kernel and q.dtype == BF and keys_bf.dtype == BF
+                and qk.supported_score_topk_prefill(int(n), int(q.shape[1]), idim, g_total)):
+            return qk.qsa_score_topk_prefill(q, keys_bf, avail, g_total, budget)
         keys = _f(keys_bf)
         qf = _f(q)
         tiles: list[mx.array] = []

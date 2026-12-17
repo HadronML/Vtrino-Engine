@@ -2246,3 +2246,13 @@ def test_phase10_prefill_gpu_route_multi8_qsa_mma_hc_and_gdn_fused_parity() -> N
         assert float(np.linalg.norm(yf_np - yr_np) / max(1e-8, float(np.linalg.norm(yr_np)))) < 5e-4
         assert float(np.linalg.norm(sf_np - sr_np) / max(1e-8, float(np.linalg.norm(sr_np)))) < 1e-5
         assert np.array_equal(np.array(ctx_f.astype(mx.float32)), np.array(ctx_r.astype(mx.float32)))
+
+    # 6. qsa_score_topk_prefill bit-exact match vs reference _qsa_topk (g_total < budget, == budget, > budget)
+    for n_tk, g_tk, b_tk in ((40, 24, 32), (40, 32, 32), (80, 96, 32)):
+        q_tk = mx.array((rng.standard_normal((n_tk, 4, 128)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+        k_tk = mx.array((rng.standard_normal((g_tk, 128)) * 0.4).astype(np.float32)).astype(mx.bfloat16)
+        av_tk = np.clip(np.linspace(1, g_tk, n_tk, dtype=np.int64), 1, g_tk)
+        got_tk = b._qsa_topk(q_tk, k_tk, av_tk, g_tk, b_tk, 128)
+        ref_tk = b_qref._qsa_topk(q_tk, k_tk, av_tk, g_tk, b_tk, 128)
+        mx.eval(got_tk, ref_tk)
+        assert np.array_equal(np.array(got_tk), np.array(ref_tk))

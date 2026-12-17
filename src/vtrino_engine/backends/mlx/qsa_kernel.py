@@ -680,12 +680,95 @@ _SRC_SCORE_KEYS = r"""
     }
 """
 
+_SRC_SCORE_KEYS_PREFILL = r"""
+    constexpr uint BT = 32u, BG = 32u;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint g0 = threadgroup_position_in_grid.x * BG;
+    const uint t0 = threadgroup_position_in_grid.y * BT;
+    const uint n_tok = uconsts[0];
+    const uint g_tot = uconsts[1];
+
+    threadgroup bfloat sK[32 * 72];
+    threadgroup bfloat sQ[32 * 72];
+    threadgroup float  sSum[32 * 32];
+
+    for (uint i = tid; i < 1024u; i += 128u) sSum[i] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint lr0 = tid >> 3u;
+    const uint lc8 = (tid & 7u) << 3u;
+
+    for (uint h = 0u; h < uint(IH); ++h) {
+        simdgroup_float8x8 acc[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) acc[j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+        #pragma unroll
+        for (uint dh = 0u; dh < 2u; ++dh) {
+            const uint d_off = dh * 64u;
+            #pragma unroll
+            for (uint p = 0u; p < 2u; ++p) {
+                const uint r = lr0 + p * 16u;
+                const uint gt = t0 + r;
+                const uint gg = g0 + r;
+                *(threadgroup uint4*)(sQ + r * 72u + lc8) = (gt < n_tok)
+                    ? *(const device uint4*)(q_in + ((ulong)gt * uint(IH) + h) * 128u + d_off + lc8)
+                    : uint4(0);
+                *(threadgroup uint4*)(sK + r * 72u + lc8) = (gg < g_tot)
+                    ? *(const device uint4*)(keys + (ulong)gg * 128u + d_off + lc8)
+                    : uint4(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint kk = 0u; kk < 64u; kk += 8u) {
+                simdgroup_matrix<bfloat, 8, 8> mq, mk[4];
+                simdgroup_load(mq, sQ + (sg * 8u) * 72u + kk, 72u);
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    simdgroup_load(mk[j], sK + (j * 8u) * 72u + kk, 72u, ulong2(0u, 0u), true);
+                    simdgroup_multiply_accumulate(acc[j], mq, mk[j], acc[j]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        threadgroup float* sTmp = (threadgroup float*)sK;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) simdgroup_store(acc[j], sTmp + (sg * 8u) * 32u + j * 8u, 32u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < 1024u; i += 128u) {
+            const float v = sTmp[i];
+            if (v > 0.0f) sSum[i] += v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = tid; i < 1024u; i += 128u) {
+        const uint r = i >> 5u;
+        const uint c = i & 31u;
+        const uint gt = t0 + r;
+        const uint gg = g0 + c;
+        if (gt < n_tok && gg < g_tot) {
+            if (gg >= uint(avail[gt])) {
+                out_keys[(ulong)gt * (ulong)g_tot + gg] = 0xFFFFFFFF00000000ULL | ulong(gg);
+            } else {
+                const float s_pos = sSum[i] + 0.0f;
+                const uint bits = as_type<uint>(s_pos);
+                const uint asc = ((bits >> 31u) != 0u) ? (0xFFFFFFFFu - bits) : (bits | 0x80000000u);
+                const ulong desc_hi = ulong(0xFFFFFFFFu - asc);
+                out_keys[(ulong)gt * (ulong)g_tot + gg] = (desc_hi << 32u) | ulong(gg);
+            }
+        }
+    }
+"""
+
 _k_dec_tg8: Any = None
 _k_dec_dev4: Any = None
 _k_pf_h4: Any = None
 _k_pf_h2: Any = None
 _k_pf_mma: Any = None
 _k_score_keys: Any = None
+_k_score_keys_pf: Any = None
 _CONSTS_CACHE: dict[tuple[float, float], mx.array] = {}
 _INV_SQRT_CACHE: dict[int, mx.array] = {}
 _PAD_U64: mx.array | None = None
@@ -999,6 +1082,74 @@ def qsa_score_topk(
     return mx.sort(top_k, axis=1) & _MASK_U32_IN_U64
 
 
+def supported_score_topk_prefill(n: int, ih: int, idim: int, g_total: int) -> bool:
+    """prefill 向け QSA indexer MMA score→key カーネルの適用条件。"""
+    return (
+        mx.default_device().type == mx.DeviceType.gpu
+        and n > DECODE_MAX_ROWS
+        and idim == INDEX_DIM
+        and 1 <= ih <= 8
+        and g_total > 0
+    )
+
+
+def qsa_score_topk_prefill(
+    q: mx.array,
+    keys_bf: mx.array,
+    avail: np.ndarray,
+    g_total: int,
+    budget: int,
+) -> mx.array:
+    """prefill 用 QSA indexer: BF16 MMA→FP32 ReLU 合算→uint64 降順鍵→argpartition で top-budget ID 列を厳密計算する。"""
+    global _k_score_keys_pf, _PAD_U64, _MASK_U32_IN_U64
+    if _k_score_keys_pf is None:
+        _k_score_keys_pf = mx.fast.metal_kernel(
+            name="vt_qsa_score_keys_pf",
+            input_names=["q_in", "keys", "avail", "uconsts"],
+            output_names=["out_keys"],
+            source=_SRC_SCORE_KEYS_PREFILL,
+            header="#include <metal_simdgroup_matrix>\nusing namespace metal;\n",
+        )
+    if _PAD_U64 is None:
+        _PAD_U64 = mx.array(np.array(0xFFFFFFFFFFFFFFFF, dtype=np.uint64), dtype=mx.uint64)
+    if _MASK_U32_IN_U64 is None:
+        _MASK_U32_IN_U64 = mx.array(0xFFFFFFFF, dtype=mx.uint64)
+    n, ih = int(q.shape[0]), int(q.shape[1])
+    q_c = mx.contiguous(q)
+    k_c = mx.contiguous(keys_bf)
+    avail_i32 = avail.astype(np.int32)
+    # Cap temporary uint64[tile_n, g_total] buffer at ~32 MiB regardless of context length.
+    tile_n = max(64, min(n, (4 * 1024 * 1024) // max(1, g_total)))
+    parts: list[mx.array] = []
+    for t0 in range(0, n, tile_n):
+        t1 = min(n, t0 + tile_n)
+        nt = t1 - t0
+        dk: mx.array = _k_score_keys_pf(
+            inputs=[
+                mx.contiguous(q_c[t0:t1]),
+                k_c,
+                mx.array(avail_i32[t0:t1]),
+                mx.array([nt, g_total], dtype=mx.uint32),
+            ],
+            template=[("IH", ih)],
+            grid=(128 * -(-g_total // 32), -(-nt // 32), 1),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(nt, g_total)],
+            output_dtypes=[mx.uint64],
+        )[0]
+        if g_total <= budget:
+            sorted_k = mx.sort(dk, axis=1)
+            if g_total < budget:
+                pad = mx.broadcast_to(_PAD_U64, (nt, budget - g_total))
+                sorted_k = mx.concatenate([sorted_k, pad], axis=1)
+            parts.append(sorted_k & _MASK_U32_IN_U64)
+        else:
+            part_idx = mx.argpartition(dk, budget - 1, axis=1)[:, :budget]
+            top_k = mx.take_along_axis(dk, part_idx, axis=1)
+            parts.append(mx.sort(top_k, axis=1) & _MASK_U32_IN_U64)
+    return parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=0)
+
+
 __all__ = [
     "DECODE_MAX_ROWS",
     "HEAD_DIM",
@@ -1006,7 +1157,9 @@ __all__ = [
     "qsa_flash_decode",
     "qsa_flash_prefill_bf16",
     "qsa_score_topk",
+    "qsa_score_topk_prefill",
     "supported_decode",
     "supported_prefill",
     "supported_score_topk",
+    "supported_score_topk_prefill",
 ]
