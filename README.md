@@ -1,6 +1,16 @@
 # Vtrino-Engine
 
+<p>
+  <a href="https://huggingface.co/HadronML/Vtrino-V1-Flash"><img src="https://img.shields.io/badge/Model-Vtrino--V1--Flash-4f61ff?style=for-the-badge&logo=huggingface&logoColor=white" alt="Vtrino-V1-Flash on Hugging Face" /></a>
+  <a href="https://hadronml.com/research/vtrino-v1-flash/"><img src="https://img.shields.io/badge/Post-hadronml.com-1f232e?style=for-the-badge" alt="Blog Post" /></a>
+  <a href="https://github.com/sponsors/HadronML"><img src="https://img.shields.io/badge/Sponsor-HadronML-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor HadronML on GitHub" /></a>
+</p>
+
 **Dedicated local inference engine for [`HadronML/Vtrino-V1-Flash`](https://huggingface.co/HadronML/Vtrino-V1-Flash) on consumer NVIDIA GPUs (8 GB+ VRAM) and Apple Silicon (32 GB+ unified memory).**
+
+<blockquote>
+  <strong>Support HadronML:</strong> We are a small independent lab making frontier-class models run on consumer hardware. If you find Vtrino useful, please consider <a href="https://github.com/sponsors/HadronML">supporting us on GitHub Sponsors</a> — donations directly fund compute for training and releasing future open models.
+</blockquote>
 
 `vtrino-engine` brings a 48-layer, 512-expert NVFP4 Mixture-of-Experts model with a **262k context window** to local workstations — with a clean three-command CLI:
 - **`vtrino chat`** — Ollama-style interactive terminal chat (`>>> `)
