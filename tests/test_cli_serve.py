@@ -22,10 +22,25 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_serve_root_requires_manifest_pin_and_excludes_toy(tmp_path: Path) -> None:
-    """配布 root は manifest の外部 SHA pin が必須。--toy との同時指定は拒否（どちらで起動したか曖昧にしない）。"""
+def test_serve_root_defaults_to_official_manifest_pin_and_excludes_toy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """配布 root の --manifest-sha256 省略時は公式 pin を既定とし、明示指定で上書き可能。--toy との同時指定は拒否。"""
+    from vtrino_engine.launch import OFFICIAL_MANIFEST_SHA256
+
     assert main(["serve", "--root", str(tmp_path), "--backend", "reference"]) != 0
-    assert main(["serve", "--root", str(tmp_path), "--toy", "--backend", "reference", "--manifest-sha256", "0" * 64]) != 0
+    assert main(["serve", "--root", str(tmp_path), "--toy", "--backend", "reference"]) != 0
+
+    captured: list[str] = []
+
+    def _fake_serve(**kw: object) -> int:
+        captured.append(str(kw["manifest_sha256"]))
+        return 0
+
+    monkeypatch.setattr("vtrino_engine.serve.run_distribution_server", _fake_serve)
+    assert main(["serve", "--root", str(tmp_path), "--backend", "reference"]) == 0
+    assert captured[-1] == OFFICIAL_MANIFEST_SHA256
+    custom = "a" * 64
+    assert main(["serve", "--root", str(tmp_path), "--manifest-sha256", custom, "--backend", "reference"]) == 0
+    assert captured[-1] == custom
 
 
 def test_serve_root_with_wrong_pin_is_blocked(tmp_path: Path) -> None:

@@ -186,7 +186,7 @@ vtrino top
 |---|---|
 | `vtrino chat [MODEL_DIR] [--fast] [--non-routed-nvfp4]` | Interactive terminal chat (`>>> ` REPL). Auto-detects hardware, downloads or delta-syncs & verifies the model if needed, or attaches to a running server (`--attach` / `--url`). |
 | `vtrino run [MODEL_DIR] [--fast] [--non-routed-nvfp4]` | Auto-configured API server (OpenAI + Anthropic). Auto-detects CUDA/MLX, runs preflight checks, pulls/syncs & verifies the official model, and starts on `127.0.0.1:18085`. |
-| `vtrino serve --root PATH --manifest-sha256 SHA --backend ...` | Strict, fully configurable API server exposing every CUDA/MLX/P2PR/kernel tuning flag (no implicit defaults or auto-downloads). |
+| `vtrino serve --root PATH --backend ...` | Strict, fully configurable API server exposing every CUDA/MLX/P2PR/kernel tuning flag (no auto-downloads; `--manifest-sha256` defaults to the official pin). |
 | `vtrino pull [--dir PATH]` | Downloads or delta-syncs `HadronML/Vtrino-V1-Flash` from Hugging Face and verifies the official manifest SHA-256 pin. |
 | `vtrino connect [--port 18085]` | Verifies a running server's health and prints OpenAI, Anthropic, `vtrino chat --url`, and `curl` connection settings. |
 | `vtrino top [--port 18085]` | Live terminal dashboard showing uptime, `tok/s`, TTFT, KV reuse, hit rate, and memory usage. |
@@ -200,14 +200,12 @@ For reproducible scripts, benchmarks, or multi-GPU deployments where every flag 
 # NVIDIA CUDA
 uv run vtrino serve \
   --root /path/to/Vtrino-V1-Flash \
-  --manifest-sha256 7375acb9d7de93a80509629f91be10a29decae0d8896bd7df20440603f18bffc \
   --backend torch --device cuda:0 \
   --malloc fixed-trim
 
 # Apple Silicon (MLX)
 uv run vtrino serve \
   --root /path/to/Vtrino-V1-Flash \
-  --manifest-sha256 7375acb9d7de93a80509629f91be10a29decae0d8896bd7df20440603f18bffc \
   --backend mlx
 ```
 

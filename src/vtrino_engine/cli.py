@@ -93,8 +93,8 @@ def _serve(arguments: list[str]) -> int:
     parser.add_argument("--max-total-tokens", type=int, default=None)
     parser.add_argument("--max-output-tokens", type=int, default=None)
     parser.add_argument("--prefill-chunk-tokens", type=int, default=None)
-    parser.add_argument("--root", help="distribution root (vtrino-engine distribution; an external pin via --manifest-sha256 is required)")
-    parser.add_argument("--manifest-sha256", help="SHA-256 of the distribution vtrino-manifest.json (external pin; does not start on mismatch)")
+    parser.add_argument("--root", help="distribution root (vtrino-engine distribution; defaults to the official manifest SHA-256 pin unless --manifest-sha256 is passed)")
+    parser.add_argument("--manifest-sha256", default=None, help="SHA-256 of the distribution vtrino-manifest.json (defaults to the official Vtrino-V1-Flash pin; pass explicitly for custom distributions)")
     parser.add_argument("--expert-cache-bytes", type=int, default=2**30, help="CPU cache limit for routed experts (bytes)")
     parser.add_argument("--backend", choices=["reference", "torch", "mlx"], help="compute backend (reference: CPU reference; torch: generic torch on a device; mlx: MLX on Apple Metal)")
     parser.add_argument("--device", help="compute device for backend=torch (cpu or cuda:N); cannot be specified for other backends")
@@ -304,9 +304,6 @@ def _serve(arguments: list[str]) -> int:
     if args.root is None and not args.toy:
         print("BLOCK serve requires --root (distribution) or --toy (synthetic check model).", file=sys.stderr)
         return 2
-    if args.root is not None and not args.manifest_sha256:
-        print("BLOCK --root requires --manifest-sha256 (external pin of the distribution manifest).", file=sys.stderr)
-        return 2
     if args.backend is None:
         print("BLOCK --backend (reference, torch, or mlx) must be specified explicitly (no silent default).", file=sys.stderr)
         return 2
@@ -336,9 +333,11 @@ def _serve(arguments: list[str]) -> int:
         return 2
     request_timeout = None if args.request_timeout == 0 else args.request_timeout
     if args.root is not None:
+        from vtrino_engine.launch import OFFICIAL_MANIFEST_SHA256
         from vtrino_engine.serve import run_distribution_server
 
-        return run_distribution_server(root=args.root, manifest_sha256=args.manifest_sha256, host=args.host, port=args.port,
+        effective_manifest_sha256 = OFFICIAL_MANIFEST_SHA256 if args.manifest_sha256 is None else args.manifest_sha256
+        return run_distribution_server(root=args.root, manifest_sha256=effective_manifest_sha256, host=args.host, port=args.port,
                                        max_queue=args.max_queue, request_timeout=request_timeout,
                                        history_pool=args.history_pool, expert_cache_bytes=args.expert_cache_bytes,
                                        backend=args.backend, device=args.device, p2t_mode=args.p2t_mode,
