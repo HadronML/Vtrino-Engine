@@ -159,20 +159,20 @@ vtrino top
 
 | Hardware | Mode | Prefill | Decode | Peak Memory |
 |---|---|---:|---:|---:|
-| **RTX 3060 12 GB** *(CUDA)* | Default (`--gpu-standin balanced`) | **617–679 tok/s** | **43.6 tok/s** | 11.2 GiB VRAM |
-| **RTX 3060 12 GB** *(CUDA)* | Exact (`--gpu-standin 0`) | **617–679 tok/s** | **24.8 tok/s** | 11.2 GiB VRAM |
-| **RTX 3070 8 GB** *(CUDA, i5-12400F)* | Auto (`--non-routed-nvfp4`, `hiq`) | **331–353 tok/s** | **15.8–17.5 tok/s** | 6.9 GiB VRAM |
-| **RTX 3070 8 GB** *(CUDA, i5-12400F)* | `--fast --non-routed-nvfp4` (`hiq`) | **322–380 tok/s** | **16.6–20.6 tok/s** | 6.9 GiB VRAM |
+| **RTX 3060 12 GB** *(CUDA, 32 GB+ RAM)* | Default (`--gpu-standin balanced`) | **617–679 tok/s** | **43.6 tok/s** | 11.2 GiB VRAM |
+| **RTX 3060 12 GB** *(CUDA, 32 GB+ RAM)* | Exact (`--gpu-standin 0`) | **617–679 tok/s** | **24.8 tok/s** | 11.2 GiB VRAM |
+| **RTX 3070 8 GB** *(CUDA, 32 GB+ RAM)* | Auto (`--non-routed-nvfp4`, `hiq`) | **331–353 tok/s** | **15.8–17.5 tok/s** | 6.9 GiB VRAM |
+| **RTX 3070 8 GB** *(CUDA, 32 GB+ RAM)* | `--fast --non-routed-nvfp4` (`hiq`) | **322–380 tok/s** | **16.6–20.6 tok/s** | 6.9 GiB VRAM |
 | **Apple M4 32 GB** *(MLX)* | Default (exact) | **205–212 tok/s** | **19.9 tok/s** | 19.3 GiB Metal |
 
-*DFlash2 speculative decoding (`block 4`) on NVMe storage (RTX 3060 12 GB: i5-12400F, 2.4K prompt / `chunk=2560`, decode peak 10.6 GiB VRAM; RTX 3070 8 GB: i5-12400F + 32 GB RAM, 636 GPU slots with 48/48-layer stand-in floor and auto `chunk=1680`, 2.5K–8.2K prompts, 0 OOM, steady-state decode tail 17.8–21.5 tok/s default `hiq` / 20.4–25.0 tok/s `--fast` / 13.9–15.0 tok/s exact `--gpu-standin 0` [11.4–11.9 tok/s overall]; Apple M4: 2.3K–9.1K prompt, `18.2 GiB` peak Metal memory with `--non-routed-nvfp4`). On 8–16 GB CUDA GPUs, default GPU stand-in (`hiq` on 8 GB, `balanced` on 12–16 GB) carries a slight quality tradeoff for higher tok/s (pass `--gpu-standin 0` for exact routing, as used in DeepSWE below); opt-in `--fast` and `--non-routed-nvfp4` also trade output quality for speed (not yet benchmarked on DeepSWE).*
+Default CUDA GPU stand-in (`hiq` on 8 GB, `balanced` on 12–16 GB) carries a slight quality tradeoff for higher tok/s (use `--gpu-standin 0` for exact routing, as in the DeepSWE table below); opt-in `--fast` and `--non-routed-nvfp4` also trade output quality for speed (not yet benchmarked on DeepSWE).
 
 ### Quality (DeepSWE v1.1)
 
 | Model | Disk Size | Resident Weights *(excl. n-gram)* | DeepSWE v1.1 |
 |---|---:|---:|---:|
-| **Vtrino-V1-Flash** *(ours)* | 127.7 GB | **20.3 GB** *(18.8 GB w/ NVFP4)* | **56.64%** (`64 / 113`) |
-| `Qwen3.8-Flash-Next` (BF16) | 360.0 GB | ~258 GB | 58.7% *(Qwen)* / 55.8% *(Unsloth)* |
+| **Vtrino-V1-Flash** | 127.7 GB | **20.3 GB** *(18.8 GB w/ NVFP4)* | **56.64%** |
+| `Qwen3.8-Flash-Next` (BF16) | 360.0 GB | ~258 GB | 58.7% |
 | Unsloth `UD-IQ2_XS` | 75.8 GB | 47.0 GB | 58.4% |
 | Unsloth `UD-IQ1_S` | 66.4 GB | 37.6 GB | 54.0% |
 
