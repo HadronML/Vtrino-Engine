@@ -59,7 +59,7 @@ detect_extra() {
             printf 'cuda\n'
             return 0
         fi
-        die "No NVIDIA GPU detected on Linux (requires 12GB+ VRAM NVIDIA GPU + 32GB+ RAM). Set VTRINO_EXTRA=cuda to force CUDA install or VTRINO_EXTRA=cpu for CLI/toy mode."
+        die "No NVIDIA GPU detected on Linux (requires 8GB+ VRAM NVIDIA GPU + 32GB+ RAM). Set VTRINO_EXTRA=cuda to force CUDA install or VTRINO_EXTRA=cpu for CLI/toy mode."
     fi
 
     die "Unsupported OS: $os_name ($arch_name). Vtrino-Engine supports Linux (NVIDIA CUDA) and macOS (Apple Silicon MLX)."
